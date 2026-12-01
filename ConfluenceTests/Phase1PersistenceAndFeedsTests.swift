@@ -175,8 +175,8 @@ final class Phase1PersistenceAndFeedsTests: XCTestCase {
         do {
             let store1 = ConfluenceDataStore(inMemory: false, customStoreURL: storeURL)
             XCTAssertFalse(store1.didQuarantineCorruptStore)
-            let violation = store1.upsertTrackedJournalEntry(tracked)
-            XCTAssertNil(violation)
+            let violations = store1.upsertTrackedJournalEntry(tracked)
+            XCTAssertTrue(violations.isEmpty, "Valid trade write must produce 0 invariant violations, got: \(violations)")
         }
 
         // Reopen existing 13-table SQLite file cleanly
@@ -235,7 +235,7 @@ final class Phase1PersistenceAndFeedsTests: XCTestCase {
         var invertedRow = legacyLookaheadTrap
         invertedRow.id = "bad-inverted"
         invertedRow.filledAt = base + 3600 // 3h before createdAt!
-        XCTAssertNotNil(store.upsertTrackedJournalEntry(invertedRow), "Inverted timestamp write MUST be rejected fail-closed")
+        XCTAssertFalse(store.upsertTrackedJournalEntry(invertedRow).isEmpty, "Inverted timestamp write MUST be rejected fail-closed")
 
         // Persist the legacy stale trap row simulating pre-v2.1 data, then init coordinator to trigger migration
         _ = store.upsertTrackedJournalEntry(legacyLookaheadTrap, allowQuarantinedWrite: true)
