@@ -42,12 +42,13 @@ public struct AntigravityDiagnosticBundle: Codable, Sendable {
     public let appVersion: String
     public let appBuild: String
     public let bundleId: String
-    public let twelveDataQuota: TwelveDataQuotaStatus?
     public let feedHealth: [FeedHealthSnapshot]
     public let calibrationSummary: CalibrationSummary
     public let strategyBreakdowns: [StrategyDiagnosticBreakdown]
     public let tradeLedger: [TradeLedgerSnapshot]
     public let trapLogs: [TrapLogSnapshot]
+    public let suppressedSignals: [SuppressedSignalEvent]
+    public let timestampInvariantViolations: Int
     public let recentRuntimeLogs: [DiagnosticLogSnapshot]
     public let errorLogs: [DiagnosticLogSnapshot]
     public let crashLogs: [CrashLogSnapshot]
@@ -57,6 +58,14 @@ public struct AntigravityDiagnosticBundle: Codable, Sendable {
         public let healthy: Bool
         public let latencyMs: Double
         public let detail: String
+        public let successCount: Int
+        public let failureCount: Int
+        public let fallbackCount: Int
+        public let lastLatencyMs: Double
+        public let droppedFormingBars: Int
+        public let closedBarCount: Int
+        public let lastBarTimestampISO8601: String?
+        public let lastError: String?
     }
 }
 
@@ -136,25 +145,21 @@ public final class DiagnosticLogStore {
     public func buildAntigravityMarkdownReport(
         appVersion: String,
         appBuild: String,
-        twelveDataQuota: TwelveDataQuotaStatus?,
-        twelveDataLocalDailyUsed: Int,
         feedHealth: [FeedHealthEntry],
         calibration: CalibrationSummary,
         strategyBreakdowns: [StrategyDiagnosticBreakdown],
         tradeLedger: [TradeLedgerSnapshot],
         trapLogs: [TrapLogSnapshot],
-        crashLogs: [CrashLogSnapshot] = []
+        crashLogs: [CrashLogSnapshot] = [],
+        suppressedSignals: [SuppressedSignalEvent] = [],
+        timestampInvariantViolations: Int = 0
     ) -> String {
         let iso = ISO8601DateFormatter().string(from: Date())
         var lines: [String] = []
         lines.append("# Confluence Antigravity Diagnostic Report")
         lines.append("- **Generated:** \(iso)")
         lines.append("- **App:** Confluence \(appVersion) (\(appBuild)) · `com.bilal.confluence`")
-        if let q = twelveDataQuota {
-            lines.append("- **Twelve Data Quota:** \(q.summaryText)")
-        } else {
-            lines.append("- **Twelve Data Local Calls Today:** \(twelveDataLocalDailyUsed)/780")
-        }
+        lines.append("- **Timestamp Invariant Violations:** \(timestampInvariantViolations)")
 
         lines.append("\n## Feed Health")
         if feedHealth.isEmpty {
@@ -162,12 +167,19 @@ public final class DiagnosticLogStore {
         } else {
             for f in feedHealth {
                 let icon = f.healthy ? "OK" : "FAIL"
-                lines.append("- [\(icon)] \(f.name): \(SecretRedactor.redact(f.detail)) (\(Int(f.latencyMs.rounded()))ms)")
+                let stats = "ok=\(f.successCount) fail=\(f.failureCount) fallback=\(f.fallbackCount) closed=\(f.closedBarCount) dropped=\(f.droppedFormingBars)"
+                lines.append("- [\(icon)] \(f.name): \(SecretRedactor.redact(f.detail)) (\(Int(f.lastLatencyMs.rounded()))ms · \(stats))")
             }
         }
 
         lines.append("\n## Calibration & Trade Ledger")
-        lines.append("- Resolved: \(calibration.resolvedSignals) (\(calibration.tp2Hits) TP2, \(calibration.tp1Hits) TP1, \(calibration.slHits) SL) · Win Rate: \(Int((calibration.winRate * 100).rounded()))% · Net Expectancy: \(String(format: "%+.2fR", calibration.expectancyR)) · Brier: \(String(format: "%.3f", calibration.brierScore))")
+        let trapAccText: String = {
+            if let acc = calibration.trapAccuracy {
+                return "\(Int((acc * 100).rounded()))% (\(calibration.trapRespectedCount)R/\(calibration.trapInvalidatedCount)I, \(calibration.trapBackfilledExcludedCount) backfilled excluded)"
+            }
+            return "N/A (\(calibration.trapBackfilledExcludedCount) backfilled excluded)"
+        }()
+        lines.append("- Resolved: \(calibration.resolvedSignals) (\(calibration.tp2Hits) TP2, \(calibration.tp1Hits) TP1, \(calibration.slHits) SL) · Win Rate: \(Int((calibration.winRate * 100).rounded()))% · Net Expectancy: \(String(format: "%+.2fR", calibration.expectancyR)) · Brier: \(String(format: "%.3f", calibration.brierScore)) · Trap Accuracy: \(trapAccText)")
         let recentTrades = tradeLedger.prefix(10)
         for t in recentTrades {
             lines.append("  - \(t.symbol) \(t.timeframe.displayLabel) \(t.direction.rawValue.uppercased()) [\(t.status.rawValue)] \(String(format: "%+.2fR", t.netRMultiple)) · \(Int(t.confidencePercent.rounded()))% · \(t.regime.badgeLabel) · \(t.dataProvider)")
@@ -191,7 +203,15 @@ public final class DiagnosticLogStore {
             lines.append("- No behavioral traps recorded yet.")
         } else {
             for tr in trapLogs.prefix(12) {
-                lines.append("- \(tr.symbol) \(tr.timeframe.displayLabel) \(tr.direction.rawValue) (\(tr.triggerKind.rawValue)) @ \(String(format: "%.2f", tr.priceLevel)) · State: \(tr.currentState.rawValue.uppercased()) · Outcome: \(tr.postTrapOutcome.rawValue)")
+                let bf = tr.isBackfilled ? " [BACKFILLED]" : ""
+                lines.append("- \(tr.symbol) \(tr.timeframe.displayLabel) \(tr.direction.rawValue) (\(tr.triggerKind.rawValue)) @ \(String(format: "%.2f", tr.priceLevel)) · State: \(tr.currentState.rawValue.uppercased()) · Outcome: \(tr.postTrapOutcome.rawValue)\(bf)")
+            }
+        }
+
+        if !suppressedSignals.isEmpty {
+            lines.append("\n## Suppressed Signals (\(suppressedSignals.count))")
+            for sup in suppressedSignals.prefix(15) {
+                lines.append("- \(sup.symbol) \(sup.timeframe.displayLabel) \(sup.direction.rawValue.uppercased()) [\(sup.section)]: \(sup.reason)")
             }
         }
 
@@ -226,27 +246,42 @@ public final class DiagnosticLogStore {
     public func exportAntigravityJSONFile(
         appVersion: String,
         appBuild: String,
-        twelveDataQuota: TwelveDataQuotaStatus?,
         feedHealth: [FeedHealthEntry],
         calibration: CalibrationSummary,
         strategyBreakdowns: [StrategyDiagnosticBreakdown],
         tradeLedger: [TradeLedgerSnapshot],
         trapLogs: [TrapLogSnapshot],
-        crashLogs: [CrashLogSnapshot] = []
+        crashLogs: [CrashLogSnapshot] = [],
+        suppressedSignals: [SuppressedSignalEvent] = [],
+        timestampInvariantViolations: Int = 0
     ) -> URL? {
         let bundle = AntigravityDiagnosticBundle(
             exportedAtISO8601: ISO8601DateFormatter().string(from: Date()),
             appVersion: appVersion,
             appBuild: appBuild,
             bundleId: "com.bilal.confluence",
-            twelveDataQuota: twelveDataQuota,
             feedHealth: feedHealth.map {
-                .init(name: $0.name, healthy: $0.healthy, latencyMs: $0.latencyMs, detail: SecretRedactor.redact($0.detail))
+                .init(
+                    name: $0.name,
+                    healthy: $0.healthy,
+                    latencyMs: $0.latencyMs,
+                    detail: SecretRedactor.redact($0.detail),
+                    successCount: $0.successCount,
+                    failureCount: $0.failureCount,
+                    fallbackCount: $0.fallbackCount,
+                    lastLatencyMs: $0.lastLatencyMs,
+                    droppedFormingBars: $0.droppedFormingBars,
+                    closedBarCount: $0.closedBarCount,
+                    lastBarTimestampISO8601: $0.lastBarTimestampISO8601,
+                    lastError: $0.lastError.map(SecretRedactor.redact)
+                )
             },
             calibrationSummary: calibration,
             strategyBreakdowns: strategyBreakdowns,
             tradeLedger: tradeLedger,
             trapLogs: trapLogs,
+            suppressedSignals: suppressedSignals,
+            timestampInvariantViolations: timestampInvariantViolations,
             recentRuntimeLogs: Array(entries.prefix(250)),
             errorLogs: Array(errorAndCriticalEntries.prefix(100)),
             crashLogs: Array(crashLogs.prefix(50))

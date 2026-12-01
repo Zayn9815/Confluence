@@ -199,19 +199,39 @@ final class ScoringAndCalibrationTests: XCTestCase {
             detail: "Round-number sweep failed"
         )
 
-        let respectedBars = [
+        // Same-bar candle (openTime == triggerEpochSeconds) must NOT count as forward respect
+        let sameBarOnly = [
             Candle(openTimeEpochSeconds: base, closeTimeEpochSeconds: base + 3600, open: 69_900, high: 69_980, low: 69_200, close: 69_300, volume: 500, isClosed: true)
+        ]
+        XCTAssertEqual(
+            TrapEvaluationHelper.evaluateTrapRespect(trap: bullTrap, subsequentClosedCandles: sameBarOnly, atrReference: 400.0),
+            .pending
+        )
+
+        // 1.0x ATR wick (400 pts below 70_000 -> 69_600) must NOT latch .respected (requires >= 1.5x ATR = 600 pts)
+        let smallWickBar = [
+            Candle(openTimeEpochSeconds: base + 3600, closeTimeEpochSeconds: base + 7200, open: 69_900, high: 69_980, low: 69_550, close: 69_800, volume: 500, isClosed: true)
+        ]
+        XCTAssertEqual(
+            TrapEvaluationHelper.evaluateTrapRespect(trap: bullTrap, subsequentClosedCandles: smallWickBar, atrReference: 400.0),
+            .pending
+        )
+
+        // Forward closed bar reaching >= 1.5x ATR (69_350 <= 70_000 - 600) without invalidating -> .respected
+        let respectedBars = [
+            Candle(openTimeEpochSeconds: base + 3600, closeTimeEpochSeconds: base + 7200, open: 69_900, high: 69_980, low: 69_300, close: 69_350, volume: 500, isClosed: true)
         ]
         XCTAssertEqual(
             TrapEvaluationHelper.evaluateTrapRespect(trap: bullTrap, subsequentClosedCandles: respectedBars, atrReference: 400.0),
             .respected
         )
 
-        let invalidatedBars = [
-            Candle(openTimeEpochSeconds: base, closeTimeEpochSeconds: base + 3600, open: 69_950, high: 70_500, low: 69_900, close: 70_350, volume: 900, isClosed: true)
+        // Invalidation checked FIRST: bar that hits extremePrice (70_250) AND drops 2x ATR -> .invalidated
+        let whipsawInvalidatedBars = [
+            Candle(openTimeEpochSeconds: base + 3600, closeTimeEpochSeconds: base + 7200, open: 69_950, high: 70_300, low: 69_100, close: 69_200, volume: 900, isClosed: true)
         ]
         XCTAssertEqual(
-            TrapEvaluationHelper.evaluateTrapRespect(trap: bullTrap, subsequentClosedCandles: invalidatedBars, atrReference: 400.0),
+            TrapEvaluationHelper.evaluateTrapRespect(trap: bullTrap, subsequentClosedCandles: whipsawInvalidatedBars, atrReference: 400.0),
             .invalidated
         )
     }
@@ -794,6 +814,8 @@ final class ScoringAndCalibrationTests: XCTestCase {
             provenanceBadge: "Test", whatHappened: "Test", beginnerPsychology: "B", proPsychology: "P",
             behavioralBadges: [], evidence: []
         )
+        // plannedRisk = |71.33 - 71.51| = 0.18; adverseTolerance = 0.10 * 0.18 = 0.018
+        // SHORT adverseCeiling = min(71.36 + 0.018, 71.51 - ulp) = 71.378
         let shortLevels = TradeLevels(
             entryLow: 71.30, entryHigh: 71.36, entryMid: 71.33,
             stopLoss: 71.51, tp1: 70.90, tp2: 70.50,
@@ -815,34 +837,39 @@ final class ScoringAndCalibrationTests: XCTestCase {
             psychologyReport: psychShort, dataProvider: "Fixture"
         )
 
-        // 1. SHORT bar completely above entryHigh (71.36) between entry and SL -> MUST fill immediately (.open)
-        let shortBehindBar = Candle(openTimeEpochSeconds: base, closeTimeEpochSeconds: base + 3600, open: 71.41, high: 71.46, low: 71.38, close: 71.40, volume: 100)
-        let shortOpenOut = PassiveOutcomeEvaluator.evaluate(signal: shortSig, subsequentClosedCandles: [shortBehindBar], roundTripCostBps: 0)
+        // 1A. SHORT bar opening BEYOND adverseCeiling (71.41 > 71.378) -> .invalidated (NO falling-knife fill!)
+        let shortBeyondBandBar = Candle(openTimeEpochSeconds: base, closeTimeEpochSeconds: base + 3600, open: 71.41, high: 71.46, low: 71.38, close: 71.40, volume: 100)
+        let shortInvalidated = PassiveOutcomeEvaluator.evaluate(signal: shortSig, subsequentClosedCandles: [shortBeyondBandBar], roundTripCostBps: 0)
+        XCTAssertEqual(shortInvalidated.status, .invalidated)
+        XCTAssertEqual(shortInvalidated.lifecycleStatus, .invalidated)
+
+        // 1B. SHORT bar opening INSIDE bounded tolerance (71.37 <= 71.378) -> valid fill with fixed planned 1R (0.18)
+        let shortWithinBandBar = Candle(openTimeEpochSeconds: base, closeTimeEpochSeconds: base + 3600, open: 71.37, high: 71.40, low: 71.35, close: 71.36, volume: 100)
+        let shortOpenOut = PassiveOutcomeEvaluator.evaluate(signal: shortSig, subsequentClosedCandles: [shortWithinBandBar], roundTripCostBps: 0)
         XCTAssertEqual(shortOpenOut.status, .open)
         XCTAssertEqual(shortOpenOut.lifecycleStatus, .open)
         XCTAssertEqual(shortOpenOut.filledAtEpochSeconds, base + 3600)
+        XCTAssertEqual(shortOpenOut.fillSlippageR ?? 0, (71.33 - 71.37) / 0.18, accuracy: 1e-6)
 
-        // Next bar hits SL -> counted .hitSL loss!
-        let shortSLBar = Candle(openTimeEpochSeconds: base + 3600, closeTimeEpochSeconds: base + 7200, open: 71.40, high: 71.55, low: 71.39, close: 71.52, volume: 100)
-        let shortLossOut = PassiveOutcomeEvaluator.evaluate(signal: shortSig, subsequentClosedCandles: [shortBehindBar, shortSLBar], roundTripCostBps: 0)
+        // Next bar hits SL -> counted .hitSL loss anchored strictly to plannedRisk (0.18), NOT shrunk risk!
+        let shortSLBar = Candle(openTimeEpochSeconds: base + 3600, closeTimeEpochSeconds: base + 7200, open: 71.36, high: 71.55, low: 71.35, close: 71.52, volume: 100)
+        let shortLossOut = PassiveOutcomeEvaluator.evaluate(signal: shortSig, subsequentClosedCandles: [shortWithinBandBar, shortSLBar], roundTripCostBps: 0)
         XCTAssertEqual(shortLossOut.status, .hitSL)
-        XCTAssertEqual(shortLossOut.rMultiple, -1.0, accuracy: 1e-6)
+        XCTAssertEqual(shortLossOut.rMultiple, (71.37 - 71.51) / 0.18, accuracy: 1e-6)
 
-        // Single bar behind entry hitting SL on the fill bar -> MUST be .hitSL (NEVER .invalidated!)
-        let shortBehindSLBar = Candle(openTimeEpochSeconds: base, closeTimeEpochSeconds: base + 3600, open: 71.41, high: 71.55, low: 71.38, close: 71.52, volume: 100)
-        let shortFillBarLoss = PassiveOutcomeEvaluator.evaluate(signal: shortSig, subsequentClosedCandles: [shortBehindSLBar], roundTripCostBps: 0)
+        // Single bar within bounded band hitting SL on the fill bar -> MUST be .hitSL (fill-bar SL-only containment)
+        let shortFillSLBar = Candle(openTimeEpochSeconds: base, closeTimeEpochSeconds: base + 3600, open: 71.37, high: 71.55, low: 71.35, close: 71.52, volume: 100)
+        let shortFillBarLoss = PassiveOutcomeEvaluator.evaluate(signal: shortSig, subsequentClosedCandles: [shortFillSLBar], roundTripCostBps: 0)
         XCTAssertEqual(shortFillBarLoss.status, .hitSL)
         XCTAssertEqual(shortFillBarLoss.lifecycleStatus, .resolved)
 
-        // Filled behind entry at bar.open = 71.41 -> next bar hits TP1 (70.90) -> exact R anchored to 71.41 (5.10R)
-        let shortTP1Bar = Candle(openTimeEpochSeconds: base + 3600, closeTimeEpochSeconds: base + 7200, open: 71.40, high: 71.42, low: 70.85, close: 70.90, volume: 100)
-        let shortWinOut = PassiveOutcomeEvaluator.evaluate(signal: shortSig, subsequentClosedCandles: [shortBehindBar, shortTP1Bar], roundTripCostBps: 0)
+        // Filled at 71.37 -> next bar hits TP1 (70.90) -> exact R anchored to fixed plannedRisk 0.18 (NOT shrunk!)
+        let shortTP1Bar = Candle(openTimeEpochSeconds: base + 3600, closeTimeEpochSeconds: base + 7200, open: 71.36, high: 71.38, low: 70.85, close: 70.90, volume: 100)
+        let shortWinOut = PassiveOutcomeEvaluator.evaluate(signal: shortSig, subsequentClosedCandles: [shortWithinBandBar, shortTP1Bar], roundTripCostBps: 0)
         XCTAssertEqual(shortWinOut.status, .hitTP1)
-        XCTAssertEqual(shortWinOut.rMultiple, (71.41 - 70.90) / (71.51 - 71.41), accuracy: 1e-6)
+        XCTAssertEqual(shortWinOut.rMultiple, (71.37 - 70.90) / 0.18, accuracy: 1e-6)
 
         // 2. SHORT bars staying strictly on TP1 side (below entryLow 71.30):
-        //    - Hitting TP1 without pullback -> .invalidated
-        //    - Timing out without pulling back -> .notFilled
         let shortRunawayTP1 = Candle(openTimeEpochSeconds: base, closeTimeEpochSeconds: base + 3600, open: 71.20, high: 71.25, low: 70.85, close: 70.90, volume: 100)
         XCTAssertEqual(PassiveOutcomeEvaluator.evaluate(signal: shortSig, subsequentClosedCandles: [shortRunawayTP1]).status, .invalidated)
 
@@ -851,7 +878,7 @@ final class ScoringAndCalibrationTests: XCTestCase {
         }
         XCTAssertEqual(PassiveOutcomeEvaluator.evaluate(signal: shortSig, subsequentClosedCandles: shortMissBars, fillWindowBars: 2).status, .notFilled)
 
-        // 3. LONG bar completely below entryLow (99.8) between SL (98.0) and entry -> fills immediately & counts SL as .hitSL
+        // 3. LONG: plannedRisk = 2.0, adverseTolerance = 0.20 -> adverseFloor = 99.8 - 0.20 = 99.60
         let longLevels = TradeLevels(
             entryLow: 99.8, entryHigh: 100.2, entryMid: 100.0,
             stopLoss: 98.0, tp1: 104.0, tp2: 107.0,
@@ -873,18 +900,24 @@ final class ScoringAndCalibrationTests: XCTestCase {
             levels: longLevels, alignedStrategies: [], rejectionReasons: [],
             psychologyReport: psychLong, dataProvider: "Fixture"
         )
-        let longBehindBar = Candle(openTimeEpochSeconds: base, closeTimeEpochSeconds: base + 3600, open: 99.2, high: 99.5, low: 98.8, close: 99.4, volume: 100)
-        let longOpenOut = PassiveOutcomeEvaluator.evaluate(signal: longSig, subsequentClosedCandles: [longBehindBar], roundTripCostBps: 0)
+        // Falling knife opening at 99.2 (< 99.60 adverseFloor) -> .invalidated
+        let longKnifeBar = Candle(openTimeEpochSeconds: base, closeTimeEpochSeconds: base + 3600, open: 99.2, high: 99.5, low: 98.8, close: 99.4, volume: 100)
+        XCTAssertEqual(PassiveOutcomeEvaluator.evaluate(signal: longSig, subsequentClosedCandles: [longKnifeBar], roundTripCostBps: 0).status, .invalidated)
+
+        // Valid bounded fill at 99.70 (>= 99.60) -> .open, and fill-bar SL hit -> .hitSL
+        let longWithinBandBar = Candle(openTimeEpochSeconds: base, closeTimeEpochSeconds: base + 3600, open: 99.70, high: 99.90, low: 99.65, close: 99.85, volume: 100)
+        let longOpenOut = PassiveOutcomeEvaluator.evaluate(signal: longSig, subsequentClosedCandles: [longWithinBandBar], roundTripCostBps: 0)
         XCTAssertEqual(longOpenOut.status, .open)
         XCTAssertEqual(longOpenOut.filledAtEpochSeconds, base + 3600)
 
-        let longBehindSLBar = Candle(openTimeEpochSeconds: base, closeTimeEpochSeconds: base + 3600, open: 99.0, high: 99.2, low: 97.5, close: 97.8, volume: 100)
-        let longFillBarLoss = PassiveOutcomeEvaluator.evaluate(signal: longSig, subsequentClosedCandles: [longBehindSLBar], roundTripCostBps: 0)
+        let longWithinBandSLBar = Candle(openTimeEpochSeconds: base, closeTimeEpochSeconds: base + 3600, open: 99.70, high: 99.90, low: 97.5, close: 97.8, volume: 100)
+        let longFillBarLoss = PassiveOutcomeEvaluator.evaluate(signal: longSig, subsequentClosedCandles: [longWithinBandSLBar], roundTripCostBps: 0)
         XCTAssertEqual(longFillBarLoss.status, .hitSL)
 
-        // Headline Win Rate MUST count both behind-entry losses!
-        let summary = PassiveOutcomeEvaluator.summarize(records: [shortFillBarLoss, longFillBarLoss, shortWinOut], filter: .headlineFixed)
+        // Headline Win Rate counts bounded-band losses & wins, excluding pre-entry invalidations
+        let summary = PassiveOutcomeEvaluator.summarize(records: [shortInvalidated, shortFillBarLoss, longFillBarLoss, shortWinOut], filter: .headlineFixed)
         XCTAssertEqual(summary.resolvedSignals, 3)
+        XCTAssertEqual(summary.invalidatedCount, 1)
         XCTAssertEqual(summary.tp1Hits, 1)
         XCTAssertEqual(summary.slHits, 2)
         XCTAssertEqual(summary.winRate, 1.0 / 3.0, accuracy: 1e-6)

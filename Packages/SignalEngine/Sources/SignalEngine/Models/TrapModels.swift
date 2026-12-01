@@ -55,6 +55,8 @@ public struct BehavioralTrap: Codable, Sendable, Equatable, Hashable, Identifiab
     public let pierceATRMultiple: Double
     public let rvolMultiple: Double?
     public let detail: String
+    public let computedScore: Double?
+    public let alignedPillarCount: Int?
 
     public init(
         id: String,
@@ -71,7 +73,9 @@ public struct BehavioralTrap: Codable, Sendable, Equatable, Hashable, Identifiab
         expiresAtEpochSeconds: TimeInterval,
         pierceATRMultiple: Double,
         rvolMultiple: Double? = nil,
-        detail: String
+        detail: String,
+        computedScore: Double? = nil,
+        alignedPillarCount: Int? = nil
     ) {
         self.id = id
         self.symbol = symbol
@@ -88,6 +92,59 @@ public struct BehavioralTrap: Codable, Sendable, Equatable, Hashable, Identifiab
         self.pierceATRMultiple = pierceATRMultiple
         self.rvolMultiple = rvolMultiple
         self.detail = detail
+        self.computedScore = computedScore
+        self.alignedPillarCount = alignedPillarCount
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, symbol, direction, triggerKind, level, extremePrice
+        case triggerBarIndex, triggerEpochSeconds, state
+        case returnedAtBarIndex, invalidatedAtBarIndex, expiresAtEpochSeconds
+        case pierceATRMultiple, rvolMultiple, detail
+        case computedScore, alignedPillarCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        symbol = try c.decode(String.self, forKey: .symbol)
+        direction = try c.decode(TrapDirection.self, forKey: .direction)
+        triggerKind = try c.decode(TrapTriggerKind.self, forKey: .triggerKind)
+        level = try c.decode(Double.self, forKey: .level)
+        extremePrice = try c.decode(Double.self, forKey: .extremePrice)
+        triggerBarIndex = try c.decode(Int.self, forKey: .triggerBarIndex)
+        triggerEpochSeconds = try c.decode(TimeInterval.self, forKey: .triggerEpochSeconds)
+        state = try c.decode(TrapLifecycleState.self, forKey: .state)
+        returnedAtBarIndex = try c.decodeIfPresent(Int.self, forKey: .returnedAtBarIndex)
+        invalidatedAtBarIndex = try c.decodeIfPresent(Int.self, forKey: .invalidatedAtBarIndex)
+        expiresAtEpochSeconds = try c.decode(TimeInterval.self, forKey: .expiresAtEpochSeconds)
+        pierceATRMultiple = try c.decode(Double.self, forKey: .pierceATRMultiple)
+        rvolMultiple = try c.decodeIfPresent(Double.self, forKey: .rvolMultiple)
+        detail = try c.decode(String.self, forKey: .detail)
+        computedScore = try c.decodeIfPresent(Double.self, forKey: .computedScore)
+        alignedPillarCount = try c.decodeIfPresent(Int.self, forKey: .alignedPillarCount)
+    }
+
+    public func withScore(_ score: Double, alignedPillarCount: Int) -> BehavioralTrap {
+        BehavioralTrap(
+            id: id,
+            symbol: symbol,
+            direction: direction,
+            triggerKind: triggerKind,
+            level: level,
+            extremePrice: extremePrice,
+            triggerBarIndex: triggerBarIndex,
+            triggerEpochSeconds: triggerEpochSeconds,
+            state: state,
+            returnedAtBarIndex: returnedAtBarIndex,
+            invalidatedAtBarIndex: invalidatedAtBarIndex,
+            expiresAtEpochSeconds: expiresAtEpochSeconds,
+            pierceATRMultiple: pierceATRMultiple,
+            rvolMultiple: rvolMultiple,
+            detail: detail,
+            computedScore: score,
+            alignedPillarCount: alignedPillarCount
+        )
     }
 
     public var isActionable: Bool {

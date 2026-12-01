@@ -26,14 +26,14 @@ public struct DiagnosticsHubView: View {
                     let report = coordinator.diagnosticLog.buildAntigravityMarkdownReport(
                         appVersion: appVersion,
                         appBuild: appBuild,
-                        twelveDataQuota: coordinator.twelveDataQuota,
-                        twelveDataLocalDailyUsed: coordinator.twelveDataLocalDailyUsed,
                         feedHealth: coordinator.feedHealthResults,
                         calibration: coordinator.calibrationSummary,
                         strategyBreakdowns: coordinator.strategyBreakdowns,
                         tradeLedger: coordinator.tradeLedger,
                         trapLogs: coordinator.trapLogs,
-                        crashLogs: coordinator.crashLogStore.entries
+                        crashLogs: coordinator.crashLogStore.entries,
+                        suppressedSignals: coordinator.journalCoordinator.suppressedSignals,
+                        timestampInvariantViolations: coordinator.journalCoordinator.timestampInvariantViolations
                     )
                     UIPasteboard.general.string = report
                     copiedConfirmation = true
@@ -61,13 +61,14 @@ public struct DiagnosticsHubView: View {
                         diagnosticJSONURL = coordinator.diagnosticLog.exportAntigravityJSONFile(
                             appVersion: appVersion,
                             appBuild: appBuild,
-                            twelveDataQuota: coordinator.twelveDataQuota,
                             feedHealth: coordinator.feedHealthResults,
                             calibration: coordinator.calibrationSummary,
                             strategyBreakdowns: coordinator.strategyBreakdowns,
                             tradeLedger: coordinator.tradeLedger,
                             trapLogs: coordinator.trapLogs,
-                            crashLogs: coordinator.crashLogStore.entries
+                            crashLogs: coordinator.crashLogStore.entries,
+                            suppressedSignals: coordinator.journalCoordinator.suppressedSignals,
+                            timestampInvariantViolations: coordinator.journalCoordinator.timestampInvariantViolations
                         )
                     } label: {
                         Label("Prepare Full Diagnostic JSON", systemImage: "doc.badge.arrow.up")

@@ -57,7 +57,7 @@ public struct OnboardingFlowView: View {
                         .fixedSize(horizontal: false, vertical: true)
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach([
-                            "Optional Twelve Data, Gemini, DeepSeek, OpenRouter, and Finnhub keys are stored strictly in your device's encrypted iOS Keychain.",
+                            "Optional Gemini, DeepSeek, OpenRouter, and Finnhub keys are stored strictly in your device's encrypted iOS Keychain.",
                             "Read-only terminal: never connects to brokers, never executes orders, never requests private trading keys."
                         ], id: \.self) { b in
                             HStack(alignment: .top, spacing: 8) {

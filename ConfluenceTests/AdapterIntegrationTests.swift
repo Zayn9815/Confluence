@@ -270,54 +270,6 @@ final class AdapterIntegrationTests: XCTestCase {
         XCTAssertEqual(link, .signal(fingerprint: "fp-259", category: .trapAlert, market: .crypto, symbol: "BTC/USDT"))
     }
 
-    func testTwelveDataTimeSeriesQuotaAndErrorHandling() throws {
-        // 1. Valid UTC time series with closed-candle guard & OTC nil volume
-        let seriesJSON = """
-        {
-          "status": "ok",
-          "values": [
-            {"datetime": "2026-11-24 10:00:00", "open": "2650.0", "high": "2660.0", "low": "2648.0", "close": "2658.0"},
-            {"datetime": "2026-11-24 11:00:00", "open": "2658.0", "high": "2665.0", "low": "2655.0", "close": "2662.0"}
-          ]
-        }
-        """.data(using: .utf8)!
-        // 2026-11-24 11:30:00 UTC -> 10:00 bar is closed (11:00), 11:00 bar is still open (closes 12:00)
-        let serverNow = ISO8601DateFormatter().date(from: "2026-11-24T11:30:00Z")!.timeIntervalSince1970
-        let bars = try TwelveDataAdapter.parseTimeSeriesJSON(
-            data: seriesJSON,
-            querySymbol: "XAU/USD",
-            timeframe: .h1,
-            marketClass: .metals,
-            serverNowEpochSeconds: serverNow
-        )
-        XCTAssertEqual(bars.count, 2)
-        XCTAssertTrue(bars[0].isClosed)
-        XCTAssertFalse(bars[1].isClosed)
-        XCTAssertNil(bars[0].volume)
-
-        // 2. HTTP-200 JSON 403 Grow/Pro plan restriction
-        let restrictedJSON = """
-        {"code": 403, "message": "SPX is available exclusively with Grow or Pro plan", "status": "error"}
-        """.data(using: .utf8)!
-        XCTAssertThrowsError(try TwelveDataAdapter.parseTimeSeriesJSON(
-            data: restrictedJSON, querySymbol: "SPX", timeframe: .h1, marketClass: .indices, serverNowEpochSeconds: serverNow
-        )) { err in
-            guard case TwelveDataError.planRestrictedSymbol = err else {
-                XCTFail("Expected planRestrictedSymbol, got \(err)")
-                return
-            }
-        }
-
-        // 3. /api_usage quota response
-        let usageJSON = """
-        {"current_usage": 3, "plan_limit": 8, "daily_usage": 42, "plan_daily_limit": 800, "plan_category": "Basic"}
-        """.data(using: .utf8)!
-        let quota = try TwelveDataAdapter.parseQuotaUsageJSON(data: usageJSON)
-        XCTAssertEqual(quota.currentMinuteUsage, 3)
-        XCTAssertEqual(quota.planMinuteLimit, 8)
-        XCTAssertEqual(quota.remainingDailyCredits, 758)
-    }
-
     @MainActor
     func testSecretRedactorAndDiagnosticLogRingBuffer() {
         let leaky = "GET /time_series?apikey=1234567890abcdef1234567890abcdef x-goog-api-key: AIzaSyDummySecretKeyValue1234567890"
@@ -333,10 +285,8 @@ final class AdapterIntegrationTests: XCTestCase {
         XCTAssertFalse(logger.entries[0].message.contains("AIzaSyDummy"))
 
         let report = logger.buildAntigravityMarkdownReport(
-            appVersion: "1.1.0",
-            appBuild: "2",
-            twelveDataQuota: nil,
-            twelveDataLocalDailyUsed: 12,
+            appVersion: "2.1.0",
+            appBuild: "1",
             feedHealth: [],
             calibration: PassiveOutcomeEvaluator.summarize(records: []),
             strategyBreakdowns: [],
@@ -717,10 +667,8 @@ final class AdapterIntegrationTests: XCTestCase {
         XCTAssertFalse(diagStore.errorOnlyEntries.first?.message.contains("SECRET_KEY_999") ?? true)
 
         let md = diagStore.buildAntigravityMarkdownReport(
-            appVersion: "1.3.0",
-            appBuild: "4",
-            twelveDataQuota: nil,
-            twelveDataLocalDailyUsed: 0,
+            appVersion: "2.1.0",
+            appBuild: "1",
             feedHealth: [],
             calibration: PassiveOutcomeEvaluator.summarize(records: []),
             strategyBreakdowns: [],

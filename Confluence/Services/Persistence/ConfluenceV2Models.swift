@@ -117,6 +117,34 @@ public struct DiagnosticLogSnapshot: Codable, Sendable, Equatable, Identifiable 
     }
 }
 
+public struct SuppressedSignalEvent: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let timestamp: Date
+    public let symbol: String
+    public let timeframe: Timeframe
+    public let direction: TradeDirection
+    public let section: JournalSection
+    public let reason: String
+
+    public init(
+        id: String = UUID().uuidString,
+        timestamp: Date = Date(),
+        symbol: String,
+        timeframe: Timeframe,
+        direction: TradeDirection,
+        section: JournalSection,
+        reason: String
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.symbol = symbol
+        self.timeframe = timeframe
+        self.direction = direction
+        self.section = section
+        self.reason = reason
+    }
+}
+
 public struct TrapLogSnapshot: Codable, Sendable, Equatable, Identifiable {
     public var id: String { trapKey }
     public let trapKey: String
@@ -132,6 +160,7 @@ public struct TrapLogSnapshot: Codable, Sendable, Equatable, Identifiable {
     public let invalidatedAt: Date?
     public let currentState: TrapLifecycleState
     public let postTrapOutcome: TrapRespectOutcome
+    public let isBackfilled: Bool
 
     public init(
         trapKey: String,
@@ -146,7 +175,8 @@ public struct TrapLogSnapshot: Codable, Sendable, Equatable, Identifiable {
         returnedAt: Date? = nil,
         invalidatedAt: Date? = nil,
         currentState: TrapLifecycleState,
-        postTrapOutcome: TrapRespectOutcome = .pending
+        postTrapOutcome: TrapRespectOutcome = .pending,
+        isBackfilled: Bool = false
     ) {
         self.trapKey = trapKey
         self.symbol = symbol
@@ -161,6 +191,31 @@ public struct TrapLogSnapshot: Codable, Sendable, Equatable, Identifiable {
         self.invalidatedAt = invalidatedAt
         self.currentState = currentState
         self.postTrapOutcome = postTrapOutcome
+        self.isBackfilled = isBackfilled
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case trapKey, symbol, timeframe, direction, triggerKind, priceLevel
+        case positioningContext, triggeredAt, activatedAt, returnedAt, invalidatedAt
+        case currentState, postTrapOutcome, isBackfilled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        trapKey = try c.decode(String.self, forKey: .trapKey)
+        symbol = try c.decode(String.self, forKey: .symbol)
+        timeframe = try c.decode(Timeframe.self, forKey: .timeframe)
+        direction = try c.decode(TrapDirection.self, forKey: .direction)
+        triggerKind = try c.decode(TrapTriggerKind.self, forKey: .triggerKind)
+        priceLevel = try c.decode(Double.self, forKey: .priceLevel)
+        positioningContext = try c.decode(String.self, forKey: .positioningContext)
+        triggeredAt = try c.decode(Date.self, forKey: .triggeredAt)
+        activatedAt = try c.decodeIfPresent(Date.self, forKey: .activatedAt)
+        returnedAt = try c.decodeIfPresent(Date.self, forKey: .returnedAt)
+        invalidatedAt = try c.decodeIfPresent(Date.self, forKey: .invalidatedAt)
+        currentState = try c.decode(TrapLifecycleState.self, forKey: .currentState)
+        postTrapOutcome = (try? c.decodeIfPresent(TrapRespectOutcome.self, forKey: .postTrapOutcome)) ?? .pending
+        isBackfilled = (try? c.decodeIfPresent(Bool.self, forKey: .isBackfilled)) ?? false
     }
 }
 
@@ -412,6 +467,7 @@ public final class TrapLogEntry {
     public var invalidatedAt: Date?
     public var currentStateRaw: String
     public var postTrapOutcomeRaw: String
+    public var isBackfilled: Bool = false
 
     public init(
         trapKey: String,
@@ -426,7 +482,8 @@ public final class TrapLogEntry {
         returnedAt: Date? = nil,
         invalidatedAt: Date? = nil,
         currentStateRaw: String,
-        postTrapOutcomeRaw: String = TrapRespectOutcome.pending.rawValue
+        postTrapOutcomeRaw: String = TrapRespectOutcome.pending.rawValue,
+        isBackfilled: Bool = false
     ) {
         self.trapKey = trapKey
         self.symbol = symbol
@@ -441,6 +498,7 @@ public final class TrapLogEntry {
         self.invalidatedAt = invalidatedAt
         self.currentStateRaw = currentStateRaw
         self.postTrapOutcomeRaw = postTrapOutcomeRaw
+        self.isBackfilled = isBackfilled
     }
 
     public func toSnapshot() -> TrapLogSnapshot {
@@ -457,7 +515,8 @@ public final class TrapLogEntry {
             returnedAt: returnedAt,
             invalidatedAt: invalidatedAt,
             currentState: TrapLifecycleState(rawValue: currentStateRaw) ?? .trigger,
-            postTrapOutcome: TrapRespectOutcome(rawValue: postTrapOutcomeRaw) ?? .pending
+            postTrapOutcome: TrapRespectOutcome(rawValue: postTrapOutcomeRaw) ?? .pending,
+            isBackfilled: isBackfilled
         )
     }
 }
@@ -1169,6 +1228,8 @@ public final class TrackedSignalJournalEntry {
     public var lastEvaluatedAt: Date = Date()
     public var filterReason: String? = nil
     public var matchedStrategyIDsCSV: String = ""
+    public var isLookaheadQuarantined: Bool = false
+    public var forensicsJSON: Data? = nil
 
     public init(from trade: TrackedJournalTrade) {
         self.id = trade.id
@@ -1204,6 +1265,8 @@ public final class TrackedSignalJournalEntry {
         self.lastEvaluatedAt = Date(timeIntervalSince1970: trade.lastEvaluatedAt)
         self.filterReason = trade.filterReason
         self.matchedStrategyIDsCSV = trade.matchedStrategyIDs.joined(separator: ",")
+        self.isLookaheadQuarantined = trade.isLookaheadQuarantined
+        self.forensicsJSON = try? JSONEncoder().encode(trade.resolvedForensicsPayload())
     }
 
     public func apply(from trade: TrackedJournalTrade) {
@@ -1240,11 +1303,18 @@ public final class TrackedSignalJournalEntry {
         self.lastEvaluatedAt = Date(timeIntervalSince1970: trade.lastEvaluatedAt)
         self.filterReason = trade.filterReason
         self.matchedStrategyIDsCSV = trade.matchedStrategyIDs.joined(separator: ",")
+        self.isLookaheadQuarantined = trade.isLookaheadQuarantined
+        if let encodedForensics = try? JSONEncoder().encode(trade.resolvedForensicsPayload()) {
+            self.forensicsJSON = encodedForensics
+        }
     }
 
     public func toTrackedTrade() -> TrackedJournalTrade {
         let decodedOF: ChartOrderFlowSummary? = orderFlowSummaryJSON.flatMap {
             try? JSONDecoder().decode(ChartOrderFlowSummary.self, from: $0)
+        }
+        let decodedForensics: JournalForensicsPayload? = forensicsJSON.flatMap {
+            try? JSONDecoder().decode(JournalForensicsPayload.self, from: $0)
         }
         let strategyIDs = matchedStrategyIDsCSV
             .split(separator: ",")
@@ -1283,7 +1353,13 @@ public final class TrackedSignalJournalEntry {
             closedAt: closedAt?.timeIntervalSince1970,
             lastEvaluatedAt: lastEvaluatedAt.timeIntervalSince1970,
             filterReason: filterReason,
-            matchedStrategyIDs: strategyIDs
+            matchedStrategyIDs: strategyIDs,
+            isLookaheadQuarantined: isLookaheadQuarantined,
+            quarantineReason: decodedForensics?.quarantineReason,
+            canonicalKey: decodedForensics?.canonicalKey,
+            trapKey: decodedForensics?.trapKey,
+            fillSlippageR: decodedForensics?.fillSlippageR,
+            forensics: decodedForensics
         )
     }
 }

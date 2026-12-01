@@ -7,7 +7,6 @@ public enum CryptoExchangePreference: String, Codable, Sendable, CaseIterable, I
     case okx = "OKX"
     case bybit = "Bybit"
     case kraken = "Kraken"
-    case twelveData = "Twelve Data"
 
     public var id: String { rawValue }
 
@@ -15,9 +14,8 @@ public enum CryptoExchangePreference: String, Codable, Sendable, CaseIterable, I
         let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
         if let exact = Self(rawValue: raw) {
             self = exact
-        } else if raw == "Auto (Binance -> OKX -> Kraken)" || raw.lowercased().hasPrefix("auto") {
-            self = .auto
         } else {
+            // Legacy "Twelve Data" or older auto label silently migrates to .auto
             self = .auto
         }
     }
@@ -29,7 +27,6 @@ public enum CryptoExchangePreference: String, Codable, Sendable, CaseIterable, I
         case .okx: return "OKX"
         case .bybit: return "Bybit"
         case .kraken: return "Kraken"
-        case .twelveData: return "Twelve Data"
         }
     }
 }
@@ -40,19 +37,22 @@ public struct OHLCVFetchResult: Sendable {
     public let latencyMs: Double
     public let proxySymbolUsed: String?
     public let serverDateEpochSeconds: TimeInterval?
+    public let didFallback: Bool
 
     public init(
         candles: [Candle],
         providerName: String,
         latencyMs: Double,
         proxySymbolUsed: String? = nil,
-        serverDateEpochSeconds: TimeInterval? = nil
+        serverDateEpochSeconds: TimeInterval? = nil,
+        didFallback: Bool = false
     ) {
         self.candles = candles
         self.providerName = providerName
         self.latencyMs = latencyMs
         self.proxySymbolUsed = proxySymbolUsed
         self.serverDateEpochSeconds = serverDateEpochSeconds
+        self.didFallback = didFallback
     }
 }
 
@@ -60,11 +60,9 @@ public typealias ProviderLogHook = @Sendable (_ severity: String, _ category: St
 
 public struct CryptoOHLCVRouter: Sendable {
     private let http: any HTTPTransport
-    private let twelveData: TwelveDataAdapter
 
-    public init(http: any HTTPTransport, twelveData: TwelveDataAdapter? = nil) {
+    public init(http: any HTTPTransport) {
         self.http = http
-        self.twelveData = twelveData ?? TwelveDataAdapter(http: http)
     }
 
     private enum CryptoVenue: Sendable {
@@ -72,7 +70,6 @@ public struct CryptoOHLCVRouter: Sendable {
         case okx
         case kraken
         case bybit
-        case twelveData
 
         var shortLabel: String {
             switch self {
@@ -80,7 +77,6 @@ public struct CryptoOHLCVRouter: Sendable {
             case .okx: return "OKX"
             case .kraken: return "Kraken"
             case .bybit: return "Bybit"
-            case .twelveData: return "Twelve Data"
             }
         }
     }
@@ -91,7 +87,6 @@ public struct CryptoOHLCVRouter: Sendable {
         limit: Int = 220,
         endTimeEpochSeconds: TimeInterval? = nil,
         primary: CryptoExchangePreference = .auto,
-        twelveDataKey: String? = nil,
         onLog: ProviderLogHook? = nil
     ) async throws -> OHLCVFetchResult {
         let order: [CryptoVenue]
@@ -104,8 +99,6 @@ public struct CryptoOHLCVRouter: Sendable {
             order = [.bybit, .binanceVision, .okx, .kraken]
         case .kraken:
             order = [.kraken, .binanceVision, .okx, .bybit]
-        case .twelveData:
-            order = [.twelveData, .binanceVision, .okx, .bybit, .kraken]
         }
 
         var errors: [String] = []
@@ -125,27 +118,27 @@ public struct CryptoOHLCVRouter: Sendable {
                     result = try await fetchKraken(asset: asset, timeframe: timeframe)
                 case .bybit:
                     result = try await fetchBybit(asset: asset, timeframe: timeframe, limit: limit, endTimeEpochSeconds: endTimeEpochSeconds)
-                case .twelveData:
-                    guard let key = twelveDataKey, !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                        throw NetworkAdapterError.missingAPIKey("Twelve Data")
-                    }
-                    result = try await twelveData.fetchCandles(
-                        asset: asset,
-                        timeframe: timeframe,
-                        apiKey: key,
-                        outputSize: limit,
-                        endDateEpochSeconds: endTimeEpochSeconds
-                    )
                 }
-                if idx > 0 {
+                let fellBack = (idx > 0)
+                if fellBack {
                     onLog?("WARN", "Fallback", "\(asset.symbol) \(timeframe.displayLabel): fell back to \(result.providerName)")
                 }
-                return result
+                return OHLCVFetchResult(
+                    candles: result.candles,
+                    providerName: result.providerName,
+                    latencyMs: result.latencyMs,
+                    proxySymbolUsed: result.proxySymbolUsed,
+                    serverDateEpochSeconds: result.serverDateEpochSeconds,
+                    didFallback: fellBack
+                )
             } catch is CancellationError {
                 throw CancellationError()
             } catch let urlErr as URLError where urlErr.code == .cancelled {
                 throw urlErr
             } catch {
+                if NetworkReachabilityMonitor.isOfflineError(error) {
+                    throw error
+                }
                 let reason = "\(venue.shortLabel): \(error.localizedDescription)"
                 errors.append(reason)
                 onLog?("WARN", "Feed", "\(asset.symbol) \(timeframe.displayLabel) \(reason)")
@@ -208,7 +201,7 @@ public struct CryptoOHLCVRouter: Sendable {
         guard !out.isEmpty else {
             throw NetworkAdapterError.decodingFailed("Binance Vision returned 0 valid candles")
         }
-        return OHLCVFetchResult(candles: out, providerName: "Binance Vision", latencyMs: res.latencyMs)
+        return OHLCVFetchResult(candles: out, providerName: "Binance Vision", latencyMs: res.latencyMs, serverDateEpochSeconds: nowSec)
     }
 
     private func fetchOKX(
@@ -268,7 +261,7 @@ public struct CryptoOHLCVRouter: Sendable {
         guard !out.isEmpty else {
             throw NetworkAdapterError.decodingFailed("OKX returned 0 valid candles")
         }
-        return OHLCVFetchResult(candles: out, providerName: "OKX", latencyMs: res.latencyMs)
+        return OHLCVFetchResult(candles: out, providerName: "OKX", latencyMs: res.latencyMs, serverDateEpochSeconds: (res.serverDate ?? Date()).timeIntervalSince1970)
     }
 
     private func fetchKraken(asset: AssetDescriptor, timeframe: Timeframe) async throws -> OHLCVFetchResult {
@@ -324,7 +317,7 @@ public struct CryptoOHLCVRouter: Sendable {
         guard !out.isEmpty else {
             throw NetworkAdapterError.decodingFailed("Kraken returned 0 valid candles")
         }
-        return OHLCVFetchResult(candles: out, providerName: "Kraken", latencyMs: res.latencyMs)
+        return OHLCVFetchResult(candles: out, providerName: "Kraken", latencyMs: res.latencyMs, serverDateEpochSeconds: nowSec)
     }
 
     private func fetchBybit(
@@ -392,7 +385,7 @@ public struct CryptoOHLCVRouter: Sendable {
         guard !out.isEmpty else {
             throw NetworkAdapterError.decodingFailed("Bybit returned 0 valid candles")
         }
-        return OHLCVFetchResult(candles: out, providerName: "Bybit", latencyMs: res.latencyMs)
+        return OHLCVFetchResult(candles: out, providerName: "Bybit", latencyMs: res.latencyMs, serverDateEpochSeconds: nowSec)
     }
 
     private func asDouble(_ any: Any) -> Double? {

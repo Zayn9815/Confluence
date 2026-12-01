@@ -166,7 +166,6 @@ public struct FullScreenChartSheet: View {
     @State private var sheetInstanceId: String = UUID().uuidString
     @State private var session: ChartSessionController
     @State private var activeProviderName: String
-    @State private var selectedProvider: ChartProviderChoice = .auto
     @State private var proxySymbolUsed: String? = nil
     @State private var loadError: String? = nil
     @State private var showRiskStrip: Bool = true
@@ -439,7 +438,7 @@ public struct FullScreenChartSheet: View {
                     HStack(spacing: 8) {
                         Image(systemName: "info.circle.fill")
                             .foregroundStyle(palette.trapAmber)
-                        Text("ETF Proxy: \(proxy) (Twelve Data Basic Plan) — index levels hidden to avoid scale mismatch.")
+                        Text("ETF Proxy: \(proxy) — index levels hidden to avoid scale mismatch.")
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(palette.primaryInk)
                         Spacer()
@@ -850,35 +849,6 @@ public struct FullScreenChartSheet: View {
                     .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.75))
             }
             .buttonStyle(.plain)
-
-            // Data Provider Switcher Menu
-            Menu {
-                ForEach(ChartProviderChoice.choices(for: marketClass)) { choice in
-                    Button {
-                        selectedProvider = choice
-                        scheduleReloadChartData()
-                    } label: {
-                        if selectedProvider == choice {
-                            Label(choice.rawValue, systemImage: "checkmark")
-                        } else {
-                            Text(choice.rawValue)
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 3) {
-                    Text(selectedProvider.rawValue)
-                        .font(.caption2.weight(.semibold))
-                        .lineLimit(1)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 8, weight: .bold))
-                }
-                .foregroundStyle(palette.primaryInk)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(palette.elevatedSurface, in: Capsule())
-                .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.75))
-            }
         }
     }
 
@@ -911,7 +881,6 @@ public struct FullScreenChartSheet: View {
             let res = try await coordinator.fetchChartCandles(
                 symbol: symbol,
                 timeframe: session.timeframe,
-                providerChoice: selectedProvider,
                 limit: 500
             )
             guard !Task.isCancelled else { return }

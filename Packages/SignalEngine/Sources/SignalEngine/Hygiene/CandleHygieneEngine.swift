@@ -26,6 +26,56 @@ public enum SessionCalendar {
         return .offSession
     }
 
+    /// Market-class-aware DST-correct killzone classifier:
+    /// - `.stocks` / `.indices`: `America/New_York` `nyOpen` (`09:30–11:30 ET`), `usLunch` (`11:30–13:30 ET`), `usRTH` (`13:30–16:00 ET`), else `.offSession`.
+    /// - `.forex` / `.metals`: London, NY, London Close, Asian.
+    /// - `.crypto`: NY overlap, Asia open, and 8h funding windows (`00:00`, `08:00`, `16:00 UTC` ±1h).
+    public static func killzone(for marketClass: MarketClass, at epochSeconds: TimeInterval) -> KillzoneSession {
+        let date = Date(timeIntervalSince1970: epochSeconds)
+        switch marketClass {
+        case .forex, .metals:
+            return killzone(at: epochSeconds)
+
+        case .stocks, .indices:
+            let nyCal = MarketHolidayCalendar.newYorkCalendar
+            let hour = nyCal.component(.hour, from: date)
+            let minute = nyCal.component(.minute, from: date)
+            let minsOfDay = hour * 60 + minute
+            if (570..<690).contains(minsOfDay) {        // 09:30..<11:30 ET
+                return .nyOpen
+            }
+            if (690..<810).contains(minsOfDay) {        // 11:30..<13:30 ET
+                return .usLunch
+            }
+            if (810..<960).contains(minsOfDay) {        // 13:30..<16:00 ET
+                return .usRTH
+            }
+            return .offSession
+
+        case .crypto:
+            let utcCal = MarketHolidayCalendar.utcCalendar
+            let utcHour = utcCal.component(.hour, from: date)
+            let utcMinute = utcCal.component(.minute, from: date)
+            let utcMins = utcHour * 60 + utcMinute
+
+            // 8h perpetual funding windows: 00:00, 08:00, 16:00 UTC ±60m
+            let fundingCenters = [0, 480, 960, 1_440]
+            if fundingCenters.contains(where: { abs(utcMins - $0) <= 60 }) {
+                return .cryptoFunding
+            }
+            // NY overlap (07:00..<12:00 America/New_York)
+            let nyHour = MarketHolidayCalendar.newYorkCalendar.component(.hour, from: date)
+            if (7..<12).contains(nyHour) {
+                return .newYork
+            }
+            // Asia open (01:00..<05:00 UTC outside funding window)
+            if (1..<5).contains(utcHour) {
+                return .asian
+            }
+            return .offSession
+        }
+    }
+
     /// DST- and holiday-aware session status for a market class.
     public static func sessionStatus(marketClass: MarketClass, at epochSeconds: TimeInterval) -> MarketSessionStatus {
         MarketHolidayCalendar.sessionStatus(marketClass: marketClass, isUSCashEquityETF: false, at: epochSeconds)

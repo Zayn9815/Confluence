@@ -46,8 +46,6 @@ public enum SettingHelpKey: String, CaseIterable, Sendable, Identifiable {
 
     // Category 3 — Markets & Data
     case enabledMarkets
-    case advancedProviderOverrides
-    case twelveDataKey
     case macroNewsPositioningFeeds
     case tradFiLiveFeed
     case cryptoLiveFeed
@@ -84,8 +82,8 @@ public enum SettingHelpKey: String, CaseIterable, Sendable, Identifiable {
         case .showAdvancedSettings:
             return SettingCopy(
                 label: "Show extra controls",
-                subtitle: "Unlock manual data source overrides, fixed-percentage levels, custom rule filters, and custom stats views.",
-                helpText: "Keep this off for a clean everyday setup. Turn it on to tune advanced options like fixed-percent Stop loss / Target rules, per-concept filters, data source overrides, and custom Calibration filters. The AI provider & model picker is always visible even when this is off."
+                subtitle: "Unlock fixed-percentage levels, custom rule filters, optional news keys, and custom stats views.",
+                helpText: "Keep this off for a clean everyday setup. Turn it on to tune advanced options like fixed-percent Stop loss / Target rules, per-concept filters, optional Finnhub key, and custom Calibration filters. The AI provider & model picker is always visible even when this is off."
             )
 
         // Category 1 — Appearance & Feedback
@@ -205,19 +203,7 @@ public enum SettingHelpKey: String, CaseIterable, Sendable, Identifiable {
             return SettingCopy(
                 label: "Active markets",
                 subtitle: "Choose which market groups Confluence scans.",
-                helpText: "Turning off markets you do not watch speeds up every scan and lowers network and data-quota usage."
-            )
-        case .advancedProviderOverrides:
-            return SettingCopy(
-                label: "Manual data source overrides",
-                subtitle: "Force a specific historical candle source instead of automatic fallback.",
-                helpText: "Automatic mode selects the best healthy source (Twelve Data when configured and within quota, biquote.io, Yahoo Finance for TradFi; Binance Vision, OKX, Kraken for Crypto) and fails over automatically."
-            )
-        case .twelveDataKey:
-            return SettingCopy(
-                label: "Twelve Data personal key",
-                subtitle: "Optional key for higher-precision historical candles on stocks, gold, and forex.",
-                helpText: "Stored strictly in your iOS Keychain and never bundled in the app. Used only for historical scans and chart history — never consumed by live price streaming or polling."
+                helpText: "Turning off markets you do not watch speeds up every scan and lowers network and battery usage."
             )
         case .macroNewsPositioningFeeds:
             return SettingCopy(
@@ -229,7 +215,7 @@ public enum SettingHelpKey: String, CaseIterable, Sendable, Identifiable {
             return SettingCopy(
                 label: "Forex, Gold & Stocks live prices",
                 subtitle: "Choose how live quotes refresh while the app is open.",
-                helpText: "Auto streams real-time quotes over WebSocket and falls back to 10-second polling (biquote.io / Yahoo) automatically if the stream disconnects. Live feeds stop immediately when you leave the app and never use Twelve Data."
+                helpText: "Auto streams real-time quotes over WebSocket and falls back to 10-second polling (biquote.io / Yahoo Finance) automatically if the stream disconnects. Live feeds stop immediately when you leave the app."
             )
         case .cryptoLiveFeed:
             return SettingCopy(
@@ -388,7 +374,6 @@ public enum SettingHelpKey: String, CaseIterable, Sendable, Identifiable {
     public static func displayLabel(for pref: TradFiProviderPreference) -> String {
         switch pref {
         case .auto: return "Automatic with fallback"
-        case .twelveData: return "Twelve Data (requires personal key)"
         case .biquote: return "biquote.io"
         case .yahooFinance: return "Yahoo Finance"
         }
@@ -401,7 +386,6 @@ public enum SettingHelpKey: String, CaseIterable, Sendable, Identifiable {
         case .okx: return "OKX"
         case .bybit: return "Bybit"
         case .kraken: return "Kraken"
-        case .twelveData: return "Twelve Data"
         }
     }
 

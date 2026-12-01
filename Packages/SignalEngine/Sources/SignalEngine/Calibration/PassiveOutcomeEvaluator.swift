@@ -190,6 +190,8 @@ public struct SignalOutcomeRecord: Codable, Sendable, Equatable, Identifiable {
     public let activeStrategyProfileKey: String
     public let enabledStrategyIDsCSV: String
     public let orderFlowStatus: String
+    public let canonicalKey: String?
+    public let fillSlippageR: Double?
 
     public init(
         signalId: String,
@@ -217,7 +219,9 @@ public struct SignalOutcomeRecord: Codable, Sendable, Equatable, Identifiable {
         origin: SignalOrigin = .scanner,
         activeStrategyProfileKey: String = "",
         enabledStrategyIDsCSV: String = "",
-        orderFlowStatus: String = "off"
+        orderFlowStatus: String = "off",
+        canonicalKey: String? = nil,
+        fillSlippageR: Double? = nil
     ) {
         self.signalId = signalId
         self.symbol = symbol
@@ -245,6 +249,8 @@ public struct SignalOutcomeRecord: Codable, Sendable, Equatable, Identifiable {
         self.activeStrategyProfileKey = activeStrategyProfileKey
         self.enabledStrategyIDsCSV = enabledStrategyIDsCSV
         self.orderFlowStatus = orderFlowStatus
+        self.canonicalKey = canonicalKey
+        self.fillSlippageR = fillSlippageR
     }
 
     enum CodingKeys: String, CodingKey {
@@ -254,6 +260,7 @@ public struct SignalOutcomeRecord: Codable, Sendable, Equatable, Identifiable {
         case riskRewardRatio, entryBarCloseEpochSeconds
         case lifecycleStatus, filledAtEpochSeconds, fillWindowBars, isLegacyImmediateFill
         case origin, activeStrategyProfileKey, enabledStrategyIDsCSV, orderFlowStatus
+        case canonicalKey, fillSlippageR
     }
 
     public init(from decoder: Decoder) throws {
@@ -284,6 +291,8 @@ public struct SignalOutcomeRecord: Codable, Sendable, Equatable, Identifiable {
         activeStrategyProfileKey = (try? c.decodeIfPresent(String.self, forKey: .activeStrategyProfileKey)) ?? ""
         enabledStrategyIDsCSV = (try? c.decodeIfPresent(String.self, forKey: .enabledStrategyIDsCSV)) ?? ""
         orderFlowStatus = (try? c.decodeIfPresent(String.self, forKey: .orderFlowStatus)) ?? "off"
+        canonicalKey = try c.decodeIfPresent(String.self, forKey: .canonicalKey)
+        fillSlippageR = try c.decodeIfPresent(Double.self, forKey: .fillSlippageR)
     }
 
     /// Treats pre-upgrade records with empty `activeStrategyProfileKey` as `"legacy_baseline"`.
@@ -423,32 +432,71 @@ public enum TrapRespectOutcome: String, Codable, Sendable, Equatable {
     case invalidated = "INVALIDATED"
 }
 
+public struct TrapAccuracyStats: Sendable, Equatable {
+    public let respectedCount: Int
+    public let invalidatedCount: Int
+    public let backfilledExcludedCount: Int
+
+    public init(respectedCount: Int, invalidatedCount: Int, backfilledExcludedCount: Int = 0) {
+        self.respectedCount = respectedCount
+        self.invalidatedCount = invalidatedCount
+        self.backfilledExcludedCount = backfilledExcludedCount
+    }
+
+    public var accuracy: Double? {
+        let total = respectedCount + invalidatedCount
+        guard total > 0 else { return nil }
+        return Double(respectedCount) / Double(total)
+    }
+}
+
 public enum TrapEvaluationHelper {
-    /// Checks subsequent closed candles after a trap formed to verify whether price respected
-    /// the trap warning (moved >= 1.0x ATR in the institutional direction without closing through level)
-    /// or invalidated it on a close through the trap level.
+    /// Checks strictly forward closed candles (`bar.openTimeEpochSeconds > trap.triggerEpochSeconds`)
+    /// after trap activation to verify whether price invalidated or respected the trap:
+    /// - NEVER latches `.respected` on a `1.0x ATR` wick while `.active`.
+    /// - Checks **invalidation FIRST** (`bar.low <= invalidationLevel || bar.close < trap.level` for bear trap;
+    ///   `bar.high >= invalidationLevel || bar.close > trap.level` for bull trap).
+    /// - Marks `.respected` only on `>= 1.5 * safeATR` favorable follow-through or a linked TP1 hit after activation.
     public static func evaluateTrapRespect(
         trap: BehavioralTrap,
         subsequentClosedCandles: [Candle],
-        atrReference: Double
+        atrReference: Double,
+        linkedTP1Hit: Bool = false
     ) -> TrapRespectOutcome {
         let safeATR = max(atrReference, trap.level * 0.002)
+        let invalidationLevel = trap.extremePrice
         let future = subsequentClosedCandles
-            .filter { $0.isClosed && $0.openTimeEpochSeconds >= trap.triggerEpochSeconds }
+            .filter { $0.isClosed && $0.openTimeEpochSeconds > trap.triggerEpochSeconds }
             .sorted { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }
             .prefix(24)
 
         for bar in future {
             switch trap.direction {
             case .bullTrap:
-                if bar.close > trap.level { return .invalidated }
-                if bar.low <= trap.level - safeATR { return .respected }
+                // Invalidation checked strictly FIRST
+                if bar.high >= invalidationLevel || bar.close > trap.level {
+                    return .invalidated
+                }
+                if bar.low <= trap.level - (1.5 * safeATR) {
+                    return .respected
+                }
             case .bearTrap:
-                if bar.close < trap.level { return .invalidated }
-                if bar.high >= trap.level + safeATR { return .respected }
+                // Invalidation checked strictly FIRST
+                if bar.low <= invalidationLevel || bar.close < trap.level {
+                    return .invalidated
+                }
+                if bar.high >= trap.level + (1.5 * safeATR) {
+                    return .respected
+                }
             }
         }
-        return trap.state == .invalid ? .invalidated : .pending
+        if trap.state == .invalid {
+            return .invalidated
+        }
+        if linkedTP1Hit && (trap.state == .active || trap.state == .returned) {
+            return .respected
+        }
+        return .pending
     }
 }
 
@@ -469,6 +517,9 @@ public struct CalibrationSummary: Codable, Sendable, Equatable {
     public let expectancyR: Double
     public let brierScore: Double
     public let trapAccuracy: Double?
+    public let trapRespectedCount: Int
+    public let trapInvalidatedCount: Int
+    public let trapBackfilledExcludedCount: Int
     public let macroCatalystHitRate: Double?
     public let strategyRankings: [StrategyAccuracyStat]
     public let marketBreakdown: [MarketClass: Double]
@@ -493,6 +544,9 @@ public struct CalibrationSummary: Codable, Sendable, Equatable {
         expectancyR: Double,
         brierScore: Double,
         trapAccuracy: Double?,
+        trapRespectedCount: Int = 0,
+        trapInvalidatedCount: Int = 0,
+        trapBackfilledExcludedCount: Int = 0,
         macroCatalystHitRate: Double?,
         strategyRankings: [StrategyAccuracyStat],
         marketBreakdown: [MarketClass: Double],
@@ -516,6 +570,9 @@ public struct CalibrationSummary: Codable, Sendable, Equatable {
         self.expectancyR = expectancyR
         self.brierScore = brierScore
         self.trapAccuracy = trapAccuracy
+        self.trapRespectedCount = trapRespectedCount
+        self.trapInvalidatedCount = trapInvalidatedCount
+        self.trapBackfilledExcludedCount = trapBackfilledExcludedCount
         self.macroCatalystHitRate = macroCatalystHitRate
         self.strategyRankings = strategyRankings
         self.marketBreakdown = marketBreakdown
@@ -527,8 +584,10 @@ public struct CalibrationSummary: Codable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case totalSignals, resolvedSignals, tp1Hits, tp2Hits, slHits, tp1PartialsExcluded
         case notFilledCount, invalidatedCount, openCount, pendingCount, legacyExcludedCount
-        case winRate, winRateCI, expectancyR, brierScore, trapAccuracy, macroCatalystHitRate
-        case strategyRankings, marketBreakdown, marketStats, isCalibrationActive, calibrationSampleCount
+        case winRate, winRateCI, expectancyR, brierScore, trapAccuracy
+        case trapRespectedCount, trapInvalidatedCount, trapBackfilledExcludedCount
+        case macroCatalystHitRate, strategyRankings, marketBreakdown, marketStats
+        case isCalibrationActive, calibrationSampleCount
     }
 
     public init(from decoder: Decoder) throws {
@@ -549,6 +608,9 @@ public struct CalibrationSummary: Codable, Sendable, Equatable {
         expectancyR = try c.decode(Double.self, forKey: .expectancyR)
         brierScore = try c.decode(Double.self, forKey: .brierScore)
         trapAccuracy = try c.decodeIfPresent(Double.self, forKey: .trapAccuracy)
+        trapRespectedCount = (try? c.decodeIfPresent(Int.self, forKey: .trapRespectedCount)) ?? 0
+        trapInvalidatedCount = (try? c.decodeIfPresent(Int.self, forKey: .trapInvalidatedCount)) ?? 0
+        trapBackfilledExcludedCount = (try? c.decodeIfPresent(Int.self, forKey: .trapBackfilledExcludedCount)) ?? 0
         macroCatalystHitRate = try c.decodeIfPresent(Double.self, forKey: .macroCatalystHitRate)
         strategyRankings = (try? c.decodeIfPresent([StrategyAccuracyStat].self, forKey: .strategyRankings)) ?? []
         marketBreakdown = (try? c.decodeIfPresent([MarketClass: Double].self, forKey: .marketBreakdown)) ?? [:]
@@ -571,18 +633,13 @@ public enum PassiveOutcomeEvaluator {
     }
 
     /// Passively evaluates a historical signal strictly against SUBSEQUENT closed candles using
-    /// standard causal limit-order fill semantics:
-    /// 1. Signal starts `.pending` until a subsequent closed bar trades at or behind the entry limit
-    ///    (LONG Buy Limit: `bar.low <= entryHigh`; SHORT Sell Limit: `bar.high >= entryLow`).
-    ///    If the fill bar opens strictly behind the entry zone (better price before SL), returns/R
-    ///    are anchored to that actual fill open price.
-    /// 2. Before fill (bars staying strictly on the TP1 side of entry): if a bar touches TP1 without
-    ///    pulling back to fill, signal is `.invalidated`. If `fillWindowBars` pass without filling,
-    ///    signal expires as `.notFilled`.
+    /// shared `EntryFillPolicy` bounded two-sided fill rules, fixed planned `1R`, and unified 50/50 partial-TP accounting:
+    /// 1. Signal starts `.pending` until a subsequent closed bar fills inside the bounded entry band.
+    ///    If a bar opens past the `0.10 * plannedRisk` adverse tolerance (falling knife), returns `.invalidated`.
+    /// 2. Before fill: touching TP1 without filling -> `.invalidated`; exceeding `fillWindowBars` -> `.notFilled`.
     /// 3. **Fill-Bar Rule (Pessimistic):** On the fill bar itself, check SL ONLY (TP checks start on the NEXT bar).
-    /// 4. **Same-Bar Rule (Pessimistic):** On any subsequent bar after fill, if both SL and TP are touched
-    ///    within the same bar, resolve pessimistically as SL first (unless TP1 was already hit on a prior bar).
-    /// 5. Deducts realistic round-trip fee + slippage costs in basis points.
+    /// 4. **Same-Bar Rule (Pessimistic):** On any subsequent bar after fill, SL beats TP (unless TP1 already hit on a prior bar).
+    /// 5. Deducts realistic round-trip fee + slippage costs anchored strictly to planned `1R`.
     public static func evaluate(
         signal: TradeSignal,
         subsequentClosedCandles: [Candle],
@@ -594,6 +651,7 @@ public enum PassiveOutcomeEvaluator {
         let strategyIds = signal.alignedStrategies.map(\.id)
         let hasMacro = signal.postNewsCatalystBadge != nil
         let effectiveFillWindow = fillWindowBars ?? defaultFillWindowBars(for: signal.timeframe)
+        let canonical = CanonicalSignalKey.make(for: signal)
 
         func makeRecord(
             status: SignalOutcomeStatus,
@@ -601,7 +659,8 @@ public enum PassiveOutcomeEvaluator {
             netReturnPercent: Double,
             rMultiple: Double,
             filledAt: TimeInterval?,
-            resolvedAt: TimeInterval?
+            resolvedAt: TimeInterval?,
+            fillSlippageR: Double? = nil
         ) -> SignalOutcomeRecord {
             SignalOutcomeRecord(
                 signalId: signal.id,
@@ -629,7 +688,9 @@ public enum PassiveOutcomeEvaluator {
                 origin: signal.origin,
                 activeStrategyProfileKey: signal.activeStrategyProfileKey,
                 enabledStrategyIDsCSV: signal.matchedStrategyIDs.map(\.rawValue).sorted().joined(separator: ","),
-                orderFlowStatus: signal.orderFlowStatus
+                orderFlowStatus: signal.orderFlowStatus,
+                canonicalKey: canonical,
+                fillSlippageR: fillSlippageR
             )
         }
 
@@ -646,14 +707,14 @@ public enum PassiveOutcomeEvaluator {
 
         let orderedLow = min(lv.entryLow, lv.entryHigh)
         let orderedHigh = max(lv.entryLow, lv.entryHigh)
-        let costPct = (roundTripCostBps ?? signal.marketClass.defaultRoundTripCostBps) / 100.0
+        let effectiveCostBps = roundTripCostBps ?? signal.marketClass.defaultRoundTripCostBps
+        let plannedRiskPct = EntryFillPolicy.plannedRiskPercent(entryPrice: lv.entryMid, stopLoss: lv.stopLoss)
 
-        var effectiveRiskPct = lv.riskPercent
-        var effectiveReward1Pct = lv.reward1Percent
-        var effectiveReward2Pct = lv.reward2Percent
-        var effectiveRR1 = lv.riskRewardRatio
-        var effectiveRR2 = lv.tp2RiskRewardRatio
-        var effectiveCostR = costPct / max(lv.riskPercent, 0.01)
+        let tol = max(abs(lv.entryMid) * 1e-9, Double.leastNormalMagnitude)
+        let hasDistinctTP2: Bool = lv.isTP2Enabled && (
+            (signal.direction == .long && lv.tp2 > lv.tp1 + tol) ||
+            (signal.direction == .short && lv.tp2 < lv.tp1 - tol)
+        )
 
         let futureBars = Array(
             subsequentClosedCandles
@@ -664,6 +725,7 @@ public enum PassiveOutcomeEvaluator {
 
         var isFilled = false
         var fillAnchorPrice: Double = lv.entryMid
+        var recordedSlippageR: Double? = nil
         var filledAt: TimeInterval? = nil
         var barsWithoutFill = 0
         var hitTP1 = false
@@ -671,66 +733,17 @@ public enum PassiveOutcomeEvaluator {
 
         for bar in futureBars {
             if !isFilled {
-                // Standard limit-order fill: Buy Limit fills when bar trades at/below entryHigh;
-                // Sell Limit fills when bar trades at/above entryLow (including behind entry toward/through SL).
-                let limitFilled = (signal.direction == .long)
-                    ? (bar.low <= orderedHigh)
-                    : (bar.high >= orderedLow)
+                let decision = EntryFillPolicy.evaluateBar(
+                    bar: bar,
+                    direction: signal.direction,
+                    entryZoneLow: orderedLow,
+                    entryZoneHigh: orderedHigh,
+                    entryPrice: lv.entryMid,
+                    stopLoss: lv.stopLoss
+                )
 
-                if limitFilled {
-                    isFilled = true
-                    filledAt = bar.closeTimeEpochSeconds
-
-                    // If the bar opened strictly behind the entry zone (better price, strictly before SL),
-                    // anchor realized risk/reward metrics to that actual fill open price.
-                    let openedStrictlyBehindEntry: Bool = (signal.direction == .long)
-                        ? (bar.open.isFinite && bar.open < orderedLow && bar.open > lv.stopLoss)
-                        : (bar.open.isFinite && bar.open > orderedHigh && bar.open < lv.stopLoss)
-                    if openedStrictlyBehindEntry {
-                        let fillAnchor = bar.open
-                        fillAnchorPrice = fillAnchor
-                        let denom = max(fillAnchor, Double.leastNormalMagnitude)
-                        let riskDist = abs(fillAnchor - lv.stopLoss)
-                        if riskDist.isFinite && riskDist > denom * 1e-9 {
-                            let r1Dist = (signal.direction == .long)
-                                ? max(0, lv.tp1 - fillAnchor)
-                                : max(0, fillAnchor - lv.tp1)
-                            let r2Dist = (signal.direction == .long)
-                                ? max(0, lv.tp2 - fillAnchor)
-                                : max(0, fillAnchor - lv.tp2)
-                            effectiveRiskPct = (riskDist / denom) * 100.0
-                            effectiveReward1Pct = (r1Dist / denom) * 100.0
-                            effectiveReward2Pct = (r2Dist / denom) * 100.0
-                            effectiveRR1 = r1Dist / riskDist
-                            effectiveRR2 = r2Dist / riskDist
-                            effectiveCostR = costPct / max(effectiveRiskPct, 0.01)
-                        }
-                    }
-
-                    // Fill-Bar Rule: check SL ONLY on the fill bar (pessimistic). TP checks start on the NEXT bar.
-                    let slHitOnFillBar = (signal.direction == .long)
-                        ? (bar.low <= lv.stopLoss)
-                        : (bar.high >= lv.stopLoss)
-                    if slHitOnFillBar {
-                        let netPct = -(effectiveRiskPct + costPct)
-                        return makeRecord(
-                            status: .hitSL,
-                            lifecycle: .resolved,
-                            netReturnPercent: netPct,
-                            rMultiple: -1.0 - effectiveCostR,
-                            filledAt: filledAt,
-                            resolvedAt: bar.closeTimeEpochSeconds
-                        )
-                    }
-                    continue
-                }
-
-                // Pre-fill invalidation on TP side: bar reaches TP1 without ever pulling back to fill
-                let reachedTP1BeforeFill = (signal.direction == .long)
-                    ? (bar.high >= lv.tp1)
-                    : (bar.low <= lv.tp1)
-
-                if reachedTP1BeforeFill {
+                switch decision {
+                case .invalidatedPreEntry:
                     return makeRecord(
                         status: .invalidated,
                         lifecycle: .invalidated,
@@ -739,68 +752,150 @@ public enum PassiveOutcomeEvaluator {
                         filledAt: nil,
                         resolvedAt: bar.closeTimeEpochSeconds
                     )
-                }
 
-                barsWithoutFill += 1
-                if barsWithoutFill >= effectiveFillWindow {
-                    return makeRecord(
-                        status: .notFilled,
-                        lifecycle: .notFilled,
-                        netReturnPercent: 0,
-                        rMultiple: 0,
-                        filledAt: nil,
-                        resolvedAt: bar.closeTimeEpochSeconds
-                    )
+                case .fill(let fillP, let slippageR):
+                    isFilled = true
+                    fillAnchorPrice = fillP
+                    recordedSlippageR = slippageR
+                    filledAt = bar.closeTimeEpochSeconds
+
+                    // Fill-Bar Rule: check SL ONLY on the fill bar (pessimistic). TP checks start on the NEXT bar.
+                    let slHitOnFillBar = (signal.direction == .long)
+                        ? (bar.low <= lv.stopLoss)
+                        : (bar.high >= lv.stopLoss)
+                    if slHitOnFillBar {
+                        let finalR = EntryFillPolicy.finalizedLossNetR(
+                            fillAnchor: fillAnchorPrice,
+                            entryPrice: lv.entryMid,
+                            stopLoss: lv.stopLoss,
+                            direction: signal.direction,
+                            roundTripCostBps: effectiveCostBps
+                        )
+                        return makeRecord(
+                            status: .hitSL,
+                            lifecycle: .resolved,
+                            netReturnPercent: finalR * plannedRiskPct,
+                            rMultiple: finalR,
+                            filledAt: filledAt,
+                            resolvedAt: bar.closeTimeEpochSeconds,
+                            fillSlippageR: recordedSlippageR
+                        )
+                    }
+                    continue
+
+                case .pending:
+                    // Pre-fill invalidation on TP side: bar reaches TP1 without ever pulling back to fill
+                    let reachedTP1BeforeFill = (signal.direction == .long)
+                        ? (bar.high >= lv.tp1)
+                        : (bar.low <= lv.tp1)
+
+                    if reachedTP1BeforeFill {
+                        return makeRecord(
+                            status: .invalidated,
+                            lifecycle: .invalidated,
+                            netReturnPercent: 0,
+                            rMultiple: 0,
+                            filledAt: nil,
+                            resolvedAt: bar.closeTimeEpochSeconds
+                        )
+                    }
+
+                    barsWithoutFill += 1
+                    if barsWithoutFill >= effectiveFillWindow {
+                        return makeRecord(
+                            status: .notFilled,
+                            lifecycle: .notFilled,
+                            netReturnPercent: 0,
+                            rMultiple: 0,
+                            filledAt: nil,
+                            resolvedAt: bar.closeTimeEpochSeconds
+                        )
+                    }
+                    continue
                 }
-                continue
             }
 
-            // Strictly post-fill bars: pessimistic same-bar SL-first resolution (and post-TP1 breakeven runner lock)
+            // Strictly post-fill bars: pessimistic same-bar SL-first resolution + unified 50/50 partial-TP accounting
             if signal.direction == .long {
                 let beFloor = max(fillAnchorPrice, lv.stopLoss)
                 if hitTP1 && bar.low <= beFloor {
-                    let netPct = effectiveReward1Pct - costPct
+                    let finalR = EntryFillPolicy.finalizedTP1NetR(
+                        tp1: lv.tp1,
+                        fillAnchor: fillAnchorPrice,
+                        entryPrice: lv.entryMid,
+                        stopLoss: lv.stopLoss,
+                        direction: .long,
+                        roundTripCostBps: effectiveCostBps,
+                        hasDistinctTP2: hasDistinctTP2
+                    )
                     return makeRecord(
                         status: .hitTP1,
                         lifecycle: .resolved,
-                        netReturnPercent: netPct,
-                        rMultiple: effectiveRR1 - effectiveCostR,
+                        netReturnPercent: finalR * plannedRiskPct,
+                        rMultiple: finalR,
                         filledAt: filledAt,
-                        resolvedAt: tp1Time
+                        resolvedAt: tp1Time,
+                        fillSlippageR: recordedSlippageR
                     )
                 }
                 if bar.low <= lv.stopLoss {
-                    let netPct = -(effectiveRiskPct + costPct)
+                    let finalR = EntryFillPolicy.finalizedLossNetR(
+                        fillAnchor: fillAnchorPrice,
+                        entryPrice: lv.entryMid,
+                        stopLoss: lv.stopLoss,
+                        direction: .long,
+                        roundTripCostBps: effectiveCostBps
+                    )
                     return makeRecord(
                         status: .hitSL,
                         lifecycle: .resolved,
-                        netReturnPercent: netPct,
-                        rMultiple: -1.0 - effectiveCostR,
+                        netReturnPercent: finalR * plannedRiskPct,
+                        rMultiple: finalR,
                         filledAt: filledAt,
-                        resolvedAt: bar.closeTimeEpochSeconds
+                        resolvedAt: bar.closeTimeEpochSeconds,
+                        fillSlippageR: recordedSlippageR
                     )
                 }
-                if lv.isTP2Enabled && bar.high >= lv.tp2 {
-                    let netPct = effectiveReward2Pct - costPct
+                if hasDistinctTP2 && bar.high >= lv.tp2 {
+                    let finalR = EntryFillPolicy.finalizedTP2NetR(
+                        tp1: lv.tp1,
+                        tp2: lv.tp2,
+                        fillAnchor: fillAnchorPrice,
+                        entryPrice: lv.entryMid,
+                        stopLoss: lv.stopLoss,
+                        direction: .long,
+                        roundTripCostBps: effectiveCostBps,
+                        hasDistinctTP2: true
+                    )
                     return makeRecord(
                         status: .hitTP2,
                         lifecycle: .resolved,
-                        netReturnPercent: netPct,
-                        rMultiple: effectiveRR2 - effectiveCostR,
+                        netReturnPercent: finalR * plannedRiskPct,
+                        rMultiple: finalR,
                         filledAt: filledAt,
-                        resolvedAt: bar.closeTimeEpochSeconds
+                        resolvedAt: bar.closeTimeEpochSeconds,
+                        fillSlippageR: recordedSlippageR
                     )
                 }
                 if !hitTP1 && bar.high >= lv.tp1 {
-                    if !lv.isTP2Enabled {
-                        let netPct = effectiveReward1Pct - costPct
+                    if !hasDistinctTP2 {
+                        let finalR = EntryFillPolicy.finalizedTP1NetR(
+                            tp1: lv.tp1,
+                            fillAnchor: fillAnchorPrice,
+                            entryPrice: lv.entryMid,
+                            stopLoss: lv.stopLoss,
+                            direction: .long,
+                            roundTripCostBps: effectiveCostBps,
+                            hasDistinctTP2: false
+                        )
                         return makeRecord(
                             status: .hitTP1,
                             lifecycle: .resolved,
-                            netReturnPercent: netPct,
-                            rMultiple: effectiveRR1 - effectiveCostR,
+                            netReturnPercent: finalR * plannedRiskPct,
+                            rMultiple: finalR,
                             filledAt: filledAt,
-                            resolvedAt: bar.closeTimeEpochSeconds
+                            resolvedAt: bar.closeTimeEpochSeconds,
+                            fillSlippageR: recordedSlippageR
                         )
                     }
                     hitTP1 = true
@@ -809,48 +904,83 @@ public enum PassiveOutcomeEvaluator {
             } else {
                 let beCeiling = min(fillAnchorPrice, lv.stopLoss)
                 if hitTP1 && bar.high >= beCeiling {
-                    let netPct = effectiveReward1Pct - costPct
+                    let finalR = EntryFillPolicy.finalizedTP1NetR(
+                        tp1: lv.tp1,
+                        fillAnchor: fillAnchorPrice,
+                        entryPrice: lv.entryMid,
+                        stopLoss: lv.stopLoss,
+                        direction: .short,
+                        roundTripCostBps: effectiveCostBps,
+                        hasDistinctTP2: hasDistinctTP2
+                    )
                     return makeRecord(
                         status: .hitTP1,
                         lifecycle: .resolved,
-                        netReturnPercent: netPct,
-                        rMultiple: effectiveRR1 - effectiveCostR,
+                        netReturnPercent: finalR * plannedRiskPct,
+                        rMultiple: finalR,
                         filledAt: filledAt,
-                        resolvedAt: tp1Time
+                        resolvedAt: tp1Time,
+                        fillSlippageR: recordedSlippageR
                     )
                 }
                 if bar.high >= lv.stopLoss {
-                    let netPct = -(effectiveRiskPct + costPct)
+                    let finalR = EntryFillPolicy.finalizedLossNetR(
+                        fillAnchor: fillAnchorPrice,
+                        entryPrice: lv.entryMid,
+                        stopLoss: lv.stopLoss,
+                        direction: .short,
+                        roundTripCostBps: effectiveCostBps
+                    )
                     return makeRecord(
                         status: .hitSL,
                         lifecycle: .resolved,
-                        netReturnPercent: netPct,
-                        rMultiple: -1.0 - effectiveCostR,
+                        netReturnPercent: finalR * plannedRiskPct,
+                        rMultiple: finalR,
                         filledAt: filledAt,
-                        resolvedAt: bar.closeTimeEpochSeconds
+                        resolvedAt: bar.closeTimeEpochSeconds,
+                        fillSlippageR: recordedSlippageR
                     )
                 }
-                if lv.isTP2Enabled && bar.low <= lv.tp2 {
-                    let netPct = effectiveReward2Pct - costPct
+                if hasDistinctTP2 && bar.low <= lv.tp2 {
+                    let finalR = EntryFillPolicy.finalizedTP2NetR(
+                        tp1: lv.tp1,
+                        tp2: lv.tp2,
+                        fillAnchor: fillAnchorPrice,
+                        entryPrice: lv.entryMid,
+                        stopLoss: lv.stopLoss,
+                        direction: .short,
+                        roundTripCostBps: effectiveCostBps,
+                        hasDistinctTP2: true
+                    )
                     return makeRecord(
                         status: .hitTP2,
                         lifecycle: .resolved,
-                        netReturnPercent: netPct,
-                        rMultiple: effectiveRR2 - effectiveCostR,
+                        netReturnPercent: finalR * plannedRiskPct,
+                        rMultiple: finalR,
                         filledAt: filledAt,
-                        resolvedAt: bar.closeTimeEpochSeconds
+                        resolvedAt: bar.closeTimeEpochSeconds,
+                        fillSlippageR: recordedSlippageR
                     )
                 }
                 if !hitTP1 && bar.low <= lv.tp1 {
-                    if !lv.isTP2Enabled {
-                        let netPct = effectiveReward1Pct - costPct
+                    if !hasDistinctTP2 {
+                        let finalR = EntryFillPolicy.finalizedTP1NetR(
+                            tp1: lv.tp1,
+                            fillAnchor: fillAnchorPrice,
+                            entryPrice: lv.entryMid,
+                            stopLoss: lv.stopLoss,
+                            direction: .short,
+                            roundTripCostBps: effectiveCostBps,
+                            hasDistinctTP2: false
+                        )
                         return makeRecord(
                             status: .hitTP1,
                             lifecycle: .resolved,
-                            netReturnPercent: netPct,
-                            rMultiple: effectiveRR1 - effectiveCostR,
+                            netReturnPercent: finalR * plannedRiskPct,
+                            rMultiple: finalR,
                             filledAt: filledAt,
-                            resolvedAt: bar.closeTimeEpochSeconds
+                            resolvedAt: bar.closeTimeEpochSeconds,
+                            fillSlippageR: recordedSlippageR
                         )
                     }
                     hitTP1 = true
@@ -862,14 +992,23 @@ public enum PassiveOutcomeEvaluator {
         if isFilled {
             if futureBars.count >= maxLookforwardBars {
                 if hitTP1 {
-                    let netPct = effectiveReward1Pct - costPct
+                    let finalR = EntryFillPolicy.finalizedTP1NetR(
+                        tp1: lv.tp1,
+                        fillAnchor: fillAnchorPrice,
+                        entryPrice: lv.entryMid,
+                        stopLoss: lv.stopLoss,
+                        direction: signal.direction,
+                        roundTripCostBps: effectiveCostBps,
+                        hasDistinctTP2: hasDistinctTP2
+                    )
                     return makeRecord(
                         status: .hitTP1,
                         lifecycle: .resolved,
-                        netReturnPercent: netPct,
-                        rMultiple: effectiveRR1 - effectiveCostR,
+                        netReturnPercent: finalR * plannedRiskPct,
+                        rMultiple: finalR,
                         filledAt: filledAt,
-                        resolvedAt: tp1Time
+                        resolvedAt: tp1Time,
+                        fillSlippageR: recordedSlippageR
                     )
                 }
                 return makeRecord(
@@ -878,7 +1017,8 @@ public enum PassiveOutcomeEvaluator {
                     netReturnPercent: 0,
                     rMultiple: 0,
                     filledAt: filledAt,
-                    resolvedAt: futureBars.last?.closeTimeEpochSeconds
+                    resolvedAt: futureBars.last?.closeTimeEpochSeconds,
+                    fillSlippageR: recordedSlippageR
                 )
             }
             return makeRecord(
@@ -887,7 +1027,8 @@ public enum PassiveOutcomeEvaluator {
                 netReturnPercent: 0,
                 rMultiple: 0,
                 filledAt: filledAt,
-                resolvedAt: nil
+                resolvedAt: nil,
+                fillSlippageR: recordedSlippageR
             )
         }
 
@@ -901,7 +1042,172 @@ public enum PassiveOutcomeEvaluator {
         )
     }
 
+    /// Reconciles `SignalOutcomeRecord` rows with forward-only, non-quarantined `TrackedJournalTrade` rows
+    /// on one `CanonicalSignalKey` (with one-time legacy fallback matcher), crediting `.winTrackingTP2` TP1 hits
+    /// into `tp1Hits`, `winRate`, `strategyBreakdowns`, and `marketStats`.
+    public static func reconcileWithJournal(
+        records: [SignalOutcomeRecord],
+        journalEntries: [TrackedJournalTrade]
+    ) -> [SignalOutcomeRecord] {
+        var merged: [SignalOutcomeRecord] = records
+        var indexByCanonical: [String: Int] = [:]
+        for (idx, rec) in merged.enumerated() {
+            if let key = CanonicalSignalKey.make(for: rec) {
+                indexByCanonical[key] = idx
+            }
+        }
+
+        let validJournal = journalEntries.filter { !$0.isLookaheadQuarantined }
+
+        for trade in validJournal {
+            let key = CanonicalSignalKey.make(for: trade)
+            let mappedStatus: SignalOutcomeStatus
+            let mappedLifecycle: SignalLifecycleStatus
+            let rValue: Double
+            let resolvedAt: TimeInterval?
+
+            switch trade.status {
+            case .pending:
+                mappedStatus = .pending
+                mappedLifecycle = .pending
+                rValue = 0.0
+                resolvedAt = nil
+            case .live:
+                mappedStatus = .open
+                mappedLifecycle = .open
+                rValue = 0.0
+                resolvedAt = nil
+            case .winTrackingTP2:
+                mappedStatus = .hitTP1
+                mappedLifecycle = .resolved
+                rValue = trade.realizedR ?? EntryFillPolicy.partialTP1LockedR(
+                    tp1: trade.target1,
+                    fillAnchor: trade.anchorEntryPrice,
+                    entryPrice: trade.entryPrice,
+                    stopLoss: trade.stopLoss,
+                    direction: trade.direction,
+                    roundTripCostBps: trade.assetClass.defaultRoundTripCostBps,
+                    hasDistinctTP2: trade.hasDistinctTP2
+                )
+                resolvedAt = trade.tp1HitAt ?? trade.lastEvaluatedAt
+            case .winTP1:
+                mappedStatus = .hitTP1
+                mappedLifecycle = .resolved
+                rValue = trade.realizedR ?? trade.effectiveRMultiple
+                resolvedAt = trade.closedAt ?? trade.tp1HitAt
+            case .winTP2:
+                mappedStatus = .hitTP2
+                mappedLifecycle = .resolved
+                rValue = trade.realizedR ?? trade.effectiveRMultiple
+                resolvedAt = trade.closedAt
+            case .loss:
+                mappedStatus = .hitSL
+                mappedLifecycle = .resolved
+                rValue = trade.realizedR ?? -1.0
+                resolvedAt = trade.closedAt
+            case .expired:
+                let reasonLower = (trade.forensics?.exitReason ?? "").lowercased()
+                if reasonLower.contains("invalidated") {
+                    mappedStatus = .invalidated
+                    mappedLifecycle = .invalidated
+                } else {
+                    mappedStatus = .notFilled
+                    mappedLifecycle = .notFilled
+                }
+                rValue = 0.0
+                resolvedAt = trade.closedAt
+            }
+
+            let plannedRiskPct = EntryFillPolicy.plannedRiskPercent(entryPrice: trade.entryPrice, stopLoss: trade.stopLoss)
+            let plannedRR = EntryFillPolicy.grossR(
+                markPrice: trade.target1,
+                fillAnchor: trade.entryPrice,
+                entryPrice: trade.entryPrice,
+                stopLoss: trade.stopLoss,
+                direction: trade.direction
+            )
+            let journalRecord = SignalOutcomeRecord(
+                signalId: trade.id,
+                symbol: trade.symbol,
+                marketClass: trade.assetClass,
+                category: CanonicalSignalKey.category(for: trade.section),
+                direction: trade.direction,
+                predictedProbability: min(0.99, max(0.01, trade.score / 100.0)),
+                status: mappedStatus,
+                netReturnPercent: rValue * plannedRiskPct,
+                rMultiple: rValue,
+                strategyIds: trade.matchedStrategyIDs,
+                hadMacroCatalyst: trade.matchedStrategyIDs.contains(StrategyID.macroSurpriseCatalyst.rawValue),
+                resolvedAtEpochSeconds: resolvedAt,
+                regime: trade.forensics?.regime,
+                killzone: trade.forensics?.killzone,
+                timeframe: trade.timeframe,
+                dataProvider: trade.forensics?.dataProvider,
+                riskRewardRatio: plannedRR.isFinite ? plannedRR : nil,
+                entryBarCloseEpochSeconds: trade.signalBarTimestamp + trade.timeframe.seconds,
+                lifecycleStatus: mappedLifecycle,
+                filledAtEpochSeconds: trade.filledAt,
+                fillWindowBars: defaultFillWindowBars(for: trade.timeframe),
+                isLegacyImmediateFill: false,
+                origin: .scanner,
+                activeStrategyProfileKey: trade.activeStrategyProfileKey,
+                enabledStrategyIDsCSV: trade.matchedStrategyIDs.sorted().joined(separator: ","),
+                orderFlowStatus: trade.orderFlowStatus,
+                canonicalKey: key,
+                fillSlippageR: trade.fillSlippageR
+            )
+
+            let existingIdx: Int? = indexByCanonical[key] ?? merged.firstIndex(where: {
+                CanonicalSignalKey.legacyMatches(outcome: $0, trade: trade)
+            })
+
+            if let idx = existingIdx {
+                let existing = merged[idx]
+                // Upgrade non-resolved record when journal has a resolved outcome (e.g. live tick / .winTrackingTP2)
+                if !existing.isResolved && journalRecord.isResolved {
+                    let combinedStrategies = existing.strategyIds.isEmpty ? journalRecord.strategyIds : existing.strategyIds
+                    merged[idx] = SignalOutcomeRecord(
+                        signalId: existing.signalId,
+                        symbol: existing.symbol,
+                        marketClass: existing.marketClass,
+                        category: existing.category,
+                        direction: existing.direction,
+                        predictedProbability: existing.predictedProbability,
+                        status: journalRecord.status,
+                        netReturnPercent: journalRecord.netReturnPercent,
+                        rMultiple: journalRecord.rMultiple,
+                        strategyIds: combinedStrategies,
+                        hadMacroCatalyst: existing.hadMacroCatalyst || journalRecord.hadMacroCatalyst,
+                        resolvedAtEpochSeconds: journalRecord.resolvedAtEpochSeconds,
+                        regime: existing.regime ?? journalRecord.regime,
+                        killzone: existing.killzone ?? journalRecord.killzone,
+                        timeframe: existing.timeframe ?? journalRecord.timeframe,
+                        dataProvider: existing.dataProvider ?? journalRecord.dataProvider,
+                        riskRewardRatio: existing.riskRewardRatio ?? journalRecord.riskRewardRatio,
+                        entryBarCloseEpochSeconds: existing.entryBarCloseEpochSeconds ?? journalRecord.entryBarCloseEpochSeconds,
+                        lifecycleStatus: journalRecord.lifecycleStatus,
+                        filledAtEpochSeconds: existing.filledAtEpochSeconds ?? journalRecord.filledAtEpochSeconds,
+                        fillWindowBars: existing.fillWindowBars ?? journalRecord.fillWindowBars,
+                        isLegacyImmediateFill: false,
+                        origin: existing.origin,
+                        activeStrategyProfileKey: existing.activeStrategyProfileKey.isEmpty ? journalRecord.activeStrategyProfileKey : existing.activeStrategyProfileKey,
+                        enabledStrategyIDsCSV: existing.enabledStrategyIDsCSV.isEmpty ? journalRecord.enabledStrategyIDsCSV : existing.enabledStrategyIDsCSV,
+                        orderFlowStatus: existing.orderFlowStatus == "off" ? journalRecord.orderFlowStatus : existing.orderFlowStatus,
+                        canonicalKey: key,
+                        fillSlippageR: existing.fillSlippageR ?? journalRecord.fillSlippageR
+                    )
+                }
+            } else {
+                indexByCanonical[key] = merged.count
+                merged.append(journalRecord)
+            }
+        }
+
+        return merged
+    }
+
     /// Computes per-strategy win/loss/expectancy/Brier contribution plus Wilson 95% CI and best/worst pairs & regimes.
+    /// Always populates whenever `resolvedSignals > 0` (never gated on `isCalibrationActive`).
     public static func analyzeStrategyPerformance(
         records: [SignalOutcomeRecord],
         filter: CalibrationFilterConfig = .legacyAll
@@ -961,6 +1267,7 @@ public enum PassiveOutcomeEvaluator {
     /// macro hit rate, lifecycle counts, legacy exclusion counts, and per-strategy/per-market stats.
     public static func summarize(
         records: [SignalOutcomeRecord],
+        trapStats: TrapAccuracyStats? = nil,
         filter: CalibrationFilterConfig = .legacyAll
     ) -> CalibrationSummary {
         let legacyExcludedCount: Int
@@ -972,11 +1279,12 @@ public enum PassiveOutcomeEvaluator {
             legacyExcludedCount = 0
         }
 
+        // Compute pendingCount before filled-only filtering
         let scoped = records.filter { filter.matchesRecord($0) }
+        let pendingCount = scoped.filter { $0.status == .pending }.count
         let notFilledCount = scoped.filter { $0.status == .notFilled }.count
         let invalidatedCount = scoped.filter { $0.status == .invalidated }.count
         let openCount = scoped.filter { $0.status == .open }.count
-        let pendingCount = scoped.filter { $0.status == .pending }.count
 
         let allResolved = scoped.filter(\.isResolved)
         let counted = allResolved.filter { filter.isCountedInWinRateDenominator($0.status) }
@@ -1003,17 +1311,31 @@ public enum PassiveOutcomeEvaluator {
             brier = sumSq / Double(counted.count)
         }
 
-        let trapResolved = records.filter {
-            $0.category == .trapAlert &&
-            (!filter.excludeLegacyImmediateFill || !$0.effectiveIsLegacyImmediateFill) &&
-            filter.isCountedInWinRateDenominator($0.status)
+        let trapAcc: Double?
+        let trapRespected: Int
+        let trapInvalidated: Int
+        let trapBackfilledExcluded: Int
+        if let ts = trapStats {
+            trapAcc = ts.accuracy
+            trapRespected = ts.respectedCount
+            trapInvalidated = ts.invalidatedCount
+            trapBackfilledExcluded = ts.backfilledExcludedCount
+        } else {
+            let trapResolved = records.filter {
+                $0.category == .trapAlert &&
+                (!filter.excludeLegacyImmediateFill || !$0.effectiveIsLegacyImmediateFill) &&
+                filter.isCountedInWinRateDenominator($0.status)
+            }
+            trapRespected = trapResolved.filter { filter.isCountedWin($0.status) }.count
+            trapInvalidated = trapResolved.count - trapRespected
+            trapBackfilledExcluded = 0
+            trapAcc = trapResolved.isEmpty ? nil : Double(trapRespected) / Double(trapResolved.count)
         }
-        let trapAcc: Double? = trapResolved.isEmpty ? nil : Double(trapResolved.filter { filter.isCountedWin($0.status) }.count) / Double(trapResolved.count)
 
         let macroResolved = counted.filter(\.hadMacroCatalyst)
         let macroHit: Double? = macroResolved.isEmpty ? nil : Double(macroResolved.filter { filter.isCountedWin($0.status) }.count) / Double(macroResolved.count)
 
-        // Per-strategy rankings with Wilson 95% CI
+        // Per-strategy rankings with Wilson 95% CI (populated whenever resolvedSignals > 0)
         var stratMap: [String: (wins: Int, total: Int, rSum: Double)] = [:]
         for rec in counted {
             for sid in Set(rec.strategyIds) {
@@ -1069,6 +1391,9 @@ public enum PassiveOutcomeEvaluator {
             expectancyR: expectancyR,
             brierScore: brier,
             trapAccuracy: trapAcc,
+            trapRespectedCount: trapRespected,
+            trapInvalidatedCount: trapInvalidated,
+            trapBackfilledExcludedCount: trapBackfilledExcluded,
             macroCatalystHitRate: macroHit,
             strategyRankings: rankings,
             marketBreakdown: marketBreakdown,

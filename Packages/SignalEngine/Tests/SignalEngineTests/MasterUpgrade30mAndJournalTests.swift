@@ -253,10 +253,11 @@ final class MasterUpgrade30mAndJournalTests: XCTestCase {
         XCTAssertTrue(t1.isWinLocked)
         XCTAssertTrue(t1.status.isCountedWin)
 
-        // Hit TP2 (107.0) -> WIN (TP2)
+        // Hit TP2 (107.0) -> WIN (TP2) using unified 50/50 partial-TP:
+        // leg1NetR = 2.0 - 0.075 = 1.925; leg2NetR = 3.5 - 0.075 = 3.425 -> 0.5*1.925 + 0.5*3.425 = 2.675
         t1 = SignalJournalEngine.evaluateLiveTick(entry: t1, livePrice: 107.5, now: created + 2_400)
         XCTAssertEqual(t1.status, .winTP2)
-        XCTAssertEqual(t1.realizedR ?? 0, 3.425, accuracy: 1e-6)
+        XCTAssertEqual(t1.realizedR ?? 0, 2.675, accuracy: 1e-6)
 
         // 3. Locked WIN pullback to SL/breakeven MUST lock as .winTP1 and NEVER flip to .loss
         guard var pullbackTrade = SignalJournalEngine.createEntry(from: longSig, section: .strongSignals, currentPrice: 100.0, now: created) else {
@@ -266,11 +267,11 @@ final class MasterUpgrade30mAndJournalTests: XCTestCase {
         XCTAssertEqual(pullbackTrade.status, .winTrackingTP2)
         XCTAssertTrue(pullbackTrade.isWinLocked)
 
-        // Price crashes all the way below stopLoss (96.0) -> MUST lock as .winTP1, NEVER .loss!
+        // Price crashes all the way below stopLoss (96.0) -> MUST lock as .winTP1 (50% TP1 + 50% BE net of cost = 0.925R), NEVER .loss!
         pullbackTrade = SignalJournalEngine.evaluateLiveTick(entry: pullbackTrade, livePrice: 96.0, now: created + 1_200)
         XCTAssertEqual(pullbackTrade.status, .winTP1)
         XCTAssertNotEqual(pullbackTrade.status, .loss)
-        XCTAssertEqual(pullbackTrade.realizedR ?? 0, 1.925, accuracy: 1e-6)
+        XCTAssertEqual(pullbackTrade.realizedR ?? 0, 0.925, accuracy: 1e-6)
 
         // 4. Runner 2x-expiry lock (30m pending = 6h, runner = 12h)
         guard var runnerExp = SignalJournalEngine.createEntry(from: longSig, section: .strongSignals, currentPrice: 100.0, now: created) else {
@@ -348,9 +349,10 @@ final class MasterUpgrade30mAndJournalTests: XCTestCase {
 
     func testSignalJournalLimitFillWhenPriceBehindEntryAndSLCountsAsLoss() {
         let barOpen: TimeInterval = 1_760_000_400
-        let created: TimeInterval = barOpen + 1_800
+        let created: TimeInterval = barOpen + 3_600
 
         // SHORT setup: Entry 71.30..71.36 (mid 71.33), SL 71.51, TP1 70.90, TP2 70.50
+        // plannedRisk = 0.18; adverseTolerance = 0.018; adverseCeiling = 71.378
         let shortSig = makeSignal(
             id: "sig-short-limit",
             symbol: "USO/USD",
@@ -366,53 +368,58 @@ final class MasterUpgrade30mAndJournalTests: XCTestCase {
             tp2: 70.50
         )
 
-        // 1. SHORT created when live price is HIGHER than entry (71.41, between entry 71.36 and SL 71.51)
-        //    -> fills immediately at actual live price 71.41 (.live, 0.00R)
-        guard var shortBehind = SignalJournalEngine.createEntry(
+        // 1A. SHORT created when live price is BEYOND adverseCeiling (71.41 > 71.378) -> rejected at creation (nil)
+        XCTAssertNil(
+            SignalJournalEngine.createEntry(from: shortSig, section: .weakAndFiltered, currentPrice: 71.41, now: created),
+            "Falling-knife price beyond adverseCeiling must be rejected at creation"
+        )
+
+        // 1B. SHORT created INSIDE bounded adverse tolerance (71.37 <= 71.378) -> fills at 71.37 with fixed planned 1R (0.18)
+        guard var shortBounded = SignalJournalEngine.createEntry(
             from: shortSig,
             section: .weakAndFiltered,
-            currentPrice: 71.41,
+            currentPrice: 71.37,
             now: created
         ) else {
-            return XCTFail("Expected immediate live short entry when price is behind entry")
+            return XCTFail("Expected bounded live short entry within 10% tolerance")
         }
-        XCTAssertEqual(shortBehind.status, .live)
-        XCTAssertEqual(shortBehind.fillPrice ?? 0, 71.41, accuracy: 1e-9)
-        XCTAssertEqual(shortBehind.anchorEntryPrice, 71.41, accuracy: 1e-9)
-        XCTAssertEqual(shortBehind.liveRMultiple, 0.0, accuracy: 1e-9)
+        XCTAssertEqual(shortBounded.status, .live)
+        XCTAssertEqual(shortBounded.fillPrice ?? 0, 71.37, accuracy: 1e-9)
+        XCTAssertEqual(shortBounded.fillSlippageR ?? 0, (71.33 - 71.37) / 0.18, accuracy: 1e-6)
+        XCTAssertEqual(shortBounded.liveRMultiple, 0.0, accuracy: 1e-9)
 
-        // Halfway to SL (71.46): riskDistance = |71.41 - 71.51| = 0.10 -> exactly -0.50R
-        shortBehind = SignalJournalEngine.evaluateLiveTick(entry: shortBehind, livePrice: 71.46, now: created + 120)
-        XCTAssertEqual(shortBehind.status, .live)
-        XCTAssertEqual(shortBehind.liveRMultiple, -0.50, accuracy: 1e-6)
+        // Move to 71.46: anchored strictly to fixed plannedRisk 0.18 -> (71.37 - 71.46) / 0.18 = -0.50R
+        shortBounded = SignalJournalEngine.evaluateLiveTick(entry: shortBounded, livePrice: 71.46, now: created + 120)
+        XCTAssertEqual(shortBounded.status, .live)
+        XCTAssertEqual(shortBounded.liveRMultiple, -0.50, accuracy: 1e-6)
 
-        // Reaching SL (71.51) MUST count as .loss (-1.0R net of stocks defaultRoundTripCostBps)
-        let shortBehindCostR = (MarketClass.stocks.defaultRoundTripCostBps / 100.0) / ((0.10 / 71.41) * 100.0)
-        shortBehind = SignalJournalEngine.evaluateLiveTick(entry: shortBehind, livePrice: 71.51, now: created + 240)
-        XCTAssertEqual(shortBehind.status, .loss)
-        XCTAssertEqual(shortBehind.realizedR ?? 0, -1.0 - shortBehindCostR, accuracy: 1e-6)
-        XCTAssertTrue(shortBehind.status.isCountedLoss)
+        // Reaching SL (71.51): anchored strictly to fixed plannedRisk 0.18 (NEVER shrunk!)
+        let shortPlannedCostR = EntryFillPolicy.roundTripCostR(entryPrice: 71.33, stopLoss: 71.51, roundTripCostBps: MarketClass.stocks.defaultRoundTripCostBps)
+        shortBounded = SignalJournalEngine.evaluateLiveTick(entry: shortBounded, livePrice: 71.51, now: created + 240)
+        XCTAssertEqual(shortBounded.status, .loss)
+        XCTAssertEqual(shortBounded.realizedR ?? 0, (71.37 - 71.51) / 0.18 - shortPlannedCostR, accuracy: 1e-6)
+        XCTAssertTrue(shortBounded.status.isCountedLoss)
 
-        // 2. SHORT filled behind entry at 71.41 -> hits TP1 (70.90) -> exact R anchored to 71.41 (5.10R)
-        //    and breakeven pullback triggers at actual fill (71.41), NOT prematurely at planned entryMid (71.33)
+        // 2. SHORT filled within tolerance at 71.37 -> hits TP1 (70.90) -> locks 50% leg1NetR anchored to plannedRisk 0.18
         guard var shortWin = SignalJournalEngine.createEntry(
             from: shortSig,
             section: .strongSignals,
-            currentPrice: 71.41,
+            currentPrice: 71.37,
             now: created
         ) else {
-            return XCTFail("Expected live short entry")
+            return XCTFail("Expected bounded live short entry")
         }
+        let expectedLeg1NetR = (71.37 - 70.90) / 0.18 - shortPlannedCostR
         shortWin = SignalJournalEngine.evaluateLiveTick(entry: shortWin, livePrice: 70.90, now: created + 600)
         XCTAssertEqual(shortWin.status, .winTrackingTP2)
-        XCTAssertEqual(shortWin.realizedR ?? 0, 5.10 - shortBehindCostR, accuracy: 1e-6)
+        XCTAssertEqual(shortWin.realizedR ?? 0, 0.50 * expectedLeg1NetR, accuracy: 1e-6)
+        // Breakeven pullback triggers at actual fill (71.37), NOT prematurely at planned entryMid (71.33)
         shortWin = SignalJournalEngine.evaluateLiveTick(entry: shortWin, livePrice: 71.35, now: created + 900)
-        XCTAssertEqual(shortWin.status, .winTrackingTP2, "Pullback above entryMid 71.33 but below actual fill 71.41 must keep runner open")
-        shortWin = SignalJournalEngine.evaluateLiveTick(entry: shortWin, livePrice: 71.41, now: created + 1_200)
+        XCTAssertEqual(shortWin.status, .winTrackingTP2)
+        shortWin = SignalJournalEngine.evaluateLiveTick(entry: shortWin, livePrice: 71.37, now: created + 1_200)
         XCTAssertEqual(shortWin.status, .winTP1)
 
-        // 3. LONG created when live price is LOWER than entry (99.0, between SL 98.0 and entry 99.8)
-        //    -> fills immediately at 99.0 (.live, 0.00R) and counts as .loss if SL 98.0 is hit
+        // 3. LONG: plannedRisk = 2.0, adverseTolerance = 0.20, adverseFloor = 99.60
         let longSig = makeSignal(
             id: "sig-long-limit",
             barOpen: barOpen,
@@ -423,27 +430,25 @@ final class MasterUpgrade30mAndJournalTests: XCTestCase {
             tp1: 104.0,
             tp2: 107.0
         )
-        guard var longBehind = SignalJournalEngine.createEntry(
+        // Falling knife (99.0 < 99.60) rejected at creation
+        XCTAssertNil(SignalJournalEngine.createEntry(from: longSig, section: .strongSignals, currentPrice: 99.0, now: created))
+
+        guard var longBounded = SignalJournalEngine.createEntry(
             from: longSig,
             section: .strongSignals,
-            currentPrice: 99.0,
+            currentPrice: 99.7,
             now: created
         ) else {
-            return XCTFail("Expected immediate live long entry when price is behind entry")
+            return XCTFail("Expected bounded live long entry within 10% tolerance")
         }
-        XCTAssertEqual(longBehind.status, .live)
-        XCTAssertEqual(longBehind.fillPrice ?? 0, 99.0, accuracy: 1e-9)
-        XCTAssertEqual(longBehind.liveRMultiple, 0.0, accuracy: 1e-9)
-        let longBehindCostR = (MarketClass.crypto.defaultRoundTripCostBps / 100.0) / ((1.0 / 99.0) * 100.0)
-        longBehind = SignalJournalEngine.evaluateLiveTick(entry: longBehind, livePrice: 98.0, now: created + 300)
-        XCTAssertEqual(longBehind.status, .loss)
-        XCTAssertEqual(longBehind.realizedR ?? 0, -1.0 - longBehindCostR, accuracy: 1e-6)
+        XCTAssertEqual(longBounded.status, .live)
+        XCTAssertEqual(longBounded.fillPrice ?? 0, 99.7, accuracy: 1e-9)
+        let longPlannedCostR = EntryFillPolicy.roundTripCostR(entryPrice: 100.0, stopLoss: 98.0, roundTripCostBps: MarketClass.crypto.defaultRoundTripCostBps)
+        longBounded = SignalJournalEngine.evaluateLiveTick(entry: longBounded, livePrice: 98.0, now: created + 300)
+        XCTAssertEqual(longBounded.status, .loss)
+        XCTAssertEqual(longBounded.realizedR ?? 0, (98.0 - 99.7) / 2.0 - longPlannedCostR, accuracy: 1e-6)
 
-        // 4. SHORT .pending (price ahead of entry toward TP1 at 71.15):
-        //    - Stays .pending while below entry (71.25)
-        //    - Expires if TP1 (70.85) hit without pulling back
-        //    - Fills at actual live price (71.41) if tick jumps behind entry
-        //    - Counts as .loss (NEVER .expired) if tick jumps straight past SL (71.55)
+        // 4. SHORT .pending (price ahead of entry at 71.15):
         guard let shortPendingBase = SignalJournalEngine.createEntry(
             from: shortSig,
             section: .strongSignals,
@@ -453,111 +458,44 @@ final class MasterUpgrade30mAndJournalTests: XCTestCase {
             return XCTFail("Expected pending short entry")
         }
         XCTAssertEqual(shortPendingBase.status, .pending)
+        XCTAssertEqual(SignalJournalEngine.evaluateLiveTick(entry: shortPendingBase, livePrice: 71.25, now: created + 60).status, .pending)
+        XCTAssertEqual(SignalJournalEngine.evaluateLiveTick(entry: shortPendingBase, livePrice: 70.85, now: created + 120).status, .expired)
 
-        let stillPending = SignalJournalEngine.evaluateLiveTick(entry: shortPendingBase, livePrice: 71.25, now: created + 60)
-        XCTAssertEqual(stillPending.status, .pending)
+        // Tick inside bounded tolerance (71.37) fills; tick gapping beyond adverseCeiling (71.41 or 71.55) invalidates pre-entry (.expired)
+        let filledBoundedTick = SignalJournalEngine.evaluateLiveTick(entry: shortPendingBase, livePrice: 71.37, now: created + 120)
+        XCTAssertEqual(filledBoundedTick.status, .live)
+        XCTAssertEqual(filledBoundedTick.fillPrice ?? 0, 71.37, accuracy: 1e-9)
 
-        let missedShortTP1 = SignalJournalEngine.evaluateLiveTick(entry: shortPendingBase, livePrice: 70.85, now: created + 120)
-        XCTAssertEqual(missedShortTP1.status, .expired)
+        let gappedBeyondBandTick = SignalJournalEngine.evaluateLiveTick(entry: shortPendingBase, livePrice: 71.55, now: created + 120)
+        XCTAssertEqual(gappedBeyondBandTick.status, .expired, "Gap beyond adverseCeiling must invalidate pre-entry instead of market-filling a falling knife")
 
-        let filledBehindTick = SignalJournalEngine.evaluateLiveTick(entry: shortPendingBase, livePrice: 71.41, now: created + 120)
-        XCTAssertEqual(filledBehindTick.status, .live)
-        XCTAssertEqual(filledBehindTick.fillPrice ?? 0, 71.41, accuracy: 1e-9)
-        XCTAssertEqual(filledBehindTick.liveRMultiple, 0.0, accuracy: 1e-9)
-
-        let shortMidCostR = (MarketClass.stocks.defaultRoundTripCostBps / 100.0) / ((0.18 / 71.33) * 100.0)
-        let gappedPastSLTick = SignalJournalEngine.evaluateLiveTick(entry: shortPendingBase, livePrice: 71.55, now: created + 120)
-        XCTAssertEqual(gappedPastSLTick.status, .loss, "Jumping from pending past SL must fill and count as .loss, not .expired")
-        XCTAssertEqual(gappedPastSLTick.realizedR ?? 0, -1.0 - shortMidCostR, accuracy: 1e-6)
-
-        // 5. LONG .pending (price ahead at 101.0) dropping straight behind entry (99.0) or past SL (97.5)
-        guard let longPendingBase = SignalJournalEngine.createEntry(
-            from: longSig,
-            section: .strongSignals,
-            currentPrice: 101.0,
-            now: created
-        ) else {
-            return XCTFail("Expected pending long entry")
-        }
-        XCTAssertEqual(longPendingBase.status, .pending)
-        let longBehindFill = SignalJournalEngine.evaluateLiveTick(entry: longPendingBase, livePrice: 99.0, now: created + 120)
-        XCTAssertEqual(longBehindFill.status, .live)
-        XCTAssertEqual(longBehindFill.fillPrice ?? 0, 99.0, accuracy: 1e-9)
-        let longGappedSL = SignalJournalEngine.evaluateLiveTick(entry: longPendingBase, livePrice: 97.5, now: created + 120)
-        XCTAssertEqual(longGappedSL.status, .loss)
-
-        // 6. Closed-candle reconcile: SHORT bar entirely above entryZoneHigh (71.36) fills at bar.open (71.41)
-        //    and counts as .loss if SL is hit on that bar or the next bar
-        let behindBarClean = makeBar(openTime: barOpen + 3_600, step: 3_600, open: 71.41, high: 71.46, low: 71.38, close: 71.40)
-        let slNextBar = makeBar(openTime: barOpen + 7_200, step: 3_600, open: 71.40, high: 71.55, low: 71.39, close: 71.52)
-        let reconciledLive = SignalJournalEngine.reconcile(
+        // 5. Closed-candle reconcile: bar opening inside tolerance (71.37) fills & SL counts as .loss;
+        //    bar opening beyond tolerance (71.41) invalidates pre-entry (.expired)
+        let beyondBandBar = makeBar(openTime: barOpen + 3_600, step: 3_600, open: 71.41, high: 71.46, low: 71.38, close: 71.40)
+        let reconciledInvalidated = SignalJournalEngine.reconcile(
             entry: shortPendingBase,
-            againstClosedCandles: [behindBarClean],
+            againstClosedCandles: [beyondBandBar],
             livePrice: nil,
             now: barOpen + 7_200
         )
-        XCTAssertEqual(reconciledLive.status, .live)
-        XCTAssertEqual(reconciledLive.fillPrice ?? 0, 71.41, accuracy: 1e-9)
-        XCTAssertEqual(reconciledLive.liveRMultiple, 0.10, accuracy: 1e-6)
+        XCTAssertEqual(reconciledInvalidated.status, .expired)
 
-        let reconciledLossAfterBehindFill = SignalJournalEngine.reconcile(
+        let boundedBarClean = makeBar(openTime: barOpen + 3_600, step: 3_600, open: 71.37, high: 71.40, low: 71.35, close: 71.36)
+        let slNextBar = makeBar(openTime: barOpen + 7_200, step: 3_600, open: 71.36, high: 71.55, low: 71.35, close: 71.52)
+        let reconciledLossAfterBoundedFill = SignalJournalEngine.reconcile(
             entry: shortPendingBase,
-            againstClosedCandles: [behindBarClean, slNextBar],
+            againstClosedCandles: [boundedBarClean, slNextBar],
             livePrice: nil,
             now: barOpen + 10_800
         )
-        XCTAssertEqual(reconciledLossAfterBehindFill.status, .loss)
-        XCTAssertEqual(reconciledLossAfterBehindFill.realizedR ?? 0, -1.0 - shortBehindCostR, accuracy: 1e-6)
+        XCTAssertEqual(reconciledLossAfterBoundedFill.status, .loss)
+        XCTAssertEqual(reconciledLossAfterBoundedFill.realizedR ?? 0, (71.37 - 71.51) / 0.18 - shortPlannedCostR, accuracy: 1e-6)
 
-        let behindBarImmediateSL = makeBar(openTime: barOpen + 3_600, step: 3_600, open: 71.41, high: 71.55, low: 71.38, close: 71.52)
-        let reconciledImmediateSL = SignalJournalEngine.reconcile(
-            entry: shortPendingBase,
-            againstClosedCandles: [behindBarImmediateSL],
-            livePrice: nil,
-            now: barOpen + 7_200
+        // 6. Creation when live price is already at/beyond SL MUST return nil (NEVER stamp instant .loss!)
+        XCTAssertNil(
+            SignalJournalEngine.createEntry(from: shortSig, section: .strongSignals, currentPrice: 71.60, now: created),
+            "Already-stopped-out setups must be rejected at creation (return nil)"
         )
-        XCTAssertEqual(reconciledImmediateSL.status, .loss, "Bar completely behind entry hitting SL must count as .loss")
-
-        // 7. Pre-existing persisted .pending entry whose stored currentPrice is already behind entry
-        //    heals immediately to .live on reconcile even when livePrice is nil
-        let legacyPersistedPending = TrackedJournalTrade(
-            id: "legacy-pending-short",
-            symbol: "USO/USD",
-            assetClass: .stocks,
-            timeframe: .h1,
-            direction: .short,
-            section: .weakAndFiltered,
-            status: .pending,
-            score: 52.0,
-            signalBarTimestamp: barOpen,
-            entryZoneLow: 71.30,
-            entryZoneHigh: 71.36,
-            entryPrice: 71.33,
-            fillPrice: nil,
-            stopLoss: 71.51,
-            target1: 70.90,
-            target2: 70.50,
-            currentPrice: 71.41,
-            createdAt: created
-        )
-        let healed = SignalJournalEngine.reconcile(
-            entry: legacyPersistedPending,
-            againstClosedCandles: [],
-            livePrice: nil,
-            now: created + 300
-        )
-        XCTAssertEqual(healed.status, .live)
-        XCTAssertEqual(healed.fillPrice ?? 0, 71.41, accuracy: 1e-9)
-
-        // 8. Creation when live price is already at/beyond SL resolves conservatively as .loss
-        let alreadyBreached = SignalJournalEngine.createEntry(
-            from: shortSig,
-            section: .strongSignals,
-            currentPrice: 71.60,
-            now: created
-        )
-        XCTAssertEqual(alreadyBreached?.status, .loss)
-        XCTAssertEqual(alreadyBreached?.realizedR ?? 0, -1.0 - shortMidCostR, accuracy: 1e-6)
     }
 
     // MARK: - 3. OrderFlowNarrativeBuilder Plain-English Verdict, Wall Map & REST Honesty

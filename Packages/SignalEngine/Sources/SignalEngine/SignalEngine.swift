@@ -252,7 +252,7 @@ public enum SignalEngine {
             nowEpochSeconds: nowEpochSeconds
         )
 
-        let traps = TrapLifecycleEngine.evaluate(
+        let rawTraps = TrapLifecycleEngine.evaluate(
             symbol: asset.symbol,
             roundNumberStep: asset.roundNumberStep,
             candles: entryCandles,
@@ -260,6 +260,38 @@ public enum SignalEngine {
             recentNewsImpulses: macroClusters,
             enabled: enabled
         )
+
+        let killzone = entryCandles.last.map {
+            SessionCalendar.killzone(for: asset.marketClass, at: $0.closeTimeEpochSeconds)
+        } ?? .offSession
+        let traps: [BehavioralTrap] = rawTraps.map { trap in
+            guard trap.isActionable else { return trap }
+            let trapOF: OrderFlowAssessment? = (isLiveEvaluation && asset.marketClass == .crypto && config.isOrderFlowEnabled)
+                ? OrderFlowAnalyzer.evaluate(
+                    snapshot: orderFlowSnapshot,
+                    marketClass: asset.marketClass,
+                    isOrderFlowEnabled: config.isOrderFlowEnabled,
+                    isLiveEvaluation: isLiveEvaluation,
+                    candidateDirection: trap.direction.institutionalDirection,
+                    nowEpochSeconds: nowEpochSeconds
+                )
+                : nil
+            let scored = ConfluenceScorer.scoreTrap(
+                trap: trap,
+                asset: asset,
+                htfBias: htfBias,
+                ict: ict,
+                candlestickContributions: candlestick,
+                momentum: momentum,
+                regimeAssessment: regime,
+                positioning: positioning,
+                macroImpulse: latestMacro,
+                killzone: killzone,
+                isMarketClosed: isMarketClosed,
+                orderFlowAssessment: trapOF
+            )
+            return trap.withScore(scored.score, alignedPillarCount: scored.alignedPillarCount)
+        }
 
         let signal = ConfluenceScorer.score(
             asset: asset,

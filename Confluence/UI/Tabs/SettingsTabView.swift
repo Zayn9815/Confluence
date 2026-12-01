@@ -56,7 +56,7 @@ public struct SettingsTabView: View {
                             icon: "antenna.radiowaves.left.and.right",
                             color: palette.secondaryInk,
                             title: "Markets & Data",
-                            subtitle: "\(coordinator.settings.payload.enabledMarkets.count) markets · \(coordinator.settings.payload.tradFiProviderPreference.shortLabel) / \(coordinator.settings.payload.cryptoPrimaryExchange.shortLabel)"
+                            subtitle: "\(coordinator.settings.payload.enabledMarkets.count) markets · Automatic feeds"
                         )
                     }
 

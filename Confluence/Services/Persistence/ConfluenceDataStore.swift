@@ -196,8 +196,10 @@ public final class ConfluenceDataStore {
             context.insert(record)
         }
 
-        // Also record Strong & Trap setups into the structured Trade Ledger
-        if let lv = signal.levels, (signal.category == .strongSignal || signal.category == .trapAlert) {
+        // Also record Strong & Trap setups into the structured Trade Ledger (hard crisis circuit-breaker)
+        if let lv = signal.levels,
+           signal.regime != .crisis,
+           (signal.category == .strongSignal || signal.category == .trapAlert) {
             upsertTradeLedgerEntry(from: signal, levels: lv)
         }
         try? context.save()
@@ -581,20 +583,65 @@ public final class ConfluenceDataStore {
         trap: BehavioralTrap,
         timeframe: Timeframe,
         positioningContext: String,
+        candles: [Candle] = [],
         postTrapOutcome: TrapRespectOutcome? = nil
     ) {
         let key = "\(trap.symbol)|\(timeframe.rawValue)|\(trap.direction.rawValue)|\(Int(trap.triggerEpochSeconds))"
         let desc = FetchDescriptor<TrapLogEntry>(
             predicate: #Predicate { $0.trapKey == key }
         )
-        let now = Date()
+
+        let triggeredEpoch = trap.triggerEpochSeconds
+        let barLag = candles.isEmpty ? 0 : max(0, (candles.count - 1) - trap.triggerBarIndex)
+        let isBackfilled = barLag > 1
+
+        func candleCloseDate(at idx: Int?) -> Date? {
+            guard let i = idx, i >= 0, i < candles.count else { return nil }
+            return Date(timeIntervalSince1970: candles[i].closeTimeEpochSeconds)
+        }
+
+        // Strictly candle-timestamped lifecycle transitions — NEVER wall-clock Date()
+        let activatedDate: Date? = {
+            guard trap.state != .trigger else { return nil }
+            let candidate = candleCloseDate(at: trap.triggerBarIndex + 1)
+                ?? Date(timeIntervalSince1970: triggeredEpoch + timeframe.seconds)
+            return candidate
+        }()
+        let returnedDate: Date? = {
+            guard trap.state == .returned || trap.returnedAtBarIndex != nil else { return nil }
+            let raw = candleCloseDate(at: trap.returnedAtBarIndex)
+                ?? Date(timeIntervalSince1970: triggeredEpoch + 2.0 * timeframe.seconds)
+            if let act = activatedDate, raw <= act {
+                return act.addingTimeInterval(timeframe.seconds)
+            }
+            return raw
+        }()
+        let invalidatedDate: Date? = {
+            guard trap.state == .invalid || trap.invalidatedAtBarIndex != nil else { return nil }
+            let raw = candleCloseDate(at: trap.invalidatedAtBarIndex)
+                ?? Date(timeIntervalSince1970: min(trap.expiresAtEpochSeconds, triggeredEpoch + 2.0 * timeframe.seconds))
+            if let act = activatedDate, raw < act {
+                return act
+            }
+            return raw
+        }()
+
         if let existing = try? context.fetch(desc).first {
             existing.currentStateRaw = trap.state.rawValue
-            if trap.state == .active && existing.activatedAt == nil { existing.activatedAt = now }
-            if trap.state == .returned && existing.returnedAt == nil { existing.returnedAt = now }
-            if trap.state == .invalid && existing.invalidatedAt == nil { existing.invalidatedAt = now }
+            if existing.activatedAt == nil, let act = activatedDate { existing.activatedAt = act }
+            if existing.returnedAt == nil, let ret = returnedDate {
+                if let act = existing.activatedAt, ret <= act {
+                    existing.returnedAt = act.addingTimeInterval(timeframe.seconds)
+                } else {
+                    existing.returnedAt = ret
+                }
+            }
+            if existing.invalidatedAt == nil, let inv = invalidatedDate { existing.invalidatedAt = inv }
             if let outcome = postTrapOutcome {
-                existing.postTrapOutcomeRaw = outcome.rawValue
+                // Never downgrade an already-invalidated parent trap back to respected/pending
+                if existing.postTrapOutcomeRaw != TrapRespectOutcome.invalidated.rawValue {
+                    existing.postTrapOutcomeRaw = outcome.rawValue
+                }
             }
         } else {
             let entry = TrapLogEntry(
@@ -605,15 +652,33 @@ public final class ConfluenceDataStore {
                 triggerKindRaw: trap.triggerKind.rawValue,
                 priceLevel: trap.level,
                 positioningContext: positioningContext,
-                triggeredAt: Date(timeIntervalSince1970: trap.triggerEpochSeconds),
-                activatedAt: trap.state != .trigger ? now : nil,
-                returnedAt: trap.state == .returned ? now : nil,
-                invalidatedAt: trap.state == .invalid ? now : nil,
+                triggeredAt: Date(timeIntervalSince1970: triggeredEpoch),
+                activatedAt: activatedDate,
+                returnedAt: returnedDate,
+                invalidatedAt: invalidatedDate,
                 currentStateRaw: trap.state.rawValue,
-                postTrapOutcomeRaw: (postTrapOutcome ?? .pending).rawValue
+                postTrapOutcomeRaw: (postTrapOutcome ?? .pending).rawValue,
+                isBackfilled: isBackfilled
             )
             context.insert(entry)
             pruneTrapLogsIfNeeded()
+        }
+        try? context.save()
+    }
+
+    /// Forces a parent `TrapLogEntry` to `.invalid` / `.invalidated` when its linked `TRAP_ALERT` journal trade hits SL.
+    public func invalidateTrapLog(trapKey: String, at epochSeconds: TimeInterval) {
+        let desc = FetchDescriptor<TrapLogEntry>(
+            predicate: #Predicate { $0.trapKey == trapKey }
+        )
+        guard let existing = try? context.fetch(desc).first else { return }
+        existing.currentStateRaw = TrapLifecycleState.invalid.rawValue
+        existing.postTrapOutcomeRaw = TrapRespectOutcome.invalidated.rawValue
+        let invDate = Date(timeIntervalSince1970: epochSeconds)
+        if let act = existing.activatedAt, invDate < act {
+            existing.invalidatedAt = act
+        } else {
+            existing.invalidatedAt = existing.invalidatedAt ?? invDate
         }
         try? context.save()
     }
@@ -874,27 +939,43 @@ public final class ConfluenceDataStore {
         return ((try? context.fetch(desc)) ?? []).map { $0.toTrackedTrade() }
     }
 
-    public func upsertTrackedJournalEntry(_ trade: TrackedJournalTrade) {
-        let targetId = trade.id
-        let desc = FetchDescriptor<TrackedSignalJournalEntry>(
-            predicate: #Predicate { $0.id == targetId }
-        )
-        if let existing = try? context.fetch(desc).first {
-            existing.apply(from: trade)
-        } else {
-            context.insert(TrackedSignalJournalEntry(from: trade))
-        }
-        try? context.save()
+    @discardableResult
+    public func upsertTrackedJournalEntry(
+        _ trade: TrackedJournalTrade,
+        allowQuarantinedWrite: Bool = false
+    ) -> [String] {
+        upsertTrackedJournalEntries([trade], allowQuarantinedWrite: allowQuarantinedWrite)
     }
 
-    public func upsertTrackedJournalEntries(_ trades: [TrackedJournalTrade]) {
-        guard !trades.isEmpty else { return }
+    /// Persists automatic journal trades after enforcing causal timestamp invariants.
+    /// Rejects violating writes (unless `allowQuarantinedWrite == true` for the quarantine migration)
+    /// and returns violation reason strings for diagnostic accounting.
+    @discardableResult
+    public func upsertTrackedJournalEntries(
+        _ trades: [TrackedJournalTrade],
+        allowQuarantinedWrite: Bool = false
+    ) -> [String] {
+        guard !trades.isEmpty else { return [] }
+        var violations: [String] = []
+        var accepted: [TrackedJournalTrade] = []
+        accepted.reserveCapacity(trades.count)
+
+        for trade in trades {
+            if !allowQuarantinedWrite && !trade.isLookaheadQuarantined,
+               let violation = SignalJournalEngine.validateTimestampInvariants(trade) {
+                violations.append(violation)
+                continue
+            }
+            accepted.append(trade)
+        }
+        guard !accepted.isEmpty else { return violations }
+
         let existingRows = (try? context.fetch(FetchDescriptor<TrackedSignalJournalEntry>())) ?? []
         var byId: [String: TrackedSignalJournalEntry] = Dictionary(
             existingRows.map { ($0.id, $0) },
             uniquingKeysWith: { first, _ in first }
         )
-        for trade in trades {
+        for trade in accepted {
             if let existing = byId[trade.id] {
                 existing.apply(from: trade)
             } else {
@@ -904,6 +985,7 @@ public final class ConfluenceDataStore {
             }
         }
         try? context.save()
+        return violations
     }
 
     /// Prunes closed/expired journal entries keeping the newest `keepingNewest` closed items (open trades are never pruned).

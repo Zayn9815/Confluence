@@ -151,7 +151,16 @@ public enum KillzoneSession: String, Codable, Sendable, Hashable {
     case newYork
     case londonClose
     case asian
+    case nyOpen
+    case usLunch
+    case usRTH
+    case cryptoFunding
     case offSession
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = KillzoneSession(rawValue: raw) ?? .offSession
+    }
 
     public var displayName: String {
         switch self {
@@ -159,12 +168,21 @@ public enum KillzoneSession: String, Codable, Sendable, Hashable {
         case .newYork: return "NY KZ"
         case .londonClose: return "London Close"
         case .asian: return "Asian"
+        case .nyOpen: return "NY Open"
+        case .usLunch: return "US Lunch"
+        case .usRTH: return "US RTH"
+        case .cryptoFunding: return "Funding Window"
         case .offSession: return "Off-Session"
         }
     }
 
     public var isPrimeLiquidity: Bool {
-        self == .london || self == .newYork || self == .londonClose
+        switch self {
+        case .london, .newYork, .londonClose, .nyOpen, .usRTH, .cryptoFunding:
+            return true
+        case .asian, .usLunch, .offSession:
+            return false
+        }
     }
 }
 
@@ -186,6 +204,27 @@ public enum StrategyGroup: String, Codable, Sendable, CaseIterable, Hashable {
     }
 }
 
+/// Orthogonal strategy pillar grouping used for independence gating and per-pillar capping.
+public enum StrategyPillar: String, Codable, Sendable, CaseIterable, Hashable {
+    case structureICT = "structure_ict"
+    case priceAction = "price_action"
+    case momentum = "momentum"
+    case trap = "trap"
+    case positioning = "positioning"
+    case macro = "macro"
+
+    public var displayName: String {
+        switch self {
+        case .structureICT: return "Structure / ICT"
+        case .priceAction: return "Price Action"
+        case .momentum: return "Momentum"
+        case .trap: return "Behavioral Trap"
+        case .positioning: return "Positioning"
+        case .macro: return "Macro"
+        }
+    }
+}
+
 public struct AssetDescriptor: Codable, Sendable, Equatable, Hashable, Identifiable {
     public var id: String { symbol }
     public let symbol: String
@@ -198,8 +237,6 @@ public struct AssetDescriptor: Codable, Sendable, Equatable, Hashable, Identifia
     public let krakenPair: String?
     public let yahooSymbol: String?
     public let biquoteSymbol: String?
-    public let twelveDataSymbol: String?
-    public let twelveDataProxySymbol: String?
     public let cftcContractCode: String?
     public let cftcDataset: String?
     public let roundNumberStep: Double
@@ -216,8 +253,6 @@ public struct AssetDescriptor: Codable, Sendable, Equatable, Hashable, Identifia
         krakenPair: String? = nil,
         yahooSymbol: String? = nil,
         biquoteSymbol: String? = nil,
-        twelveDataSymbol: String? = nil,
-        twelveDataProxySymbol: String? = nil,
         cftcContractCode: String? = nil,
         cftcDataset: String? = nil,
         roundNumberStep: Double,
@@ -233,8 +268,6 @@ public struct AssetDescriptor: Codable, Sendable, Equatable, Hashable, Identifia
         self.krakenPair = krakenPair
         self.yahooSymbol = yahooSymbol
         self.biquoteSymbol = biquoteSymbol
-        self.twelveDataSymbol = twelveDataSymbol
-        self.twelveDataProxySymbol = twelveDataProxySymbol
         self.cftcContractCode = cftcContractCode
         self.cftcDataset = cftcDataset
         self.roundNumberStep = roundNumberStep
@@ -269,7 +302,6 @@ public enum WatchlistDefaults {
             krakenPair: "XBTUSDT",
             yahooSymbol: "BTC-USD",
             biquoteSymbol: "BTCUSD",
-            twelveDataSymbol: "BTC/USD",
             cftcContractCode: "133741",
             cftcDataset: "gpe5-46if",
             roundNumberStep: 1_000.0,
@@ -286,7 +318,6 @@ public enum WatchlistDefaults {
             krakenPair: "ETHUSDT",
             yahooSymbol: "ETH-USD",
             biquoteSymbol: "ETHUSD",
-            twelveDataSymbol: "ETH/USD",
             cftcContractCode: nil,
             cftcDataset: nil,
             roundNumberStep: 50.0,
@@ -303,7 +334,6 @@ public enum WatchlistDefaults {
             krakenPair: "SOLUSDT",
             yahooSymbol: "SOL-USD",
             biquoteSymbol: "SOLUSD",
-            twelveDataSymbol: "SOL/USD",
             cftcContractCode: nil,
             cftcDataset: nil,
             roundNumberStep: 5.0,
@@ -318,7 +348,6 @@ public enum WatchlistDefaults {
             quoteCurrency: "USD",
             yahooSymbol: "EURUSD=X",
             biquoteSymbol: "EURUSD",
-            twelveDataSymbol: "EUR/USD",
             cftcContractCode: "099741",
             cftcDataset: "gpe5-46if",
             roundNumberStep: 0.0050,
@@ -332,7 +361,6 @@ public enum WatchlistDefaults {
             quoteCurrency: "USD",
             yahooSymbol: "GBPUSD=X",
             biquoteSymbol: "GBPUSD",
-            twelveDataSymbol: "GBP/USD",
             cftcContractCode: "096742",
             cftcDataset: "gpe5-46if",
             roundNumberStep: 0.0050,
@@ -346,7 +374,6 @@ public enum WatchlistDefaults {
             quoteCurrency: "JPY",
             yahooSymbol: "USDJPY=X",
             biquoteSymbol: "USDJPY",
-            twelveDataSymbol: "USD/JPY",
             cftcContractCode: "097741",
             cftcDataset: "gpe5-46if",
             roundNumberStep: 0.50,
@@ -361,7 +388,6 @@ public enum WatchlistDefaults {
             quoteCurrency: "USD",
             yahooSymbol: "GC=F",
             biquoteSymbol: "XAUUSD",
-            twelveDataSymbol: "XAU/USD",
             cftcContractCode: "088691",
             cftcDataset: "72hh-3qpy",
             roundNumberStep: 10.0,
@@ -376,8 +402,6 @@ public enum WatchlistDefaults {
             quoteCurrency: "USD",
             yahooSymbol: "^GSPC",
             biquoteSymbol: "US500",
-            twelveDataSymbol: "SPX",
-            twelveDataProxySymbol: "SPY",
             cftcContractCode: "13874A",
             cftcDataset: "gpe5-46if",
             roundNumberStep: 50.0,
@@ -391,8 +415,6 @@ public enum WatchlistDefaults {
             quoteCurrency: "USD",
             yahooSymbol: "^NDX",
             biquoteSymbol: "USTEC",
-            twelveDataSymbol: "NDX",
-            twelveDataProxySymbol: "QQQ",
             cftcContractCode: "209742",
             cftcDataset: "gpe5-46if",
             roundNumberStep: 100.0,
@@ -406,7 +428,6 @@ public enum WatchlistDefaults {
             quoteCurrency: "USD",
             yahooSymbol: "SPY",
             biquoteSymbol: nil,
-            twelveDataSymbol: "SPY",
             cftcContractCode: "13874A",
             cftcDataset: "gpe5-46if",
             roundNumberStep: 5.0,
@@ -420,7 +441,6 @@ public enum WatchlistDefaults {
             quoteCurrency: "USD",
             yahooSymbol: "QQQ",
             biquoteSymbol: nil,
-            twelveDataSymbol: "QQQ",
             cftcContractCode: "209742",
             cftcDataset: "gpe5-46if",
             roundNumberStep: 5.0,
@@ -435,7 +455,6 @@ public enum WatchlistDefaults {
             quoteCurrency: "USD",
             yahooSymbol: "AAPL",
             biquoteSymbol: "AAPL",
-            twelveDataSymbol: "AAPL",
             roundNumberStep: 5.0,
             priceDecimals: 2
         ),
@@ -447,7 +466,6 @@ public enum WatchlistDefaults {
             quoteCurrency: "USD",
             yahooSymbol: "NVDA",
             biquoteSymbol: "NVDA",
-            twelveDataSymbol: "NVDA",
             roundNumberStep: 5.0,
             priceDecimals: 2
         ),
@@ -459,7 +477,6 @@ public enum WatchlistDefaults {
             quoteCurrency: "USD",
             yahooSymbol: "MSFT",
             biquoteSymbol: "MSFT",
-            twelveDataSymbol: "MSFT",
             roundNumberStep: 5.0,
             priceDecimals: 2
         )
