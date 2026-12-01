@@ -236,18 +236,15 @@ public struct SignalCardView: View {
     public var body: some View {
         let dec = PriceFormatHelper.decimals(for: signal.symbol, marketClass: signal.marketClass, referencePrice: activeLevels?.entryMid)
         let accentBorder: Color? = {
-            if isSelecting && isSelected { return palette.shortCrimson.opacity(0.85) }
-            if signal.tier == .aPlusInstitutional { return palette.champagneGold.opacity(0.60) }
-            if signal.category == .trapAlert { return palette.trapAmber.opacity(0.60) }
-            return nil
+            if isSelecting && isSelected { return palette.shortCrimson }
+            if signal.category == .strongSignal { return palette.champagneGold }
+            if signal.category == .trapAlert { return palette.trapAmber }
+            return palette.border
         }()
-        let gridCols: [GridItem] = dynamicTypeSize.isAccessibilitySize
-            ? [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
-            : [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
 
         VStack(alignment: .leading, spacing: density == .compact ? 10 : 12) {
-            // 1. Header Row: Selection Checkmark (when selecting), Market/TF/Direction, Symbol + Isolated Live Price, Score Ring
-            HStack(alignment: .center, spacing: 10) {
+            // 1. Top Sovereign Ribbon: Star Emblem + Category Label on Left, Status Pill on Right
+            HStack(spacing: 8) {
                 if isSelecting {
                     Button {
                         onToggleSelect?()
@@ -259,18 +256,39 @@ public struct SignalCardView: View {
                     .buttonStyle(.plain)
                 }
 
-                VStack(alignment: .leading, spacing: 4) {
-                    ConfluenceFlowLayout(horizontalSpacing: 6, verticalSpacing: 4) {
-                        badgePill(signal.marketClass.displayName.uppercased(), color: palette.secondaryInk, fill: palette.elevatedSurface)
-                        badgePill(signal.timeframe.displayLabel, color: palette.primaryInk, fill: palette.elevatedSurface)
-                        directionOrTrapBadge
-                    }
-                    HStack(alignment: .center, spacing: 6) {
+                SovereignStarEmblem(
+                    size: 16,
+                    color: signal.category == .trapAlert ? palette.trapAmber : (signal.category == .weakSignal ? palette.secondaryInk : palette.champagneGold)
+                )
+
+                Text(cardRibbonTitle)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(signal.category == .weakSignal ? palette.secondaryInk : palette.champagneGold)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                topStatusBadge
+            }
+
+            // 2. Hero Symbol Row + Glowing Circular SCORE Ring & "View Chart ->" Pill
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .center, spacing: 7) {
+                        AssetBadgeIcon(
+                            symbol: signal.symbol,
+                            marketClass: signal.marketClass,
+                            palette: palette,
+                            size: 24
+                        )
                         Text(signal.symbol)
-                            .font(.headline.weight(.bold))
+                            .font(.title3.weight(.bold))
                             .foregroundStyle(palette.primaryInk)
                             .lineLimit(1)
-                            .layoutPriority(1)
+                            .minimumScaleFactor(0.8)
+
+                        directionArrowChip
+
                         SignalLivePriceLeafView(
                             symbol: signal.symbol,
                             marketClass: signal.marketClass,
@@ -279,11 +297,21 @@ public struct SignalCardView: View {
                             palette: palette
                         )
                     }
+
                     HStack(spacing: 5) {
+                        Image(systemName: signal.category == .trapAlert ? "exclamationmark.triangle.fill" : "crown.fill")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(palette.color(for: signal.tier))
                         Text(signal.strengthBreakdown?.strengthLabel ?? signal.tier.displayName)
-                            .font(.caption2.weight(.semibold))
+                            .font(.caption2.weight(.bold))
                             .foregroundStyle(palette.color(for: signal.tier))
                             .lineLimit(1)
+                        Text("·")
+                            .font(.caption2)
+                            .foregroundStyle(palette.tertiaryInk)
+                        Text(signal.timeframe.displayLabel)
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(palette.primaryInk)
                         Text("·")
                             .font(.caption2)
                             .foregroundStyle(palette.tertiaryInk)
@@ -291,30 +319,76 @@ public struct SignalCardView: View {
                             .font(.caption2.weight(.medium).monospacedDigit())
                             .foregroundStyle(palette.secondaryInk)
                             .lineLimit(1)
-                            .minimumScaleFactor(0.85)
+                            .minimumScaleFactor(0.8)
+                    }
+
+                    // Secondary compact context pills (Lifecycle + Order Flow + Market Closed)
+                    ConfluenceFlowLayout(horizontalSpacing: 5, verticalSpacing: 4) {
+                        if let lifecycle = lifecycleBadge {
+                            badgePill(lifecycle.text, color: lifecycle.color, fill: lifecycle.color.opacity(0.14))
+                        }
+                        if signal.marketClass == .crypto, let ofSummary = signal.orderFlowSummary {
+                            OrderFlowSignPill(summary: ofSummary, palette: palette) {
+                                onOpenOrderFlow?(ofSummary)
+                            }
+                        } else if signal.isMarketClosedSnapshot {
+                            let reasonText = signal.marketClosedReason ?? "Closed"
+                            badgePill("Closed · \(reasonText)", color: palette.trapAmber, fill: palette.trapAmber.opacity(0.14))
+                        }
                     }
                 }
+
                 Spacer(minLength: 4)
-                confidenceGauge
-            }
 
-            // 2. Compact Status Row (Max 3 high-signal pills: Lifecycle + Regime + Tappable Order Flow Sign)
-            ConfluenceFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                if let lifecycle = lifecycleBadge {
-                    badgePill(lifecycle.text, color: lifecycle.color, fill: lifecycle.color.opacity(0.14))
-                }
-                badgePill(signal.regime.badgeLabel, color: palette.color(for: signal.regime), fill: palette.color(for: signal.regime).opacity(0.14))
-                if signal.marketClass == .crypto, let ofSummary = signal.orderFlowSummary {
-                    OrderFlowSignPill(summary: ofSummary, palette: palette) {
-                        onOpenOrderFlow?(ofSummary)
+                VStack(spacing: 7) {
+                    confidenceGauge
+
+                    Button {
+                        if isSelecting {
+                            onToggleSelect?()
+                        } else {
+                            onOpenChart()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("View Chart")
+                                .font(.system(size: 10, weight: .bold))
+                            Image(systemName: "arrow.right")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                        .foregroundStyle(palette.champagneGold)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            Capsule().fill(palette.isLight ? palette.elevatedSurface : Color(hex: 0x11151E, opacity: 0.9))
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(palette.champagneGold.opacity(0.55), lineWidth: 0.85)
+                        )
                     }
-                } else if signal.isMarketClosedSnapshot {
-                    let reasonText = signal.marketClosedReason ?? "Closed"
-                    badgePill("Market Closed · \(reasonText)", color: palette.trapAmber, fill: palette.trapAmber.opacity(0.14))
+                    .buttonStyle(.plain)
                 }
             }
 
-            // 3. Non-Interactive Mini Candlestick Snapshot (tap -> FullScreenChartSheet)
+            // 3. 3-Column Entry / SL / TP1-TP2 Numeric Strip (+ Compact Risk-Reward Ladder)
+            if let lv = activeLevels {
+                let levelDec = PriceFormatHelper.decimals(for: signal.symbol, marketClass: signal.marketClass, referencePrice: lv.entryMid)
+                if density != .compact {
+                    sovereignLevelsStrip(levels: lv, decimals: levelDec)
+                } else {
+                    SignalRiskRewardLadderView(
+                        symbol: signal.symbol,
+                        marketClass: signal.marketClass,
+                        direction: signal.direction,
+                        levels: lv,
+                        livePriceService: livePriceService,
+                        palette: palette,
+                        showFullAnchors: true
+                    )
+                }
+            }
+
+            // 4. Deep Obsidian Mini Candlestick Plot Area (tap -> FullScreenChartSheet)
             if showMiniChart && !signal.recentCandles.isEmpty {
                 Button {
                     if isSelecting {
@@ -330,82 +404,22 @@ public struct SignalCardView: View {
                             levels: activeLevels,
                             overlays: signal.overlays,
                             palette: palette,
-                            height: density == .compact ? 84 : 108,
+                            height: density == .compact ? 84 : 114,
                             livePriceService: livePriceService
                         )
-                        Label("Interactive", systemImage: "arrow.up.left.and.arrow.down.right")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(palette.secondaryInk)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .padding(6)
+                        if let lv = activeLevels {
+                            let tagDec = PriceFormatHelper.decimals(for: signal.symbol, marketClass: signal.marketClass, referencePrice: lv.tp1)
+                            Text(PriceFormatHelper.format(lv.tp1, decimals: tagDec))
+                                .font(.system(size: 9, weight: .bold).monospacedDigit())
+                                .foregroundStyle(palette.onAccentInk)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(palette.longEmerald, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                .padding(6)
+                        }
                     }
                 }
                 .buttonStyle(.plain)
-            }
-
-            // 4. Visual Risk-Reward Ladder + 2x3 Numeric Trade Grid (Compact shows full-anchor ladder only; Standard shows compact rail + full 2x3 grid)
-            if let lv = activeLevels {
-                let levelDec = PriceFormatHelper.decimals(for: signal.symbol, marketClass: signal.marketClass, referencePrice: lv.entryMid)
-                SignalRiskRewardLadderView(
-                    symbol: signal.symbol,
-                    marketClass: signal.marketClass,
-                    direction: signal.direction,
-                    levels: lv,
-                    livePriceService: livePriceService,
-                    palette: palette,
-                    showFullAnchors: density == .compact
-                )
-
-                if density != .compact {
-                    LazyVGrid(columns: gridCols, spacing: 8) {
-                        entryZoneCell(
-                            low: PriceFormatHelper.format(lv.entryLow, decimals: levelDec),
-                            high: PriceFormatHelper.format(lv.entryHigh, decimals: levelDec),
-                            mid: PriceFormatHelper.format(lv.entryMid, decimals: levelDec)
-                        )
-                        metricCell(
-                            title: "STOP LOSS",
-                            value: PriceFormatHelper.format(lv.stopLoss, decimals: levelDec),
-                            sub: "-\(String(format: "%.2f", lv.riskPercent))% Risk",
-                            accent: palette.shortCrimson
-                        )
-                        metricCell(
-                            title: "R:R RATIO",
-                            value: "1:\(String(format: "%.2f", lv.riskRewardRatio))",
-                            sub: lv.isTP2Enabled ? "Target 2 1:\(String(format: "%.1f", lv.tp2RiskRewardRatio))" : "Target 1 Only",
-                            accent: palette.primaryInk
-                        )
-                        metricCell(
-                            title: "TARGET 1",
-                            value: PriceFormatHelper.format(lv.tp1, decimals: levelDec),
-                            sub: "+\(String(format: "%.2f", lv.reward1Percent))%",
-                            accent: palette.longEmerald
-                        )
-                        if lv.isTP2Enabled {
-                            metricCell(
-                                title: "TARGET 2",
-                                value: PriceFormatHelper.format(lv.tp2, decimals: levelDec),
-                                sub: "+\(String(format: "%.2f", lv.reward2Percent))%",
-                                accent: palette.longEmerald
-                            )
-                        } else {
-                            metricCell(
-                                title: "TARGET 2",
-                                value: "Disabled",
-                                sub: "Settings -> Rules",
-                                accent: palette.tertiaryInk
-                            )
-                        }
-                        metricCell(
-                            title: "CONFLUENCE",
-                            value: "\(signal.alignedStrategies.count) Signals",
-                            sub: isBrokerAdjusted ? "\(signal.dataProvider) + Offset" : signal.dataProvider,
-                            accent: palette.secondaryInk
-                        )
-                    }
-                }
             }
 
             // 4b. Plain-English Trade Narrative ("Why Consider This Trade" / "Why Not to Take This Trade")
@@ -854,19 +868,158 @@ public struct SignalCardView: View {
         }
     }
 
-    private var directionOrTrapBadge: some View {
-        Group {
-            if signal.category == .trapAlert, let trap = signal.trapDirection {
-                iconBadgePill(trap.rawValue, systemImage: "exclamationmark.triangle.fill", color: palette.trapAmber, fill: palette.trapAmber.opacity(0.16))
-            } else if signal.category == .weakSignal {
-                let icon = signal.direction == .long ? "arrow.up.right" : (signal.direction == .short ? "arrow.down.right" : "minus")
-                iconBadgePill("WEAK · \(signal.direction.rawValue.uppercased())", systemImage: icon, color: palette.secondaryInk, fill: palette.elevatedSurface)
-            } else {
-                let c = palette.color(for: signal.direction)
-                let icon = signal.direction == .long ? "arrow.up.right" : (signal.direction == .short ? "arrow.down.right" : "minus")
-                iconBadgePill(signal.direction.rawValue.uppercased(), systemImage: icon, color: c, fill: c.opacity(0.16))
-            }
+    private var cardRibbonTitle: String {
+        switch signal.category {
+        case .strongSignal:
+            return signal.tier == .aPlusInstitutional ? "Premium Signal" : "Strong Signal"
+        case .trapAlert:
+            return signal.trapDirection?.rawValue ?? "Trap Alert"
+        case .weakSignal:
+            return "Filtered Setup"
         }
+    }
+
+    @ViewBuilder
+    private var topStatusBadge: some View {
+        if signal.aiConfirmed {
+            iconBadgePill(
+                "AI Confirmed",
+                systemImage: "checkmark.circle.fill",
+                color: palette.longEmerald,
+                fill: palette.longEmerald.opacity(0.16)
+            )
+            .overlay(Capsule().strokeBorder(palette.longEmerald.opacity(0.45), lineWidth: 0.7))
+        } else if signal.category == .strongSignal {
+            let label = signal.confidencePercent >= 80 ? "High Confidence" : signal.regime.badgeLabel
+            let color = signal.confidencePercent >= 80 ? palette.longEmerald : palette.color(for: signal.regime)
+            iconBadgePill(
+                label,
+                systemImage: "checkmark.circle.fill",
+                color: color,
+                fill: color.opacity(0.15)
+            )
+            .overlay(Capsule().strokeBorder(color.opacity(0.42), lineWidth: 0.7))
+        } else {
+            let color = palette.color(for: signal.regime)
+            badgePill(signal.regime.badgeLabel, color: color, fill: color.opacity(0.14))
+                .overlay(Capsule().strokeBorder(color.opacity(0.35), lineWidth: 0.7))
+        }
+    }
+
+    private var directionArrowChip: some View {
+        let dirColor = palette.color(for: signal.direction)
+        let arrowIcon = signal.direction == .long ? "arrow.up.right" : (signal.direction == .short ? "arrow.down.right" : "minus")
+        return Image(systemName: arrowIcon)
+            .font(.system(size: 11, weight: .bold))
+            .foregroundStyle(dirColor)
+            .frame(width: 22, height: 22)
+            .background(dirColor.opacity(0.18), in: Circle())
+            .overlay(Circle().strokeBorder(dirColor.opacity(0.45), lineWidth: 0.75))
+            .accessibilityLabel(signal.direction.rawValue)
+    }
+
+    private func sovereignLevelsStrip(levels lv: TradeLevels, decimals dec: Int) -> some View {
+        let entryLow = PriceFormatHelper.format(lv.entryLow, decimals: dec)
+        let entryHigh = PriceFormatHelper.format(lv.entryHigh, decimals: dec)
+        let slText = PriceFormatHelper.format(lv.stopLoss, decimals: dec)
+        let tp1Text = PriceFormatHelper.format(lv.tp1, decimals: dec)
+        let tp2Text = PriceFormatHelper.format(lv.tp2, decimals: dec)
+
+        return HStack(alignment: .top, spacing: 0) {
+            // Column 1: Entry Zone
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 4) {
+                    Image(systemName: "scope")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(palette.secondaryInk)
+                    Text("Entry")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(palette.secondaryInk)
+                }
+                Text("\(entryLow) – \(entryHigh)")
+                    .font(.system(size: 11, weight: .bold).monospacedDigit())
+                    .foregroundStyle(palette.primaryInk)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.70)
+                Text("R:R 1:\(String(format: "%.2f", lv.riskRewardRatio))")
+                    .font(.system(size: 9, weight: .medium).monospacedDigit())
+                    .foregroundStyle(palette.tertiaryInk)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.trailing, 6)
+
+            Rectangle()
+                .fill(palette.hairlineDivider)
+                .frame(width: 0.75)
+                .padding(.vertical, 2)
+
+            // Column 2: Stop Loss
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 4) {
+                    Image(systemName: "shield.fill")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(palette.shortCrimson)
+                    Text("SL")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(palette.shortCrimson)
+                }
+                Text(slText)
+                    .font(.system(size: 11, weight: .bold).monospacedDigit())
+                    .foregroundStyle(palette.primaryInk)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                Text("(-\(String(format: "%.2f", lv.riskPercent))%)")
+                    .font(.system(size: 9, weight: .medium).monospacedDigit())
+                    .foregroundStyle(palette.shortCrimson.opacity(0.9))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8)
+
+            Rectangle()
+                .fill(palette.hairlineDivider)
+                .frame(width: 0.75)
+                .padding(.vertical, 2)
+
+            // Column 3: TP1 / TP2
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 4) {
+                    Image(systemName: "flag.fill")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(palette.longEmerald)
+                    Text(lv.isTP2Enabled ? "TP1 / TP2" : "TP1")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(palette.longEmerald)
+                }
+                Text(lv.isTP2Enabled ? "\(tp1Text) / \(tp2Text)" : tp1Text)
+                    .font(.system(size: 11, weight: .bold).monospacedDigit())
+                    .foregroundStyle(palette.primaryInk)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.68)
+                Text(
+                    lv.isTP2Enabled
+                        ? "(+\(String(format: "%.2f", lv.reward1Percent))% / +\(String(format: "%.2f", lv.reward2Percent))%)"
+                        : "(+\(String(format: "%.2f", lv.reward1Percent))%)"
+                )
+                .font(.system(size: 9, weight: .medium).monospacedDigit())
+                .foregroundStyle(palette.longEmerald)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.leading, 8)
+        }
+        .padding(.vertical, 8)
+        .padding(.horizontal, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(palette.isLight ? palette.elevatedSurface.opacity(0.72) : Color(hex: 0x070A10, opacity: 0.85))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(palette.hairlineDivider, lineWidth: 0.6)
+                )
+        )
     }
 
     private var lifecycleBadge: (text: String, color: Color)? {
@@ -896,7 +1049,7 @@ public struct SignalCardView: View {
 
     private var confidenceGauge: some View {
         let rawScore = max(0, min(99, Int(signal.confidencePercent.rounded())))
-        let ringColor = palette.color(for: signal.tier)
+        let ringColor: Color = (signal.category == .strongSignal) ? palette.champagneGold : palette.color(for: signal.tier)
         let calPct: Int? = signal.calibratedProbability.map { max(1, min(99, Int(($0 * 100.0).rounded()))) }
         let sampleN = signal.calibrationSampleCount ?? 0
         let a11yText = calPct.map { "Signal score \(rawScore), calibrated probability \($0) percent" } ?? "Signal score \(rawScore) out of 100"
@@ -907,21 +1060,31 @@ public struct SignalCardView: View {
             VStack(spacing: 2) {
                 ZStack {
                     Circle()
-                        .stroke(palette.border, lineWidth: 3.5)
+                        .fill(palette.isLight ? palette.elevatedSurface : Color(hex: 0x070A10, opacity: 0.90))
+                    Circle()
+                        .stroke(palette.isLight ? palette.border : Color.white.opacity(0.10), lineWidth: 4.0)
                     Circle()
                         .trim(from: 0, to: CGFloat(rawScore) / 100.0)
-                        .stroke(ringColor, style: StrokeStyle(lineWidth: 3.5, lineCap: .round))
+                        .stroke(
+                            AngularGradient(
+                                colors: [ringColor.opacity(0.45), ringColor, Color(hex: 0xFFF2C6)],
+                                center: .center
+                            ),
+                            style: StrokeStyle(lineWidth: 4.2, lineCap: .round)
+                        )
                         .rotationEffect(.degrees(-90))
+                        .shadow(color: ringColor.opacity(palette.isLight ? 0.25 : 0.65), radius: 7)
                     VStack(spacing: 0) {
                         Text("\(rawScore)")
-                            .font(.caption.weight(.bold).monospacedDigit())
+                            .font(.system(size: 19, weight: .bold, design: .rounded).monospacedDigit())
                             .foregroundStyle(palette.primaryInk)
                         Text(calPct == nil ? "SCORE" : "RAW")
-                            .font(.system(size: 7, weight: .bold))
-                            .foregroundStyle(palette.tertiaryInk)
+                            .font(.system(size: 7.5, weight: .bold))
+                            .tracking(0.6)
+                            .foregroundStyle(palette.secondaryInk)
                     }
                 }
-                .frame(width: 48, height: 48)
+                .frame(width: 60, height: 60)
                 .changeEffect(
                     .pulse(shape: Circle(), style: ringColor.opacity(0.5), count: 1),
                     value: arrivalTriggerCount,

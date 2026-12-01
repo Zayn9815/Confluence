@@ -268,8 +268,8 @@ public struct StatsCalibrationTabView: View {
                         }
                         .padding(14)
                     }
-                    .contentMargins(.bottom, 24, for: .scrollContent)
-                    .background(palette.canvas)
+                    .contentMargins(.bottom, 104, for: .scrollContent)
+                    .background(ObsidianSovereignBackdropView(palette: palette))
                 }
             }
             .navigationTitle(activeTab == .journal ? "Signal Journal" : "Calibration Stats")

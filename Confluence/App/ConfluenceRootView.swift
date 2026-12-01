@@ -43,27 +43,41 @@ public struct ConfluenceRootView: View {
             set: { if !$0 { coordinator.settings.payload.hasCompletedOnboarding = true } }
         )
 
-        TabView(selection: $selectedTab) {
-            SignalsTabView(coordinator: coordinator, palette: palette)
-                .tabItem { Label("Signals", systemImage: "waveform.path.ecg") }
+        ZStack(alignment: .bottom) {
+            TabView(selection: $selectedTab) {
+                SignalsTabView(
+                    coordinator: coordinator,
+                    palette: palette,
+                    isTabActive: selectedTab == 0,
+                    onSelectTab: { target in
+                        selectTab(target)
+                    }
+                )
+                .toolbar(.hidden, for: .tabBar)
                 .tag(0)
 
-            NewsCalendarTabView(coordinator: coordinator, palette: palette)
-                .tabItem { Label("News", systemImage: "calendar.badge.clock") }
-                .tag(1)
+                NewsCalendarTabView(coordinator: coordinator, palette: palette)
+                    .toolbar(.hidden, for: .tabBar)
+                    .tag(1)
 
-            MarketsScannerTabView(coordinator: coordinator, palette: palette)
-                .tabItem { Label("Markets", systemImage: "square.grid.2x2") }
-                .tag(2)
+                MarketsScannerTabView(coordinator: coordinator, palette: palette)
+                    .toolbar(.hidden, for: .tabBar)
+                    .tag(2)
 
-            StatsCalibrationTabView(coordinator: coordinator, palette: palette)
-                .tabItem { Label("Stats", systemImage: "chart.bar.xaxis") }
-                .tag(3)
+                StatsCalibrationTabView(coordinator: coordinator, palette: palette)
+                    .toolbar(.hidden, for: .tabBar)
+                    .tag(3)
 
-            SettingsTabView(coordinator: coordinator, palette: palette)
-                .tabItem { Label("Settings", systemImage: "slider.horizontal.3") }
-                .tag(4)
+                SettingsTabView(coordinator: coordinator, palette: palette)
+                    .toolbar(.hidden, for: .tabBar)
+                    .tag(4)
+            }
+
+            sovereignFloatingBottomDock
+                .padding(.horizontal, 14)
+                .padding(.bottom, 6)
         }
+        .ignoresSafeArea(.keyboard, edges: .bottom)
         .environment(\.confluencePalette, palette)
         .tint(palette.champagneGold)
         .preferredColorScheme(coordinator.settings.payload.appearanceMode.colorScheme)
@@ -119,6 +133,127 @@ public struct ConfluenceRootView: View {
                 .dragToDismiss(true)
                 .closeOnTap(true)
         }
+    }
+
+    private func selectTab(_ index: Int) {
+        guard selectedTab != index else { return }
+        if reduceMotion {
+            selectedTab = index
+        } else {
+            withAnimation(.snappy(duration: 0.22)) {
+                selectedTab = index
+            }
+        }
+    }
+
+    private var sovereignFloatingBottomDock: some View {
+        ZStack {
+            // Smoked-glass capsule dock bar
+            HStack(spacing: 0) {
+                dockTabButton(title: "Signals", icon: "waveform.path.ecg", tag: 0)
+                dockTabButton(title: "News", icon: "newspaper", tag: 1)
+
+                // Spacer slot for center elevated diamond emblem (Stats & Journal)
+                Spacer()
+                    .frame(width: 72)
+
+                dockTabButton(title: "Markets", icon: "chart.bar.fill", tag: 2)
+                dockTabButton(title: "Settings", icon: "gearshape.fill", tag: 4)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 62)
+            .sovereignGlassCard(
+                palette: palette,
+                accent: palette.champagneGold,
+                cornerRadius: 31,
+                glowIntensity: 0.22
+            )
+
+            // Center Elevated Glowing Gold Confluence Emblem -> Stats & Journal (Tab 3)
+            let isStatsSelected = (selectedTab == 3)
+            Button {
+                selectTab(3)
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                colors: [
+                                    palette.champagneGold.opacity(isStatsSelected ? 0.42 : 0.24),
+                                    palette.isLight ? palette.surface : Color(hex: 0x0A0D14, opacity: 0.96)
+                                ],
+                                center: .center,
+                                startRadius: 4,
+                                endRadius: 34
+                            )
+                        )
+                        .frame(width: 62, height: 62)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(
+                                    LinearGradient(
+                                        colors: [
+                                            Color(hex: 0xFFF2C6),
+                                            palette.champagneGold,
+                                            palette.champagneGold.opacity(0.45)
+                                        ],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    lineWidth: isStatsSelected ? 2.0 : 1.35
+                                )
+                        )
+                        .shadow(
+                            color: palette.champagneGold.opacity(isStatsSelected ? 0.65 : 0.36),
+                            radius: isStatsSelected ? 14 : 9,
+                            y: 2
+                        )
+
+                    ConfluenceBrandMark(size: 32, isLight: palette.isLight, showGlow: true)
+                }
+            }
+            .buttonStyle(.plain)
+            .offset(y: -12)
+            .accessibilityLabel("Stats and Signal Journal")
+            .accessibilityAddTraits(isStatsSelected ? .isSelected : [])
+        }
+        .frame(height: 72)
+    }
+
+    private func dockTabButton(title: String, icon: String, tag: Int) -> some View {
+        let isSelected = (selectedTab == tag)
+        return Button {
+            selectTab(tag)
+        } label: {
+            VStack(spacing: 3) {
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: isSelected ? .bold : .medium))
+                    .foregroundStyle(isSelected ? palette.champagneGold : palette.secondaryInk)
+                    .shadow(color: isSelected ? palette.champagneGold.opacity(0.55) : .clear, radius: 6)
+                Text(title)
+                    .font(.system(size: 9.5, weight: isSelected ? .bold : .medium))
+                    .foregroundStyle(isSelected ? palette.champagneGold : palette.secondaryInk)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background {
+                if isSelected {
+                    Capsule()
+                        .fill(
+                            RadialGradient(
+                                colors: [palette.champagneGold.opacity(palette.isLight ? 0.16 : 0.22), .clear],
+                                center: .center,
+                                startRadius: 2,
+                                endRadius: 34
+                            )
+                        )
+                        .padding(.vertical, 4)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func floatingBannerView(_ banner: FloatingAlertBanner) -> some View {

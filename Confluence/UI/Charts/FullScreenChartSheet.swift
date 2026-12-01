@@ -245,6 +245,31 @@ public struct FullScreenChartSheet: View {
         _surfaceMode = State(initialValue: .levels)
     }
 
+    public init(
+        asset: AssetDescriptor,
+        timeframe: Timeframe,
+        initialCandles: [Candle] = [],
+        palette: ConfluencePalette,
+        coordinator: MarketScannerCoordinator? = nil
+    ) {
+        self.symbol = asset.symbol
+        self.marketClass = asset.marketClass
+        self.levels = nil
+        self.overlays = ChartOverlayData()
+        self.palette = palette
+        self.coordinator = coordinator
+        self.replayContext = nil
+        self.sourceSignal = nil
+        _session = State(initialValue: ChartSessionController(
+            symbol: asset.symbol,
+            marketClass: asset.marketClass,
+            timeframe: timeframe,
+            initialCandles: initialCandles
+        ))
+        _activeProviderName = State(initialValue: "TradingView")
+        _surfaceMode = State(initialValue: .tradingView)
+    }
+
     private var isReplayMode: Bool { replayContext != nil }
     private var shouldShowSignalLevels: Bool { proxySymbolUsed == nil }
 

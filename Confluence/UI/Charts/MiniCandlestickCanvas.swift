@@ -76,13 +76,21 @@ public struct MiniCandlestickCanvas: View, Equatable {
                 return size.height * (1.0 - CGFloat(norm))
             }
 
-            // 1. Subtle horizontal grid lines
-            for frac in [0.25, 0.5, 0.75] {
+            // 1. Subtle dotted horizontal & vertical grid lines
+            let gridStyle = StrokeStyle(lineWidth: 0.5, dash: [2, 3])
+            for frac in [0.22, 0.50, 0.78] {
                 let y = size.height * CGFloat(frac)
                 var grid = Path()
                 grid.move(to: CGPoint(x: 0, y: y))
                 grid.addLine(to: CGPoint(x: size.width, y: y))
-                context.stroke(grid, with: .color(palette.chart.grid.color), lineWidth: 0.5)
+                context.stroke(grid, with: .color(palette.chart.grid.color), style: gridStyle)
+            }
+            for frac in [0.25, 0.50, 0.75] {
+                let x = size.width * CGFloat(frac)
+                var vgrid = Path()
+                vgrid.move(to: CGPoint(x: x, y: 0))
+                vgrid.addLine(to: CGPoint(x: x, y: size.height))
+                context.stroke(vgrid, with: .color(palette.chart.grid.color.opacity(0.55)), style: gridStyle)
             }
 
             // 2. Active FVG & Order Block Zones
@@ -90,7 +98,7 @@ public struct MiniCandlestickCanvas: View, Equatable {
                 let yTop = yFor(zone.top)
                 let yBot = yFor(zone.bottom)
                 let rect = CGRect(x: 0, y: min(yTop, yBot), width: size.width, height: max(2, abs(yBot - yTop)))
-                let fillColor: Color = (zone.direction == .long ? palette.chart.bullCandle.color : palette.chart.bearCandle.color).opacity(zone.kind == .orderBlock ? 0.14 : 0.09)
+                let fillColor: Color = (zone.direction == .long ? palette.chart.bullCandle.color : palette.chart.bearCandle.color).opacity(zone.kind == .orderBlock ? 0.14 : 0.08)
                 context.fill(Path(rect), with: .color(fillColor))
             }
 
@@ -113,21 +121,47 @@ public struct MiniCandlestickCanvas: View, Equatable {
                 let entryTop = yFor(lv.entryHigh)
                 let entryBot = yFor(lv.entryLow)
                 let entryRect = CGRect(x: 0, y: min(entryTop, entryBot), width: size.width, height: max(2, abs(entryBot - entryTop)))
-                context.fill(Path(entryRect), with: .color(palette.chart.entry.color.opacity(0.18)))
+                context.fill(Path(entryRect), with: .color(palette.chart.entry.color.opacity(0.16)))
 
-                drawLevelLine(context: context, width: size.width, y: yFor(lv.stopLoss), color: palette.chart.stopLoss.color.opacity(0.85), dash: [3, 3])
-                drawLevelLine(context: context, width: size.width, y: yFor(lv.tp1), color: palette.chart.tp1.color.opacity(0.85), dash: [4, 2])
+                drawLevelLine(context: context, width: size.width, y: yFor(lv.stopLoss), color: palette.chart.stopLoss.color.opacity(0.80), dash: [3, 3])
+                drawLevelLine(context: context, width: size.width, y: yFor(lv.tp1), color: palette.chart.tp1.color.opacity(0.80), dash: [4, 2])
                 if lv.isTP2Enabled && lv.tp2 >= lowBound && lv.tp2 <= highBound {
-                    drawLevelLine(context: context, width: size.width, y: yFor(lv.tp2), color: palette.chart.tp2.color.opacity(0.85), dash: [2, 3])
+                    drawLevelLine(context: context, width: size.width, y: yFor(lv.tp2), color: palette.chart.tp2.color.opacity(0.80), dash: [2, 3])
                 }
             }
 
-            // 5. Candlesticks (+ optional display-only live tick marker)
+            // 5. Smooth causal short & medium MA curves for visual flow depth
             let hasLive = livePrice != nil && (livePrice ?? 0) > 0
             let totalSlots = slice.count + (hasLive ? 1 : 0)
-            let stepX = size.width / CGFloat(max(totalSlots, 1))
-            let bodyWidth = max(2.0, stepX * 0.62)
+            let rightPadding: CGFloat = 6.0
+            let plotWidth = max(size.width - rightPadding, 1)
+            let stepX = plotWidth / CGFloat(max(totalSlots, 1))
+            let bodyWidth = max(2.2, min(7.0, stepX * 0.60))
 
+            if slice.count >= 6 {
+                var fastPath = Path()
+                var slowPath = Path()
+                for i in 0..<slice.count {
+                    let cx = (CGFloat(i) + 0.5) * stepX
+                    let fastStart = max(0, i - 4)
+                    let fastAvg = slice[fastStart...i].reduce(0.0) { $0 + $1.close } / Double(i - fastStart + 1)
+                    let slowStart = max(0, i - 11)
+                    let slowAvg = slice[slowStart...i].reduce(0.0) { $0 + $1.close } / Double(i - slowStart + 1)
+                    let fp = CGPoint(x: cx, y: yFor(fastAvg))
+                    let sp = CGPoint(x: cx, y: yFor(slowAvg))
+                    if i == 0 {
+                        fastPath.move(to: fp)
+                        slowPath.move(to: sp)
+                    } else {
+                        fastPath.addLine(to: fp)
+                        slowPath.addLine(to: sp)
+                    }
+                }
+                context.stroke(slowPath, with: .color(palette.champagneGold.opacity(palette.isLight ? 0.30 : 0.34)), lineWidth: 1.0)
+                context.stroke(fastPath, with: .color(palette.secondaryInk.opacity(palette.isLight ? 0.32 : 0.36)), lineWidth: 0.9)
+            }
+
+            // 6. Candlesticks (+ optional display-only live tick marker)
             for (i, bar) in slice.enumerated() {
                 let cx = (CGFloat(i) + 0.5) * stepX
                 let color = bar.isBullish ? palette.longEmerald : palette.shortCrimson
@@ -135,7 +169,7 @@ public struct MiniCandlestickCanvas: View, Equatable {
                 var wick = Path()
                 wick.move(to: CGPoint(x: cx, y: yFor(bar.high)))
                 wick.addLine(to: CGPoint(x: cx, y: yFor(bar.low)))
-                context.stroke(wick, with: .color(color.opacity(0.9)), lineWidth: 1.0)
+                context.stroke(wick, with: .color(color.opacity(0.88)), lineWidth: 1.0)
 
                 let oY = yFor(bar.open)
                 let cY = yFor(bar.close)
@@ -143,16 +177,16 @@ public struct MiniCandlestickCanvas: View, Equatable {
                     x: cx - bodyWidth * 0.5,
                     y: min(oY, cY),
                     width: bodyWidth,
-                    height: max(1.5, abs(cY - oY))
+                    height: max(1.8, abs(cY - oY))
                 )
-                context.fill(Path(bodyRect), with: .color(color))
+                context.fill(Path(roundedRect: bodyRect, cornerRadius: 0.8), with: .color(color))
             }
 
             if let lp = livePrice, lp.isFinite, lp > 0, lp >= lowBound, lp <= highBound {
                 let isUp = lp >= refClose
                 let liveColor = isUp ? palette.longEmerald : palette.shortCrimson
                 let y = yFor(lp)
-                drawLevelLine(context: context, width: size.width, y: y, color: liveColor.opacity(0.75), dash: [2, 2])
+                drawLevelLine(context: context, width: size.width, y: y, color: liveColor.opacity(0.70), dash: [2, 2])
 
                 let cx = (CGFloat(slice.count) + 0.5) * stepX
                 let oY = yFor(refClose)
@@ -162,19 +196,29 @@ public struct MiniCandlestickCanvas: View, Equatable {
                     width: bodyWidth,
                     height: max(2.0, abs(y - oY))
                 )
-                context.fill(Path(liveRect), with: .color(liveColor.opacity(0.85)))
+                context.fill(Path(roundedRect: liveRect, cornerRadius: 0.8), with: .color(liveColor.opacity(0.92)))
             }
         }
         .frame(height: height)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(palette.canvas.opacity(0.7))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(palette.border.opacity(0.75), lineWidth: 0.5)
-                )
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background {
+            ZStack(alignment: .bottom) {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(palette.isLight ? palette.canvas.opacity(0.85) : Color(hex: 0x05070B, opacity: 0.92))
+                if !palette.isLight {
+                    LinearGradient(
+                        colors: [.clear, palette.champagneGold.opacity(0.06), palette.longEmerald.opacity(0.05)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(palette.border.opacity(0.75), lineWidth: 0.6)
+            )
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilitySummary)
     }

@@ -569,6 +569,10 @@ public final class MarketScannerCoordinator {
         return signals
     }
 
+    public func cachedCandles(for symbol: String) -> [Candle] {
+        cachedClosedCandlesBySymbol[symbol] ?? []
+    }
+
     public func lastKnownPrice(for symbol: String) -> Double? {
         if let bar = cachedClosedCandlesBySymbol[symbol]?.last {
             return bar.close

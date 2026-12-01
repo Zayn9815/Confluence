@@ -19,6 +19,16 @@ public struct OnboardingFlowView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                ConfluenceBrandMark(size: 30, isLight: palette.isLight, showGlow: true)
+                Text("Confluence")
+                    .font(.system(size: 20, weight: .semibold, design: .serif))
+                    .foregroundStyle(palette.primaryInk)
+                Spacer()
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 16)
+
             TabView(selection: $page) {
                 onboardingPage(
                     icon: "waveform.path.ecg",
@@ -176,7 +186,7 @@ public struct OnboardingFlowView: View {
             .padding(.horizontal, 24)
             .padding(.bottom, 24)
         }
-        .background(palette.canvas.ignoresSafeArea())
+        .background(ObsidianSovereignBackdropView(palette: palette))
         .interactiveDismissDisabled(true)
     }
 

@@ -26,6 +26,7 @@ jobs:
           swift --version
           python3 scripts/generate_sounds.py
           python3 scripts/generate_assets.py
+          python3 scripts/generate_globe_textures.py
           for f in Confluence/Resources/Sounds/*.caf; do
             echo "Validating audio container: $f"
             afinfo "$f"
@@ -109,6 +110,10 @@ jobs:
 
           for caf in terminal_chime.caf sonar_pulse.caf vault_lock.caf trap_warning.caf news_release_ping.caf; do
             test -f "$APP_PATH/$caf" || { echo "Missing $caf in Confluence.app root!"; exit 1; }
+          done
+
+          for tex in globe_continents_dots.png globe_emissive_glow.png; do
+            test -f "$APP_PATH/$tex" || { echo "Missing $tex in Confluence.app root!"; exit 1; }
           done
 
           echo "Asserting zero removed chart framework bundles inside app bundle..."
