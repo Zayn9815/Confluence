@@ -326,8 +326,14 @@ public final class SignalJournalCoordinator {
             let dir = trap.direction.institutionalDirection
 
             let signalBarTs: TimeInterval = {
+                if let matched = candles.first(where: { abs($0.closeTimeEpochSeconds - trap.triggerEpochSeconds) < 1.0 }) {
+                    return matched.openTimeEpochSeconds
+                }
                 if trap.triggerBarIndex >= 0 && trap.triggerBarIndex < candles.count {
-                    return candles[trap.triggerBarIndex].openTimeEpochSeconds
+                    let candidate = candles[trap.triggerBarIndex]
+                    if abs(candidate.closeTimeEpochSeconds - trap.triggerEpochSeconds) <= timeframe.seconds {
+                        return candidate.openTimeEpochSeconds
+                    }
                 }
                 return max(0, trap.triggerEpochSeconds - timeframe.seconds)
             }()

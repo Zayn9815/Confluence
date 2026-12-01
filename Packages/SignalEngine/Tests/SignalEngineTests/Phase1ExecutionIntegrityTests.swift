@@ -110,7 +110,7 @@ final class Phase1ExecutionIntegrityTests: XCTestCase {
             level: 3_000.0,
             extremePrice: 3_030.0,
             triggerBarIndex: 10,
-            triggerEpochSeconds: base,
+            triggerEpochSeconds: base + tf.seconds,
             state: .active,
             expiresAtEpochSeconds: base + 86_400,
             pierceATRMultiple: 0.7,

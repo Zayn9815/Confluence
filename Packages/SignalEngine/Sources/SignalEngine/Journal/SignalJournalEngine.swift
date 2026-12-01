@@ -678,11 +678,14 @@ public enum SignalJournalEngine {
         guard trap.isActionable, score.isFinite else { return nil }
 
         let signalBarTs: TimeInterval = {
-            if trap.triggerBarIndex >= 0 && trap.triggerBarIndex < candles.count {
-                return candles[trap.triggerBarIndex].openTimeEpochSeconds
+            if let matched = candles.first(where: { abs($0.closeTimeEpochSeconds - trap.triggerEpochSeconds) < 1.0 }) {
+                return matched.openTimeEpochSeconds
             }
-            if let lastOpen = candles.last?.openTimeEpochSeconds {
-                return lastOpen
+            if trap.triggerBarIndex >= 0 && trap.triggerBarIndex < candles.count {
+                let candidate = candles[trap.triggerBarIndex]
+                if abs(candidate.closeTimeEpochSeconds - trap.triggerEpochSeconds) <= timeframe.seconds {
+                    return candidate.openTimeEpochSeconds
+                }
             }
             return max(0, trap.triggerEpochSeconds - timeframe.seconds)
         }()
