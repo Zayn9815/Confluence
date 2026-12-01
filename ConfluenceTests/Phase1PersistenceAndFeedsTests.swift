@@ -132,13 +132,13 @@ final class Phase1PersistenceAndFeedsTests: XCTestCase {
             quarantineReason: nil,
             canonicalKey: "BTC/USDT|1H|STRONG_SIGNAL|LONG|\(Int(base))",
             trapKey: nil,
+            dataProvider: "Binance Vision",
+            regime: .trending,
             fillSlippageR: -0.04,
             mfeR: 2.15,
             maeR: -0.35,
             barsHeld: 4,
-            exitReason: "TP1_BE_LOCK",
-            regimeAtCreation: MarketRegime.trending.rawValue,
-            providerAtCreation: "Binance Vision"
+            exitReason: "TP1_BE_LOCK"
         )
         let tracked = TrackedJournalTrade(
             id: "journal-persist-1",
@@ -158,8 +158,8 @@ final class Phase1PersistenceAndFeedsTests: XCTestCase {
             target1: 104.0,
             target2: 107.0,
             currentPrice: 99.92,
-            realizedR: 0.96,
             liveRMultiple: 0.96,
+            realizedR: 0.96,
             isWinLocked: true,
             createdAt: base + 3600,
             filledAt: base + 3700,
