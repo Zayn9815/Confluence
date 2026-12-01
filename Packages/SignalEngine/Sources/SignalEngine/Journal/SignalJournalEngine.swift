@@ -1261,9 +1261,10 @@ public enum SignalJournalEngine {
         // Gross-vs-net parity: freeze terminal liveRMultiple & livePnLPercent strictly NET of friction
         entry.liveRMultiple = finalR
         entry.livePnLPercent = finalR * plannedRiskPct
+        let exitTimestamp = candle?.openTimeEpochSeconds ?? entry.closedAt
         updateForensics(&entry) { f in
             f.exitTriggerType = triggerType
-            f.exitCandleTimestamp = candle?.openTimeEpochSeconds ?? entry.closedAt
+            f.exitCandleTimestamp = exitTimestamp
             f.exitCandleOHLC = candle.map(formatOHLC)
             f.exitReason = reason
         }
@@ -1294,9 +1295,10 @@ public enum SignalJournalEngine {
         // Gross-vs-net parity: freeze terminal liveRMultiple & livePnLPercent strictly NET of friction
         entry.liveRMultiple = finalR
         entry.livePnLPercent = finalR * plannedRiskPct
+        let exitTimestamp = candle?.openTimeEpochSeconds ?? entry.closedAt
         updateForensics(&entry) { f in
             f.exitTriggerType = triggerType
-            f.exitCandleTimestamp = candle?.openTimeEpochSeconds ?? entry.closedAt
+            f.exitCandleTimestamp = exitTimestamp
             f.exitCandleOHLC = candle.map(formatOHLC)
             f.exitReason = "Target 2 reached (50/50 blended TP1+TP2)"
         }
@@ -1328,9 +1330,10 @@ public enum SignalJournalEngine {
         // Gross-vs-net parity: freeze terminal liveRMultiple & livePnLPercent strictly NET of friction
         entry.liveRMultiple = finalR
         entry.livePnLPercent = finalR * plannedRiskPct
+        let exitTimestamp = candle?.openTimeEpochSeconds ?? entry.closedAt
         updateForensics(&entry) { f in
             f.exitTriggerType = triggerType
-            f.exitCandleTimestamp = candle?.openTimeEpochSeconds ?? entry.closedAt
+            f.exitCandleTimestamp = exitTimestamp
             f.exitCandleOHLC = candle.map(formatOHLC)
             f.exitReason = "Stop loss hit"
         }
