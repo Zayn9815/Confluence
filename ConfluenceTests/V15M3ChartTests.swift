@@ -102,10 +102,13 @@ final class V15M3ChartTests: XCTestCase {
         XCTAssertEqual(ctrl.fitRequestToken, initialFitToken + 1)
     }
 
-    func testChartEngineOptionDefaultsToCandleKitAndMigratesRemovedEngines() {
-        XCTAssertEqual(ChartEngineOption.allCases, [.candleKit, .dgCharts, .swiftTradingView, .tradingViewWeb])
-        XCTAssertEqual(ChartEngineOption.fromStoredRawValue("lightweightCharts"), .candleKit)
-        XCTAssertEqual(ChartEngineOption.fromStoredRawValue("dgCharts"), .dgCharts)
-        XCTAssertEqual(ChartEngineOption.fromStoredRawValue("unknown_engine"), .candleKit)
+    func testChartEngineOptionDefaultsToTradingViewWebAndMigratesRemovedEngines() {
+        XCTAssertEqual(ChartEngineOption.allCases, [.tradingViewWeb, .nativeLevels])
+        XCTAssertEqual(ChartEngineOption.fromStoredRawValue("candleKit"), .tradingViewWeb)
+        XCTAssertEqual(ChartEngineOption.fromStoredRawValue("dgCharts"), .tradingViewWeb)
+        XCTAssertEqual(ChartEngineOption.fromStoredRawValue("swiftTradingView"), .tradingViewWeb)
+        XCTAssertEqual(ChartEngineOption.fromStoredRawValue("lightweightCharts"), .tradingViewWeb)
+        XCTAssertEqual(ChartEngineOption.fromStoredRawValue("unknown_engine"), .tradingViewWeb)
+        XCTAssertEqual(ChartEngineOption.fromStoredRawValue("nativeLevels"), .nativeLevels)
     }
 }

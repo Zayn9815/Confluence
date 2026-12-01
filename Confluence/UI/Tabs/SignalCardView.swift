@@ -408,6 +408,13 @@ public struct SignalCardView: View {
                 }
             }
 
+            // 4b. Plain-English Trade Narrative ("Why Consider This Trade" / "Why Not to Take This Trade")
+            SignalNarrativeBox(
+                narrative: signal.narrative ?? SignalNarrativeBuilder.build(for: signal),
+                category: signal.category,
+                palette: palette
+            )
+
             // 5. Full-Width "Show more info" / "Hide info" Toggle Bar
             Button {
                 onToggleExpand()
@@ -1091,3 +1098,84 @@ public struct SignalCardView: View {
         .background(fill, in: Capsule())
     }
 }
+
+// MARK: - Plain-English Trade Narrative Box (Strong, Trap & Weak/Filtered Cards)
+
+public struct SignalNarrativeBox: View {
+    public let narrative: SignalNarrative
+    public let category: SignalCategory
+    public let palette: ConfluencePalette
+
+    public init(
+        narrative: SignalNarrative,
+        category: SignalCategory,
+        palette: ConfluencePalette
+    ) {
+        self.narrative = narrative
+        self.category = category
+        self.palette = palette
+    }
+
+    private var accentColor: Color {
+        switch category {
+        case .strongSignal:
+            return palette.longEmerald
+        case .trapAlert:
+            return palette.trapAmber
+        case .weakSignal:
+            return palette.shortCrimson
+        }
+    }
+
+    private var iconName: String {
+        switch category {
+        case .strongSignal:
+            return "checkmark.seal.fill"
+        case .trapAlert:
+            return "exclamationmark.triangle.fill"
+        case .weakSignal:
+            return "hand.raised.fill"
+        }
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: iconName)
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(accentColor)
+                Text(narrative.title)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(accentColor)
+                    .lineLimit(1)
+            }
+
+            Text(narrative.summary)
+                .font(.caption)
+                .foregroundStyle(palette.primaryInk)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let hint = narrative.actionHint, !hint.isEmpty {
+                HStack(alignment: .top, spacing: 5) {
+                    Image(systemName: "arrow.turn.down.right")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(accentColor.opacity(0.9))
+                        .padding(.top, 2)
+                    Text(hint)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(palette.secondaryInk)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(accentColor.opacity(0.28), lineWidth: 0.75)
+        )
+    }
+}
+

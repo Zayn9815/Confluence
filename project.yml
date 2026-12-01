@@ -16,12 +16,6 @@ packages:
   PopupView:
     url: https://github.com/exyte/PopupView
     from: 5.0.9
-  DGCharts:
-    url: https://github.com/ChartsOrg/Charts
-    from: 5.1.0
-  CandleKit:
-    url: https://github.com/LalanaChami/CandleKit
-    from: 0.2.0
 
 targets:
   Confluence:
@@ -50,8 +44,8 @@ targets:
       base:
         PRODUCT_NAME: Confluence
         PRODUCT_BUNDLE_IDENTIFIER: com.bilal.confluence
-        MARKETING_VERSION: "2.0.0"
-        CURRENT_PROJECT_VERSION: "6"
+        MARKETING_VERSION: "2.1.0"
+        CURRENT_PROJECT_VERSION: "7"
         SWIFT_VERSION: "6.0"
         SWIFT_STRICT_CONCURRENCY: complete
         SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
@@ -70,12 +64,6 @@ targets:
         product: Pow
       - package: PopupView
         product: PopupView
-      - package: DGCharts
-        product: DGCharts
-      - package: CandleKit
-        product: CandleKit
-      - package: CandleKit
-        product: CandleKitCore
 
   ConfluenceTests:
     type: bundle.unit-test

@@ -593,6 +593,49 @@ public enum SignalJournalEngine {
             return "\(matchingTrap.symbol)|\(signal.timeframe.rawValue)|\(matchingTrap.direction.rawValue)|\(Int(matchingTrap.triggerEpochSeconds))"
         }()
 
+        let trapVetoKey: String? = {
+            guard let opposingTrap = signal.overlays.traps.last(where: {
+                $0.isActionable && $0.direction.institutionalDirection == signal.direction.opposite
+            }) else { return nil }
+            return "\(opposingTrap.symbol)|\(signal.timeframe.rawValue)|\(opposingTrap.direction.rawValue)|\(Int(opposingTrap.triggerEpochSeconds))"
+        }()
+
+        let confirmingIDs = signal.alignedStrategies.map(\.id)
+        let confirmingIDSet = Set(confirmingIDs.map { $0.lowercased() })
+        let opposingModules = (signal.strengthBreakdown?.moduleContributions ?? []).filter {
+            $0.isActive && $0.rawScore < 0 && !confirmingIDSet.contains($0.id.lowercased())
+        }
+        let opposingIDs = opposingModules.map(\.id)
+
+        var strategyVotes: [StrategyVote] = signal.alignedStrategies.map { c in
+            StrategyVote(
+                strategyID: c.id,
+                pillar: c.pillar.rawValue,
+                vote: "confirm",
+                weight: c.weight,
+                detail: c.detail
+            )
+        }
+        for mod in opposingModules {
+            let pillarName = StrategyID(contributionId: mod.id)?.pillar.rawValue ?? "orderFlow"
+            strategyVotes.append(StrategyVote(
+                strategyID: mod.id,
+                pillar: pillarName,
+                vote: "oppose",
+                weight: mod.effectiveWeight,
+                detail: "\(mod.displayName) opposes setup (score \(String(format: "%.2f", mod.rawScore)))"
+            ))
+        }
+
+        let narrativeSummary = (signal.narrative ?? SignalNarrativeBuilder.build(for: signal)).summary
+        var suppressedList: [String] = []
+        if section == .weakAndFiltered {
+            suppressedList = signal.rejectionReasons
+            if let reason = resolvedFilterReason, !suppressedList.contains(reason) {
+                suppressedList.append(reason)
+            }
+        }
+
         let forensics = JournalForensicsPayload(
             canonicalKey: canonical,
             trapKey: trapKey,
@@ -602,9 +645,13 @@ public enum SignalJournalEngine {
             htfBias: signal.htfBias,
             fillSlippageR: fillSlippageR,
             frictionCostR: costR,
-            signalRationale: signal.psychologyReport.whatHappened,
-            confirmingStrategies: signal.alignedStrategies.map(\.id),
+            signalRationale: narrativeSummary,
+            confirmingStrategies: confirmingIDs,
+            opposingStrategies: opposingIDs,
+            strategyVotes: strategyVotes,
             rejectionDetails: signal.rejectionReasons,
+            suppressedReasons: suppressedList,
+            trapVetoKey: trapVetoKey,
             fillTriggerType: fillTriggerType,
             fillCandleTimestamp: filledAt
         )
@@ -769,19 +816,31 @@ public enum SignalJournalEngine {
             roundTripCostBps: asset.marketClass.defaultRoundTripCostBps
         )
         let resolvedReason = filterReason ?? "\(trap.direction.rawValue) · \(trap.triggerKind.rawValue)"
+        let resolvedKillzone = killzone ?? SessionCalendar.killzone(for: asset.marketClass, at: trap.triggerEpochSeconds)
+        let trapVote = StrategyVote(
+            strategyID: strategyTag ?? trap.triggerKind.rawValue,
+            pillar: StrategyPillar.trap.rawValue,
+            vote: "confirm",
+            weight: 1.25,
+            detail: trap.detail
+        )
 
         let forensics = JournalForensicsPayload(
             canonicalKey: canonical,
             trapKey: trapKey,
             dataProvider: dataProvider,
             regime: regime,
-            killzone: killzone,
+            killzone: resolvedKillzone,
             htfBias: htfBias,
             fillSlippageR: fillSlippageR,
             frictionCostR: costR,
             signalRationale: trap.detail,
             confirmingStrategies: strategyTag.map { [$0] } ?? [],
+            opposingStrategies: [],
+            strategyVotes: [trapVote],
             rejectionDetails: (section == .weakAndFiltered) ? [resolvedReason] : [],
+            suppressedReasons: (section == .weakAndFiltered) ? [resolvedReason] : [],
+            trapVetoKey: nil,
             fillTriggerType: fillTriggerType,
             fillCandleTimestamp: filledAt
         )
@@ -926,6 +985,7 @@ public enum SignalJournalEngine {
             }
 
         case .live:
+            updateExcursion(&updated, price: livePrice)
             applyLiveMetrics(&updated, markPrice: livePrice)
 
             // Pessimistic: check SL first
@@ -962,6 +1022,7 @@ public enum SignalJournalEngine {
         case .winTrackingTP2:
             // Hard invariant: once isWinLocked == true, NEVER transition to .loss
             updated.isWinLocked = true
+            updateExcursion(&updated, price: livePrice)
             applyLiveMetrics(&updated, markPrice: livePrice)
 
             // TP2 hit -> full WIN (TP2) using unified 50/50 partial-TP accounting
@@ -1019,7 +1080,7 @@ public enum SignalJournalEngine {
             case .pending:
                 let expiryCutoff = firstPostSignalBarOpen + pendingExpirySeconds(for: current.timeframe)
                 if bar.openTimeEpochSeconds >= expiryCutoff {
-                    expirePending(&current, closedAt: max(expiryCutoff, current.createdAt), reason: "Fill window expired")
+                    expirePending(&current, closedAt: max(expiryCutoff, current.createdAt), reason: "Fill window expired", candle: bar)
                     continue
                 }
 
@@ -1034,7 +1095,7 @@ public enum SignalJournalEngine {
 
                 switch decision {
                 case .invalidatedPreEntry:
-                    expirePending(&current, closedAt: max(barClose, current.createdAt), reason: "Invalidated pre-entry (bar opened beyond adverse tolerance)")
+                    expirePending(&current, closedAt: max(barClose, current.createdAt), reason: "Invalidated pre-entry (bar opened beyond adverse tolerance)", candle: bar)
                     continue
 
                 case .fill(let fillP, let slippageR):
@@ -1070,7 +1131,7 @@ public enum SignalJournalEngine {
 
                     if tp1BeforeFill || timedOut {
                         let reason = tp1BeforeFill ? "Invalidated pre-entry (TP1 touched before fill)" : "Fill window expired"
-                        expirePending(&current, closedAt: max(barClose, current.createdAt), reason: reason)
+                        expirePending(&current, closedAt: max(barClose, current.createdAt), reason: reason, candle: bar)
                     }
                 }
 
@@ -1194,14 +1255,22 @@ public enum SignalJournalEngine {
 
     // MARK: - Private Math, Partial-TP & Forensics Helpers
 
-    private static func expirePending(_ entry: inout TrackedJournalTrade, closedAt: TimeInterval, reason: String) {
+    private static func expirePending(
+        _ entry: inout TrackedJournalTrade,
+        closedAt: TimeInterval,
+        reason: String,
+        candle: Candle? = nil
+    ) {
         entry.status = .expired
         entry.closedAt = max(closedAt, entry.createdAt)
         entry.realizedR = nil
         entry.livePnLPercent = 0.0
         entry.liveRMultiple = 0.0
+        let exitTimestamp = candle?.openTimeEpochSeconds ?? entry.closedAt
         updateForensics(&entry) { f in
             f.exitTriggerType = "expired"
+            f.exitCandleTimestamp = exitTimestamp
+            f.exitCandleOHLC = candle.map(formatOHLC)
             f.exitReason = reason
         }
     }
@@ -1368,6 +1437,21 @@ public enum SignalJournalEngine {
         updateForensics(&entry) { f in
             f.mfeR = max(f.mfeR ?? favR, favR)
             f.maeR = min(f.maeR ?? advR, advR)
+        }
+    }
+
+    private static func updateExcursion(_ entry: inout TrackedJournalTrade, price: Double) {
+        let r = EntryFillPolicy.grossR(
+            markPrice: price,
+            fillAnchor: entry.anchorEntryPrice,
+            entryPrice: entry.entryPrice,
+            stopLoss: entry.stopLoss,
+            direction: entry.direction
+        )
+        guard r.isFinite else { return }
+        updateForensics(&entry) { f in
+            f.mfeR = max(f.mfeR ?? r, r)
+            f.maeR = min(f.maeR ?? r, r)
         }
     }
 

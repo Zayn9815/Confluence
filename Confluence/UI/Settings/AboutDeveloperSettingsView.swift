@@ -102,9 +102,8 @@ private struct OpenSourceAttributionSheet: View {
         NavigationStack {
             List {
                 Section("Interactive Charting Engines") {
-                    licenseRow("LalanaChami/CandleKit", "MIT License — Native SwiftUI Canvas candlestick rendering engine")
-                    licenseRow("ChartsOrg/Charts (DGCharts)", "Apache License 2.0 — Native CoreGraphics candlestick engine")
-                    licenseRow("TradingView Advanced Chart", "Optional embedded TradingView web widget and persistent TradingView web view")
+                    licenseRow("TradingView Full Web", "Persistent embedded TradingView web chart with automatic symbol & timeframe sync")
+                    licenseRow("Confluence Native Levels Canvas", "Zero-dependency SwiftUI Canvas engine for Trade Replay pins and live Entry/SL/TP overlays")
                 }
                 Section("SwiftUI Packages (MIT)") {
                     licenseRow("EmergeTools/Pow", "MIT License — Restrained arrival micro-interactions")

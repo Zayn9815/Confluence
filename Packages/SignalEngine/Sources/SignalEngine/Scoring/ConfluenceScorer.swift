@@ -651,7 +651,7 @@ public enum ConfluenceScorer {
 
         let combinedCatalystBadge = macroImpulse?.headlineStrip ?? newsCatalyst?.headlineBadge
 
-        return TradeSignal(
+        let draftSignal = TradeSignal(
             id: fingerprint,
             fingerprint: fingerprint,
             symbol: asset.symbol,
@@ -694,6 +694,7 @@ public enum ConfluenceScorer {
             orderFlowStatus: finalOrderFlowStatus,
             orderFlowSummary: finalOrderFlowEval.chartSummary
         )
+        return draftSignal.withNarrative(SignalNarrativeBuilder.build(for: draftSignal))
     }
 
     private static func computeStrengthBreakdown(

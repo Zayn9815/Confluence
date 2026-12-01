@@ -285,6 +285,7 @@ public final class TradingViewWebSessionManager {
     private var backObservation: NSKeyValueObservation?
     private var forwardObservation: NSKeyValueObservation?
     private var hasLoadedInitialPage: Bool = false
+    private var lastSyncedKey: String? = nil
     private var cookieFlushTask: Task<Void, Never>?
     private var idleTeardownTask: Task<Void, Never>?
     private var backgroundFlushTaskID: UIBackgroundTaskIdentifier = .invalid
@@ -410,6 +411,7 @@ public final class TradingViewWebSessionManager {
         delegateProxy = nil
         scriptHandler = nil
         hasLoadedInitialPage = false
+        lastSyncedKey = nil
         isLoading = false
         estimatedProgress = 0
     }
@@ -459,11 +461,26 @@ public final class TradingViewWebSessionManager {
         }
     }
 
+    public static func syncKey(for symbol: String, timeframe: Timeframe) -> String {
+        let tvSymbol = TradingViewSymbolMapper.tradingViewSymbol(for: symbol)
+        let tvInterval = TradingViewSymbolMapper.interval(for: timeframe)
+        return "\(tvSymbol)|\(tvInterval)"
+    }
+
+    /// Synchronizes the persistent WebView to `(symbol, timeframe)` ONLY when the target pair/interval
+    /// differs from `lastSyncedKey`, preserving any saved user chart layout path (`/chart/<layoutId>/`).
+    public func syncIfNeeded(symbol: String, timeframe: Timeframe, isDark: Bool = true) {
+        let key = Self.syncKey(for: symbol, timeframe: timeframe)
+        guard lastSyncedKey != key else { return }
+        syncToSymbol(symbol, timeframe: timeframe, isDark: isDark)
+    }
+
     /// 1-tap **Sync Pair** action: navigates to the active Confluence symbol & timeframe while
-    /// preserving any saved user chart layout path (`/chart/<layoutId>/`). Never called automatically.
+    /// preserving any saved user chart layout path (`/chart/<layoutId>/`).
     public func syncToSymbol(_ symbol: String, timeframe: Timeframe, isDark: Bool = true) {
         guard let wv = webView else { return }
         loadErrorMessage = nil
+        lastSyncedKey = Self.syncKey(for: symbol, timeframe: timeframe)
         let targetURL = Self.buildSyncURL(
             symbol: symbol,
             timeframe: timeframe,
@@ -599,6 +616,7 @@ public final class TradingViewWebSessionManager {
         delegateProxy = nil
         scriptHandler = nil
         hasLoadedInitialPage = false
+        lastSyncedKey = nil
         canGoBack = false
         canGoForward = false
         estimatedProgress = 0
@@ -635,13 +653,13 @@ public final class TradingViewWebSessionManager {
         isDark: Bool
     ) {
         hasLoadedInitialPage = true
-        let initialURL = savedChartURL()
-            ?? Self.buildSyncURL(
-                symbol: fallbackSymbol,
-                timeframe: fallbackTimeframe,
-                existingURL: nil,
-                isDark: isDark
-            )
+        lastSyncedKey = Self.syncKey(for: fallbackSymbol, timeframe: fallbackTimeframe)
+        let initialURL = Self.buildSyncURL(
+            symbol: fallbackSymbol,
+            timeframe: fallbackTimeframe,
+            existingURL: savedChartURL(),
+            isDark: isDark
+        )
 
         Task { @MainActor [weak self, weak wv] in
             await self?.reseedCookiesFromVault()
@@ -1096,6 +1114,12 @@ public struct TradingViewWebAdapterView: View {
                 chartPalette: palette.chart
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .onAppear {
+            session.syncIfNeeded(symbol: symbol, timeframe: timeframe, isDark: isDark)
+        }
+        .onChange(of: "\(symbol)|\(timeframe.rawValue)") { _, _ in
+            session.syncIfNeeded(symbol: symbol, timeframe: timeframe, isDark: isDark)
         }
     }
 }

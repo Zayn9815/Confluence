@@ -38,6 +38,9 @@ public enum SecretRedactor {
 }
 
 public struct AntigravityDiagnosticBundle: Codable, Sendable {
+    public static let currentSchemaVersion = 2
+
+    public let schemaVersion: Int
     public let exportedAtISO8601: String
     public let appVersion: String
     public let appBuild: String
@@ -47,11 +50,75 @@ public struct AntigravityDiagnosticBundle: Codable, Sendable {
     public let strategyBreakdowns: [StrategyDiagnosticBreakdown]
     public let tradeLedger: [TradeLedgerSnapshot]
     public let trapLogs: [TrapLogSnapshot]
+    public let journalForensics: [TrackedJournalTrade]
     public let suppressedSignals: [SuppressedSignalEvent]
     public let timestampInvariantViolations: Int
     public let recentRuntimeLogs: [DiagnosticLogSnapshot]
     public let errorLogs: [DiagnosticLogSnapshot]
     public let crashLogs: [CrashLogSnapshot]
+
+    public init(
+        schemaVersion: Int = Self.currentSchemaVersion,
+        exportedAtISO8601: String,
+        appVersion: String,
+        appBuild: String,
+        bundleId: String,
+        feedHealth: [FeedHealthSnapshot],
+        calibrationSummary: CalibrationSummary,
+        strategyBreakdowns: [StrategyDiagnosticBreakdown],
+        tradeLedger: [TradeLedgerSnapshot],
+        trapLogs: [TrapLogSnapshot],
+        journalForensics: [TrackedJournalTrade] = [],
+        suppressedSignals: [SuppressedSignalEvent],
+        timestampInvariantViolations: Int,
+        recentRuntimeLogs: [DiagnosticLogSnapshot],
+        errorLogs: [DiagnosticLogSnapshot],
+        crashLogs: [CrashLogSnapshot]
+    ) {
+        self.schemaVersion = schemaVersion
+        self.exportedAtISO8601 = exportedAtISO8601
+        self.appVersion = appVersion
+        self.appBuild = appBuild
+        self.bundleId = bundleId
+        self.feedHealth = feedHealth
+        self.calibrationSummary = calibrationSummary
+        self.strategyBreakdowns = strategyBreakdowns
+        self.tradeLedger = tradeLedger
+        self.trapLogs = trapLogs
+        self.journalForensics = journalForensics
+        self.suppressedSignals = suppressedSignals
+        self.timestampInvariantViolations = timestampInvariantViolations
+        self.recentRuntimeLogs = recentRuntimeLogs
+        self.errorLogs = errorLogs
+        self.crashLogs = crashLogs
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion, exportedAtISO8601, appVersion, appBuild, bundleId
+        case feedHealth, calibrationSummary, strategyBreakdowns, tradeLedger
+        case trapLogs, journalForensics, suppressedSignals, timestampInvariantViolations
+        case recentRuntimeLogs, errorLogs, crashLogs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = (try? c.decodeIfPresent(Int.self, forKey: .schemaVersion)) ?? 1
+        exportedAtISO8601 = try c.decode(String.self, forKey: .exportedAtISO8601)
+        appVersion = try c.decode(String.self, forKey: .appVersion)
+        appBuild = try c.decode(String.self, forKey: .appBuild)
+        bundleId = try c.decode(String.self, forKey: .bundleId)
+        feedHealth = (try? c.decodeIfPresent([FeedHealthSnapshot].self, forKey: .feedHealth)) ?? []
+        calibrationSummary = try c.decode(CalibrationSummary.self, forKey: .calibrationSummary)
+        strategyBreakdowns = (try? c.decodeIfPresent([StrategyDiagnosticBreakdown].self, forKey: .strategyBreakdowns)) ?? []
+        tradeLedger = (try? c.decodeIfPresent([TradeLedgerSnapshot].self, forKey: .tradeLedger)) ?? []
+        trapLogs = (try? c.decodeIfPresent([TrapLogSnapshot].self, forKey: .trapLogs)) ?? []
+        journalForensics = (try? c.decodeIfPresent([TrackedJournalTrade].self, forKey: .journalForensics)) ?? []
+        suppressedSignals = (try? c.decodeIfPresent([SuppressedSignalEvent].self, forKey: .suppressedSignals)) ?? []
+        timestampInvariantViolations = (try? c.decodeIfPresent(Int.self, forKey: .timestampInvariantViolations)) ?? 0
+        recentRuntimeLogs = (try? c.decodeIfPresent([DiagnosticLogSnapshot].self, forKey: .recentRuntimeLogs)) ?? []
+        errorLogs = (try? c.decodeIfPresent([DiagnosticLogSnapshot].self, forKey: .errorLogs)) ?? []
+        crashLogs = (try? c.decodeIfPresent([CrashLogSnapshot].self, forKey: .crashLogs)) ?? []
+    }
 
     public struct FeedHealthSnapshot: Codable, Sendable {
         public let name: String
@@ -152,11 +219,13 @@ public final class DiagnosticLogStore {
         trapLogs: [TrapLogSnapshot],
         crashLogs: [CrashLogSnapshot] = [],
         suppressedSignals: [SuppressedSignalEvent] = [],
-        timestampInvariantViolations: Int = 0
+        timestampInvariantViolations: Int = 0,
+        journalForensics: [TrackedJournalTrade] = []
     ) -> String {
         let iso = ISO8601DateFormatter().string(from: Date())
         var lines: [String] = []
         lines.append("# Confluence Antigravity Diagnostic Report")
+        lines.append("- **Schema Version:** \(AntigravityDiagnosticBundle.currentSchemaVersion)")
         lines.append("- **Generated:** \(iso)")
         lines.append("- **App:** Confluence \(appVersion) (\(appBuild)) · `com.bilal.confluence`")
         lines.append("- **Timestamp Invariant Violations:** \(timestampInvariantViolations)")
@@ -185,6 +254,24 @@ public final class DiagnosticLogStore {
             lines.append("  - \(t.symbol) \(t.timeframe.displayLabel) \(t.direction.rawValue.uppercased()) [\(t.status.rawValue)] \(String(format: "%+.2fR", t.netRMultiple)) · \(Int(t.confidencePercent.rounded()))% · \(t.regime.badgeLabel) · \(t.dataProvider)")
         }
 
+        lines.append("\n## Journal Forensics (\(journalForensics.count))")
+        if journalForensics.isEmpty {
+            lines.append("- No automatic journal entries recorded yet.")
+        } else {
+            let quarantinedCount = journalForensics.filter(\.isLookaheadQuarantined).count
+            lines.append("- Total tracked: \(journalForensics.count) · Quarantined: \(quarantinedCount)")
+            for j in journalForensics.prefix(15) {
+                let f = j.resolvedForensicsPayload()
+                let mfeStr = f.mfeR.map { String(format: "%+.2fR", $0) } ?? "n/a"
+                let maeStr = f.maeR.map { String(format: "%+.2fR", $0) } ?? "n/a"
+                let exitTag = f.exitReason ?? f.exitTriggerType ?? "open"
+                let prov = f.dataProvider ?? "unknown"
+                let reg = f.regime?.rawValue ?? "n/a"
+                let qTag = j.isLookaheadQuarantined ? " [QUARANTINED]" : ""
+                lines.append("  - \(j.symbol) \(j.timeframe.displayLabel) \(j.direction.rawValue.uppercased()) [\(j.section.rawValue)/\(j.status.rawValue)] Score:\(Int(j.score.rounded())) · MFE:\(mfeStr) MAE:\(maeStr) Bars:\(f.barsHeld) · Votes:\(f.confirmingStrategies.count)+/\(f.opposingStrategies.count)- · \(prov)/\(reg) · Exit: \(exitTag)\(qTag)")
+            }
+        }
+
         lines.append("\n## Per-Strategy Performance & Failures")
         if strategyBreakdowns.isEmpty {
             lines.append("- No resolved strategy outcomes yet.")
@@ -208,8 +295,10 @@ public final class DiagnosticLogStore {
             }
         }
 
-        if !suppressedSignals.isEmpty {
-            lines.append("\n## Suppressed Signals (\(suppressedSignals.count))")
+        lines.append("\n## Suppressed Signals (\(suppressedSignals.count))")
+        if suppressedSignals.isEmpty {
+            lines.append("- Zero suppressed signals recorded in this session.")
+        } else {
             for sup in suppressedSignals.prefix(15) {
                 lines.append("- \(sup.symbol) \(sup.timeframe.displayLabel) \(sup.direction.rawValue.uppercased()) [\(sup.section)]: \(sup.reason)")
             }
@@ -253,9 +342,11 @@ public final class DiagnosticLogStore {
         trapLogs: [TrapLogSnapshot],
         crashLogs: [CrashLogSnapshot] = [],
         suppressedSignals: [SuppressedSignalEvent] = [],
-        timestampInvariantViolations: Int = 0
+        timestampInvariantViolations: Int = 0,
+        journalForensics: [TrackedJournalTrade] = []
     ) -> URL? {
         let bundle = AntigravityDiagnosticBundle(
+            schemaVersion: AntigravityDiagnosticBundle.currentSchemaVersion,
             exportedAtISO8601: ISO8601DateFormatter().string(from: Date()),
             appVersion: appVersion,
             appBuild: appBuild,
@@ -280,6 +371,7 @@ public final class DiagnosticLogStore {
             strategyBreakdowns: strategyBreakdowns,
             tradeLedger: tradeLedger,
             trapLogs: trapLogs,
+            journalForensics: Array(journalForensics.prefix(200)),
             suppressedSignals: suppressedSignals,
             timestampInvariantViolations: timestampInvariantViolations,
             recentRuntimeLogs: Array(entries.prefix(250)),

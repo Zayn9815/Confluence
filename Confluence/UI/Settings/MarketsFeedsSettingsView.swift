@@ -95,31 +95,6 @@ public struct MarketsFeedsSettingsView: View {
                     ConfluenceInfoButton(.cryptoLiveFeed)
                 }
 
-                HStack(spacing: 6) {
-                    Picker(SettingHelpKey.chartEngine.copy.label, selection: $coordinator.settings.payload.chartEngine) {
-                        ForEach(ChartEngineOption.allCases) { engine in
-                            Text(engine.displayLabel).tag(engine)
-                        }
-                    }
-                    ConfluenceInfoButton(.chartEngine)
-                }
-
-                HStack(spacing: 6) {
-                    Picker(SettingHelpKey.defaultChartView.copy.label, selection: $coordinator.settings.payload.defaultChartViewMode) {
-                        ForEach(DefaultChartViewMode.allCases) { mode in
-                            Text(mode.displayLabel).tag(mode)
-                        }
-                    }
-                    ConfluenceInfoButton(.defaultChartView)
-                }
-
-                Toggle(isOn: $coordinator.settings.payload.showTradingViewOption) {
-                    HStack(spacing: 6) {
-                        Text(SettingHelpKey.showTradingViewOption.copy.label)
-                        ConfluenceInfoButton(.showTradingViewOption)
-                    }
-                }
-
                 Button(role: .destructive) {
                     showClearTradingViewAlert = true
                 } label: {
@@ -134,7 +109,7 @@ public struct MarketsFeedsSettingsView: View {
             } header: {
                 Text("Live Price Feeds & Chart View")
             } footer: {
-                Text("Recommended defaults: Auto live feeds, CandleKit chart engine, and Confluence full-screen chart. Live feeds run only while the app is open (up to 8 symbols). Clearing the TradingView cache signs out your embedded TradingView Web session and deletes local web cookies.")
+                Text("Full-screen charts default to persistent TradingView Full Web with automatic pair sync, plus a built-in Levels & Replay view. Live feeds run only while the app is open (up to 8 symbols). Clearing the TradingView cache signs out your embedded TradingView Web session and deletes local web cookies.")
             }
 
             Section {

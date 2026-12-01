@@ -112,13 +112,13 @@ jobs:
           done
 
           echo "Asserting zero removed chart framework bundles inside app bundle..."
-          REMOVED_BUNDLES=$(find "$APP_PATH" -maxdepth 4 \( -iname "*lightweight*" -o -iname "*SwiftTradingView*" \) -print)
+          REMOVED_BUNDLES=$(find "$APP_PATH" -maxdepth 4 \( -iname "*lightweight*" -o -iname "*SwiftTradingView*" -o -iname "*DGCharts*" -o -iname "*CandleKit*" \) -print)
           if [ -n "$REMOVED_BUNDLES" ]; then
             echo "FAIL: Found removed chart package artifacts in Confluence.app:"
             echo "$REMOVED_BUNDLES"
             exit 1
           fi
-          echo "Verified zero LightweightCharts or external SwiftTradingView bundles in Confluence.app."
+          echo "Verified zero LightweightCharts, DGCharts, CandleKit, or external SwiftTradingView bundles in Confluence.app."
 
           rm -rf build/Payload Confluence.ipa
           mkdir -p build/Payload

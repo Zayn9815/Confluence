@@ -144,11 +144,15 @@ public enum TradeReplayMarkerBuilder {
 }
 
 /// Tap-to-open Full-Screen Interactive Chart powered by `ConfluenceChartContainerView`
-/// (`CandleKit`, `DGCharts`, native multi-pane `Swift Trading View`, or persistent `TradingView Web`).
-/// - Auto-fetches 500 bars on open (and supports up to 5,000 merged bars via `HistoryMerge`).
-/// - Plots live forming candles via display-only `LiveCandleAggregator` (never touches `SignalEngine`).
-/// - Includes timeframe bar (`15m | 30m | 1H | 4H | 1D`), Reset view, collapsible Risk strip, and clean read-only chrome.
+/// (persistent `TradingView Full Web` by default, plus zero-dependency native `Levels` / `Replay` canvas).
+/// - Short-circuits candle fetches while TradingView Full Web is active (zero redundant network calls).
+/// - Auto-opens native `Levels` canvas for Trade Replay with Entry/Exit pins and `ChartOverlayLayerSet` toggles.
 public struct FullScreenChartSheet: View {
+    private enum SurfaceMode: String, Hashable {
+        case tradingView
+        case levels
+    }
+
     let symbol: String
     let marketClass: MarketClass
     let levels: TradeLevels?
@@ -160,7 +164,6 @@ public struct FullScreenChartSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
-    @AppStorage(ChartEngineOption.appStorageKey) private var storedChartEngineRaw: String = ChartEngineOption.candleKit.rawValue
     @AppStorage(ChartOverlayLayerSet.appStorageKey) private var overlayLayersRaw: Int = ChartOverlayLayerSet.all.rawValue
 
     @State private var sheetInstanceId: String = UUID().uuidString
@@ -169,7 +172,8 @@ public struct FullScreenChartSheet: View {
     @State private var proxySymbolUsed: String? = nil
     @State private var loadError: String? = nil
     @State private var showRiskStrip: Bool = true
-    @State private var chartViewMode: DefaultChartViewMode
+    @State private var surfaceMode: SurfaceMode
+    @State private var lastLoadedNativeTimeframe: Timeframe? = nil
     @State private var loadTask: Task<Void, Never>? = nil
 
     private var activeLayers: ChartOverlayLayerSet {
@@ -214,9 +218,7 @@ public struct FullScreenChartSheet: View {
             initialCandles: signal.recentCandles
         ))
         _activeProviderName = State(initialValue: signal.dataProvider)
-        let allowTV = coordinator?.settings.payload.showTradingViewOption ?? true
-        let preferred = coordinator?.settings.payload.defaultChartViewMode ?? .confluence
-        _chartViewMode = State(initialValue: allowTV ? preferred : .confluence)
+        _surfaceMode = State(initialValue: .tradingView)
     }
 
     public init(
@@ -240,23 +242,17 @@ public struct FullScreenChartSheet: View {
             initialCandles: replayContext.initialCandles
         ))
         _activeProviderName = State(initialValue: replayContext.providerName)
-        _chartViewMode = State(initialValue: .confluence)
+        _surfaceMode = State(initialValue: .levels)
     }
 
     private var isReplayMode: Bool { replayContext != nil }
     private var shouldShowSignalLevels: Bool { proxySymbolUsed == nil }
-    private var showTradingViewControls: Bool {
-        !isReplayMode
-            && activeChartEngine != .tradingViewWeb
-            && (coordinator?.settings.payload.showTradingViewOption ?? false)
-    }
-    private var effectiveChartViewMode: DefaultChartViewMode {
-        showTradingViewControls ? chartViewMode : .confluence
-    }
 
     private var activeChartEngine: ChartEngineOption {
-        coordinator?.settings.payload.chartEngine
-            ?? ChartEngineOption.fromStoredRawValue(storedChartEngineRaw)
+        if isReplayMode || surfaceMode == .levels {
+            return .nativeLevels
+        }
+        return .tradingViewWeb
     }
 
     private var activeOrderFlowSummary: ChartOrderFlowSummary? {
@@ -389,7 +385,7 @@ public struct FullScreenChartSheet: View {
                     Divider().overlay(palette.border)
                 }
 
-                // Live Timeframe, Provider Switcher & Reset View Bar
+                // Live Timeframe & Native Overlay Controls Bar
                 if coordinator != nil && !isReplayMode {
                     chartControlsBar
                         .padding(.horizontal, 12)
@@ -398,12 +394,12 @@ public struct FullScreenChartSheet: View {
                     Divider().overlay(palette.border)
                 }
 
-                // Optional TradingView Switcher & Deep-Link Bar
-                if showTradingViewControls {
+                // TradingView | Levels Switcher & Deep-Link Bar
+                if !isReplayMode {
                     HStack(spacing: 8) {
-                        Picker("Chart View", selection: $chartViewMode) {
-                            Text("Confluence").tag(DefaultChartViewMode.confluence)
-                            Text("TradingView").tag(DefaultChartViewMode.tradingView)
+                        Picker("Chart Mode", selection: $surfaceMode) {
+                            Text("TradingView").tag(SurfaceMode.tradingView)
+                            Text("Levels").tag(SurfaceMode.levels)
                         }
                         .pickerStyle(.segmented)
                         .frame(maxWidth: 210)
@@ -433,8 +429,8 @@ public struct FullScreenChartSheet: View {
                     Divider().overlay(palette.border)
                 }
 
-                // ETF Proxy Notice Banner
-                if effectiveChartViewMode == .confluence, let proxy = proxySymbolUsed {
+                // ETF Proxy Notice Banner (Levels mode)
+                if activeChartEngine == .nativeLevels, let proxy = proxySymbolUsed {
                     HStack(spacing: 8) {
                         Image(systemName: "info.circle.fill")
                             .foregroundStyle(palette.trapAmber)
@@ -446,22 +442,10 @@ public struct FullScreenChartSheet: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
                     .background(palette.trapAmber.opacity(0.14))
-                } else if effectiveChartViewMode == .tradingView && effectiveLevels != nil {
-                    HStack(spacing: 6) {
-                        Image(systemName: "info.circle")
-                            .foregroundStyle(palette.secondaryInk)
-                        Text("Switch back to Confluence chart to view Entry, Stop loss, Target & Trap lines directly on candles.")
-                            .font(.caption2)
-                            .foregroundStyle(palette.secondaryInk)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 5)
-                    .background(palette.elevatedSurface)
                 }
 
-                // Inline Load Error
-                if let err = loadError, effectiveChartViewMode == .confluence {
+                // Inline Load Error (Levels mode only)
+                if let err = loadError, activeChartEngine == .nativeLevels {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(palette.shortCrimson)
@@ -478,64 +462,54 @@ public struct FullScreenChartSheet: View {
 
                 // Main Interactive Chart Surface
                 ZStack {
-                    if effectiveChartViewMode == .tradingView {
-                        TradingViewWidgetView(
-                            symbol: symbol,
-                            timeframe: session.timeframe,
-                            isDark: colorScheme == .dark,
-                            chartPalette: palette.chart
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        ConfluenceChartContainerView(
-                            selectedEngine: activeChartEngine,
-                            symbol: symbol,
-                            closedCandles: session.closedCandles,
-                            formingCandle: session.formingCandle,
-                            fitRequestToken: session.fitRequestToken,
-                            overlayModel: activeOverlayModel,
-                            replayMarkers: replayMarkerBuild?.markers ?? [],
-                            pricePrecision: prec,
-                            timeframe: session.timeframe,
-                            palette: palette,
-                            isDark: colorScheme == .dark,
-                            showMovingAverages: activeLayers.contains(.movingAverages),
-                            tradingViewPreferDesktop: Binding(
-                                get: { coordinator?.settings.payload.tradingViewPreferDesktop ?? false },
-                                set: { newVal in
-                                    coordinator?.settings.payload.tradingViewPreferDesktop = newVal
-                                }
-                            )
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                        if activeChartEngine != .tradingViewWeb && (session.isLoadingInitial || session.isLoadingOlder) {
-                            VStack {
-                                HStack(spacing: 8) {
-                                    ProgressView()
-                                        .tint(palette.champagneGold)
-                                    Text(session.isLoadingOlder ? "Loading older bars..." : "Loading \(session.timeframe.displayLabel)...")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(palette.primaryInk)
-                                }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 7)
-                                .background(.ultraThinMaterial, in: Capsule())
-                                .padding(.top, 10)
-                                Spacer()
+                    ConfluenceChartContainerView(
+                        selectedEngine: activeChartEngine,
+                        symbol: symbol,
+                        closedCandles: session.closedCandles,
+                        formingCandle: session.formingCandle,
+                        fitRequestToken: session.fitRequestToken,
+                        overlayModel: activeOverlayModel,
+                        replayMarkers: replayMarkerBuild?.markers ?? [],
+                        pricePrecision: prec,
+                        timeframe: session.timeframe,
+                        palette: palette,
+                        isDark: colorScheme == .dark,
+                        showMovingAverages: activeLayers.contains(.movingAverages),
+                        tradingViewPreferDesktop: Binding(
+                            get: { coordinator?.settings.payload.tradingViewPreferDesktop ?? false },
+                            set: { newVal in
+                                coordinator?.settings.payload.tradingViewPreferDesktop = newVal
                             }
+                        )
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if activeChartEngine == .nativeLevels && (session.isLoadingInitial || session.isLoadingOlder) {
+                        VStack {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .tint(palette.champagneGold)
+                                Text(session.isLoadingOlder ? "Loading older bars..." : "Loading \(session.timeframe.displayLabel)...")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(palette.primaryInk)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .padding(.top, 10)
+                            Spacer()
                         }
                     }
                 }
 
-                // Footer: Attribution + Loaded Bars + Exact Closed Candle Time
+                // Footer: Attribution + Symbol or Loaded Bars
                 HStack(spacing: 8) {
-                    Text(effectiveChartViewMode == .tradingView ? "Chart by TradingView" : activeChartEngine.attributionLabel)
+                    Text(activeChartEngine.attributionLabel)
                         .font(.caption2)
                         .foregroundStyle(palette.tertiaryInk)
                         .lineLimit(1)
                     Spacer()
-                    if effectiveChartViewMode == .tradingView || activeChartEngine == .tradingViewWeb {
+                    if activeChartEngine == .tradingViewWeb {
                         Text(TradingViewSymbolMapper.tradingViewSymbol(for: symbol))
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(palette.secondaryInk)
@@ -558,12 +532,16 @@ public struct FullScreenChartSheet: View {
                 ToolbarItem(placement: .topBarLeading) {
                     if coordinator != nil && !isReplayMode {
                         Button {
-                            scheduleReloadChartData()
+                            if activeChartEngine == .tradingViewWeb {
+                                TradingViewWebSessionManager.shared.reload()
+                            } else {
+                                scheduleReloadChartData()
+                            }
                         } label: {
                             Image(systemName: "arrow.clockwise")
                                 .font(.subheadline.weight(.semibold))
                         }
-                        .disabled(session.isLoadingInitial)
+                        .disabled(activeChartEngine == .nativeLevels && session.isLoadingInitial)
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -586,7 +564,15 @@ public struct FullScreenChartSheet: View {
                             takeProfit1: effectiveLevels?.tp1
                         )
                     }
-                    if session.closedCandles.count < 120 {
+                    // Short-circuit: NEVER fetch redundant OHLCV bars while TradingView Full Web is active
+                    if activeChartEngine == .nativeLevels && session.closedCandles.count < 120 {
+                        scheduleReloadChartData()
+                    }
+                }
+            }
+            .onChange(of: surfaceMode) { _, newMode in
+                if newMode == .levels && !isReplayMode {
+                    if session.closedCandles.count < 120 || lastLoadedNativeTimeframe != session.timeframe {
                         scheduleReloadChartData()
                     }
                 }
@@ -801,7 +787,9 @@ public struct FullScreenChartSheet: View {
                     Button {
                         guard session.timeframe != tf else { return }
                         session.timeframe = tf
-                        scheduleReloadChartData()
+                        if activeChartEngine == .nativeLevels {
+                            scheduleReloadChartData()
+                        }
                     } label: {
                         Text(tf.displayLabel)
                             .font(.caption2.weight(.bold).monospacedDigit())
@@ -816,8 +804,8 @@ public struct FullScreenChartSheet: View {
 
             Spacer(minLength: 2)
 
-            // Overlay Layers Toggle Menu (Native Engines)
-            if effectiveChartViewMode == .confluence && activeChartEngine != .tradingViewWeb {
+            // Overlay Layers Toggle & Reset (Native Levels Canvas only)
+            if activeChartEngine == .nativeLevels {
                 Menu {
                     layerToggleButton("Trade Levels", layer: .tradeLevels)
                     layerToggleButton("FVG / OB Zones", layer: .zones)
@@ -834,21 +822,20 @@ public struct FullScreenChartSheet: View {
                         .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.75))
                 }
                 .accessibilityLabel("Chart Overlay Layers")
-            }
 
-            // Reset button (fits content + scrolls to real time + restores Y-scale)
-            Button {
-                session.requestResetView()
-            } label: {
-                Text("Reset")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(palette.primaryInk)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(palette.elevatedSurface, in: Capsule())
-                    .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.75))
+                Button {
+                    session.requestResetView()
+                } label: {
+                    Text("Reset")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(palette.primaryInk)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(palette.elevatedSurface, in: Capsule())
+                        .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
         }
     }
 
@@ -867,20 +854,23 @@ public struct FullScreenChartSheet: View {
 
     private func scheduleReloadChartData() {
         loadTask?.cancel()
+        guard activeChartEngine == .nativeLevels else { return }
         loadTask = Task { @MainActor in
             await reloadChartData()
         }
     }
 
     private func reloadChartData() async {
+        guard activeChartEngine == .nativeLevels else { return }
         guard let coordinator else { return }
-        session.beginInitialLoad(for: session.timeframe)
+        let targetTimeframe = session.timeframe
+        session.beginInitialLoad(for: targetTimeframe)
         loadError = nil
 
         do {
             let res = try await coordinator.fetchChartCandles(
                 symbol: symbol,
-                timeframe: session.timeframe,
+                timeframe: targetTimeframe,
                 limit: 500
             )
             guard !Task.isCancelled else { return }
@@ -892,6 +882,7 @@ public struct FullScreenChartSheet: View {
             activeProviderName = res.providerName
             proxySymbolUsed = res.proxySymbolUsed
             session.finishInitialLoad(candles: res.candles)
+            lastLoadedNativeTimeframe = targetTimeframe
         } catch is CancellationError {
             session.failInitialLoad()
         } catch let urlErr as URLError where urlErr.code == .cancelled {

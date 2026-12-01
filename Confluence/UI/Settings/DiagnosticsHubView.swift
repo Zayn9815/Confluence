@@ -11,11 +11,11 @@ public struct DiagnosticsHubView: View {
     @State private var showResetConfirmation: Bool = false
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.0"
     }
 
     private var appBuild: String {
-        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "4"
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "7"
     }
 
     public var body: some View {
@@ -33,7 +33,8 @@ public struct DiagnosticsHubView: View {
                         trapLogs: coordinator.trapLogs,
                         crashLogs: coordinator.crashLogStore.entries,
                         suppressedSignals: coordinator.journalCoordinator.suppressedSignals,
-                        timestampInvariantViolations: coordinator.journalCoordinator.timestampInvariantViolations
+                        timestampInvariantViolations: coordinator.journalCoordinator.timestampInvariantViolations,
+                        journalForensics: coordinator.journalCoordinator.allEntries
                     )
                     UIPasteboard.general.string = report
                     copiedConfirmation = true
@@ -68,7 +69,8 @@ public struct DiagnosticsHubView: View {
                             trapLogs: coordinator.trapLogs,
                             crashLogs: coordinator.crashLogStore.entries,
                             suppressedSignals: coordinator.journalCoordinator.suppressedSignals,
-                            timestampInvariantViolations: coordinator.journalCoordinator.timestampInvariantViolations
+                            timestampInvariantViolations: coordinator.journalCoordinator.timestampInvariantViolations,
+                            journalForensics: coordinator.journalCoordinator.allEntries
                         )
                     } label: {
                         Label("Prepare Full Diagnostic JSON", systemImage: "doc.badge.arrow.up")

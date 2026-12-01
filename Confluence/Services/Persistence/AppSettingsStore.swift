@@ -154,8 +154,8 @@ public struct PersistedSettingsPayload: Codable, Sendable {
     // Section 6 — Live Feeds, Chart Options & Auto-Scan
     public var tradFiLiveFeedMode: TradFiLiveFeedMode = .autoStreamWithBackup
     public var cryptoLiveFeedMode: CryptoLiveFeedMode = .liveStream
-    public var defaultChartViewMode: DefaultChartViewMode = .confluence
-    public var chartEngine: ChartEngineOption = .candleKit
+    public var defaultChartViewMode: DefaultChartViewMode = .tradingView
+    public var chartEngine: ChartEngineOption = .tradingViewWeb
     public var tradingViewPreferDesktop: Bool = false
     public var showTradingViewOption: Bool = true
     public var scanOnOpenEnabled: Bool = true

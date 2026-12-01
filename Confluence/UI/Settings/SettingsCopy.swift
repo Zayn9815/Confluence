@@ -227,7 +227,7 @@ public enum SettingHelpKey: String, CaseIterable, Sendable, Identifiable {
             return SettingCopy(
                 label: "Chart rendering engine",
                 subtitle: "Choose the interactive candlestick engine used for full-screen charts.",
-                helpText: "Switch seamlessly between CandleKit (default 120Hz SwiftUI Canvas with native order lines), DGCharts (native CoreGraphics candlesticks with price-axis drag-to-scale), Swift Trading View (native multi-pane SwiftUI Canvas with MA and Volume), and TradingView Web (persistent logged-in tradingview.com with Clean Mode & 1-tap Sync Pair)."
+                helpText: "Uses persistent TradingView Full Web by default (preserving layouts, drawings, and automatic pair sync), plus a zero-dependency Confluence Native Levels Canvas for Trade Replay pins and live Entry/Stop loss/Target overlays."
             )
         case .defaultChartView:
             return SettingCopy(
