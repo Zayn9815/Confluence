@@ -316,7 +316,7 @@ final class Phase1PersistenceAndFeedsTests: XCTestCase {
             id: "trap-link-1",
             symbol: "ETH/USDT",
             direction: .bullTrap,
-            triggerKind: .liquiditySweepRejection,
+            triggerKind: .liquiditySwingSweep,
             level: 3000,
             extremePrice: 3030,
             triggerBarIndex: 1,

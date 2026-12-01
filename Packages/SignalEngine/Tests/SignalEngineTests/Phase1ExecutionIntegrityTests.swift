@@ -101,11 +101,12 @@ final class Phase1ExecutionIntegrityTests: XCTestCase {
     func testDualLayerTrapRecencyGateAndNoInstantStoppedOutLoss() {
         let tf: Timeframe = .h1
         let base: TimeInterval = 1_760_000_000
+        let eth = WatchlistDefaults.descriptor(for: "ETH/USDT")!
         let staleTrap = BehavioralTrap(
             id: "trap-stale-1",
             symbol: "ETH/USDT",
             direction: .bullTrap,
-            triggerKind: .liquiditySweepRejection,
+            triggerKind: .liquiditySwingSweep,
             level: 3_000.0,
             extremePrice: 3_030.0,
             triggerBarIndex: 10,
@@ -127,12 +128,13 @@ final class Phase1ExecutionIntegrityTests: XCTestCase {
         XCTAssertNil(
             SignalJournalEngine.createTrapEntry(
                 from: staleTrap,
-                assetClass: .crypto,
+                asset: eth,
                 timeframe: tf,
                 candles: lagCandles,
+                atr: 25.0,
                 currentPrice: 2_995.0,
-                score: 72.0,
-                now: base + 3 * tf.seconds
+                now: base + 3 * tf.seconds,
+                score: 72.0
             ),
             "Stale trap (>1 bar lag) must be rejected at creation"
         )
@@ -145,12 +147,13 @@ final class Phase1ExecutionIntegrityTests: XCTestCase {
         XCTAssertNil(
             SignalJournalEngine.createTrapEntry(
                 from: staleTrap,
-                assetClass: .crypto,
+                asset: eth,
                 timeframe: tf,
                 candles: freshBars,
+                atr: 25.0,
                 currentPrice: 2_995.0,
-                score: 72.0,
-                now: base + 2 * tf.seconds + 60
+                now: base + 2 * tf.seconds + 60,
+                score: 72.0
             ),
             "Trap older than 2*timeframe.seconds must be rejected"
         )
@@ -159,12 +162,13 @@ final class Phase1ExecutionIntegrityTests: XCTestCase {
         XCTAssertNil(
             SignalJournalEngine.createTrapEntry(
                 from: staleTrap,
-                assetClass: .crypto,
+                asset: eth,
                 timeframe: tf,
                 candles: freshBars,
+                atr: 25.0,
                 currentPrice: 3_060.0,
-                score: 72.0,
-                now: base + tf.seconds + 10
+                now: base + tf.seconds + 10,
+                score: 72.0
             ),
             "Already-stopped-out trap must return nil rather than stamping instant .loss"
         )
@@ -172,12 +176,13 @@ final class Phase1ExecutionIntegrityTests: XCTestCase {
         // 4. Fresh valid trap inside recency & entry bounds -> created cleanly with valid timestamp invariants
         let validTrapEntry = SignalJournalEngine.createTrapEntry(
             from: staleTrap,
-            assetClass: .crypto,
+            asset: eth,
             timeframe: tf,
             candles: freshBars,
+            atr: 25.0,
             currentPrice: 2_998.0,
-            score: 72.0,
-            now: base + tf.seconds + 10
+            now: base + tf.seconds + 10,
+            score: 72.0
         )
         XCTAssertNotNil(validTrapEntry)
         XCTAssertEqual(validTrapEntry?.score ?? 0, 72.0, accuracy: 1e-6)
@@ -320,31 +325,36 @@ final class Phase1ExecutionIntegrityTests: XCTestCase {
     // MARK: - 1.5 Friction-Aware Micro-SL Floor & Intraday TP Caps
 
     func testFrictionAwareMicroSLFloorAndIntradayTPCaps() {
-        // USD/JPY tight range (ATR = 0.015 on 155.0 -> 0.0096% risk without floor, way below 8x 10bps = 0.80%!)
+        // USD/JPY tight range (ATR = 0.015 on 155.0 -> 0.0096% risk without floor)
         let base: TimeInterval = 1_760_000_000
         let jpyBars = (0..<25).map { i in
             makeBar(openTime: base + Double(i) * 900, step: 900, open: 155.00, high: 155.015, low: 154.985, close: 155.005, volume: nil)
         }
         let ict = ICTAnalysis(
-            bias: .long,
-            swingHighs: [SwingPoint(index: 20, epochSeconds: base + 20 * 900, price: 155.02, isHigh: true)],
-            swingLows: [SwingPoint(index: 18, epochSeconds: base + 18 * 900, price: 154.98, isHigh: false)],
-            structureEvents: [],
+            swings: [
+                SwingPivot(index: 18, confirmedAtIndex: 20, price: 154.98, isHigh: false),
+                SwingPivot(index: 20, confirmedAtIndex: 22, price: 155.02, isHigh: true)
+            ],
+            structureBreaks: [],
+            fvgs: [],
             orderBlocks: [],
-            fairValueGaps: [],
-            recentLiquiditySweep: nil,
+            liquiditySweeps: [],
+            currentStructureBias: .long,
             equilibriumPrice: 155.00,
-            currentPriceInDiscount: true,
+            dealingRangeHigh: 155.02,
+            dealingRangeLow: 154.98,
+            dealingZone: .discount,
             contributions: []
         )
-        let cfg = EngineConfig(minimumRiskReward: 1.5, maxStopLossPercentTradFi: 5.0, enableTP2: true)
         let levels = TradeLevelCalculator.calculate(
             direction: .long,
             candles: jpyBars,
             ict: ict,
+            htfICT: nil,
             atr: 0.015,
+            minimumRiskReward: 1.5,
+            enableTP2Target: true,
             timeframe: .m15,
-            config: cfg,
             marketClass: .forex
         )
         XCTAssertNotNil(levels)
@@ -386,14 +396,15 @@ final class Phase1ExecutionIntegrityTests: XCTestCase {
     func testMacroSurpriseStrictTTL() {
         let releaseEpoch: TimeInterval = 1_760_000_000
         let cpi = EconomicEvent(
-            id: "ev-cpi",
-            eventId: "cpi",
-            timeEpochSeconds: releaseEpoch,
+            semanticKey: "US|cpi|1",
+            source: .biquote,
             countryCode: "US",
             currency: "USD",
             name: "US CPI y/y",
+            canonicalIndicator: .cpi,
             importance: .high,
             timeMode: .exact,
+            scheduledEpochSeconds: releaseEpoch,
             actual: 3.4,
             forecast: 3.0,
             previous: 2.9
@@ -404,14 +415,15 @@ final class Phase1ExecutionIntegrityTests: XCTestCase {
         XCTAssertNil(MacroSurpriseEngine.evaluateSurprise(event: cpi, nowEpochSeconds: releaseEpoch + 9000))
 
         let gdp = EconomicEvent(
-            id: "ev-gdp",
-            eventId: "gdp",
-            timeEpochSeconds: releaseEpoch,
+            semanticKey: "US|gdp|1",
+            source: .biquote,
             countryCode: "US",
             currency: "USD",
             name: "US GDP q/q",
+            canonicalIndicator: .gdp,
             importance: .high,
             timeMode: .exact,
+            scheduledEpochSeconds: releaseEpoch,
             actual: 3.2,
             forecast: 2.5,
             previous: 2.4
@@ -429,15 +441,21 @@ final class Phase1ExecutionIntegrityTests: XCTestCase {
             return makeBar(openTime: base + Double(i) * 3600, step: 3600, open: p - 60, high: p + 140, low: p - 120, close: p + 80, volume: 500)
         }
         let ict = ICTAnalysis(
-            bias: .long,
-            swingHighs: [SwingPoint(index: 25, epochSeconds: base + 25 * 3600, price: 63_200, isHigh: true)],
-            swingLows: [SwingPoint(index: 22, epochSeconds: base + 22 * 3600, price: 62_300, isHigh: false)],
-            structureEvents: [StructureEvent(kind: .bos, direction: .long, barIndex: 28, epochSeconds: base + 28 * 3600, brokenPrice: 63_200)],
+            swings: [
+                SwingPivot(index: 22, confirmedAtIndex: 24, price: 62_300, isHigh: false),
+                SwingPivot(index: 25, confirmedAtIndex: 27, price: 63_200, isHigh: true)
+            ],
+            structureBreaks: [
+                StructureBreak(kind: .bos, direction: .long, brokenLevel: 63_200, breakBarIndex: 28, brokenSwingIndex: 25)
+            ],
+            fvgs: [],
             orderBlocks: [],
-            fairValueGaps: [],
-            recentLiquiditySweep: nil,
+            liquiditySweeps: [],
+            currentStructureBias: .long,
             equilibriumPrice: 62_750,
-            currentPriceInDiscount: true,
+            dealingRangeHigh: 63_200,
+            dealingRangeLow: 62_300,
+            dealingZone: .discount,
             contributions: [
                 StrategyContribution(id: "ict_bos", name: "BOS", group: .ictSmc, direction: .long, weight: 1.2, historicalWinRate: 0.62, detail: "BOS"),
                 StrategyContribution(id: "ict_fvg", name: "FVG", group: .ictSmc, direction: .long, weight: 1.1, historicalWinRate: 0.61, detail: "FVG")
@@ -448,41 +466,40 @@ final class Phase1ExecutionIntegrityTests: XCTestCase {
         ]
         let momentum = TrendMomentumSnapshot(
             ema20: 63_000, ema50: 62_400, ema200: 60_800,
-            rsi14: 58, atr14: 350, atrPercentile: 0.55,
-            rvol: 1.8, isATRSqueeze: false,
+            rsi14: 58, atr14: 350,
+            rvol: 1.8,
+            htfTrendDirection: .long,
             contributions: [
                 StrategyContribution(id: "momentum_ema_pullback", name: "EMA Pullback", group: .trendMomentum, direction: .long, weight: 1.0, historicalWinRate: 0.59, detail: "EMA"),
                 StrategyContribution(id: "momentum_rvol", name: "RVOL", group: .trendMomentum, direction: .long, weight: 0.9, historicalWinRate: 0.58, detail: "RVOL")
             ]
         )
-        let trendingRegime = RegimeAssessment(regime: .trending, riskState: .safe, atrPercentile: 0.55, realizedVolatility: 0.02, trendEfficiency: 0.72, summary: "Trending")
-        let crisisRegime = RegimeAssessment(regime: .crisis, riskState: .reduce, atrPercentile: 0.99, realizedVolatility: 0.09, trendEfficiency: 0.25, summary: "Crisis")
+        let trendingRegime = RegimeAssessment(regime: .trending, riskState: .safe, atrPercent: 0.55, atrZScore: 0.2, efficiencyRatio: 0.72, rollingDrawdownPercent: 1.0, summary: "Trending")
+        let crisisRegime = RegimeAssessment(regime: .crisis, riskState: .reduce, atrPercent: 3.5, atrZScore: 3.2, efficiencyRatio: 0.25, rollingDrawdownPercent: 12.0, summary: "Crisis")
         var cfg = EngineConfig(minimumConfidencePercent: 55.0, minimumRiskReward: 1.2, isOrderFlowEnabled: true)
         cfg.enabledStrategies = Set(StrategyID.allCases)
 
-        // 1. In .trending with neutral order flow (zero penalty) -> .strongSignal
-        let strongSig = ConfluenceScorer.evaluate(
+        // 1. In .trending with neutral/nil order flow (zero penalty) -> .strongSignal
+        let strongSig = ConfluenceScorer.score(
             asset: btc, timeframe: .h1, htfTimeframe: .h4,
-            candles: candles, htfBias: .long, ict: ict,
+            candles: candles, htfBias: .long, ict: ict, htfICT: nil,
             candlestickContributions: candleContribs, momentum: momentum,
-            traps: [], regimeAssessment: trendingRegime,
+            regimeAssessment: trendingRegime, traps: [],
             positioning: nil, preNewsShield: nil, macroImpulse: nil,
-            newsCatalyst: nil, fearGreed: nil, config: cfg,
-            dataProvider: "Fixture", isMarketClosed: false,
+            config: cfg, dataProvider: "Fixture", isMarketClosed: false,
             nowEpochSeconds: base + 30 * 3600,
             orderFlowSnapshot: nil, isLiveEvaluation: true
         )
         XCTAssertEqual(strongSig?.category, .strongSignal)
 
         // 2. In .crisis -> HARD circuit breaker forces .weakSignal (never .strongSignal)
-        let crisisSig = ConfluenceScorer.evaluate(
+        let crisisSig = ConfluenceScorer.score(
             asset: btc, timeframe: .h1, htfTimeframe: .h4,
-            candles: candles, htfBias: .long, ict: ict,
+            candles: candles, htfBias: .long, ict: ict, htfICT: nil,
             candlestickContributions: candleContribs, momentum: momentum,
-            traps: [], regimeAssessment: crisisRegime,
+            regimeAssessment: crisisRegime, traps: [],
             positioning: nil, preNewsShield: nil, macroImpulse: nil,
-            newsCatalyst: nil, fearGreed: nil, config: cfg,
-            dataProvider: "Fixture", isMarketClosed: false,
+            config: cfg, dataProvider: "Fixture", isMarketClosed: false,
             nowEpochSeconds: base + 30 * 3600,
             orderFlowSnapshot: nil, isLiveEvaluation: true
         )
@@ -519,14 +536,13 @@ final class Phase1ExecutionIntegrityTests: XCTestCase {
             recentLiquidations: [],
             confirmedWallPrices: [63_550, 63_650]
         )
-        let vetoedOF = ConfluenceScorer.evaluate(
+        let vetoedOF = ConfluenceScorer.score(
             asset: btc, timeframe: .h1, htfTimeframe: .h4,
-            candles: candles, htfBias: .long, ict: ict,
+            candles: candles, htfBias: .long, ict: ict, htfICT: nil,
             candlestickContributions: candleContribs, momentum: momentum,
-            traps: [], regimeAssessment: trendingRegime,
+            regimeAssessment: trendingRegime, traps: [],
             positioning: nil, preNewsShield: nil, macroImpulse: nil,
-            newsCatalyst: nil, fearGreed: nil, config: cfg,
-            dataProvider: "Fixture", isMarketClosed: false,
+            config: cfg, dataProvider: "Fixture", isMarketClosed: false,
             nowEpochSeconds: base + 30 * 3600,
             orderFlowSnapshot: conflictingOF, isLiveEvaluation: true
         )
@@ -539,7 +555,6 @@ final class Phase1ExecutionIntegrityTests: XCTestCase {
             var bars: [Candle] = []
             var price = startPrice
             for i in 0..<90 {
-                // Smooth impulse with periodic 3-bar pullbacks so ICT/EMA/Candlestick align naturally
                 let mod = i % 10
                 let delta = (mod == 4 || mod == 5) ? -stepPrice * 0.65 : stepPrice
                 let o = price
