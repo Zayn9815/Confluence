@@ -104,6 +104,7 @@ final class Phase2ExportsAndChartsTests: XCTestCase {
         let csv = BackupArchiveService.buildTrackedJournalCSV(entries: [trade])
         let parsedRows = parseRFC4180CSV(csv)
         XCTAssertEqual(parsedRows.count, 2, "Expected header + 1 data row (preserving embedded newline inside quoted field)")
+        guard parsedRows.count == 2 else { return }
 
         let header = parsedRows[0]
         let row = parsedRows[1]
@@ -255,14 +256,14 @@ final class Phase2ExportsAndChartsTests: XCTestCase {
         var currentRow: [String] = []
         var currentField = ""
         var inQuotes = false
-        let chars = Array(csv)
+        let scalars = Array(csv.unicodeScalars)
         var i = 0
 
-        while i < chars.count {
-            let ch = chars[i]
+        while i < scalars.count {
+            let s = scalars[i]
             if inQuotes {
-                if ch == "\"" {
-                    if i + 1 < chars.count && chars[i + 1] == "\"" {
+                if s == "\"" {
+                    if i + 1 < scalars.count && scalars[i + 1] == "\"" {
                         currentField.append("\"")
                         i += 2
                         continue
@@ -270,29 +271,29 @@ final class Phase2ExportsAndChartsTests: XCTestCase {
                         inQuotes = false
                     }
                 } else {
-                    currentField.append(ch)
+                    currentField.unicodeScalars.append(s)
                 }
             } else {
-                if ch == "\"" {
+                if s == "\"" {
                     inQuotes = true
-                } else if ch == "," {
+                } else if s == "," {
                     currentRow.append(currentField)
                     currentField = ""
-                } else if ch == "\r" {
-                    if i + 1 < chars.count && chars[i + 1] == "\n" {
+                } else if s == "\r" {
+                    if i + 1 < scalars.count && scalars[i + 1] == "\n" {
                         i += 1
                     }
                     currentRow.append(currentField)
                     rows.append(currentRow)
                     currentRow = []
                     currentField = ""
-                } else if ch == "\n" {
+                } else if s == "\n" {
                     currentRow.append(currentField)
                     rows.append(currentRow)
                     currentRow = []
                     currentField = ""
                 } else {
-                    currentField.append(ch)
+                    currentField.unicodeScalars.append(s)
                 }
             }
             i += 1
