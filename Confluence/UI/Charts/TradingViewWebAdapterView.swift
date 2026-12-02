@@ -180,19 +180,17 @@ private final class TradingViewWebDelegateProxy: NSObject, WKNavigationDelegate,
     func webView(
         _ webView: WKWebView,
         runJavaScriptAlertPanelWithMessage message: String,
-        initiatedByFrame frame: WKFrameInfo,
-        completionHandler: @escaping () -> Void
-    ) {
-        presentAlert(message: message, completion: completionHandler)
+        initiatedByFrame frame: WKFrameInfo
+    ) async {
+        await presentAlert(message: message)
     }
 
     func webView(
         _ webView: WKWebView,
         runJavaScriptConfirmPanelWithMessage message: String,
-        initiatedByFrame frame: WKFrameInfo,
-        completionHandler: @escaping (Bool) -> Void
-    ) {
-        presentConfirm(message: message, completion: completionHandler)
+        initiatedByFrame frame: WKFrameInfo
+    ) async -> Bool {
+        await presentConfirm(message: message)
     }
 
     // MARK: WKHTTPCookieStoreObserver
@@ -223,39 +221,37 @@ private final class TradingViewWebDelegateProxy: NSObject, WKNavigationDelegate,
         var didResume = false
     }
 
-    private func presentAlert(message: String, completion: @escaping () -> Void) {
-        guard let presenter = topMostViewController(), presenter.presentedViewController == nil else {
-            completion()
-            return
-        }
+    private func presentAlert(message: String) async {
+        guard let presenter = topMostViewController(), presenter.presentedViewController == nil else { return }
         let state = ResumeOnce()
-        let alert = UIAlertController(title: "TradingView", message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
-            guard !state.didResume else { return }
-            state.didResume = true
-            completion()
-        })
-        presenter.present(alert, animated: true)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let alert = UIAlertController(title: "TradingView", message: message, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
+                guard !state.didResume else { return }
+                state.didResume = true
+                continuation.resume()
+            })
+            presenter.present(alert, animated: true)
+        }
     }
 
-    private func presentConfirm(message: String, completion: @escaping (Bool) -> Void) {
-        guard let presenter = topMostViewController(), presenter.presentedViewController == nil else {
-            completion(false)
-            return
-        }
+    private func presentConfirm(message: String) async -> Bool {
+        guard let presenter = topMostViewController(), presenter.presentedViewController == nil else { return false }
         let state = ResumeOnce()
-        let alert = UIAlertController(title: "TradingView", message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
-            guard !state.didResume else { return }
-            state.didResume = true
-            completion(false)
-        })
-        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
-            guard !state.didResume else { return }
-            state.didResume = true
-            completion(true)
-        })
-        presenter.present(alert, animated: true)
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            let alert = UIAlertController(title: "TradingView", message: message, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
+                guard !state.didResume else { return }
+                state.didResume = true
+                continuation.resume(returning: false)
+            })
+            alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
+                guard !state.didResume else { return }
+                state.didResume = true
+                continuation.resume(returning: true)
+            })
+            presenter.present(alert, animated: true)
+        }
     }
 }
 
