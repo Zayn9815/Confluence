@@ -25,8 +25,24 @@ public final class PreNewsNotificationScheduler {
     }
 
     public func authorizationStatus() async -> UNAuthorizationStatus {
-        let settings = await center.notificationSettings()
-        return settings.authorizationStatus
+        await Self.fetchAuthorizationStatus()
+    }
+
+    private nonisolated static func fetchAuthorizationStatus() async -> UNAuthorizationStatus {
+        await withCheckedContinuation { continuation in
+            UNUserNotificationCenter.current().getNotificationSettings { settings in
+                continuation.resume(returning: settings.authorizationStatus)
+            }
+        }
+    }
+
+    private nonisolated static func fetchPendingPreNewsIdentifiers(prefix: String) async -> [String] {
+        await withCheckedContinuation { continuation in
+            UNUserNotificationCenter.current().getPendingNotificationRequests { requests in
+                let staleIds = requests.map(\.identifier).filter { $0.hasPrefix(prefix) }
+                continuation.resume(returning: staleIds)
+            }
+        }
     }
 
     /// Cancels stale `confluence.prenews.*` reminders and schedules exact-clock pre-news countdowns
@@ -36,8 +52,7 @@ public final class PreNewsNotificationScheduler {
         settings: PersistedSettingsPayload,
         nowEpochSeconds: TimeInterval = Date().timeIntervalSince1970
     ) async -> Int {
-        let pending = await center.pendingNotificationRequests()
-        let staleIds = pending.map(\.identifier).filter { $0.hasPrefix(Self.preNewsPrefix) }
+        let staleIds = await Self.fetchPendingPreNewsIdentifiers(prefix: Self.preNewsPrefix)
         if !staleIds.isEmpty {
             center.removePendingNotificationRequests(withIdentifiers: staleIds)
         }
