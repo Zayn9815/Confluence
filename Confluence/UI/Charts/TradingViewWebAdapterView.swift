@@ -181,7 +181,7 @@ private final class TradingViewWebDelegateProxy: NSObject, WKNavigationDelegate,
         _ webView: WKWebView,
         runJavaScriptAlertPanelWithMessage message: String,
         initiatedByFrame frame: WKFrameInfo,
-        completionHandler: @escaping @MainActor () -> Void
+        completionHandler: @escaping () -> Void
     ) {
         presentAlert(message: message, completion: completionHandler)
     }
@@ -190,7 +190,7 @@ private final class TradingViewWebDelegateProxy: NSObject, WKNavigationDelegate,
         _ webView: WKWebView,
         runJavaScriptConfirmPanelWithMessage message: String,
         initiatedByFrame frame: WKFrameInfo,
-        completionHandler: @escaping @MainActor (Bool) -> Void
+        completionHandler: @escaping (Bool) -> Void
     ) {
         presentConfirm(message: message, completion: completionHandler)
     }
@@ -223,7 +223,7 @@ private final class TradingViewWebDelegateProxy: NSObject, WKNavigationDelegate,
         var didResume = false
     }
 
-    private func presentAlert(message: String, completion: @escaping @MainActor () -> Void) {
+    private func presentAlert(message: String, completion: @escaping () -> Void) {
         guard let presenter = topMostViewController(), presenter.presentedViewController == nil else {
             completion()
             return
@@ -238,7 +238,7 @@ private final class TradingViewWebDelegateProxy: NSObject, WKNavigationDelegate,
         presenter.present(alert, animated: true)
     }
 
-    private func presentConfirm(message: String, completion: @escaping @MainActor (Bool) -> Void) {
+    private func presentConfirm(message: String, completion: @escaping (Bool) -> Void) {
         guard let presenter = topMostViewController(), presenter.presentedViewController == nil else {
             completion(false)
             return
