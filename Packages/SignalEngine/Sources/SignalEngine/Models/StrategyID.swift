@@ -52,8 +52,13 @@ public enum StrategyID: String, CaseIterable, Identifiable, Codable, Sendable, H
 
     public var id: String { rawValue }
 
-    /// Preset of the historically strongest detectors (fresh-install default).
-    public static let provenWinners: Set<StrategyID> = [.ictBos, .ictOrderBlock, .ictFvg, .ictPremiumEq, .trapOslerRoundNumber]
+    /// Preset of the historically strongest detectors (fresh-install default: directionally symmetric across 4 orthogonal pillars).
+    public static let provenWinners: Set<StrategyID> = [
+        .ictBos, .ictMss, .ictOrderBlock, .ictFvg, .ictPremiumEq, .ictDiscountEq,
+        .candleDisplacement,
+        .momentumEmaPullback, .momentumRsiDivergence,
+        .trapOslerRoundNumber
+    ]
     public static let allSet: Set<StrategyID> = Set(StrategyID.allCases)
 
     public var displayName: String {

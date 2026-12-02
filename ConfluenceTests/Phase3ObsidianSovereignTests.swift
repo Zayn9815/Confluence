@@ -92,4 +92,32 @@ final class Phase3ObsidianSovereignTests: XCTestCase {
         let starPath = SovereignFourPointStarShape().path(in: CGRect(x: 0, y: 0, width: 20, height: 20))
         XCTAssertFalse(starPath.isEmpty)
     }
+
+    @MainActor
+    func testOpalLiquidGlassThemeHTFHierarchyAndStrongScoreFloor() {
+        let opalLight = ConfluencePalette.resolve(colorScheme: .light, usePureBlackAMOLED: false, themePreset: .opalLiquidGlass)
+        XCTAssertTrue(opalLight.isLight)
+        XCTAssertTrue(opalLight.themePreset.isLiquidGlassModern)
+        XCTAssertEqual(opalLight.chart.background.hexString, "#F4F7FC")
+        XCTAssertEqual(opalLight.chart.entry.hexString, "#4652DF")
+
+        let prismDark = ConfluencePalette.resolve(colorScheme: .dark, usePureBlackAMOLED: false, themePreset: .prismAurora)
+        XCTAssertFalse(prismDark.isLight)
+        XCTAssertEqual(prismDark.chart.background.hexString, "#060812")
+
+        // Strict HTF hierarchy (never inverted 4H HTF on 1D entry)
+        XCTAssertEqual(AppSettingsStore.effectiveHTFTimeframe(for: .d1, configured: .h4), .d1)
+        XCTAssertEqual(AppSettingsStore.effectiveHTFTimeframe(for: .h4, configured: .h4), .d1)
+        XCTAssertEqual(AppSettingsStore.effectiveHTFTimeframe(for: .h1, configured: .h4), .h4)
+        XCTAssertEqual(AppSettingsStore.effectiveHTFTimeframe(for: .m15, configured: .m15), .h1)
+
+        // Production Strong Signal floor enforced >= 70%
+        let suiteName = "com.bilal.confluence.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = AppSettingsStore(defaults: defaults)
+        settings.payload.minimumConfidencePercent = 55.0
+        let cfg = settings.buildEngineConfig()
+        XCTAssertGreaterThanOrEqual(cfg.minimumConfidencePercent, 70.0)
+    }
 }

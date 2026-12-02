@@ -209,8 +209,9 @@ public final class MarketScannerCoordinator {
         loadPersistedState()
     }
 
-    /// Cancels any in-flight scan, switches the active entry timeframe (15m / 30m / 1H),
-    /// clears stale per-timeframe candle caches, and immediately triggers a fresh scan.
+    /// Cancels any in-flight scan, switches the active entry timeframe (15m / 30m / 1H / 4H / 1D),
+    /// keeps `htfTimeframe` strictly higher than `entryTimeframe`, clears stale candle caches,
+    /// and immediately triggers a fresh scan.
     public func handleEntryTimeframeChanged(to newTF: Timeframe) {
         guard settings.payload.entryTimeframe != newTF || !isScanning else { return }
         if isScanning {
@@ -221,7 +222,12 @@ public final class MarketScannerCoordinator {
         scanGeneration &+= 1
         isScanning = false
         settings.payload.entryTimeframe = newTF
+        let safeHTF = AppSettingsStore.effectiveHTFTimeframe(for: newTF, configured: settings.payload.htfTimeframe)
+        if settings.payload.htfTimeframe != safeHTF {
+            settings.payload.htfTimeframe = safeHTF
+        }
         cachedClosedCandlesBySymbol.removeAll(keepingCapacity: true)
+        cachedHTFCandlesBySymbol.removeAll(keepingCapacity: true)
         lastManualScanStartedAt = Date()
         activeScanTask = Task { [weak self] in
             await self?.scanAllMarkets(isBackground: false)
@@ -246,7 +252,7 @@ public final class MarketScannerCoordinator {
         let prevFallback = prev?.fallbackCount ?? 0
         let prevDropped = prev?.droppedFormingBars ?? 0
         let lastBarISO: String? = lastBarEpochSeconds.map {
-            ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: $0))
+            Date(timeIntervalSince1970: $0).ISO8601Format()
         } ?? prev?.lastBarTimestampISO8601
         let updated = FeedHealthEntry(
             name: displayName ?? prev?.name ?? key,
@@ -742,7 +748,7 @@ public final class MarketScannerCoordinator {
             filter: filter
         )
         self.strategyBreakdowns = PassiveOutcomeEvaluator.analyzeStrategyPerformance(records: reconciled, filter: filter)
-        self.outcomeBySignalId = Dictionary(uniqueKeysWithValues: reconciled.map { ($0.signalId, $0) })
+        self.outcomeBySignalId = Dictionary(reconciled.map { ($0.signalId, $0) }, uniquingKeysWith: { _, latest in latest })
         let trapSummaryItems = forwardTraps.map {
             TrapOutcomeSummaryItem(id: $0.trapKey, outcome: $0.postTrapOutcome)
         }
@@ -1142,36 +1148,60 @@ public final class MarketScannerCoordinator {
         do {
             try Task.checkCancellation()
             let entryRes: OHLCVFetchResult
-            let htfRes: OHLCVFetchResult
+            let htfCandlesRaw: [Candle]
 
             if asset.marketClass == .crypto {
-                async let eTask = cryptoRouter.fetchCandles(
-                    asset: asset,
-                    timeframe: entryTF,
-                    primary: cryptoPrimary,
-                    onLog: logHook
-                )
-                async let hTask = cryptoRouter.fetchCandles(
-                    asset: asset,
-                    timeframe: htfTF,
-                    primary: cryptoPrimary,
-                    onLog: logHook
-                )
-                (entryRes, htfRes) = try await (eTask, hTask)
+                if htfTF.seconds > entryTF.seconds {
+                    async let eTask = cryptoRouter.fetchCandles(
+                        asset: asset,
+                        timeframe: entryTF,
+                        primary: cryptoPrimary,
+                        onLog: logHook
+                    )
+                    async let hTask = cryptoRouter.fetchCandles(
+                        asset: asset,
+                        timeframe: htfTF,
+                        primary: cryptoPrimary,
+                        onLog: logHook
+                    )
+                    let (e, h) = try await (eTask, hTask)
+                    entryRes = e
+                    htfCandlesRaw = h.candles
+                } else {
+                    entryRes = try await cryptoRouter.fetchCandles(
+                        asset: asset,
+                        timeframe: entryTF,
+                        primary: cryptoPrimary,
+                        onLog: logHook
+                    )
+                    htfCandlesRaw = []
+                }
             } else {
-                async let eTask = tradFiRouter.fetchCandles(
-                    asset: asset,
-                    timeframe: entryTF,
-                    preference: tradFiPref,
-                    onLog: logHook
-                )
-                async let hTask = tradFiRouter.fetchCandles(
-                    asset: asset,
-                    timeframe: htfTF,
-                    preference: tradFiPref,
-                    onLog: logHook
-                )
-                (entryRes, htfRes) = try await (eTask, hTask)
+                if htfTF.seconds > entryTF.seconds {
+                    async let eTask = tradFiRouter.fetchCandles(
+                        asset: asset,
+                        timeframe: entryTF,
+                        preference: tradFiPref,
+                        onLog: logHook
+                    )
+                    async let hTask = tradFiRouter.fetchCandles(
+                        asset: asset,
+                        timeframe: htfTF,
+                        preference: tradFiPref,
+                        onLog: logHook
+                    )
+                    let (e, h) = try await (eTask, hTask)
+                    entryRes = e
+                    htfCandlesRaw = h.candles
+                } else {
+                    entryRes = try await tradFiRouter.fetchCandles(
+                        asset: asset,
+                        timeframe: entryTF,
+                        preference: tradFiPref,
+                        onLog: logHook
+                    )
+                    htfCandlesRaw = []
+                }
             }
 
             try Task.checkCancellation()
@@ -1209,7 +1239,7 @@ public final class MarketScannerCoordinator {
             let analyzed = SignalEngine.analyze(
                 asset: asset,
                 rawEntryCandles: entryRes.candles,
-                rawHTFCandles: htfRes.candles,
+                rawHTFCandles: htfCandlesRaw,
                 timeframe: entryTF,
                 htfTimeframe: htfTF,
                 okxDerivatives: okxSnap,
@@ -1229,7 +1259,7 @@ public final class MarketScannerCoordinator {
                 asset: asset,
                 entryResult: entryRes,
                 sanitizedEntry: sanitized,
-                htfCandles: htfRes.candles,
+                htfCandles: htfCandlesRaw,
                 output: analyzed,
                 okxSnap: okxSnap,
                 cotRecords: cotRecords,
@@ -1300,19 +1330,28 @@ public final class MarketScannerCoordinator {
             }
         }
 
-        // 1. Non-blocking 15-minute TTL background refresh for Economic Calendar & Breaking News
+        // 1. Refresh Economic Calendar & Breaking News (await up to 2.5s on initial empty scan so Pre-News Shield works on Scan #1)
         refreshMacroAndNewsIfStale(isBackground: isBackground)
+        if settings.payload.economicCalendarEnabled && calendarEvents.isEmpty, let macroTask = macroNewsRefreshTask {
+            await withTaskGroup(of: Void.self) { waitGroup in
+                waitGroup.addTask { await macroTask.value }
+                waitGroup.addTask { try? await Task.sleep(for: .seconds(2.5)) }
+                _ = await waitGroup.next()
+                waitGroup.cancelAll()
+            }
+        }
 
-        // 2. Build out-of-sample reliability weights & engine config
+        // 2. Build out-of-sample reliability weights with Beta-Binomial Empirical Bayes shrinkage (alpha0=10, beta0=10, n>=15)
         var weights: [String: Double] = [:]
-        for stat in calibrationSummary.strategyRankings where stat.totalResolved >= 5 {
-            weights[stat.strategyId] = max(0.65, min(1.40, 0.5 + stat.winRate))
+        for stat in calibrationSummary.strategyRankings where stat.totalResolved >= 15 {
+            let shrunkWinRate = (Double(stat.wins) + 10.0) / (Double(stat.totalResolved) + 20.0)
+            weights[stat.strategyId] = max(0.75, min(1.30, 0.5 + shrunkWinRate))
         }
 
         let engineConfig = settings.buildEngineConfig(reliabilityWeights: weights)
         let dedupHistory = store.recentDeduplicationHistory()
         let entryTF = settings.payload.entryTimeframe
-        let htfTF = settings.payload.htfTimeframe
+        let htfTF = engineConfig.htfTimeframe
         let cryptoPrimary = settings.payload.cryptoPrimaryExchange
         let tradFiPref = settings.payload.tradFiProviderPreference
         let positioningOn = settings.payload.positioningFeedsEnabled
@@ -1559,7 +1598,10 @@ public final class MarketScannerCoordinator {
         // 4. Passively evaluate prior signals (strong, traps, weak/filtered for stats, and news setups)
         // strictly against sanitized closed candles (zero lookahead). Weak/filtered signals stay hidden from
         // the feed and never fire notifications when "Show Weak / Filtered" is OFF.
-        let existingOutcomesById = Dictionary(uniqueKeysWithValues: store.fetchOutcomeRecords().map { ($0.signalId, $0) })
+        let existingOutcomesById = Dictionary(
+            store.fetchOutcomeRecords().map { ($0.signalId, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
         let persisted = store.fetchSignals(limit: 250)
         for prior in persisted where prior.levels != nil {
             if let existing = existingOutcomesById[prior.fingerprint], existing.isTerminal {
@@ -1568,12 +1610,23 @@ public final class MarketScannerCoordinator {
             guard prior.timeframe == entryTF,
                   let freshBars = sanitizedClosedBySymbol[prior.symbol], !freshBars.isEmpty
             else { continue }
-            let outcome = PassiveOutcomeEvaluator.evaluate(signal: prior, subsequentClosedCandles: freshBars)
+            // Merge cached replay window so sliding-window scans past 300 bars never lose the original fill window
+            let cachedBars = store.fetchReplayCandles(fingerprint: prior.fingerprint)?.candles ?? []
+            let combinedBars: [Candle] = cachedBars.isEmpty
+                ? freshBars
+                : ConfluenceDataStore.deduplicateAndSortCandles(cachedBars + freshBars)
+            // Continuity guard: skip stateless re-evaluation if earliest available post-signal bar skipped past the fill window
+            let fillWindowSec = Double(PassiveOutcomeEvaluator.defaultFillWindowBars(for: prior.timeframe)) * prior.timeframe.seconds
+            if let firstPost = combinedBars.first(where: { $0.openTimeEpochSeconds >= prior.barCloseEpochSeconds }),
+               (firstPost.openTimeEpochSeconds - prior.barCloseEpochSeconds) > fillWindowSec {
+                continue
+            }
+            let outcome = PassiveOutcomeEvaluator.evaluate(signal: prior, subsequentClosedCandles: combinedBars)
             if outcome.status != .pending {
                 store.updateOutcome(outcome)
                 let mergedWindow = Self.buildReplayWindow(
                     preEntryCandles: prior.recentCandles,
-                    subsequentCandles: freshBars,
+                    subsequentCandles: combinedBars,
                     exitEpochSeconds: outcome.resolvedAtEpochSeconds,
                     timeframe: prior.timeframe
                 )
@@ -1821,8 +1874,8 @@ public final class MarketScannerCoordinator {
     /// `SignalOutcomeRecord`, and persisted `TradeSignal` (so legacy v1.0 signals are included too).
     public func trades(forStrategyId strategyId: String) -> [StrategyTradeItem] {
         let signalsByFP = store.fetchSignalsByFingerprint(limit: 500)
-        let outcomesByFP = Dictionary(uniqueKeysWithValues: outcomeRecords.map { ($0.signalId, $0) })
-        let ledgerByFP = Dictionary(uniqueKeysWithValues: tradeLedger.map { ($0.fingerprint, $0) })
+        let outcomesByFP = Dictionary(outcomeRecords.map { ($0.signalId, $0) }, uniquingKeysWith: { _, latest in latest })
+        let ledgerByFP = Dictionary(tradeLedger.map { ($0.fingerprint, $0) }, uniquingKeysWith: { _, latest in latest })
 
         var fingerprints = Set<String>()
         for entry in tradeLedger where entry.alignedStrategyIDs.contains(strategyId) {

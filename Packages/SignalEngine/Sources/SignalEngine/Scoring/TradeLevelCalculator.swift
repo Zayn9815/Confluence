@@ -156,7 +156,7 @@ public enum TradeLevelCalculator {
 
         let stopLoss: Double
         let atrBuffer = safeATR * atrBufferMult
-        let maxAnchorDist = safeATR * 2.5
+        let maxAnchorDist = safeATR * 2.0
         if direction == .long {
             let recentSwingLow = ict.swings.reversed().first(where: {
                 !$0.isHigh && $0.price.isFinite && $0.price < entryMid && (entryMid - $0.price) <= maxAnchorDist
@@ -185,7 +185,9 @@ public enum TradeLevelCalculator {
         // Sane R:R & timeframe-scaled ATR ceilings prevent unrealistic distant targets
         let sanitizedMinRR = minimumRiskReward.isFinite ? minimumRiskReward : 2.0
         let minRR = max(min(sanitizedMinRR, 10.0), 1.0)
-        let minTargetDist = riskDistance * minRR
+        // Account for round-trip trading friction so TP1 clears net R:R honestly
+        let frictionDist = entryMid * (marketClass.defaultRoundTripCostBps / 10_000.0)
+        let minTargetDist = riskDistance * minRR + frictionDist
         let maxTP1RR: Double
         let maxTP2RR: Double
         if timeframe == .m15 || timeframe == .m30 {
@@ -212,8 +214,11 @@ public enum TradeLevelCalculator {
                 .map(\.price)
                 .sorted()
 
+            // Respect real opposing liquidity: if an actual swing sits right in front of minTargetDist, anchor honestly to it
+            // so the R:R gate filters obstructed trades rather than projecting straight through major resistance.
+            let blockingSwing = opposingHighs.first(where: { $0 >= entryMid + riskDistance * 1.25 && $0 < entryMid + minTargetDist })
             let tp1Candidate = opposingHighs.first(where: { $0 >= entryMid + minTargetDist && $0 <= entryMid + maxTP1Dist })
-            tp1 = tp1Candidate ?? (entryMid + minTargetDist)
+            tp1 = blockingSwing ?? tp1Candidate ?? (entryMid + minTargetDist)
 
             if enableTP2Target {
                 let tp2Min = tp1 + riskDistance * 0.5
@@ -235,9 +240,10 @@ public enum TradeLevelCalculator {
                 .map(\.price)
                 .sorted(by: >)
 
+            let blockingSwing = opposingLows.first(where: { $0 <= entryMid - riskDistance * 1.25 && $0 > entryMid - minTargetDist })
             let tp1Candidate = opposingLows.first(where: { $0 <= entryMid - minTargetDist && $0 >= entryMid - maxTP1Dist })
             let shortFloor = entryMid * 0.05
-            tp1 = max(tp1Candidate ?? (entryMid - minTargetDist), shortFloor)
+            tp1 = max(blockingSwing ?? tp1Candidate ?? (entryMid - minTargetDist), shortFloor)
 
             if enableTP2Target {
                 let tp2Min = max(tp1 - riskDistance * 0.5, shortFloor)

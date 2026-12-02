@@ -40,8 +40,23 @@ public enum MacroSurpriseEngine {
 
         let higherIsHawkish = canonical.map { MacroPolarityTable.isHigherHawkish(for: $0) } ?? true
 
+        // Category-aware materiality check: a 25 bps rate hike or 0.1pp unemployment jump is high-impact even when raw % of forecast is small
+        let isMaterialSurprise: Bool = {
+            if abs(delta) < 1e-6 { return false }
+            switch canonical {
+            case .centralBankRate:
+                return abs(delta) >= 0.10 || abs(surprisePct) >= 1.5
+            case .unemploymentRate:
+                return abs(delta) >= 0.09 || abs(surprisePct) >= 1.5
+            case .cpi, .coreCpi, .ppi, .pce, .corePce:
+                return abs(delta) >= 0.05 || abs(surprisePct) >= 1.5
+            default:
+                return abs(surprisePct) >= 1.5
+            }
+        }()
+
         let stance: MacroStance
-        if abs(delta) < 1e-6 || abs(surprisePct) < 1.5 {
+        if !isMaterialSurprise {
             stance = .neutral
         } else if (delta > 0 && higherIsHawkish) || (delta < 0 && !higherIsHawkish) {
             stance = .hawkish

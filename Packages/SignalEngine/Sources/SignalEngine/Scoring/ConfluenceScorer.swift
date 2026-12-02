@@ -560,6 +560,12 @@ public enum ConfluenceScorer {
             finalOrderFlowStatus = orderFlowStatusString
         }
 
+        // Hard minimum confirmation floor: NEVER emit any signal (Traps, Filtered, or Strong) below 50%.
+        // Allow crisis/order-flow hard-vetoed weak diagnostics only if >= 50% (sub-50% setups are pure noise).
+        if finalConfidence < 50.0 {
+            return nil
+        }
+
         let psychReport = PsychologyReportBuilder.build(
             category: category,
             signalDirection: finalDirection,

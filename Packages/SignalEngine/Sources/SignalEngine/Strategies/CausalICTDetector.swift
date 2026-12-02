@@ -201,8 +201,14 @@ public enum CausalICTDetector {
                 var isHigh = true
                 var isLow = true
                 for k in (p - safeWing)...(p + safeWing) where k != p {
-                    if candles[k].high >= candidateHigh { isHigh = false }
-                    if candles[k].low <= candidateLow { isLow = false }
+                    if k < p {
+                        // Allow equal prior highs/lows (EQH/EQL liquidity pools) to register on the rightmost plateau bar
+                        if candles[k].high > candidateHigh { isHigh = false }
+                        if candles[k].low < candidateLow { isLow = false }
+                    } else {
+                        if candles[k].high >= candidateHigh { isHigh = false }
+                        if candles[k].low <= candidateLow { isLow = false }
+                    }
                     if !isHigh && !isLow { break }
                 }
                 let confirmedAt = p + safeWing
@@ -215,7 +221,7 @@ public enum CausalICTDetector {
             }
         }
 
-        // 2. Causal Fair Value Gaps (3-bar pattern completed at bar i)
+        // 2. Causal Fair Value Gaps (3-bar pattern completed at bar i; mitigated at 50% Consequent Encroachment)
         var fvgs: [FairValueGap] = []
         for i in 2...lastIdx {
             let c0 = candles[i - 2]
@@ -224,10 +230,11 @@ public enum CausalICTDetector {
             if c0.high < c2.low && c1.isBullish {
                 let top = c2.low
                 let bottom = c0.high
+                let ceMidpoint = (top + bottom) * 0.5
                 var mitigated: Int? = nil
                 if i + 1 <= lastIdx {
                     for j in (i + 1)...lastIdx {
-                        if candles[j].low <= top {
+                        if candles[j].low <= ceMidpoint {
                             mitigated = j
                             break
                         }
@@ -237,10 +244,11 @@ public enum CausalICTDetector {
             } else if c0.low > c2.high && c1.isBearish {
                 let top = c0.low
                 let bottom = c2.high
+                let ceMidpoint = (top + bottom) * 0.5
                 var mitigated: Int? = nil
                 if i + 1 <= lastIdx {
                     for j in (i + 1)...lastIdx {
-                        if candles[j].high >= bottom {
+                        if candles[j].high >= ceMidpoint {
                             mitigated = j
                             break
                         }

@@ -5,6 +5,8 @@ import SignalEngine
 // MARK: - Multi-Theme Presets & Liquid Glass Intensity
 
 public enum TerminalThemePreset: String, Codable, Sendable, CaseIterable, Identifiable {
+    case opalLiquidGlass = "opalLiquidGlass"
+    case prismAurora = "prismAurora"
     case champagneObsidian = "champagneObsidian"
     case emeraldDesk = "emeraldDesk"
     case midnightCobalt = "midnightCobalt"
@@ -14,6 +16,8 @@ public enum TerminalThemePreset: String, Codable, Sendable, CaseIterable, Identi
 
     public var displayName: String {
         switch self {
+        case .opalLiquidGlass: return "Opal Liquid Glass"
+        case .prismAurora: return "Prism Aurora"
         case .champagneObsidian: return "Champagne Obsidian"
         case .emeraldDesk: return "Emerald Desk"
         case .midnightCobalt: return "Midnight Cobalt"
@@ -23,6 +27,8 @@ public enum TerminalThemePreset: String, Codable, Sendable, CaseIterable, Identi
 
     public var subtitle: String {
         switch self {
+        case .opalLiquidGlass: return "Pearlescent iOS Liquid Glass with pastel aurora refraction"
+        case .prismAurora: return "Cosmic dark Liquid Glass with cyan, violet & emerald light"
         case .champagneObsidian: return "Obsidian slate with warm champagne gold accents"
         case .emeraldDesk: return "Deep trading desk slate with crisp emerald highlights"
         case .midnightCobalt: return "Midnight navy surfaces with sapphire accents"
@@ -32,6 +38,8 @@ public enum TerminalThemePreset: String, Codable, Sendable, CaseIterable, Identi
 
     public var swatchBackgroundHex: UInt32 {
         switch self {
+        case .opalLiquidGlass: return 0xF4F7FC
+        case .prismAurora: return 0x060812
         case .champagneObsidian: return 0x0B0D11
         case .emeraldDesk: return 0x07110E
         case .midnightCobalt: return 0x080E1A
@@ -41,6 +49,8 @@ public enum TerminalThemePreset: String, Codable, Sendable, CaseIterable, Identi
 
     public var swatchAccentHex: UInt32 {
         switch self {
+        case .opalLiquidGlass: return 0x4652DF
+        case .prismAurora: return 0x38BDF8
         case .champagneObsidian: return 0xDEB853
         case .emeraldDesk: return 0x10B981
         case .midnightCobalt: return 0x38BDF8
@@ -50,11 +60,18 @@ public enum TerminalThemePreset: String, Codable, Sendable, CaseIterable, Identi
 
     public var swatchSecondaryHex: UInt32 {
         switch self {
+        case .opalLiquidGlass: return 0xDFF6F0
+        case .prismAurora: return 0x182038
         case .champagneObsidian: return 0x1A1E26
         case .emeraldDesk: return 0x12241E
         case .midnightCobalt: return 0x152238
         case .ivoryInstitutional: return 0xE7E2D6
         }
+    }
+
+    /// True for modern luminous Liquid Glass presets (Opal Daylight / Prism Aurora).
+    public var isLiquidGlassModern: Bool {
+        self == .opalLiquidGlass || self == .prismAurora
     }
 }
 
@@ -353,6 +370,10 @@ public struct ConfluencePalette: Sendable {
         // Preset accent color (WCAG AA light gold #85600E >= 5.3:1 on white)
         let accentHex: UInt32
         switch themePreset {
+        case .opalLiquidGlass:
+            accentHex = isLight ? 0x4652DF : 0x60A5FA
+        case .prismAurora:
+            accentHex = isLight ? 0x4652DF : 0x38BDF8
         case .champagneObsidian:
             accentHex = isLight ? 0x85600E : 0xE6BE68
         case .emeraldDesk:
@@ -363,7 +384,9 @@ public struct ConfluencePalette: Sendable {
             accentHex = isLight ? 0x85600E : 0xF5D68E
         }
 
-        let mutedSlateHex: UInt32 = isLight ? 0x475569 : 0x94A3B8
+        let mutedSlateHex: UInt32 = themePreset.isLiquidGlassModern
+            ? (isLight ? 0x0284C7 : 0x38BDF8)
+            : (isLight ? 0x475569 : 0x94A3B8)
         let longColor = Color(hex: longHex)
         let shortColor = Color(hex: shortHex)
         let accentColor = Color(hex: accentHex)
@@ -371,7 +394,7 @@ public struct ConfluencePalette: Sendable {
         let mutedSlate = Color(hex: mutedSlateHex)
 
         // Adaptive ink on filled accent / destructive pills
-        let onAccentInk: Color = isLight ? .white : Color(hex: 0x06080D)
+        let onAccentInk: Color = isLight ? .white : (themePreset.isLiquidGlassModern ? Color(hex: 0x060812) : Color(hex: 0x06080D))
         let onDestructiveInk: Color = .white
 
         // Surface hierarchy by light / OLED / preset
@@ -385,6 +408,11 @@ public struct ConfluencePalette: Sendable {
 
         if isLight {
             switch themePreset {
+            case .opalLiquidGlass, .prismAurora:
+                canvasHex = 0xF4F7FC
+                surfaceHex = 0xFFFFFF
+                elevatedHex = increaseContrast ? 0xDCE6F5 : 0xECF2FA
+                modalHex = 0xFFFFFF
             case .ivoryInstitutional:
                 canvasHex = 0xF5F2EB
                 surfaceHex = 0xFFFDF9
@@ -406,9 +434,9 @@ public struct ConfluencePalette: Sendable {
                 elevatedHex = increaseContrast ? 0xE4DFD4 : 0xEFECE4
                 modalHex = 0xFFFDF9
             }
-            primaryInkHex = 0x090D16
-            secondaryInkHex = increaseContrast ? 0x1F2937 : 0x4B5563
-            tertiaryInkHex = increaseContrast ? 0x374151 : 0x596270
+            primaryInkHex = 0x0B1120
+            secondaryInkHex = increaseContrast ? 0x1F2937 : 0x475569
+            tertiaryInkHex = increaseContrast ? 0x374151 : 0x64748B
         } else if isOLED {
             canvasHex = 0x000000
             surfaceHex = 0x090C11
@@ -420,6 +448,11 @@ public struct ConfluencePalette: Sendable {
             tertiaryInkHex = increaseContrast ? 0xA8B5C9 : 0x8490A4
         } else {
             switch themePreset {
+            case .opalLiquidGlass, .prismAurora:
+                canvasHex = 0x060812
+                surfaceHex = 0x101628
+                elevatedHex = 0x1A2340
+                modalHex = 0x0B1020
             case .champagneObsidian:
                 canvasHex = 0x040507
                 surfaceHex = 0x0B0E14
@@ -441,18 +474,25 @@ public struct ConfluencePalette: Sendable {
                 elevatedHex = 0x221F19
                 modalHex = 0x14120E
             }
-            primaryInkHex = 0xF8F5EE
+            primaryInkHex = themePreset.isLiquidGlassModern ? 0xF8FAFC : 0xF8F5EE
             secondaryInkHex = increaseContrast ? 0xCBD5E1 : 0xABB5C4
             // WCAG 2.1 AA Dark tertiaryInk (#8490A4 >= 5.1:1 on #0B0E14 / #040507)
             tertiaryInkHex = increaseContrast ? 0xA8B5C9 : 0x8490A4
         }
 
-        let borderColor: Color = isLight
-            ? (increaseContrast ? Color(hex: 0x64748B) : Color(hex: 0x85600E, opacity: 0.14))
-            : (increaseContrast ? Color(hex: 0x94A3B8, opacity: 0.45) : Color(hex: 0xE6BE68, opacity: 0.18))
+        let borderColor: Color
+        if themePreset.isLiquidGlassModern {
+            borderColor = isLight
+                ? (increaseContrast ? Color(hex: 0x64748B) : Color.white.opacity(0.85))
+                : (increaseContrast ? Color(hex: 0x94A3B8, opacity: 0.55) : Color.white.opacity(0.18))
+        } else {
+            borderColor = isLight
+                ? (increaseContrast ? Color(hex: 0x64748B) : Color(hex: 0x85600E, opacity: 0.14))
+                : (increaseContrast ? Color(hex: 0x94A3B8, opacity: 0.45) : Color(hex: 0xE6BE68, opacity: 0.18))
+        }
         let hairlineColor: Color = isLight
-            ? Color.black.opacity(increaseContrast ? 0.16 : 0.07)
-            : Color.white.opacity(increaseContrast ? 0.20 : 0.09)
+            ? Color.black.opacity(increaseContrast ? 0.16 : 0.08)
+            : Color.white.opacity(increaseContrast ? 0.20 : 0.10)
 
         let glassTintAlpha: Double
         let glassBorderAlpha: Double
@@ -464,17 +504,19 @@ public struct ConfluencePalette: Sendable {
             glassTintAlpha = isLight ? 0.80 : 0.78
             glassBorderAlpha = isLight ? 0.14 : 0.22
         case .standard:
-            glassTintAlpha = isLight ? 0.65 : 0.74
-            glassBorderAlpha = isLight ? 0.16 : 0.28
+            glassTintAlpha = isLight ? 0.68 : 0.66
+            glassBorderAlpha = isLight ? 0.22 : 0.28
         case .immersive:
-            glassTintAlpha = isLight ? 0.48 : 0.66
-            glassBorderAlpha = isLight ? 0.20 : 0.34
+            glassTintAlpha = isLight ? 0.52 : 0.56
+            glassBorderAlpha = isLight ? 0.28 : 0.34
         }
 
         let glassTint = Color(hex: surfaceHex, opacity: glassTintAlpha)
-        let glassBorder = isLight
-            ? Color(hex: 0x85600E, opacity: increaseContrast ? 0.34 : glassBorderAlpha)
-            : Color(hex: 0xE6BE68, opacity: increaseContrast ? 0.42 : glassBorderAlpha)
+        let glassBorder: Color = themePreset.isLiquidGlassModern
+            ? Color.white.opacity(isLight ? 0.90 : 0.24)
+            : (isLight
+                ? Color(hex: 0x85600E, opacity: increaseContrast ? 0.34 : glassBorderAlpha)
+                : Color(hex: 0xE6BE68, opacity: increaseContrast ? 0.42 : glassBorderAlpha))
         let glassOpaqueFallback = Color(hex: elevatedHex)
 
         let chartPalette = ConfluenceChartPalette(

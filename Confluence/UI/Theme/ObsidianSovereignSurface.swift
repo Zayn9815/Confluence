@@ -188,6 +188,9 @@ public struct ObsidianSovereignBackdropView: View {
         ZStack {
             if reduceTransparency {
                 palette.canvas
+            } else if palette.themePreset.isLiquidGlassModern {
+                // Futuristic iOS 26/27 Liquid Glass pastel/aurora mesh canvas (static cached GPU layer -> zero battery drain)
+                liquidGlassAuroraBackdrop
             } else {
                 // Metal stitchable colorEffect shader (zero idle animation timer -> zero battery drain)
                 GeometryReader { geo in
@@ -205,7 +208,6 @@ public struct ObsidianSovereignBackdropView: View {
                 if !palette.isLight {
                     // Subtle upper-right planetary limb & micro gold starfield (static cached GPU layer)
                     Canvas { context, size in
-                        // Subtle upper-right golden horizon arc
                         let arcCenter = CGPoint(x: size.width * 0.86, y: size.height * 0.14)
                         let arcRadius = size.width * 0.48
                         var arcPath = Path()
@@ -230,7 +232,6 @@ public struct ObsidianSovereignBackdropView: View {
                             lineWidth: 1.25
                         )
 
-                        // Deterministic micro-constellation gold dust particles (zero randomness / zero redraw)
                         let stars: [(CGFloat, CGFloat, CGFloat, Double)] = [
                             (0.09, 0.06, 1.3, 0.35), (0.24, 0.11, 1.0, 0.25), (0.42, 0.04, 1.4, 0.30),
                             (0.61, 0.09, 1.1, 0.42), (0.76, 0.05, 1.6, 0.50), (0.91, 0.13, 1.2, 0.40),
@@ -251,12 +252,81 @@ public struct ObsidianSovereignBackdropView: View {
         .ignoresSafeArea()
         .allowsHitTesting(false)
     }
+
+    private var liquidGlassAuroraBackdrop: some View {
+        GeometryReader { geo in
+            let w = max(geo.size.width, 1)
+            let h = max(geo.size.height, 1)
+            ZStack {
+                palette.canvas
+
+                if palette.isLight {
+                    // Opal Daylight pastel liquid-color mesh aura (sky-cyan, lavender, mint, warm peach)
+                    Circle()
+                        .fill(Color(hex: 0x6CE4FF, opacity: 0.34))
+                        .frame(width: w * 0.92, height: w * 0.92)
+                        .blur(radius: 75)
+                        .position(x: w * 0.22, y: h * 0.16)
+
+                    Circle()
+                        .fill(Color(hex: 0xC6B2FF, opacity: 0.30))
+                        .frame(width: w * 0.86, height: w * 0.86)
+                        .blur(radius: 80)
+                        .position(x: w * 0.82, y: h * 0.18)
+
+                    Circle()
+                        .fill(Color(hex: 0x7CF2D0, opacity: 0.28))
+                        .frame(width: w * 0.85, height: w * 0.85)
+                        .blur(radius: 80)
+                        .position(x: w * 0.18, y: h * 0.56)
+
+                    Circle()
+                        .fill(Color(hex: 0xFFCFB3, opacity: 0.30))
+                        .frame(width: w * 0.80, height: w * 0.80)
+                        .blur(radius: 80)
+                        .position(x: w * 0.88, y: h * 0.62)
+
+                    Circle()
+                        .fill(Color(hex: 0x7CE3FF, opacity: 0.24))
+                        .frame(width: w * 0.90, height: w * 0.90)
+                        .blur(radius: 85)
+                        .position(x: w * 0.50, y: h * 0.92)
+                } else {
+                    // Prism Aurora cosmic dark liquid-color mesh aura (electric cyan, royal violet, emerald, magenta)
+                    Circle()
+                        .fill(Color(hex: 0x06B6D4, opacity: 0.26))
+                        .frame(width: w * 0.90, height: w * 0.90)
+                        .blur(radius: 85)
+                        .position(x: w * 0.20, y: h * 0.24)
+
+                    Circle()
+                        .fill(Color(hex: 0x8B5CF6, opacity: 0.24))
+                        .frame(width: w * 0.88, height: w * 0.88)
+                        .blur(radius: 90)
+                        .position(x: w * 0.84, y: h * 0.28)
+
+                    Circle()
+                        .fill(Color(hex: 0x10B981, opacity: 0.18))
+                        .frame(width: w * 0.82, height: w * 0.82)
+                        .blur(radius: 90)
+                        .position(x: w * 0.16, y: h * 0.68)
+
+                    Circle()
+                        .fill(Color(hex: 0xEC4899, opacity: 0.18))
+                        .frame(width: w * 0.78, height: w * 0.78)
+                        .blur(radius: 90)
+                        .position(x: w * 0.86, y: h * 0.72)
+                }
+            }
+        }
+        .drawingGroup()
+    }
 }
 
-// MARK: - Sovereign Smoked-Glass Card Modifier
+// MARK: - Sovereign & Liquid Glass Card Modifier
 
-/// Smoked obsidian glass card surface with directional 1pt luminous rim gradient,
-/// top-edge specular sheen, ambient under-glow, and Light Mode / Reduce Transparency legibility.
+/// Luminous Liquid Glass card surface (Opal Daylight / Prism Aurora) with glossy top specular rim,
+/// soft frosted translucency, ambient depth shadow, and legacy Obsidian Sovereign compatibility.
 public struct SovereignGlassCardModifier: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
@@ -268,7 +338,7 @@ public struct SovereignGlassCardModifier: ViewModifier {
     public init(
         palette: ConfluencePalette,
         accent: Color? = nil,
-        cornerRadius: CGFloat = 18,
+        cornerRadius: CGFloat = 20,
         glowIntensity: Double = 0.22
     ) {
         self.palette = palette
@@ -281,7 +351,83 @@ public struct SovereignGlassCardModifier: ViewModifier {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let rimAccent = accent ?? palette.champagneGold
 
-        if palette.isLight {
+        if palette.themePreset.isLiquidGlassModern {
+            if palette.isLight {
+                // Approved Opal Daylight Liquid Glass (IMG_0919): luminous frosted white + specular rim + airy lift
+                let fillOpacity: Double = (reduceTransparency || palette.glassIntensity == .off) ? 0.96 : 0.74
+                content
+                    .background {
+                        ZStack {
+                            if !reduceTransparency && palette.glassIntensity != .off {
+                                shape.fill(.ultraThinMaterial)
+                            }
+                            shape.fill(Color.white.opacity(fillOpacity))
+                            if let accent {
+                                LinearGradient(
+                                    colors: [accent.opacity(0.06), .clear],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                                .clipShape(shape)
+                            }
+                        }
+                        .shadow(color: Color(hex: 0x3B4B75, opacity: 0.08), radius: 14, x: 0, y: 6)
+                        .shadow(color: Color.white.opacity(0.65), radius: 2, x: 0, y: -1)
+                    }
+                    .overlay(
+                        shape.strokeBorder(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(0.96),
+                                    accent?.opacity(0.32) ?? Color(hex: 0xCBD5E1, opacity: 0.42),
+                                    Color.white.opacity(0.75)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: accent != nil ? 1.15 : 0.95
+                        )
+                    )
+            } else {
+                // Prism Aurora Dark Liquid Glass: translucent refractive card with crisp iridescent edge
+                let fillOpacity: Double = (reduceTransparency || palette.glassIntensity == .off) ? 0.96 : 0.56
+                content
+                    .background {
+                        ZStack {
+                            if !reduceTransparency && palette.glassIntensity != .off {
+                                shape.fill(.ultraThinMaterial)
+                            }
+                            shape.fill(palette.surface.opacity(fillOpacity))
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(0.10),
+                                    rimAccent.opacity(0.05),
+                                    .clear
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                            .clipShape(shape)
+                        }
+                        .shadow(color: rimAccent.opacity(min(0.30, max(0.08, glowIntensity))), radius: 14, x: 0, y: 6)
+                    }
+                    .overlay(
+                        shape.strokeBorder(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(0.45),
+                                    rimAccent.opacity(0.35),
+                                    Color.white.opacity(0.10),
+                                    Color(hex: 0xA855F7, opacity: 0.25)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 1.0
+                        )
+                    )
+            }
+        } else if palette.isLight {
             content
                 .background(
                     shape
@@ -323,7 +469,6 @@ public struct SovereignGlassCardModifier: ViewModifier {
                             shape.fill(.ultraThinMaterial)
                         }
                         shape.fill(palette.surface.opacity(fillOpacity))
-                        // Subtle top-edge specular sheen
                         LinearGradient(
                             colors: [
                                 Color.white.opacity(0.07),
@@ -346,7 +491,6 @@ public struct SovereignGlassCardModifier: ViewModifier {
                     shape.strokeBorder(rimGradient, lineWidth: accent != nil ? 1.1 : 0.85)
                 )
                 .overlay(alignment: .top) {
-                    // Razor-thin top specular highlight bar
                     Capsule()
                         .fill(
                             LinearGradient(
@@ -367,7 +511,7 @@ public extension View {
     func sovereignGlassCard(
         palette: ConfluencePalette,
         accent: Color? = nil,
-        cornerRadius: CGFloat = 18,
+        cornerRadius: CGFloat = 20,
         glowIntensity: Double = 0.22
     ) -> some View {
         modifier(

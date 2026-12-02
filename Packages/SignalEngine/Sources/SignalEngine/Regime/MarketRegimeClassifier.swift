@@ -30,11 +30,14 @@ public struct RegimeAssessment: Codable, Sendable, Equatable {
 
 public enum MarketRegimeClassifier {
     /// Strictly causal regime classification computed solely from candles[0...endIndex].
+    /// Uses Wilder's RMA ATR(14) z-score, Kaufman Efficiency Ratio, and a timeframe-aware ~24h shock window
+    /// so orderly multi-week 4H/1D trends never false-trigger `.crisis`.
     /// Hard code rule: on `.crisis`, ALWAYS sets `riskState = .reduce`.
     public static func classify(
         candles: [Candle],
         upTo endIndex: Int? = nil,
-        marketClass: MarketClass = .crypto
+        marketClass: MarketClass = .crypto,
+        timeframe: Timeframe = .h1
     ) -> RegimeAssessment {
         let lastIdx = min(endIndex ?? (candles.count - 1), candles.count - 1)
         guard lastIdx >= 20, candles[lastIdx].close.isFinite, candles[lastIdx].close > 0 else {
@@ -63,16 +66,21 @@ public enum MarketRegimeClassifier {
             }
         }
 
-        // 14-bar ATR computed directly per window (avoids floating-point cancellation drift)
+        // 14-bar Wilder RMA ATR series (strictly causal & prefix-invariant, matching TradingView ATR)
         let atrWindow = 14
         var atrSeries: [Double] = []
         atrSeries.reserveCapacity(max(0, lastIdx - atrWindow + 2))
-        for i in (atrWindow - 1)...lastIdx {
-            var sliceSum = 0.0
-            for j in (i - atrWindow + 1)...i {
-                sliceSum += trs[j]
+        var runningATR = 0.0
+        for j in 0..<atrWindow {
+            runningATR += trs[j]
+        }
+        runningATR = max(0.0, runningATR / Double(atrWindow))
+        atrSeries.append(runningATR)
+        if atrWindow <= lastIdx {
+            for i in atrWindow...lastIdx {
+                runningATR = max(0.0, ((runningATR * Double(atrWindow - 1)) + trs[i]) / Double(atrWindow))
+                atrSeries.append(runningATR)
             }
-            atrSeries.append(max(0.0, sliceSum / Double(atrWindow)))
         }
 
         let currentATR = atrSeries.last ?? 0.0
@@ -104,8 +112,9 @@ public enum MarketRegimeClassifier {
         }
         let efficiencyRatio = (pathLength.isFinite && pathLength > relEps) ? min(1.0, max(0.0, netMove / pathLength)) : 0.0
 
-        // Shock / drawdown & squeeze run-up check over last 24 bars + single-bar shock (asset-class calibrated)
-        let shockStart = max(0, lastIdx - 24)
+        // Timeframe-aware shock window (~24h intraday, max 6 bars on 4H, max 3 bars on 1D)
+        let shockWindowBars = max(2, min(24, Int((24.0 * 3_600.0 / max(timeframe.seconds, 60.0)).rounded())))
+        let shockStart = max(0, lastIdx - shockWindowBars)
         var peakHigh: Double? = nil
         var troughLow: Double? = nil
         for i in shockStart...lastIdx {
@@ -140,8 +149,12 @@ public enum MarketRegimeClassifier {
         case .crypto: crisisDrawdownThreshold = 12.0
         }
 
+        // Orderly bull trends do not trip crisis unless accompanied by panic volatility expansion
+        let isCrashShock = downsideDDPct >= crisisDrawdownThreshold
+        let isBlowoffVolatilityShock = upsideRunUpPct >= crisisDrawdownThreshold && (atrZScore >= 2.0 || lastBarTRMultiple >= 2.8)
+
         // Hard deterministic classification
-        if atrZScore >= 3.0 || lastBarTRMultiple >= 4.2 || drawdownPct >= crisisDrawdownThreshold {
+        if atrZScore >= 3.0 || lastBarTRMultiple >= 4.2 || isCrashShock || isBlowoffVolatilityShock {
             return RegimeAssessment(
                 regime: .crisis,
                 riskState: .reduce,

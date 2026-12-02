@@ -74,7 +74,8 @@ public enum SignalEngine {
         guard entrySeries.report.isUsable else {
             let fallbackRegime = MarketRegimeClassifier.classify(
                 candles: entrySeries.candles,
-                marketClass: asset.marketClass
+                marketClass: asset.marketClass,
+                timeframe: timeframe
             )
             return EngineAnalysisOutput(
                 signal: nil,
@@ -132,7 +133,7 @@ public enum SignalEngine {
             signal: eval.signal,
             hygieneReport: entrySeries.report,
             regimeAssessment: eval.regime,
-            activeTraps: eval.traps.filter(\.isActionable),
+            activeTraps: eval.traps.filter { $0.isActionable && ($0.score ?? 0.0) >= 50.0 },
             preNewsShield: eval.preShield,
             macroImpulse: eval.latestMacro
         )
@@ -207,7 +208,7 @@ public enum SignalEngine {
         orderFlowSnapshot: OrderFlowSnapshot? = nil,
         isLiveEvaluation: Bool = true
     ) -> DetailedSanitizedEvaluation {
-        let regime = MarketRegimeClassifier.classify(candles: entryCandles, marketClass: asset.marketClass)
+        let regime = MarketRegimeClassifier.classify(candles: entryCandles, marketClass: asset.marketClass, timeframe: timeframe)
         let enabled = config.enabledStrategies
         let ict = CausalICTDetector.analyze(candles: entryCandles, weights: config.historicalReliabilityWeights, enabled: enabled)
         let candlestick = CandlestickPatternDetector.detect(candles: entryCandles, weights: config.historicalReliabilityWeights, enabled: enabled)

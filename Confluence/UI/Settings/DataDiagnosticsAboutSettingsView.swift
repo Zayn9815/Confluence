@@ -14,8 +14,6 @@ public struct DataDiagnosticsAboutSettingsView: View {
     @State private var backupStatusMessage: String?
     @State private var backupStatusIsError = false
     @State private var preparedBackupURL: URL?
-    @State private var preparedLedgerCSVURL: URL?
-    @State private var preparedJournalCSVURL: URL?
 
     public init(coordinator: MarketScannerCoordinator, palette: ConfluencePalette) {
         self.coordinator = coordinator
@@ -23,35 +21,47 @@ public struct DataDiagnosticsAboutSettingsView: View {
     }
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.5.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.0"
     }
 
     public var body: some View {
         Form {
             Section {
+                NavigationLink {
+                    DiagnosticsHubView(coordinator: coordinator, palette: palette)
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "sparkles.rectangle.stack")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(palette.champagneGold)
+                            .frame(width: 26)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Logs & Trade Forensics")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(palette.primaryInk)
+                            Text("System/Crash Logs · 5d/7d AI Trade Analysis Export")
+                                .font(.caption)
+                                .foregroundStyle(palette.secondaryInk)
+                        }
+                    }
+                }
+            } header: {
+                SettingsSectionHeader("Logs & Analysis", helpKey: .diagnosticsAndLogs)
+            } footer: {
+                Text("Two clean sections: System Logs (crashes, errors & normal logs) and Trade Forensics (5-day / 7-day per-trade analysis bundle ready for Antigravity).")
+            }
+
+            Section {
                 if let backupURL = preparedBackupURL {
                     ShareLink(item: backupURL) {
-                        Label("Share Backup File", systemImage: "square.and.arrow.up")
+                        Label("Share Full Backup File", systemImage: "square.and.arrow.up")
                     }
                 } else {
                     Button {
                         preparedBackupURL = coordinator.exportBackupArchiveURL()
                     } label: {
-                        Label("Prepare Backup File", systemImage: "externaldrive.badge.plus")
+                        Label("Export Full Backup (JSON)", systemImage: "externaldrive.badge.plus")
                     }
-                }
-
-                Button {
-                    if let json = coordinator.exportBackupJSONString() {
-                        UIPasteboard.general.string = json
-                        backupStatusIsError = false
-                        backupStatusMessage = "Copied redacted backup JSON to clipboard (\(json.count) chars)."
-                    } else {
-                        backupStatusIsError = true
-                        backupStatusMessage = "Could not serialize backup JSON."
-                    }
-                } label: {
-                    Label("Copy Backup JSON to Clipboard", systemImage: "doc.on.doc")
                 }
 
                 Picker("Restore Mode", selection: $importMode) {
@@ -83,31 +93,7 @@ public struct DataDiagnosticsAboutSettingsView: View {
                         backupStatusMessage = error.localizedDescription
                     }
                 } label: {
-                    Label("Restore Backup From Clipboard JSON", systemImage: "doc.on.clipboard")
-                }
-
-                if let ledgerCSV = preparedLedgerCSVURL {
-                    ShareLink(item: ledgerCSV) {
-                        Label("Share Trade Ledger (Spreadsheet)", systemImage: "square.and.arrow.up")
-                    }
-                } else {
-                    Button {
-                        preparedLedgerCSVURL = coordinator.exportTradeLedgerCSVURL()
-                    } label: {
-                        Label("Export Trade Ledger (Spreadsheet)", systemImage: "tablecells")
-                    }
-                }
-
-                if let journalCSV = preparedJournalCSVURL {
-                    ShareLink(item: journalCSV) {
-                        Label("Share Signal Journal (Spreadsheet)", systemImage: "square.and.arrow.up")
-                    }
-                } else {
-                    Button {
-                        preparedJournalCSVURL = coordinator.exportJournalCSVURL()
-                    } label: {
-                        Label("Export Signal Journal (Spreadsheet)", systemImage: "book.pages")
-                    }
+                    Label("Restore From Clipboard JSON", systemImage: "doc.on.clipboard")
                 }
 
                 if let msg = backupStatusMessage {
@@ -118,30 +104,7 @@ public struct DataDiagnosticsAboutSettingsView: View {
             } header: {
                 SettingsSectionHeader(SettingHelpKey.backupAndRestore.copy.label, helpKey: .backupAndRestore)
             } footer: {
-                Text("Backups include settings, signals, outcomes, trade ledger, and automatic Signal Journal entries (`schemaVersion = 2`, previous v1 files remain importable). Keychain keys are NEVER exported, and every file passes through SecretRedactor.")
-            }
-
-            Section {
-                NavigationLink {
-                    DiagnosticsHubView(coordinator: coordinator, palette: palette)
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "stethoscope")
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(palette.trapAmber)
-                            .frame(width: 26)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Logs, Feed Health & Trade Ledger")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(palette.primaryInk)
-                            Text("\(coordinator.diagnosticLog.entries.count) logs · \(coordinator.diagnosticLog.errorOnlyCount) errors · \(coordinator.crashLogStore.entries.count) crashes")
-                                .font(.caption)
-                                .foregroundStyle(palette.secondaryInk)
-                        }
-                    }
-                }
-            } header: {
-                SettingsSectionHeader(SettingHelpKey.diagnosticsAndLogs.copy.label, helpKey: .diagnosticsAndLogs)
+                Text("Keychain API keys are never included in backups, and every export is scrubbed by SecretRedactor.")
             }
 
             Section("Learning, Legal & About") {

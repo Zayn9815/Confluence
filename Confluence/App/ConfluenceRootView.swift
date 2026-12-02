@@ -147,92 +147,37 @@ public struct ConfluenceRootView: View {
     }
 
     private var sovereignFloatingBottomDock: some View {
-        ZStack {
-            // Smoked-glass capsule dock bar
-            HStack(spacing: 0) {
-                dockTabButton(title: "Signals", icon: "waveform.path.ecg", tag: 0)
-                dockTabButton(title: "News", icon: "newspaper", tag: 1)
-
-                // Spacer slot for center elevated diamond emblem (Stats & Journal)
-                Spacer()
-                    .frame(width: 72)
-
-                dockTabButton(title: "Markets", icon: "chart.bar.fill", tag: 2)
-                dockTabButton(title: "Settings", icon: "gearshape.fill", tag: 4)
-            }
-            .padding(.horizontal, 8)
-            .frame(height: 62)
-            .sovereignGlassCard(
-                palette: palette,
-                accent: palette.champagneGold,
-                cornerRadius: 31,
-                glowIntensity: 0.22
-            )
-
-            // Center Elevated Glowing Gold Confluence Emblem -> Stats & Journal (Tab 3)
-            let isStatsSelected = (selectedTab == 3)
-            Button {
-                selectTab(3)
-            } label: {
-                ZStack {
-                    Circle()
-                        .fill(
-                            RadialGradient(
-                                colors: [
-                                    palette.champagneGold.opacity(isStatsSelected ? 0.42 : 0.24),
-                                    palette.isLight ? palette.surface : Color(hex: 0x0A0D14, opacity: 0.96)
-                                ],
-                                center: .center,
-                                startRadius: 4,
-                                endRadius: 34
-                            )
-                        )
-                        .frame(width: 62, height: 62)
-                        .overlay(
-                            Circle()
-                                .strokeBorder(
-                                    LinearGradient(
-                                        colors: [
-                                            Color(hex: 0xFFF2C6),
-                                            palette.champagneGold,
-                                            palette.champagneGold.opacity(0.45)
-                                        ],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    ),
-                                    lineWidth: isStatsSelected ? 2.0 : 1.35
-                                )
-                        )
-                        .shadow(
-                            color: palette.champagneGold.opacity(isStatsSelected ? 0.65 : 0.36),
-                            radius: isStatsSelected ? 14 : 9,
-                            y: 2
-                        )
-
-                    ConfluenceBrandMark(size: 32, isLight: palette.isLight, showGlow: true)
-                }
-            }
-            .buttonStyle(.plain)
-            .offset(y: -12)
-            .accessibilityLabel("Stats and Signal Journal")
-            .accessibilityAddTraits(isStatsSelected ? .isSelected : [])
+        HStack(spacing: 2) {
+            dockTabButton(title: "Signals", icon: "dot.radiowaves.left.and.right", tag: 0, activeTint: palette.themePreset.isLiquidGlassModern ? Color(hex: 0x0EA5E9) : palette.champagneGold)
+            dockTabButton(title: "Journal", icon: "book.closed.fill", tag: 3, activeTint: palette.themePreset.isLiquidGlassModern ? Color(hex: 0x6366F1) : palette.champagneGold)
+            dockTabButton(title: "News", icon: "newspaper.fill", tag: 1, activeTint: palette.themePreset.isLiquidGlassModern ? Color(hex: 0xEC4899) : palette.champagneGold)
+            dockTabButton(title: "Markets", icon: "chart.bar.fill", tag: 2, activeTint: palette.themePreset.isLiquidGlassModern ? palette.longEmerald : palette.champagneGold)
+            dockTabButton(title: "Settings", icon: "gearshape.fill", tag: 4, activeTint: palette.themePreset.isLiquidGlassModern ? Color(hex: 0x4652DF) : palette.champagneGold)
         }
-        .frame(height: 72)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .frame(height: 64)
+        .sovereignGlassCard(
+            palette: palette,
+            accent: nil,
+            cornerRadius: 32,
+            glowIntensity: 0.14
+        )
     }
 
-    private func dockTabButton(title: String, icon: String, tag: Int) -> some View {
+    private func dockTabButton(title: String, icon: String, tag: Int, activeTint: Color) -> some View {
         let isSelected = (selectedTab == tag)
         return Button {
             selectTab(tag)
         } label: {
             VStack(spacing: 3) {
                 Image(systemName: icon)
-                    .font(.system(size: 16, weight: isSelected ? .bold : .medium))
-                    .foregroundStyle(isSelected ? palette.champagneGold : palette.secondaryInk)
-                    .shadow(color: isSelected ? palette.champagneGold.opacity(0.55) : .clear, radius: 6)
+                    .font(.system(size: 17, weight: isSelected ? .bold : .medium))
+                    .foregroundStyle(isSelected ? activeTint : palette.secondaryInk.opacity(0.75))
+                    .shadow(color: isSelected ? activeTint.opacity(palette.isLight ? 0.25 : 0.55) : .clear, radius: 6)
                 Text(title)
-                    .font(.system(size: 9.5, weight: isSelected ? .bold : .medium))
-                    .foregroundStyle(isSelected ? palette.champagneGold : palette.secondaryInk)
+                    .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? palette.primaryInk : palette.secondaryInk)
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -240,14 +185,12 @@ public struct ConfluenceRootView: View {
                 if isSelected {
                     Capsule()
                         .fill(
-                            RadialGradient(
-                                colors: [palette.champagneGold.opacity(palette.isLight ? 0.16 : 0.22), .clear],
-                                center: .center,
-                                startRadius: 2,
-                                endRadius: 34
-                            )
+                            palette.isLight
+                                ? activeTint.opacity(0.11)
+                                : activeTint.opacity(0.18)
                         )
-                        .padding(.vertical, 4)
+                        .padding(.vertical, 2)
+                        .padding(.horizontal, 2)
                 }
             }
         }

@@ -7,6 +7,14 @@ public enum SignalFeedFilter: String, CaseIterable, Identifiable {
     case weak = "Filtered"
 
     public var id: String { rawValue }
+
+    public var chipLabel: String {
+        switch self {
+        case .strong: return "Strong 70%+"
+        case .traps: return "Traps 50%+"
+        case .weak: return "Filtered 50%+"
+        }
+    }
 }
 
 public struct SignalsTabView: View {
@@ -57,14 +65,25 @@ public struct SignalsTabView: View {
 
     private var filteredSignals: [TradeSignal] {
         coordinator.displaySignals.filter { sig in
+            guard sig.confidencePercent >= 50.0 else { return false }
             if let market = selectedMarket, sig.marketClass != market {
                 return false
             }
             switch feedFilter {
-            case .strong: return sig.category == .strongSignal
-            case .traps: return sig.category == .trapAlert
-            case .weak: return sig.category == .weakSignal && coordinator.settings.payload.showWeakFilteredSignals
+            case .strong: return sig.category == .strongSignal && sig.confidencePercent >= 70.0
+            case .traps: return sig.category == .trapAlert && sig.confidencePercent >= 50.0
+            case .weak: return sig.category == .weakSignal && sig.confidencePercent >= 50.0
             }
+        }
+    }
+
+    private var hasActiveCrisis: Bool {
+        let now = Date().timeIntervalSince1970
+        let activeTF = coordinator.settings.payload.entryTimeframe
+        return coordinator.signals.contains { sig in
+            sig.regime == .crisis
+            && sig.timeframe == activeTF
+            && (now - sig.generatedAtEpochSeconds) <= max(activeTF.seconds * 3.0, 7_200.0)
         }
     }
 
@@ -81,10 +100,9 @@ public struct SignalsTabView: View {
         MarketSentimentSnapshot.compute(from: coordinator.signals)
     }
 
-    /// Picks 4 live watchlist assets for the 3D flanking hero cards (USD/JPY, XAU/USD on left; BTC/USDT, NVDA on right),
-    /// falling back gracefully to active watchlist entries if customized.
+    /// Active watchlist instruments shown in the compact horizontal Liquid Glass ticker strip.
     private var heroAssets: [AssetDescriptor] {
-        let preferred = ["USD/JPY", "XAU/USD", "BTC/USDT", "NVDA"]
+        let preferred = ["BTC/USDT", "XAU/USD", "EUR/USD", "US500", "ETH/USDT", "NAS100", "NVDA"]
         let watchlist = coordinator.settings.payload.watchlistSymbols.compactMap { WatchlistDefaults.descriptor(for: $0) }
         let pool = watchlist.isEmpty ? WatchlistDefaults.assets : watchlist
 
@@ -94,12 +112,12 @@ public struct SignalsTabView: View {
                 chosen.append(found)
             }
         }
-        for asset in pool where chosen.count < 4 {
+        for asset in pool where chosen.count < 8 {
             if !chosen.contains(where: { $0.symbol == asset.symbol }) {
                 chosen.append(asset)
             }
         }
-        return Array(chosen.prefix(4))
+        return Array(chosen.prefix(8))
     }
 
     /// Picks 4 live instruments for the bottom `Market Overview` summary card.
@@ -120,49 +138,29 @@ public struct SignalsTabView: View {
         return Array(chosen.prefix(4))
     }
 
-    private var marketInsightText: String {
-        if coordinator.signals.contains(where: { $0.regime == .crisis }) {
-            return "Crisis volatility detected — defensive risk filter active."
-        }
-        if let shield = coordinator.imminentPreNewsEvent {
-            return shield.isBlackoutActive
-                ? "Pre-News Shield active: \(shield.badgeText)."
-                : "Upcoming high-impact event: \(shield.badgeText)."
-        }
-        let highVolCount = coordinator.signals.filter { $0.regime == .highVol }.count
-        if highVolCount > 0 {
-            return "Volatility is elevated across \(highVolCount) market\(highVolCount == 1 ? "" : "s"). Exercise caution."
-        }
-        let strongCount = coordinator.displaySignals.filter { $0.category == .strongSignal }.count
-        if strongCount > 0 {
-            return "\(strongCount) institutional setup\(strongCount == 1 ? "" : "s") aligned on closed candles."
-        }
-        if coordinator.isScanning {
-            return "Scanning live closed candles across active watchlists…"
-        }
-        return "Run a live scan to synthesize multi-market regime & flow."
-    }
-
     public var body: some View {
-        let _ = preNewsTick // lightweight 30s refresh trigger only when an imminent pre-news event is visible
+        let _ = preNewsTick
         NavigationStack {
             ZStack {
                 ObsidianSovereignBackdropView(palette: palette)
 
                 ScrollViewReader { proxy in
                     ScrollView {
-                        VStack(spacing: 12) {
-                            // 1. Editorial Obsidian Sovereign Header
+                        VStack(spacing: 13) {
+                            // 1. Clean Minimalist Liquid Glass Header (Confluence + Scan pill + Bell + Menu)
                             if isSelecting {
                                 selectionHeaderBar
                             } else {
                                 editorialHeader
                             }
 
-                            // 2. Market Insight Glass Pill
-                            marketInsightBar
+                            // 2. Horizontal Scrolling Liquid Glass Watchlist Ticker Chips
+                            liquidWatchlistTickerStrip
 
-                            // 3. Crisis / Pre-News / Net Exposure Compact Alerts (when active)
+                            // 3. Timeframe Capsule Bar (15m · 30m · 1H · 4H · 1D) + Category Tabs (Strong 70%+ / Traps 50%+ / Filtered 50%+)
+                            timeframeAndFilterRibbon
+
+                            // 4. Contextual Compact Alerts (only when genuinely active right now)
                             if let shield = coordinator.imminentPreNewsEvent, shield.isBlackoutActive {
                                 compactAlertBanner(
                                     icon: "exclamationmark.shield.fill",
@@ -170,10 +168,10 @@ public struct SignalsTabView: View {
                                     accent: palette.trapAmber
                                 )
                             }
-                            if coordinator.signals.contains(where: { $0.regime == .crisis }) {
+                            if hasActiveCrisis {
                                 compactAlertBanner(
                                     icon: "bolt.trianglebadge.exclamationmark.fill",
-                                    text: "Crisis volatility regime active — new strong entries blocked.",
+                                    text: "Crisis volatility regime active — new strong entries paused.",
                                     accent: palette.shortCrimson
                                 )
                             }
@@ -195,17 +193,11 @@ public struct SignalsTabView: View {
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 7)
                                 }
-                                .sovereignGlassCard(palette: palette, accent: palette.trapAmber, cornerRadius: 12, glowIntensity: 0.14)
+                                .sovereignGlassCard(palette: palette, accent: palette.trapAmber, cornerRadius: 14, glowIntensity: 0.12)
                             }
 
-                            // 4. Hero Centerpiece: 3D Holographic Globe + 4 Flanking 3D-Tilted Live Watchlist Cards
-                            heroGlobeAndQuotesSection
-
-                            // 5. Timeframe & Filter Ribbon + Category Pills
-                            timeframeAndFilterRibbon
-
-                            // 6. Signals Feed (LazyVStack)
-                            LazyVStack(spacing: 13) {
+                            // 5. Signals Feed (LazyVStack)
+                            LazyVStack(spacing: 14) {
                                 if coordinator.isScanning && filteredSignals.isEmpty {
                                     ForEach(0..<2, id: \.self) { _ in
                                         skeletonCard
@@ -426,75 +418,57 @@ public struct SignalsTabView: View {
         }
     }
 
-    // MARK: - 1. Editorial Obsidian Sovereign Header
+    // MARK: - 1. Minimalist Liquid Glass Header
 
     private var editorialHeader: some View {
         let isDarkActive = (coordinator.settings.payload.appearanceMode == .dark)
             || (coordinator.settings.payload.appearanceMode == .system && colorScheme == .dark)
 
         return HStack(spacing: 10) {
-            HStack(spacing: 10) {
-                ConfluenceBrandMark(size: 32, isLight: palette.isLight, showGlow: true)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Confluence")
-                        .font(.system(size: 22, weight: .semibold, design: .serif))
-                        .foregroundStyle(palette.primaryInk)
-                        .lineLimit(1)
-                    Text("Trade Smarter. Stay Ahead.")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(palette.secondaryInk)
-                        .lineLimit(1)
-                }
-            }
+            Text("Confluence")
+                .font(.system(size: 28, weight: .bold))
+                .foregroundStyle(palette.primaryInk)
+                .lineLimit(1)
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 8)
 
-            HStack(spacing: 7) {
-                // Dark / Light Theme Toggle Pill
-                Button {
-                    coordinator.settings.toggleDarkLightMode(currentlyDark: isDarkActive)
-                } label: {
-                    Image(systemName: isDarkActive ? "sun.max.fill" : "moon.stars.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(palette.champagneGold)
-                        .frame(width: 34, height: 34)
-                        .sovereignGlassCard(palette: palette, accent: palette.champagneGold, cornerRadius: 17, glowIntensity: 0.14)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(isDarkActive ? "Switch to Light Mode" : "Switch to Dark Mode")
-
-                // Live Scan Button
+            HStack(spacing: 8) {
+                // Frosted Liquid Glass Pill Scan Button
                 Button {
                     Task { await coordinator.scanAllMarkets() }
                 } label: {
-                    Group {
+                    HStack(spacing: 6) {
                         if coordinator.isScanning {
                             ProgressView()
                                 .controlSize(.small)
                                 .tint(palette.champagneGold)
                         } else {
-                            Image(systemName: "waveform.path.ecg")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(palette.champagneGold)
+                            Image(systemName: "viewfinder")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(palette.primaryInk)
                         }
+                        Text(coordinator.isScanning ? "Scanning" : "Scan")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(palette.primaryInk)
                     }
-                    .frame(width: 34, height: 34)
-                    .sovereignGlassCard(palette: palette, accent: palette.champagneGold, cornerRadius: 17, glowIntensity: 0.16)
+                    .padding(.horizontal, 14)
+                    .frame(height: 36)
+                    .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 18, glowIntensity: 0.10)
                 }
                 .buttonStyle(.plain)
                 .disabled(coordinator.isScanning)
                 .accessibilityLabel("Scan live markets")
 
-                // Notification Bell with Crimson Unread Badge
+                // Circular Liquid Glass Notification Bell
                 Button {
                     coordinator.isNotificationInboxPresented = true
                 } label: {
                     ZStack(alignment: .topTrailing) {
                         Image(systemName: "bell")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.system(size: 15, weight: .medium))
                             .foregroundStyle(palette.primaryInk)
-                            .frame(width: 34, height: 34)
-                            .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 17, glowIntensity: 0.10)
+                            .frame(width: 36, height: 36)
+                            .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 18, glowIntensity: 0.10)
 
                         if coordinator.unreadNotificationCount > 0 {
                             Text(coordinator.unreadNotificationCount > 99 ? "99+" : "\(coordinator.unreadNotificationCount)")
@@ -510,8 +484,16 @@ public struct SignalsTabView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("Notifications, \(coordinator.unreadNotificationCount) unread")
 
-                // Manage Signals Menu
+                // Clean Overflow Menu (Light/Dark + Select + Delete)
                 Menu {
+                    Button {
+                        coordinator.settings.toggleDarkLightMode(currentlyDark: isDarkActive)
+                    } label: {
+                        Label(isDarkActive ? "Switch to Opal Light" : "Switch to Prism Dark", systemImage: isDarkActive ? "sun.max.fill" : "moon.stars.fill")
+                    }
+
+                    Divider()
+
                     Button {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             isSelecting = true
@@ -521,8 +503,6 @@ public struct SignalsTabView: View {
                         Label("Select Signals", systemImage: "checkmark.circle")
                     }
                     .disabled(filteredSignals.isEmpty)
-
-                    Divider()
 
                     Button(role: .destructive) {
                         confirmDeleteCurrentTab = true
@@ -539,15 +519,15 @@ public struct SignalsTabView: View {
                     .disabled(coordinator.signals.isEmpty)
                 } label: {
                     Image(systemName: "ellipsis")
-                        .font(.system(size: 13, weight: .bold))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(palette.primaryInk)
-                        .frame(width: 34, height: 34)
-                        .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 17, glowIntensity: 0.10)
+                        .frame(width: 36, height: 36)
+                        .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 18, glowIntensity: 0.10)
                 }
                 .accessibilityLabel("Manage signals")
             }
         }
-        .padding(.vertical, 2)
+        .padding(.top, 4)
     }
 
     private var selectionHeaderBar: some View {
@@ -565,151 +545,152 @@ public struct SignalsTabView: View {
         .padding(.vertical, 6)
     }
 
-    // MARK: - 2. Market Insight Glass Pill
+    // MARK: - 2. Horizontal Scrolling Liquid Glass Watchlist Ticker Strip
 
-    private var marketInsightBar: some View {
-        HStack(spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(palette.champagneGold.opacity(palette.isLight ? 0.14 : 0.12))
-                    .frame(width: 34, height: 34)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(palette.champagneGold.opacity(0.35), lineWidth: 0.75)
-                    )
-                SovereignStarEmblem(size: 18, color: palette.champagneGold)
+    private var liquidWatchlistTickerStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                ForEach(heroAssets) { asset in
+                    liquidTickerChip(for: asset)
+                }
             }
+            .padding(.vertical, 2)
+        }
+    }
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Market Insight")
+    private func liquidTickerChip(for asset: AssetDescriptor) -> some View {
+        let liveQuote = coordinator.livePriceService.latest(for: asset.symbol)
+        let candles = coordinator.cachedCandles(for: asset.symbol)
+        let lastPrice = liveQuote?.price ?? candles.last?.close
+        let changePct: Double? = {
+            if let qPct = liveQuote?.changePercent, qPct.isFinite {
+                return qPct
+            }
+            guard let first = candles.first?.open, first > 0, let last = lastPrice else { return nil }
+            return ((last - first) / first) * 100.0
+        }()
+        let isPositive = (changePct ?? 0) >= 0
+        let prefix = (asset.marketClass == .forex) ? "" : "$"
+        let priceText: String = {
+            guard let p = lastPrice else { return "—" }
+            let prec = PriceFormatHelper.precision(for: asset.symbol, marketClass: asset.marketClass, referencePrice: p)
+            return "\(prefix)\(prec.format(p))"
+        }()
+
+        return Button {
+            quickChartAsset = asset
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(asset.symbol)
                     .font(.caption.weight(.bold))
-                    .foregroundStyle(palette.champagneGold)
-                Text(marketInsightText)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(palette.primaryInk.opacity(0.92))
-                    .lineLimit(2)
-            }
+                    .foregroundStyle(palette.primaryInk)
+                    .lineLimit(1)
 
-            Spacer(minLength: 4)
-
-            Button {
-                onSelectTab(coordinator.imminentPreNewsEvent != nil ? 1 : 3)
-            } label: {
-                HStack(spacing: 3) {
-                    Text("View Analysis")
-                        .font(.system(size: 10, weight: .bold))
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .bold))
-                }
-                .foregroundStyle(palette.champagneGold)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(
-                    Capsule().fill(palette.isLight ? palette.elevatedSurface : Color(hex: 0x10141D, opacity: 0.92))
-                )
-                .overlay(
-                    Capsule().strokeBorder(palette.champagneGold.opacity(0.55), lineWidth: 0.85)
-                )
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 9)
-        .sovereignGlassCard(palette: palette, accent: palette.champagneGold, cornerRadius: 15, glowIntensity: 0.18)
-    }
-
-    // MARK: - 4. 3D Holographic Globe & Flanking 3D-Tilted Quote Cards
-
-    private var heroGlobeAndQuotesSection: some View {
-        let assets = heroAssets
-        let leftAssets = Array(assets.prefix(2))
-        let rightAssets = Array(assets.dropFirst(2).prefix(2))
-
-        return ZStack {
-            // Center Real 3D SceneKit Holographic Sentiment Globe
-            HolographicSentimentGlobeView(
-                sentiment: liveSentiment,
-                palette: palette,
-                isExternallyPaused: !isTabActive || isAnySheetPresented,
-                diameter: 162
-            )
-
-            // Flanking 3D-Tilted Live Watchlist Cards
-            HStack(alignment: .center, spacing: 0) {
-                VStack(spacing: 10) {
-                    ForEach(leftAssets) { asset in
-                        TiltedQuoteMiniCard(
-                            asset: asset,
-                            candles: coordinator.cachedCandles(for: asset.symbol),
-                            livePriceService: coordinator.livePriceService,
-                            palette: palette,
-                            tiltDegrees: 14
-                        ) {
-                            quickChartAsset = asset
-                        }
+                HStack(spacing: 5) {
+                    Text(priceText)
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(palette.primaryInk.opacity(0.90))
+                        .lineLimit(1)
+                    if let pct = changePct {
+                        Text(String(format: "%+.1f%%", pct))
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(isPositive ? palette.longEmerald : palette.shortCrimson)
+                            .lineLimit(1)
                     }
                 }
-                .frame(width: 104)
-
-                Spacer(minLength: 112)
-
-                VStack(spacing: 10) {
-                    ForEach(rightAssets) { asset in
-                        TiltedQuoteMiniCard(
-                            asset: asset,
-                            candles: coordinator.cachedCandles(for: asset.symbol),
-                            livePriceService: coordinator.livePriceService,
-                            palette: palette,
-                            tiltDegrees: -14
-                        ) {
-                            quickChartAsset = asset
-                        }
-                    }
-                }
-                .frame(width: 104)
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 15, glowIntensity: 0.08)
         }
-        .frame(maxWidth: .infinity)
-        .frame(height: 196)
-        .padding(.vertical, 2)
+        .buttonStyle(.plain)
     }
 
-    // MARK: - 5. Timeframe & Filter Ribbon + Category Pills
+    // MARK: - 3. Frosted Capsule Timeframe Bar & Category Tabs
 
     private var timeframeAndFilterRibbon: some View {
-        VStack(spacing: 8) {
-            // Smoked-glass Timeframe Capsule Bar + Filter Sliders Menu
-            HStack(spacing: 4) {
+        VStack(spacing: 10) {
+            // Frosted Glass Timeframe Capsule Bar (wired directly to handleEntryTimeframeChanged!)
+            HStack(spacing: 3) {
                 ForEach(Timeframe.allCases, id: \.self) { tf in
                     let isSelected = (coordinator.settings.payload.entryTimeframe == tf)
                     Button {
                         guard coordinator.settings.payload.entryTimeframe != tf else { return }
-                        coordinator.settings.payload.entryTimeframe = tf
+                        coordinator.handleEntryTimeframeChanged(to: tf)
                     } label: {
-                        HStack(spacing: 3) {
-                            if isSelected {
-                                Image(systemName: "diamond.fill")
-                                    .font(.system(size: 6, weight: .bold))
-                                    .foregroundStyle(palette.champagneGold)
+                        Text(tf.displayLabel)
+                            .font(.subheadline.weight(isSelected ? .bold : .medium).monospacedDigit())
+                            .foregroundStyle(isSelected ? palette.onAccentInk : palette.primaryInk.opacity(0.82))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background {
+                                if isSelected {
+                                    Capsule()
+                                        .fill(palette.champagneGold)
+                                        .shadow(color: palette.champagneGold.opacity(0.32), radius: 8, y: 3)
+                                }
                             }
-                            Text(tf.displayLabel)
-                                .font(.caption2.weight(isSelected ? .bold : .semibold).monospacedDigit())
-                                .foregroundStyle(isSelected ? palette.champagneGold : palette.secondaryInk)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(4)
+            .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 24, glowIntensity: 0.08)
+
+            // Airy Category Tabs: Strong 70%+ | Traps 50%+ | Filtered 50%+ + Filter Sliders Menu
+            HStack(spacing: 6) {
+                ForEach(SignalFeedFilter.allCases) { f in
+                    let isSelected = (feedFilter == f)
+                    let count: Int = {
+                        coordinator.displaySignals.filter { sig in
+                            guard sig.confidencePercent >= 50.0 else { return false }
+                            if let m = selectedMarket, sig.marketClass != m { return false }
+                            switch f {
+                            case .strong: return sig.category == .strongSignal && sig.confidencePercent >= 70.0
+                            case .traps: return sig.category == .trapAlert && sig.confidencePercent >= 50.0
+                            case .weak: return sig.category == .weakSignal && sig.confidencePercent >= 50.0
+                            }
+                        }.count
+                    }()
+                    Button {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            feedFilter = f
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(f.chipLabel)
+                                .font(.caption.weight(isSelected ? .bold : .medium))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            if count > 0 {
+                                Text("\(count)")
+                                    .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                    .foregroundStyle(isSelected ? palette.champagneGold : palette.secondaryInk)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(
+                                        Capsule().fill(palette.champagneGold.opacity(isSelected ? 0.14 : 0.08))
+                                    )
+                            }
+                        }
+                        .foregroundStyle(isSelected ? palette.primaryInk : palette.secondaryInk)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
                         .background {
                             if isSelected {
                                 Capsule()
-                                    .fill(palette.champagneGold.opacity(palette.isLight ? 0.16 : 0.14))
-                                    .overlay(Capsule().strokeBorder(palette.champagneGold.opacity(0.65), lineWidth: 0.9))
+                                    .fill(palette.isLight ? Color.white.opacity(0.92) : palette.elevatedSurface.opacity(0.9))
+                                    .overlay(Capsule().strokeBorder(Color.white.opacity(palette.isLight ? 0.95 : 0.22), lineWidth: 1))
+                                    .shadow(color: Color.black.opacity(palette.isLight ? 0.06 : 0.25), radius: 8, y: 3)
                             }
                         }
                     }
                     .buttonStyle(.plain)
                 }
 
-                // Filter & Density Sliders Menu
+                Spacer(minLength: 2)
+
+                // Compact Market & Density Filter Menu
                 Menu {
                     Section("Market Class") {
                         Button {
@@ -747,88 +728,13 @@ public struct SignalsTabView: View {
                         }
                     }
                 } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(selectedMarket != nil ? palette.longEmerald : palette.champagneGold)
-                        .frame(width: 34, height: 28)
-                        .background(
-                            Capsule().fill(palette.isLight ? palette.elevatedSurface : Color(hex: 0x11151E, opacity: 0.9))
-                        )
-                        .overlay(
-                            Capsule().strokeBorder(palette.champagneGold.opacity(0.35), lineWidth: 0.75)
-                        )
+                    Image(systemName: "line.3.horizontal.decrease.circle")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(selectedMarket != nil ? palette.champagneGold : palette.secondaryInk)
+                        .frame(width: 32, height: 32)
+                        .sovereignGlassCard(palette: palette, accent: selectedMarket != nil ? palette.champagneGold : nil, cornerRadius: 16, glowIntensity: 0.08)
                 }
                 .accessibilityLabel("Filter markets and card density")
-            }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
-            .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 22, glowIntensity: 0.10)
-
-            // Compact Category Selector + Active Market Filter Tag
-            HStack(spacing: 6) {
-                ForEach(SignalFeedFilter.allCases) { f in
-                    if f != .weak || coordinator.settings.payload.showWeakFilteredSignals {
-                        let isSelected = (feedFilter == f)
-                        let count: Int = {
-                            coordinator.displaySignals.filter { sig in
-                                if let m = selectedMarket, sig.marketClass != m { return false }
-                                switch f {
-                                case .strong: return sig.category == .strongSignal
-                                case .traps: return sig.category == .trapAlert
-                                case .weak: return sig.category == .weakSignal
-                                }
-                            }.count
-                        }()
-                        Button {
-                            feedFilter = f
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text(f.rawValue)
-                                    .font(.caption2.weight(.bold))
-                                if count > 0 {
-                                    Text("\(count)")
-                                        .font(.system(size: 9, weight: .bold).monospacedDigit())
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(
-                                            Capsule().fill(isSelected ? palette.onAccentInk.opacity(0.22) : palette.elevatedSurface)
-                                        )
-                                }
-                            }
-                            .foregroundStyle(isSelected ? palette.onAccentInk : palette.secondaryInk)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .background(
-                                Capsule().fill(isSelected ? palette.champagneGold : palette.surface.opacity(0.85))
-                            )
-                            .overlay(
-                                Capsule().strokeBorder(isSelected ? Color.clear : palette.border, lineWidth: 0.75)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                Spacer(minLength: 4)
-
-                if let market = selectedMarket {
-                    Button {
-                        selectedMarket = nil
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text(market.displayName)
-                                .font(.system(size: 10, weight: .bold))
-                            Image(systemName: "xmark")
-                                .font(.system(size: 8, weight: .bold))
-                        }
-                        .foregroundStyle(palette.longEmerald)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(palette.longEmerald.opacity(0.14), in: Capsule())
-                        .overlay(Capsule().strokeBorder(palette.longEmerald.opacity(0.35), lineWidth: 0.75))
-                    }
-                    .buttonStyle(.plain)
-                }
             }
         }
     }

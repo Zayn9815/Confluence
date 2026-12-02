@@ -211,13 +211,13 @@ public enum PsychologyReportBuilder {
             proDir = trap.direction.institutionalDirection
         } else if let of = activeOrderFlow, of.absorptionState.isDetected {
             proDir = of.absorptionState == .bullishAbsorption ? .long : .short
-        } else if signalDirection != .neutral {
-            proDir = signalDirection
         } else if let pos = positioning, pos.provenance == .okxFundingOI, pos.proDirection != .neutral {
             proDir = pos.proDirection
+        } else if let of = activeOrderFlow, of.directionalBias != .neutral {
+            proDir = of.directionalBias
         } else if ict.currentStructureBias != .neutral {
             proDir = ict.currentStructureBias
-        } else if let pos = positioning {
+        } else if let pos = positioning, pos.proDirection != .neutral {
             proDir = pos.proDirection
         }
 
