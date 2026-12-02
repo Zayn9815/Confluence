@@ -15,7 +15,8 @@ public enum TradeLevelCalculator {
         fixedTP1Percent: Double = 2.0,
         fixedTP2Percent: Double = 3.5,
         enableTP2Target: Bool = true,
-        timeframe: Timeframe = .h1
+        timeframe: Timeframe = .h1,
+        marketClass: MarketClass = .forex
     ) -> TradeLevels? {
         guard direction == .long || direction == .short,
               let lastBar = candles.last,
@@ -81,7 +82,7 @@ public enum TradeLevelCalculator {
         let orderedHigh = max(entryLow, entryHigh)
         let entryMid = (orderedLow + orderedHigh) * 0.5
         guard entryMid.isFinite, entryMid > 0 else { return nil }
-        let minStopDist = max(Double.leastNormalMagnitude, entryMid * 1e-12)
+        let minStopEps = max(Double.leastNormalMagnitude, entryMid * 1e-12)
 
         // Fixed % Ratio Mode (exact SL%, TP1%, and optional TP2% around entryMid)
         if mode == .fixedPercent {
@@ -107,7 +108,7 @@ public enum TradeLevelCalculator {
             }
 
             let riskDistance = abs(entryMid - stopLoss)
-            guard riskDistance.isFinite, riskDistance > minStopDist else { return nil }
+            guard riskDistance.isFinite, riskDistance > minStopEps else { return nil }
             let exactRR1 = tp1Frac / slFrac
             let exactRR2 = enableTP2Target ? (tp2Frac / slFrac) : exactRR1
             guard exactRR1.isFinite, exactRR2.isFinite else { return nil }
@@ -128,7 +129,7 @@ public enum TradeLevelCalculator {
             )
         }
 
-        // Structure / ATR Mode (Default) — exhaustive timeframe scaling
+        // Structure / ATR Mode (Default) — exhaustive timeframe scaling + friction-aware SL floor
         let atrBufferMult: Double
         let atrTP2Multiplier: Double
         switch timeframe {
@@ -149,9 +150,13 @@ public enum TradeLevelCalculator {
             atrTP2Multiplier = 12.0
         }
 
+        // Friction-aware micro-SL floor: guarantees round-trip friction never exceeds 0.125R
+        let frictionStopFloor = entryMid * (marketClass.defaultRoundTripCostBps / 10_000.0) * 8.0
+        let minStopDist = max(safeATR * 0.65, frictionStopFloor)
+
         let stopLoss: Double
         let atrBuffer = safeATR * atrBufferMult
-        let maxAnchorDist = safeATR * 2.5
+        let maxAnchorDist = safeATR * 2.0
         if direction == .long {
             let recentSwingLow = ict.swings.reversed().first(where: {
                 !$0.isHigh && $0.price.isFinite && $0.price < entryMid && (entryMid - $0.price) <= maxAnchorDist
@@ -161,7 +166,7 @@ public enum TradeLevelCalculator {
             })?.bottom
             let structuralAnchor = [recentSwingLow, recentOBLow, lastBar.low].compactMap { $0 }.min() ?? lastBar.low
             let rawSL = structuralAnchor - atrBuffer
-            stopLoss = max(min(rawSL, entryMid - safeATR * 0.65), entryMid * 0.05)
+            stopLoss = max(min(rawSL, entryMid - minStopDist), entryMid * 0.05)
         } else {
             let recentSwingHigh = ict.swings.reversed().first(where: {
                 $0.isHigh && $0.price.isFinite && $0.price > entryMid && ($0.price - entryMid) <= maxAnchorDist
@@ -171,18 +176,27 @@ public enum TradeLevelCalculator {
             })?.top
             let structuralAnchor = [recentSwingHigh, recentOBHigh, lastBar.high].compactMap { $0 }.max() ?? lastBar.high
             let rawSL = structuralAnchor + atrBuffer
-            stopLoss = max(rawSL, entryMid + safeATR * 0.65)
+            stopLoss = max(rawSL, entryMid + minStopDist)
         }
 
         let riskDistance = abs(entryMid - stopLoss)
-        guard riskDistance.isFinite, riskDistance > minStopDist else { return nil }
+        guard riskDistance.isFinite, riskDistance > minStopEps else { return nil }
 
-        // Sane R:R & timeframe-scaled ATR ceilings prevent unrealistic distant HTF swing targets (e.g. 1:16.7 on 15m)
+        // Sane R:R & timeframe-scaled ATR ceilings prevent unrealistic distant targets
         let sanitizedMinRR = minimumRiskReward.isFinite ? minimumRiskReward : 2.0
         let minRR = max(min(sanitizedMinRR, 10.0), 1.0)
-        let minTargetDist = riskDistance * minRR
-        let maxTP1RR = min(max(minRR * 1.6, 3.5), 4.0)
-        let maxTP2RR = min(max(minRR * 2.2, 4.5), 6.0)
+        // Account for round-trip trading friction so TP1 clears net R:R honestly
+        let frictionDist = entryMid * (marketClass.defaultRoundTripCostBps / 10_000.0)
+        let minTargetDist = riskDistance * minRR + frictionDist
+        let maxTP1RR: Double
+        let maxTP2RR: Double
+        if timeframe == .m15 || timeframe == .m30 {
+            maxTP1RR = max(minRR, 2.25)
+            maxTP2RR = max(minRR * 1.5, 3.25)
+        } else {
+            maxTP1RR = min(max(minRR * 1.6, 3.5), 4.0)
+            maxTP2RR = min(max(minRR * 2.2, 4.5), 6.0)
+        }
         let maxTP1Dist = max(minTargetDist, min(riskDistance * max(maxTP1RR, minRR), safeATR * (atrTP2Multiplier * 0.7)))
         let maxTP2Dist = max(minTargetDist * 1.25, min(riskDistance * maxTP2RR, safeATR * atrTP2Multiplier))
         let defaultTP2Dist = min(maxTP2Dist, riskDistance * max(minRR * 1.65, 3.3))
@@ -200,8 +214,11 @@ public enum TradeLevelCalculator {
                 .map(\.price)
                 .sorted()
 
+            // Respect real opposing liquidity: if an actual swing sits right in front of minTargetDist, anchor honestly to it
+            // so the R:R gate filters obstructed trades rather than projecting straight through major resistance.
+            let blockingSwing = opposingHighs.first(where: { $0 >= entryMid + riskDistance * 1.25 && $0 < entryMid + minTargetDist })
             let tp1Candidate = opposingHighs.first(where: { $0 >= entryMid + minTargetDist && $0 <= entryMid + maxTP1Dist })
-            tp1 = tp1Candidate ?? (entryMid + minTargetDist)
+            tp1 = blockingSwing ?? tp1Candidate ?? (entryMid + minTargetDist)
 
             if enableTP2Target {
                 let tp2Min = tp1 + riskDistance * 0.5
@@ -223,9 +240,10 @@ public enum TradeLevelCalculator {
                 .map(\.price)
                 .sorted(by: >)
 
+            let blockingSwing = opposingLows.first(where: { $0 <= entryMid - riskDistance * 1.25 && $0 > entryMid - minTargetDist })
             let tp1Candidate = opposingLows.first(where: { $0 <= entryMid - minTargetDist && $0 >= entryMid - maxTP1Dist })
             let shortFloor = entryMid * 0.05
-            tp1 = max(tp1Candidate ?? (entryMid - minTargetDist), shortFloor)
+            tp1 = max(blockingSwing ?? tp1Candidate ?? (entryMid - minTargetDist), shortFloor)
 
             if enableTP2Target {
                 let tp2Min = max(tp1 - riskDistance * 0.5, shortFloor)
@@ -327,27 +345,32 @@ public enum TradeLevelCalculator {
         let orderedHigh = max(entryLow, entryHigh)
         let entryMid = (orderedLow + orderedHigh) * 0.5
         guard entryMid.isFinite, entryMid > 0 else { return nil }
-        let minStopDist = max(Double.leastNormalMagnitude, entryMid * 1e-12)
+        let minStopEps = max(Double.leastNormalMagnitude, entryMid * 1e-12)
+        let frictionStopFloor = entryMid * (marketClass.defaultRoundTripCostBps / 10_000.0) * 8.0
+        let minStopDist = max(safeATR * 0.65, frictionStopFloor)
+        let tightenedMinDist = max(safeATR * 0.35, frictionStopFloor)
 
         let maxSLFraction = max(0.005, marketClass.defaultMaxStopLossPercent / 100.0)
         let stopLoss: Double
         if direction == .long {
-            let rawSL = min(trap.extremePrice - atrBuffer, entryMid - safeATR * 0.65)
+            let rawSL = min(trap.extremePrice - atrBuffer, entryMid - minStopDist)
             let floorSL = max(entryMid * (1.0 - maxSLFraction), entryMid * 0.05)
-            let tightened = min(entryMid - safeATR * 0.35, max(rawSL, floorSL))
+            let tightened = min(entryMid - tightenedMinDist, max(rawSL, floorSL))
             stopLoss = max(tightened, floorSL)
         } else {
-            let rawSL = max(trap.extremePrice + atrBuffer, entryMid + safeATR * 0.65)
+            let rawSL = max(trap.extremePrice + atrBuffer, entryMid + minStopDist)
             let capSL = entryMid * (1.0 + maxSLFraction)
-            let tightened = max(entryMid + safeATR * 0.35, min(rawSL, capSL))
+            let tightened = max(entryMid + tightenedMinDist, min(rawSL, capSL))
             stopLoss = min(tightened, capSL)
         }
 
         let riskDistance = abs(entryMid - stopLoss)
-        guard riskDistance.isFinite, riskDistance > minStopDist else { return nil }
+        guard riskDistance.isFinite, riskDistance > minStopEps else { return nil }
 
-        let tp1Dist = min(max(riskDistance * 2.0, safeATR * 1.2), safeATR * (atrTP2Multiplier * 0.7))
-        let tp2Dist = min(max(tp1Dist + riskDistance * 1.0, riskDistance * 3.2), safeATR * atrTP2Multiplier)
+        let maxTP1RR: Double = (timeframe == .m15 || timeframe == .m30) ? 2.25 : 3.5
+        let maxTP2RR: Double = (timeframe == .m15 || timeframe == .m30) ? 3.25 : 4.5
+        let tp1Dist = min(max(riskDistance * 2.0, safeATR * 1.2), min(riskDistance * maxTP1RR, safeATR * (atrTP2Multiplier * 0.7)))
+        let tp2Dist = min(max(tp1Dist + riskDistance * 0.5, riskDistance * min(3.2, maxTP2RR)), min(riskDistance * maxTP2RR, safeATR * atrTP2Multiplier))
 
         let tp1: Double
         let tp2: Double

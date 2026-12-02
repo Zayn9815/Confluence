@@ -16,19 +16,25 @@ public struct JournalLiveTickMetrics: Sendable, Equatable {
 
 /// 100% Automatic 3-Section Live Journal Coordinator (`Strong Signals`, `Weak & Filtered`, `Trap Alerts`).
 ///
-/// - **Auto-Capture & Strict Deduplication:** Never duplicates an open trade for `(symbol, timeframe, section, direction)`
-///   and never re-captures the same `(symbol, timeframe, section, signalBarTimestamp)`.
+/// - **Auto-Capture & Strict Deduplication:** Uses `CanonicalSignalKey`, restricts Rule 2 blocking strictly to
+///   pre-TP1 active exposure (`.pending` / `.live` — never letting `.winTrackingTP2` block fresh signals),
+///   enforces dual-layer trap recency & dynamic trap score gates, resolves opposing direction conflicts,
+///   and logs every suppressed signal into a 100-item ring buffer (zero silent drops).
+/// - **Fail-Closed Causal Persistence & Quarantine Migration:** Validates timestamp invariants before every
+///   store write and runs `journal_migration_v2_quarantine_lookahead` to quarantine historical lookahead rows.
 /// - **Battery-Safe Live Tracking (Zero Duplicate WebSockets):** Consumes `MarketScannerCoordinator`'s existing
 ///   `LivePriceService` ticks, coalesced to `<= 2 Hz`, evaluated off `@MainActor`, updating granular per-entry
 ///   `liveTicksByEntryID` so only tiny leaf number views redraw.
-/// - **Gap-Safe Reconciliation:** Walks closed candles on foreground resume and after every scan.
 @MainActor
 @Observable
 public final class SignalJournalCoordinator {
     public static let maxClosedHistoryCount = 500
+    public static let maxSuppressedHistoryCount = 100
+    public static let quarantineMigrationDefaultsKey = "journal_migration_v2_quarantine_lookahead"
     private static let tickFlushIntervalNs: UInt64 = 500_000_000 // <= 2 Hz
 
     private let store: ConfluenceDataStore
+    private let defaults: UserDefaults
 
     public private(set) var allEntries: [TrackedJournalTrade] = []
     public private(set) var entriesBySection: [JournalSection: [TrackedJournalTrade]] = [
@@ -38,20 +44,25 @@ public final class SignalJournalCoordinator {
     ]
     public private(set) var liveTicksByEntryID: [String: JournalLiveTickMetrics] = [:]
     public private(set) var sectionStats: [JournalSectionStat] = WinRateBreakdown.byJournalSection(entries: [])
+    public private(set) var suppressedSignals: [SuppressedSignalEvent] = []
+    public private(set) var timestampInvariantViolations: Int = 0
 
     public var onStatsChanged: (() -> Void)?
+    public var onDiagnosticWarning: ((String) -> Void)?
 
     private var pendingQuotesBySymbol: [String: LivePriceQuote] = [:]
     private var tickCoalesceTask: Task<Void, Never>?
     private var lastDiskSyncAt: TimeInterval = 0
 
-    public init(store: ConfluenceDataStore) {
+    public init(store: ConfluenceDataStore, defaults: UserDefaults = .standard) {
         self.store = store
+        self.defaults = defaults
+        runLookaheadQuarantineMigrationIfNeeded()
         loadFromStore()
     }
 
     public var openTrackedSymbols: [String] {
-        Array(Set(allEntries.filter { $0.status.isOpen }.map(\.symbol))).sorted()
+        Array(Set(allEntries.filter { !$0.isLookaheadQuarantined && $0.status.isOpen }.map(\.symbol))).sorted()
     }
 
     public func entries(for section: JournalSection) -> [TrackedJournalTrade] {
@@ -74,13 +85,111 @@ public final class SignalJournalCoordinator {
         )
     }
 
+    /// Idempotent one-time load migration (`journal_migration_v2_quarantine_lookahead`) that quarantines
+    /// any existing `.trapAlerts` row with timestamp inversions or `createdAt - signalBarTimestamp > 2 * tf.seconds`.
+    @discardableResult
+    public func runLookaheadQuarantineMigrationIfNeeded(force: Bool = false) -> Int {
+        if !force && defaults.bool(forKey: Self.quarantineMigrationDefaultsKey) {
+            return 0
+        }
+        let existing = store.loadTrackedJournalEntries()
+        var toQuarantine: [TrackedJournalTrade] = []
+        for var entry in existing where !entry.isLookaheadQuarantined {
+            if let reason = SignalJournalEngine.detectLookaheadQuarantineReason(entry) {
+                entry.isLookaheadQuarantined = true
+                entry.quarantineReason = reason
+                var forensics = entry.resolvedForensicsPayload()
+                forensics.quarantineReason = reason
+                entry.forensics = forensics
+                toQuarantine.append(entry)
+            }
+        }
+        if !toQuarantine.isEmpty {
+            _ = store.upsertTrackedJournalEntries(toQuarantine, allowQuarantinedWrite: true)
+            onDiagnosticWarning?("Lookahead quarantine migration flagged \(toQuarantine.count) historical journal row(s).")
+        }
+        if !force {
+            defaults.set(true, forKey: Self.quarantineMigrationDefaultsKey)
+        }
+        return toQuarantine.count
+    }
+
     public func loadFromStore() {
         let loaded = store.loadTrackedJournalEntries()
         applyEntries(loaded)
     }
 
+    /// Enforces **at most 1 net directional bias per `(symbol, timeframe)`**:
+    /// - If opposing `.long` and `.short` candidates exist for the same `(symbol, timeframe)` and their
+    ///   confidence score spread is `< 15`, BOTH are demoted to `.weakSignal` (chop) and logged.
+    /// - Otherwise, the weaker opposing side is suppressed and logged into `suppressedSignals`.
+    public func resolveDirectionConflicts(_ signals: [TradeSignal]) -> [TradeSignal] {
+        var grouped: [String: [TradeSignal]] = [:]
+        for sig in signals {
+            let key = "\(sig.symbol)|\(sig.timeframe.rawValue)"
+            grouped[key, default: []].append(sig)
+        }
+
+        var resolved: [TradeSignal] = []
+        for (_, group) in grouped {
+            let longs = group.filter { $0.direction == .long && $0.category != .weakSignal }
+            let shorts = group.filter { $0.direction == .short && $0.category != .weakSignal }
+            let others = group.filter { $0.direction == .neutral || $0.category == .weakSignal }
+            resolved.append(contentsOf: others)
+
+            guard let bestLong = longs.max(by: { $0.confidencePercent < $1.confidencePercent }),
+                  let bestShort = shorts.max(by: { $0.confidencePercent < $1.confidencePercent })
+            else {
+                resolved.append(contentsOf: longs)
+                resolved.append(contentsOf: shorts)
+                continue
+            }
+
+            let spread = abs(bestLong.confidencePercent - bestShort.confidencePercent)
+            if spread < 15.0 {
+                let chopReason = "Direction conflict chop (long \(Int(bestLong.confidencePercent.rounded())) vs short \(Int(bestShort.confidencePercent.rounded())), spread < 15)"
+                for s in longs + shorts {
+                    recordSuppressed(
+                        symbol: s.symbol,
+                        timeframe: s.timeframe,
+                        direction: s.direction,
+                        section: CanonicalSignalKey.section(for: s.category),
+                        reason: chopReason
+                    )
+                    resolved.append(Self.demoteSignalToWeak(s, reason: chopReason))
+                }
+            } else if bestLong.confidencePercent >= bestShort.confidencePercent {
+                resolved.append(contentsOf: longs)
+                let reason = "Suppressed opposing SHORT (\(Int(bestShort.confidencePercent.rounded()))) vs stronger LONG (\(Int(bestLong.confidencePercent.rounded())))"
+                for s in shorts {
+                    recordSuppressed(
+                        symbol: s.symbol,
+                        timeframe: s.timeframe,
+                        direction: s.direction,
+                        section: CanonicalSignalKey.section(for: s.category),
+                        reason: reason
+                    )
+                }
+            } else {
+                resolved.append(contentsOf: shorts)
+                let reason = "Suppressed opposing LONG (\(Int(bestLong.confidencePercent.rounded()))) vs stronger SHORT (\(Int(bestShort.confidencePercent.rounded())))"
+                for s in longs {
+                    recordSuppressed(
+                        symbol: s.symbol,
+                        timeframe: s.timeframe,
+                        direction: s.direction,
+                        section: CanonicalSignalKey.section(for: s.category),
+                        reason: reason
+                    )
+                }
+            }
+        }
+        return resolved
+    }
+
     /// Automatically captures newly scanned signals and actionable traps into the 3 Journal sections
-    /// with strict deduplication and 500-closed-entry history pruning.
+    /// with canonical deduplication, dual-layer trap recency gating, dynamic trap scoring gates,
+    /// direction-conflict resolution, and fail-closed timestamp invariant validation.
     @discardableResult
     public func captureFromScan(
         signals: [TradeSignal],
@@ -89,34 +198,42 @@ public final class SignalJournalCoordinator {
         livePrices: [String: Double],
         timeframe: Timeframe,
         activeProfileKey: String = "",
+        regimeBySymbol: [String: MarketRegime] = [:],
+        providerBySymbol: [String: String] = [:],
         now: TimeInterval = Date().timeIntervalSince1970
     ) -> Int {
-        var working = allEntries
+        var working = allEntries.filter { !$0.isLookaheadQuarantined }
         var inserted: [TrackedJournalTrade] = []
 
-        func isDuplicate(_ candidate: TrackedJournalTrade) -> Bool {
+        func duplicateReason(for candidate: TrackedJournalTrade) -> String? {
+            let candKey = candidate.effectiveCanonicalKey
             for existing in working {
-                if existing.id == candidate.id {
-                    return true
+                if existing.id == candidate.id || existing.effectiveCanonicalKey == candKey {
+                    return "Duplicate canonical key \(candKey)"
                 }
                 if existing.symbol == candidate.symbol &&
                    existing.timeframe == candidate.timeframe &&
                    existing.section == candidate.section {
                     // Rule 1: Skip if ANY entry (open or closed) exists for the same signal bar
                     if abs(existing.signalBarTimestamp - candidate.signalBarTimestamp) < 1.0 {
-                        return true
+                        return "Duplicate signal bar timestamp (\(Int(candidate.signalBarTimestamp)))"
                     }
-                    // Rule 2: Skip if an OPEN entry already exists for the same direction
-                    if existing.status.isOpen && existing.direction == candidate.direction {
-                        return true
+                    // Rule 2: Restrict blocking strictly to pre-TP1 active exposure (.pending or .live).
+                    // A locked `.winTrackingTP2` runner NEVER blocks a fresh STRONG_SIGNAL on a newer bar!
+                    let isPreTP1Active = (existing.status == .pending || existing.status == .live)
+                    if isPreTP1Active && existing.direction == candidate.direction {
+                        return "Active pre-TP1 exposure (\(existing.status.rawValue)) already open for \(candidate.symbol) \(candidate.direction.rawValue)"
                     }
                 }
             }
-            return false
+            return nil
         }
 
+        // Resolve opposing directional bias conflicts per (symbol, timeframe)
+        let conflictResolvedSignals = resolveDirectionConflicts(signals)
+
         // 1. Route scanned TradeSignals -> Strong Signals / Weak & Filtered / Trap Alerts
-        for signal in signals {
+        for signal in conflictResolvedSignals {
             let section: JournalSection
             let reason: String?
             switch signal.category {
@@ -131,38 +248,150 @@ public final class SignalJournalCoordinator {
                 reason = signal.trapDirection?.rawValue ?? signal.rejectionReasons.first
             }
 
+            // Dual-layer recency gate for trapAlert TradeSignals too
+            if section == .trapAlerts {
+                let signalBarTs = signal.recentCandles.last?.openTimeEpochSeconds
+                    ?? max(0, signal.barCloseEpochSeconds - signal.timeframe.seconds)
+                if let latestClosed = candlesBySymbol[signal.symbol]?.last(where: \.isClosed),
+                   (latestClosed.openTimeEpochSeconds - signalBarTs) > signal.timeframe.seconds {
+                    recordSuppressed(
+                        symbol: signal.symbol,
+                        timeframe: signal.timeframe,
+                        direction: signal.direction,
+                        section: .trapAlerts,
+                        reason: "Rejected stale trap signal (bar lag > 1 bar)"
+                    )
+                    continue
+                }
+                if (now - signalBarTs) > (2.0 * signal.timeframe.seconds) {
+                    recordSuppressed(
+                        symbol: signal.symbol,
+                        timeframe: signal.timeframe,
+                        direction: signal.direction,
+                        section: .trapAlerts,
+                        reason: "Rejected stale trap signal (age > 2x timeframe)"
+                    )
+                    continue
+                }
+            }
+
             let currentPrice = livePrices[signal.symbol]
                 ?? candlesBySymbol[signal.symbol]?.last?.close
                 ?? signal.recentCandles.last?.close
                 ?? signal.levels?.entryMid
                 ?? 0
 
-            if let candidate = SignalJournalEngine.createEntry(
+            guard let candidate = SignalJournalEngine.createEntry(
                 from: signal,
                 section: section,
                 currentPrice: currentPrice,
                 now: now,
                 filterReason: reason
-            ), !isDuplicate(candidate) {
-                working.insert(candidate, at: 0)
-                inserted.append(candidate)
+            ) else {
+                if signal.direction == .long || signal.direction == .short {
+                    recordSuppressed(
+                        symbol: signal.symbol,
+                        timeframe: signal.timeframe,
+                        direction: signal.direction,
+                        section: section,
+                        reason: "Rejected at creation (pre-entry invalidated or invalid levels)"
+                    )
+                }
+                continue
             }
+
+            if let dupReason = duplicateReason(for: candidate) {
+                recordSuppressed(
+                    symbol: candidate.symbol,
+                    timeframe: candidate.timeframe,
+                    direction: candidate.direction,
+                    section: candidate.section,
+                    reason: dupReason
+                )
+                continue
+            }
+
+            working.insert(candidate, at: 0)
+            inserted.append(candidate)
         }
 
-        // 2. Route actionable BehavioralTraps (synthesizing ATR-anchored levels when no trap signal existed)
-        let signalOFBySymbol = Dictionary(
-            signals.map { ($0.symbol, ($0.orderFlowStatus, $0.orderFlowSummary)) },
+        // 2. Route actionable BehavioralTraps with dual-layer recency gate & dynamic trap scoring gate
+        let signalBySymbol = Dictionary(
+            conflictResolvedSignals.map { ($0.symbol, $0) },
             uniquingKeysWith: { first, _ in first }
         )
         for trap in traps where trap.isActionable {
             guard let asset = WatchlistDefaults.descriptor(for: trap.symbol) else { continue }
             let candles = candlesBySymbol[trap.symbol] ?? []
+            let dir = trap.direction.institutionalDirection
+
+            let signalBarTs: TimeInterval = {
+                if let matched = candles.first(where: { abs($0.closeTimeEpochSeconds - trap.triggerEpochSeconds) < 1.0 }) {
+                    return matched.openTimeEpochSeconds
+                }
+                if trap.triggerBarIndex >= 0 && trap.triggerBarIndex < candles.count {
+                    let candidate = candles[trap.triggerBarIndex]
+                    if abs(candidate.closeTimeEpochSeconds - trap.triggerEpochSeconds) <= timeframe.seconds {
+                        return candidate.openTimeEpochSeconds
+                    }
+                }
+                return max(0, trap.triggerEpochSeconds - timeframe.seconds)
+            }()
+
+            // Dual-layer recency gate in captureFromScan (in addition to SignalJournalEngine.createTrapEntry)
+            if let latestClosed = candles.last(where: \.isClosed) ?? candles.last,
+               (latestClosed.openTimeEpochSeconds - signalBarTs) > timeframe.seconds {
+                recordSuppressed(
+                    symbol: trap.symbol,
+                    timeframe: timeframe,
+                    direction: dir,
+                    section: .trapAlerts,
+                    reason: "Rejected lookahead trap (latestClosed - signalBarTs > \(Int(timeframe.seconds))s)"
+                )
+                continue
+            }
+            if (now - signalBarTs) > (2.0 * timeframe.seconds) {
+                recordSuppressed(
+                    symbol: trap.symbol,
+                    timeframe: timeframe,
+                    direction: dir,
+                    section: .trapAlerts,
+                    reason: "Rejected stale trap (now - signalBarTs > 2x \(timeframe.rawValue))"
+                )
+                continue
+            }
+
+            let matchingSig = signalBySymbol[trap.symbol]
+            let regime = regimeBySymbol[trap.symbol] ?? matchingSig?.regime ?? .meanReverting
+            let trapScore = trap.computedScore ?? matchingSig?.confidencePercent ?? 45.0
+            let alignedPillars = trap.alignedPillarCount ?? 1
+
+            // Dynamic Trap Capture Gate: require score >= 55, alignedPillarCount >= 2, regime != .crisis,
+            // and disallow standalone Osler Round-Number Sweep (< 2 pillars).
+            // Failed traps route to `.weakAndFiltered` with explicit filterReason.
+            var trapFailReasons: [String] = []
+            if regime == .crisis {
+                trapFailReasons.append("Crisis regime veto")
+            }
+            if trap.triggerKind == .oslerRoundNumberSweep && alignedPillars < 2 {
+                trapFailReasons.append("Standalone Osler Round-Number Sweep (<2 pillars)")
+            } else if alignedPillars < 2 {
+                trapFailReasons.append("Trap lacks multi-pillar confirmation (\(alignedPillars) pillar)")
+            }
+            if trapScore < 55.0 {
+                trapFailReasons.append("Trap score \(Int(trapScore.rounded())) below 55 floor")
+            }
+
+            let targetSection: JournalSection = trapFailReasons.isEmpty ? .trapAlerts : .weakAndFiltered
+            let trapFilterReason: String? = trapFailReasons.isEmpty
+                ? "\(trap.direction.rawValue) · \(trap.triggerKind.rawValue)"
+                : "Filtered Trap: \(trapFailReasons.joined(separator: "; "))"
+
             let atrSeries = TrendMomentumDetector.computeATR(candles: candles, period: 14)
             let atr = atrSeries.last ?? (candles.last?.rangeSize ?? (trap.level * 0.003))
             let currentPrice = livePrices[trap.symbol] ?? candles.last?.close ?? trap.level
-            let ofInfo = signalOFBySymbol[trap.symbol]
 
-            if let candidate = SignalJournalEngine.createTrapEntry(
+            guard let candidate = SignalJournalEngine.createTrapEntry(
                 from: trap,
                 asset: asset,
                 timeframe: timeframe,
@@ -170,29 +399,57 @@ public final class SignalJournalCoordinator {
                 atr: atr,
                 currentPrice: currentPrice,
                 now: now,
+                score: trapScore,
+                section: targetSection,
+                filterReason: trapFilterReason,
                 activeStrategyProfileKey: activeProfileKey,
-                orderFlowStatus: ofInfo?.0 ?? "off",
-                orderFlowSummary: ofInfo?.1
-            ), !isDuplicate(candidate) {
-                working.insert(candidate, at: 0)
-                inserted.append(candidate)
+                orderFlowStatus: matchingSig?.orderFlowStatus ?? "off",
+                orderFlowSummary: matchingSig?.orderFlowSummary,
+                dataProvider: providerBySymbol[trap.symbol] ?? matchingSig?.dataProvider,
+                regime: regime,
+                killzone: matchingSig?.killzone,
+                htfBias: matchingSig?.htfBias
+            ) else {
+                recordSuppressed(
+                    symbol: trap.symbol,
+                    timeframe: timeframe,
+                    direction: dir,
+                    section: targetSection,
+                    reason: "Trap rejected at creation (pre-entry invalidated or recency gate)"
+                )
+                continue
             }
+
+            if let dupReason = duplicateReason(for: candidate) {
+                recordSuppressed(
+                    symbol: candidate.symbol,
+                    timeframe: candidate.timeframe,
+                    direction: candidate.direction,
+                    section: candidate.section,
+                    reason: dupReason
+                )
+                continue
+            }
+
+            working.insert(candidate, at: 0)
+            inserted.append(candidate)
         }
 
         guard !inserted.isEmpty else { return 0 }
 
-        store.upsertTrackedJournalEntries(inserted)
+        let violations = store.upsertTrackedJournalEntries(inserted)
+        recordTimestampViolations(violations)
         store.pruneClosedJournalEntries(keepingNewest: Self.maxClosedHistoryCount)
         loadFromStore()
         onStatsChanged?()
-        return inserted.count
+        return inserted.count - violations.count
     }
 
     /// Buffers an incoming live quote from `LivePriceService` and evaluates open trades off `@MainActor`
     /// coalesced to `<= 2 Hz`.
     public func enqueueLiveQuote(_ quote: LivePriceQuote) {
         guard quote.price.isFinite, quote.price > 0 else { return }
-        guard allEntries.contains(where: { $0.symbol == quote.symbol && $0.status.isOpen }) else { return }
+        guard allEntries.contains(where: { !$0.isLookaheadQuarantined && $0.symbol == quote.symbol && $0.status.isOpen }) else { return }
 
         pendingQuotesBySymbol[quote.symbol] = quote
         guard tickCoalesceTask == nil else { return }
@@ -215,6 +472,7 @@ public final class SignalJournalCoordinator {
 
     /// Monotonic non-regressing merge guard: never overwrite an already-closed entry and never regress `isWinLocked == true` to `false`.
     private static func canApplyUpdate(current: TrackedJournalTrade, candidate: TrackedJournalTrade) -> Bool {
+        if current.isLookaheadQuarantined { return false }
         if !current.status.isOpen { return false }
         if current.isWinLocked && !candidate.isWinLocked { return false }
         if current.isWinLocked && candidate.status == .loss { return false }
@@ -226,7 +484,7 @@ public final class SignalJournalCoordinator {
         pendingQuotesBySymbol.removeAll(keepingCapacity: true)
         guard !quotes.isEmpty else { return }
 
-        let openToEval = allEntries.filter { $0.status.isOpen && quotes[$0.symbol] != nil }
+        let openToEval = allEntries.filter { !$0.isLookaheadQuarantined && $0.status.isOpen && quotes[$0.symbol] != nil }
         guard !openToEval.isEmpty else { return }
 
         let updatedBatch: [(original: TrackedJournalTrade, updated: TrackedJournalTrade)] = await Task.detached(priority: .utility) {
@@ -246,6 +504,7 @@ public final class SignalJournalCoordinator {
 
         var statusChanged = false
         var entriesNeedingPersist: [TrackedJournalTrade] = []
+        var invalidatedTrapKeys: [(String, TimeInterval)] = []
         var mutatedAll = allEntries
         let indexById = Dictionary(uniqueKeysWithValues: mutatedAll.enumerated().map { ($1.id, $0) })
         let now = Date().timeIntervalSince1970
@@ -268,6 +527,9 @@ public final class SignalJournalCoordinator {
                 statusChanged = true
                 entriesNeedingPersist.append(next)
                 mutatedAll[idx] = next
+                if next.section == .trapAlerts && next.status == .loss, let tk = next.trapKey {
+                    invalidatedTrapKeys.append((tk, next.closedAt ?? now))
+                }
             } else if shouldPeriodicDiskSync && orig.currentPrice != next.currentPrice {
                 entriesNeedingPersist.append(next)
                 mutatedAll[idx] = next
@@ -275,7 +537,11 @@ public final class SignalJournalCoordinator {
         }
 
         if !entriesNeedingPersist.isEmpty {
-            store.upsertTrackedJournalEntries(entriesNeedingPersist)
+            let violations = store.upsertTrackedJournalEntries(entriesNeedingPersist)
+            recordTimestampViolations(violations)
+            for (tk, ts) in invalidatedTrapKeys {
+                store.invalidateTrapLog(trapKey: tk, at: ts)
+            }
             if statusChanged {
                 store.pruneClosedJournalEntries(keepingNewest: Self.maxClosedHistoryCount)
             }
@@ -290,14 +556,17 @@ public final class SignalJournalCoordinator {
         }
     }
 
-    /// Reconciles open entries strictly matching `candlesTimeframe` against closed candles (run on foreground resume and after every scan).
+    /// Reconciles open non-quarantined entries strictly matching `candlesTimeframe` against closed candles
+    /// (run on foreground resume and after every scan).
     public func reconcileClosedCandles(
         candlesBySymbol: [String: [Candle]],
         candlesTimeframe: Timeframe,
         livePrices: [String: Double],
         now: TimeInterval = Date().timeIntervalSince1970
     ) async {
-        let openEntries = allEntries.filter { $0.status.isOpen && $0.timeframe == candlesTimeframe }
+        let openEntries = allEntries.filter {
+            !$0.isLookaheadQuarantined && $0.status.isOpen && $0.timeframe == candlesTimeframe
+        }
         guard !openEntries.isEmpty else { return }
 
         let reconciled: [TrackedJournalTrade] = await Task.detached(priority: .utility) {
@@ -325,13 +594,48 @@ public final class SignalJournalCoordinator {
             return Self.canApplyUpdate(current: current, candidate: candidate)
         }
         guard !safeUpdates.isEmpty else { return }
-        store.upsertTrackedJournalEntries(safeUpdates)
+
+        let violations = store.upsertTrackedJournalEntries(safeUpdates)
+        recordTimestampViolations(violations)
+        for trade in safeUpdates where trade.section == .trapAlerts && trade.status == .loss {
+            if let tk = trade.trapKey {
+                store.invalidateTrapLog(trapKey: tk, at: trade.closedAt ?? now)
+            }
+        }
         store.pruneClosedJournalEntries(keepingNewest: Self.maxClosedHistoryCount)
         loadFromStore()
         onStatsChanged?()
     }
 
     // MARK: - Private Helpers
+
+    private func recordSuppressed(
+        symbol: String,
+        timeframe: Timeframe,
+        direction: TradeDirection,
+        section: JournalSection,
+        reason: String
+    ) {
+        let ev = SuppressedSignalEvent(
+            symbol: symbol,
+            timeframe: timeframe,
+            direction: direction,
+            section: section,
+            reason: reason
+        )
+        suppressedSignals.insert(ev, at: 0)
+        if suppressedSignals.count > Self.maxSuppressedHistoryCount {
+            suppressedSignals = Array(suppressedSignals.prefix(Self.maxSuppressedHistoryCount))
+        }
+    }
+
+    private func recordTimestampViolations(_ violations: [String]) {
+        guard !violations.isEmpty else { return }
+        timestampInvariantViolations += violations.count
+        for v in violations {
+            onDiagnosticWarning?("Rejected journal write (timestamp invariant): \(v)")
+        }
+    }
 
     private func applyEntries(_ entries: [TrackedJournalTrade]) {
         let sorted = entries.sorted { $0.createdAt > $1.createdAt }
@@ -355,6 +659,54 @@ public final class SignalJournalCoordinator {
         self.entriesBySection = grouped
         self.liveTicksByEntryID = ticks
         self.sectionStats = WinRateBreakdown.byJournalSection(entries: sorted)
+    }
+
+    private static func demoteSignalToWeak(_ signal: TradeSignal, reason: String) -> TradeSignal {
+        var reasons = signal.rejectionReasons
+        if !reasons.contains(reason) {
+            reasons.insert(reason, at: 0)
+        }
+        return TradeSignal(
+            id: signal.id,
+            fingerprint: signal.fingerprint,
+            symbol: signal.symbol,
+            displayName: signal.displayName,
+            marketClass: signal.marketClass,
+            timeframe: signal.timeframe,
+            htfTimeframe: signal.htfTimeframe,
+            category: .weakSignal,
+            direction: signal.direction,
+            trapDirection: signal.trapDirection,
+            tier: .weakFiltered,
+            confidencePercent: signal.confidencePercent,
+            regime: signal.regime,
+            riskState: signal.riskState,
+            killzone: signal.killzone,
+            htfBias: signal.htfBias,
+            generatedAtEpochSeconds: signal.generatedAtEpochSeconds,
+            barCloseEpochSeconds: signal.barCloseEpochSeconds,
+            levels: signal.levels,
+            alignedStrategies: signal.alignedStrategies,
+            rejectionReasons: reasons,
+            psychologyReport: signal.psychologyReport,
+            preNewsBadge: signal.preNewsBadge,
+            postNewsCatalystBadge: signal.postNewsCatalystBadge,
+            overlays: signal.overlays,
+            recentCandles: signal.recentCandles,
+            aiJudgment: signal.aiJudgment,
+            aiConfirmed: false,
+            dataProvider: signal.dataProvider,
+            isMarketClosedSnapshot: signal.isMarketClosedSnapshot,
+            marketClosedReason: signal.marketClosedReason,
+            strengthBreakdown: signal.strengthBreakdown,
+            calibratedProbability: signal.calibratedProbability,
+            calibrationSampleCount: signal.calibrationSampleCount,
+            origin: signal.origin,
+            matchedStrategyIDs: signal.matchedStrategyIDs,
+            activeStrategyProfileKey: signal.activeStrategyProfileKey,
+            orderFlowStatus: signal.orderFlowStatus,
+            orderFlowSummary: signal.orderFlowSummary
+        )
     }
 
     private static func conciseFilterReason(for signal: TradeSignal) -> String {

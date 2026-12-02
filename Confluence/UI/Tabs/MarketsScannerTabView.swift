@@ -223,8 +223,8 @@ public struct MarketsScannerTabView: View {
                 }
                 .padding(14)
             }
-            .contentMargins(.bottom, 24, for: .scrollContent)
-            .background(palette.canvas)
+            .contentMargins(.bottom, 104, for: .scrollContent)
+            .background(ObsidianSovereignBackdropView(palette: palette))
             .navigationTitle("Markets & Scanner")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(palette.canvas, for: .navigationBar)

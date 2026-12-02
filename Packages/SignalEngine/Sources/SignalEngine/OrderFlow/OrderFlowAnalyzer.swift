@@ -193,6 +193,8 @@ public struct OrderFlowAssessment: Codable, Sendable, Equatable, Hashable {
     public let summary: String
     public let warningNote: String?
     public let unavailableReason: String?
+    public let opposingDivergence: Bool
+    public let opposingAbsorption: Bool
 
     public init(
         timestampEpochSeconds: TimeInterval,
@@ -216,7 +218,9 @@ public struct OrderFlowAssessment: Codable, Sendable, Equatable, Hashable {
         confirmedWallBlocksTP1: Bool,
         summary: String,
         warningNote: String?,
-        unavailableReason: String? = nil
+        unavailableReason: String? = nil,
+        opposingDivergence: Bool = false,
+        opposingAbsorption: Bool = false
     ) {
         self.timestampEpochSeconds = timestampEpochSeconds
         self.venue = venue
@@ -240,6 +244,8 @@ public struct OrderFlowAssessment: Codable, Sendable, Equatable, Hashable {
         self.summary = summary
         self.warningNote = warningNote
         self.unavailableReason = unavailableReason
+        self.opposingDivergence = opposingDivergence
+        self.opposingAbsorption = opposingAbsorption
     }
 
     public var directionalBias: TradeDirection {
@@ -252,8 +258,8 @@ public struct OrderFlowAssessment: Codable, Sendable, Equatable, Hashable {
     public var isStrongConflict: Bool {
         alignment == .conflicting && (
             confirmedWallBlocksTP1 ||
-            divergence.isDetected ||
-            absorptionState.isDetected ||
+            opposingDivergence ||
+            opposingAbsorption ||
             abs(compositeScore) >= 0.40
         )
     }
@@ -605,10 +611,14 @@ public enum OrderFlowAnalyzer {
         // 8. Candidate Alignment & Warning Note
         let alignment: OrderFlowAlignment
         var warningNote: String? = nil
+        let opposingDivergence: Bool
+        let opposingAbsorption: Bool
 
         switch candidateDirection {
         case .long:
-            let opposingEvent = (divergence == .bearish || absorptionState == .bearishAbsorption || wallBlocksTP1)
+            opposingDivergence = (divergence == .bearish)
+            opposingAbsorption = (absorptionState == .bearishAbsorption)
+            let opposingEvent = (opposingDivergence || opposingAbsorption || wallBlocksTP1)
             if opposingEvent || compositeScore <= -0.22 {
                 alignment = .conflicting
                 if wallBlocksTP1, let aw = nearestAskWall {
@@ -626,7 +636,9 @@ public enum OrderFlowAnalyzer {
                 alignment = .neutral
             }
         case .short:
-            let opposingEvent = (divergence == .bullish || absorptionState == .bullishAbsorption || wallBlocksTP1)
+            opposingDivergence = (divergence == .bullish)
+            opposingAbsorption = (absorptionState == .bullishAbsorption)
+            let opposingEvent = (opposingDivergence || opposingAbsorption || wallBlocksTP1)
             if opposingEvent || compositeScore >= 0.22 {
                 alignment = .conflicting
                 if wallBlocksTP1, let bw = nearestBidWall {
@@ -644,6 +656,8 @@ public enum OrderFlowAnalyzer {
                 alignment = .neutral
             }
         case .neutral:
+            opposingDivergence = false
+            opposingAbsorption = false
             alignment = .neutral
         }
 
@@ -678,7 +692,9 @@ public enum OrderFlowAnalyzer {
             confirmedWallBlocksTP1: wallBlocksTP1,
             summary: parts.joined(separator: " · "),
             warningNote: warningNote,
-            unavailableReason: nil
+            unavailableReason: nil,
+            opposingDivergence: opposingDivergence,
+            opposingAbsorption: opposingAbsorption
         )
     }
 

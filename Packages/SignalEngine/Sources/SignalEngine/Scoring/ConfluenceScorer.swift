@@ -220,7 +220,7 @@ public enum ConfluenceScorer {
             return nil
         }
 
-        let killzone = SessionCalendar.killzone(at: lastBar.closeTimeEpochSeconds)
+        let killzone = SessionCalendar.killzone(for: asset.marketClass, at: lastBar.closeTimeEpochSeconds)
 
         // Hard per-strategy gate: disabled detectors contribute zero contributions, zero traps and 0 score.
         let enabled = config.enabledStrategies
@@ -340,7 +340,7 @@ public enum ConfluenceScorer {
             opposing = []
         }
 
-        // Calculate numeric levels purely in code (with timeframe-aware R:R & ATR ceilings and ATR fallback when ICT disabled)
+        // Calculate numeric levels purely in code (with timeframe-aware R:R, friction-aware SL floor & ATR ceilings)
         let levels = TradeLevelCalculator.calculate(
             direction: dominantDirection,
             candles: candles,
@@ -353,7 +353,8 @@ public enum ConfluenceScorer {
             fixedTP1Percent: config.fixedTP1Percent,
             fixedTP2Percent: config.fixedTP2Percent,
             enableTP2Target: config.enableTP2Target,
-            timeframe: timeframe
+            timeframe: timeframe,
+            marketClass: asset.marketClass
         )
 
         // Crypto-Only Live Order Flow & Institutional Absorption evaluation (strictly nil/skipped on non-crypto or historical replays)
@@ -401,18 +402,18 @@ public enum ConfluenceScorer {
 
         // Hard Gate Checks (all enforced in deterministic Swift code)
         var rejectionReasons: [String] = []
-        let distinctGroups = Set(aligned.map(\.group))
+        let distinctPillars = Set(aligned.map(\.pillar))
         let applicableForMarket = profile.applicableStrategies(for: asset.marketClass)
         let applicableCount = max(1, applicableForMarket.count)
         let requiredAlignedCount = min(max(3, config.minimumAlignedStrategies), applicableCount)
-        let enabledGroupCount = Set(applicableForMarket.map(\.group)).count
+        let enabledPillarCount = Set(applicableForMarket.map(\.pillar)).count
 
         if dominantDirection == .neutral || aligned.count < requiredAlignedCount {
             rejectionReasons.append("Only \(aligned.count)/\(requiredAlignedCount) independent strategies aligned")
         }
-        let requireTwoGroups = (requiredAlignedCount >= 2 && enabledGroupCount >= 2)
-        if requireTwoGroups && distinctGroups.count < 2 && aligned.count >= requiredAlignedCount {
-            rejectionReasons.append("Lacks multi-pillar independence (only \(distinctGroups.count) strategy group)")
+        let requireTwoPillars = (requiredAlignedCount >= 2 && enabledPillarCount >= 2)
+        if requireTwoPillars && distinctPillars.count < 2 && aligned.count >= requiredAlignedCount {
+            rejectionReasons.append("Lacks multi-pillar independence (only \(distinctPillars.count) orthogonal pillar)")
         }
         if confidence < config.minimumConfidencePercent {
             rejectionReasons.append("Confidence \(Int(confidence.rounded()))% below \(Int(config.minimumConfidencePercent.rounded()))% gate")
@@ -428,8 +429,18 @@ public enum ConfluenceScorer {
         } else {
             rejectionReasons.append("Could not anchor structural invalidation levels")
         }
-        if regimeAssessment.regime == .crisis && config.suppressAlertsInCrisisRegime {
-            rejectionReasons.append("Crisis regime active (risk_state=reduce; alerts suppressed)")
+        // Hard Crisis Circuit-Breaker: crisis regime ALWAYS vetoes STRONG_SIGNAL (never ledger-eligible)
+        if regimeAssessment.regime == .crisis {
+            rejectionReasons.append("Crisis regime active (risk_state=reduce; hard circuit-breaker veto)")
+        }
+        // Crypto Order-Flow Strong Conflict Hard Veto (only when Order Flow is ON and strong conflict confirmed)
+        let isOrderFlowHardVeto = config.isOrderFlowEnabled
+            && asset.marketClass == .crypto
+            && isLiveEvaluation
+            && orderFlowEval.isStrongConflict
+        if isOrderFlowHardVeto {
+            let note = orderFlowEval.warningNote ?? "Strong opposing institutional order flow"
+            rejectionReasons.append("Order Flow conflict veto: \(note)")
         }
         if let shield = preNewsShield, shield.isBlackoutActive && config.pauseSignalsDuringPreNewsWindow {
             rejectionReasons.append("Pre-News Volatility Shield active (\(shield.badgeText))")
@@ -458,6 +469,11 @@ public enum ConfluenceScorer {
             } else {
                 tier = .aligned
             }
+        } else if isOrderFlowHardVeto || regimeAssessment.regime == .crisis {
+            // Hard veto forces weak_and_filtered (never strongSignal or trapAlert)
+            category = .weakSignal
+            tier = .weakFiltered
+            trapDir = freshTrap?.direction
         } else if let trap = freshTrap,
                   (trap.state == .trigger || trap.state == .returned || trap.triggerKind == .postNewsWhipsawTrap) {
             category = .trapAlert
@@ -492,7 +508,8 @@ public enum ConfluenceScorer {
                 fixedTP1Percent: config.fixedTP1Percent,
                 fixedTP2Percent: config.fixedTP2Percent,
                 enableTP2Target: config.enableTP2Target,
-                timeframe: timeframe
+                timeframe: timeframe,
+                marketClass: asset.marketClass
             )
             finalOrderFlowEval = OrderFlowAnalyzer.evaluate(
                 snapshot: isLiveEvaluation ? orderFlowSnapshot : nil,
@@ -541,6 +558,12 @@ public enum ConfluenceScorer {
             finalConfidence = confidence
             finalOrderFlowEval = orderFlowEval
             finalOrderFlowStatus = orderFlowStatusString
+        }
+
+        // Hard minimum confirmation floor: NEVER emit any signal (Traps, Filtered, or Strong) below 50%.
+        // Allow crisis/order-flow hard-vetoed weak diagnostics only if >= 50% (sub-50% setups are pure noise).
+        if finalConfidence < 50.0 {
+            return nil
         }
 
         let psychReport = PsychologyReportBuilder.build(
@@ -634,7 +657,7 @@ public enum ConfluenceScorer {
 
         let combinedCatalystBadge = macroImpulse?.headlineStrip ?? newsCatalyst?.headlineBadge
 
-        return TradeSignal(
+        let draftSignal = TradeSignal(
             id: fingerprint,
             fingerprint: fingerprint,
             symbol: asset.symbol,
@@ -677,6 +700,7 @@ public enum ConfluenceScorer {
             orderFlowStatus: finalOrderFlowStatus,
             orderFlowSummary: finalOrderFlowEval.chartSummary
         )
+        return draftSignal.withNarrative(SignalNarrativeBuilder.build(for: draftSignal))
     }
 
     private static func computeStrengthBreakdown(
@@ -737,17 +761,25 @@ public enum ConfluenceScorer {
         var notes: [String] = []
 
         // Pillar 1: Technical Math (ICT/SMC + Candlesticks + Trend/Momentum + HTF + Killzone)
-        // Filter strictly to technical groups so Trap/Positioning/Macro are NOT double-counted across Pillar 1 and Pillars 2-3.
-        let technicalGroups: Set<StrategyGroup> = [.ictSmc, .candlestick, .trendMomentum]
-        let techAligned = aligned.filter { technicalGroups.contains($0.group) }
-        let techOpposing = opposing.filter { technicalGroups.contains($0.group) }
-        let weightedSum = techAligned.reduce(0.0) { $0 + ($1.weight * $1.historicalWinRate) }
+        // Filter strictly to technical pillars so Trap/Positioning/Macro are NOT double-counted across Pillar 1 and Pillars 2-3.
+        // Cap correlated contributions per orthogonal pillar so multiple ICT sub-indicators cannot pass/saturate alone.
+        let technicalPillars: Set<StrategyPillar> = [.structureICT, .priceAction, .momentum]
+        let techAligned = aligned.filter { technicalPillars.contains($0.pillar) }
+        let techOpposing = opposing.filter { technicalPillars.contains($0.pillar) }
+        var pillarSums: [StrategyPillar: Double] = [:]
+        for item in techAligned {
+            pillarSums[item.pillar, default: 0.0] += item.weight * item.historicalWinRate
+        }
+        let cappedICTSum = min(1.55, pillarSums[.structureICT] ?? 0.0)
+        let cappedPriceActionSum = min(1.25, pillarSums[.priceAction] ?? 0.0)
+        let cappedMomentumSum = min(1.35, pillarSums[.momentum] ?? 0.0)
+        let weightedSum = cappedICTSum + cappedPriceActionSum + cappedMomentumSum
         let opposingPenalty = techOpposing.reduce(0.0) { $0 + ($1.weight * 4.5) }
-        let distinctGroups = Set(techAligned.map(\.group)).count
+        let distinctTechPillars = Set(techAligned.map(\.pillar)).count
 
         let techActiveEntries = activeEntries.filter { entry in
             guard let sid = StrategyID(rawValue: entry.id) else { return false }
-            return technicalGroups.contains(sid.group)
+            return technicalPillars.contains(sid.pillar)
         }
         let techWeightDenom = techActiveEntries.reduce(0.0) { $0 + $1.effectiveWeight }
         let normalizedAlignedShare: Double = {
@@ -761,7 +793,7 @@ public enum ConfluenceScorer {
         // When user narrows enabled profile (e.g. 1–4 strategies), re-normalized weight prevents dead-weight drag
         let normalizedTechFloor = min(22.0, normalizedAlignedShare * 24.0)
         var techScore = min(28.0, max(rawTech, (rawTech * 0.65) + (normalizedTechFloor * 0.55)))
-        techScore += Double(max(0, distinctGroups - 1)) * 4.0
+        techScore += Double(max(0, distinctTechPillars - 1)) * 4.0
         techScore -= opposingPenalty
         if htfBias == dominantDirection {
             techScore += 7.0
@@ -930,6 +962,122 @@ public enum ConfluenceScorer {
             orderFlowScore: orderFlowScoreOut,
             orderFlowStatus: orderFlowStatus
         )
+    }
+
+    /// Dynamically scores an actionable `BehavioralTrap` inside `SignalEngine` using multi-pillar confluence,
+    /// HTF alignment, session killzone, trap geometry/RVOL, regime adjustment, and optional Crypto Order Flow.
+    /// Replaces the old hardcoded `65.0` journal default.
+    public static func scoreTrap(
+        trap: BehavioralTrap,
+        asset: AssetDescriptor,
+        htfBias: TradeDirection,
+        ict: ICTAnalysis,
+        candlestickContributions: [StrategyContribution],
+        momentum: TrendMomentumSnapshot,
+        regimeAssessment: RegimeAssessment,
+        positioning: PositioningAssessment?,
+        macroImpulse: MacroClusterImpulse?,
+        killzone: KillzoneSession,
+        isMarketClosed: Bool,
+        orderFlowAssessment: OrderFlowAssessment? = nil
+    ) -> (score: Double, alignedPillarCount: Int) {
+        let dir = trap.direction.institutionalDirection
+        var alignedPillars: Set<StrategyPillar> = [.trap]
+        var rawPoints = 0.0
+
+        // Trap intrinsic quality
+        switch trap.triggerKind {
+        case .postNewsWhipsawTrap: rawPoints += 6.0
+        case .liquiditySwingSweep: rawPoints += 5.0
+        case .attentionFOMOSpike: rawPoints += 4.5
+        case .oslerRoundNumberSweep: rawPoints += 2.0
+        }
+        if trap.state == .returned {
+            rawPoints += 4.0
+        }
+        if trap.pierceATRMultiple.isFinite {
+            rawPoints += min(4.0, max(0.0, trap.pierceATRMultiple * 3.0))
+        }
+        if let rvol = trap.rvolMultiple, rvol.isFinite, rvol >= 1.5 {
+            rawPoints += min(4.0, (rvol - 1.0) * 1.5)
+        }
+
+        // Gather independent directional pillars confirming or opposing the trap's institutional direction
+        var allContribs: [StrategyContribution] = []
+        allContribs.append(contentsOf: ict.contributions)
+        allContribs.append(contentsOf: candlestickContributions)
+        allContribs.append(contentsOf: momentum.contributions)
+
+        let aligned = deduplicateById(allContribs.filter { $0.direction == dir })
+        let opposing = deduplicateById(allContribs.filter { $0.direction == dir.opposite })
+        for c in aligned {
+            alignedPillars.insert(c.pillar)
+        }
+        rawPoints += min(16.0, Double(aligned.count) * 4.5)
+        rawPoints -= min(14.0, Double(opposing.count) * 3.5)
+
+        if htfBias == dir {
+            rawPoints += 6.0
+        } else if htfBias == dir.opposite {
+            rawPoints -= 7.0
+        }
+        if killzone.isPrimeLiquidity {
+            rawPoints += 3.0
+        }
+        if let pos = positioning, pos.proDirection != .neutral {
+            if pos.proDirection == dir {
+                alignedPillars.insert(.positioning)
+                rawPoints += 5.0
+            } else if pos.proDirection == dir.opposite {
+                rawPoints -= 5.0
+            }
+        }
+        if let imp = macroImpulse, !imp.isWhipsawCautionActive {
+            let macroDir = MacroPolarityTable.impactDirection(for: asset, currency: imp.currency, stance: imp.netStance)
+            if macroDir == dir {
+                alignedPillars.insert(.macro)
+                rawPoints += 5.0
+            } else if macroDir == dir.opposite {
+                rawPoints -= 5.0
+            }
+        }
+        if let of = orderFlowAssessment, of.alignment != .unavailable {
+            switch of.alignment {
+            case .aligned:
+                rawPoints += 5.0
+            case .conflicting:
+                rawPoints -= of.isStrongConflict ? 10.0 : 4.0
+            case .neutral, .unavailable:
+                break
+            }
+        }
+
+        // Multi-pillar breadth bonus
+        rawPoints += Double(max(0, alignedPillars.count - 1)) * 4.5
+
+        // Regime & market-closed adjustments
+        switch regimeAssessment.regime {
+        case .trending:
+            rawPoints += (htfBias == dir) ? 2.0 : -2.0
+        case .meanReverting:
+            rawPoints += 3.0
+        case .highVol:
+            rawPoints -= 3.0
+        case .crisis:
+            rawPoints -= 18.0
+        }
+        if isMarketClosed {
+            rawPoints -= 10.0
+        }
+
+        let safeRaw = rawPoints.isFinite ? rawPoints : 0.0
+        let logistic = 1.0 / (1.0 + exp(-0.055 * (safeRaw - 12.0)))
+        var score = 25.0 + 65.0 * logistic
+        if isMarketClosed {
+            score = min(score, 70.0)
+        }
+        score = min(90.0, max(25.0, score.isFinite ? score : 45.0))
+        return (score: score, alignedPillarCount: alignedPillars.count)
     }
 
     private static func deduplicateById(_ items: [StrategyContribution]) -> [StrategyContribution] {

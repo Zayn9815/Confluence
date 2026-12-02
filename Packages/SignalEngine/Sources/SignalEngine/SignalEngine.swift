@@ -74,7 +74,8 @@ public enum SignalEngine {
         guard entrySeries.report.isUsable else {
             let fallbackRegime = MarketRegimeClassifier.classify(
                 candles: entrySeries.candles,
-                marketClass: asset.marketClass
+                marketClass: asset.marketClass,
+                timeframe: timeframe
             )
             return EngineAnalysisOutput(
                 signal: nil,
@@ -132,7 +133,7 @@ public enum SignalEngine {
             signal: eval.signal,
             hygieneReport: entrySeries.report,
             regimeAssessment: eval.regime,
-            activeTraps: eval.traps.filter(\.isActionable),
+            activeTraps: eval.traps.filter { $0.isActionable && ($0.computedScore ?? 0.0) >= 50.0 },
             preNewsShield: eval.preShield,
             macroImpulse: eval.latestMacro
         )
@@ -207,7 +208,7 @@ public enum SignalEngine {
         orderFlowSnapshot: OrderFlowSnapshot? = nil,
         isLiveEvaluation: Bool = true
     ) -> DetailedSanitizedEvaluation {
-        let regime = MarketRegimeClassifier.classify(candles: entryCandles, marketClass: asset.marketClass)
+        let regime = MarketRegimeClassifier.classify(candles: entryCandles, marketClass: asset.marketClass, timeframe: timeframe)
         let enabled = config.enabledStrategies
         let ict = CausalICTDetector.analyze(candles: entryCandles, weights: config.historicalReliabilityWeights, enabled: enabled)
         let candlestick = CandlestickPatternDetector.detect(candles: entryCandles, weights: config.historicalReliabilityWeights, enabled: enabled)
@@ -252,7 +253,7 @@ public enum SignalEngine {
             nowEpochSeconds: nowEpochSeconds
         )
 
-        let traps = TrapLifecycleEngine.evaluate(
+        let rawTraps = TrapLifecycleEngine.evaluate(
             symbol: asset.symbol,
             roundNumberStep: asset.roundNumberStep,
             candles: entryCandles,
@@ -260,6 +261,38 @@ public enum SignalEngine {
             recentNewsImpulses: macroClusters,
             enabled: enabled
         )
+
+        let killzone = entryCandles.last.map {
+            SessionCalendar.killzone(for: asset.marketClass, at: $0.closeTimeEpochSeconds)
+        } ?? .offSession
+        let traps: [BehavioralTrap] = rawTraps.map { trap in
+            guard trap.isActionable else { return trap }
+            let trapOF: OrderFlowAssessment? = (isLiveEvaluation && asset.marketClass == .crypto && config.isOrderFlowEnabled)
+                ? OrderFlowAnalyzer.evaluate(
+                    snapshot: orderFlowSnapshot,
+                    marketClass: asset.marketClass,
+                    isOrderFlowEnabled: config.isOrderFlowEnabled,
+                    isLiveEvaluation: isLiveEvaluation,
+                    candidateDirection: trap.direction.institutionalDirection,
+                    nowEpochSeconds: nowEpochSeconds
+                )
+                : nil
+            let scored = ConfluenceScorer.scoreTrap(
+                trap: trap,
+                asset: asset,
+                htfBias: htfBias,
+                ict: ict,
+                candlestickContributions: candlestick,
+                momentum: momentum,
+                regimeAssessment: regime,
+                positioning: positioning,
+                macroImpulse: latestMacro,
+                killzone: killzone,
+                isMarketClosed: isMarketClosed,
+                orderFlowAssessment: trapOF
+            )
+            return trap.withScore(scored.score, alignedPillarCount: scored.alignedPillarCount)
+        }
 
         let signal = ConfluenceScorer.score(
             asset: asset,

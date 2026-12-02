@@ -100,6 +100,7 @@ public struct ConfidenceCalibrator: Codable, Sendable, Equatable {
         section: JournalSection? = .strongSignals
     ) -> ConfidenceCalibrator {
         let eligible = journalEntries.filter { entry in
+            guard !entry.isLookaheadQuarantined else { return false }
             let sectionMatches = section.map { entry.section == $0 } ?? true
             return sectionMatches && (entry.status.isCountedWin || entry.status.isCountedLoss)
         }

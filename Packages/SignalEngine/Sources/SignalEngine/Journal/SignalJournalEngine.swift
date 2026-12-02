@@ -60,6 +60,153 @@ public enum JournalTradeStatus: String, Codable, Sendable, CaseIterable, Hashabl
     }
 }
 
+public struct StrategyVote: Codable, Sendable, Equatable, Hashable {
+    public let strategyID: String
+    public let pillar: String
+    public let vote: String
+    public let weight: Double
+    public let detail: String
+
+    public init(strategyID: String, pillar: String, vote: String, weight: Double, detail: String) {
+        self.strategyID = strategyID
+        self.pillar = pillar
+        self.vote = vote
+        self.weight = weight
+        self.detail = detail
+    }
+}
+
+/// Versioned forensic payload stored inside `TrackedSignalJournalEntry.forensicsJSON` so all
+/// causal quarantine, slippage, provenance, excursion, and strategy vote metadata persists
+/// cleanly across app restarts with strictly additive SwiftData schema impact.
+public struct JournalForensicsPayload: Codable, Sendable, Equatable, Hashable {
+    public static let currentVersion = 1
+
+    public var schemaVersion: Int
+    public var quarantineReason: String?
+    public var canonicalKey: String?
+    public var trapKey: String?
+    public var dataProvider: String?
+    public var regime: MarketRegime?
+    public var killzone: KillzoneSession?
+    public var htfBias: TradeDirection?
+    public var fillSlippageR: Double?
+    public var frictionCostR: Double?
+    public var signalRationale: String?
+    public var confirmingStrategies: [String]
+    public var opposingStrategies: [String]
+    public var strategyVotes: [StrategyVote]
+    public var rejectionDetails: [String]
+    public var suppressedReasons: [String]
+    public var trapVetoKey: String?
+    public var fillTriggerType: String?
+    public var fillCandleTimestamp: TimeInterval?
+    public var mfeR: Double?
+    public var maeR: Double?
+    public var barsHeld: Int
+    public var exitTriggerType: String?
+    public var exitCandleTimestamp: TimeInterval?
+    public var exitCandleOHLC: String?
+    public var exitReason: String?
+
+    public init(
+        schemaVersion: Int = Self.currentVersion,
+        quarantineReason: String? = nil,
+        canonicalKey: String? = nil,
+        trapKey: String? = nil,
+        dataProvider: String? = nil,
+        regime: MarketRegime? = nil,
+        killzone: KillzoneSession? = nil,
+        htfBias: TradeDirection? = nil,
+        fillSlippageR: Double? = nil,
+        frictionCostR: Double? = nil,
+        signalRationale: String? = nil,
+        confirmingStrategies: [String] = [],
+        opposingStrategies: [String] = [],
+        strategyVotes: [StrategyVote] = [],
+        rejectionDetails: [String] = [],
+        suppressedReasons: [String] = [],
+        trapVetoKey: String? = nil,
+        fillTriggerType: String? = nil,
+        fillCandleTimestamp: TimeInterval? = nil,
+        mfeR: Double? = nil,
+        maeR: Double? = nil,
+        barsHeld: Int = 0,
+        exitTriggerType: String? = nil,
+        exitCandleTimestamp: TimeInterval? = nil,
+        exitCandleOHLC: String? = nil,
+        exitReason: String? = nil
+    ) {
+        self.schemaVersion = schemaVersion
+        self.quarantineReason = quarantineReason
+        self.canonicalKey = canonicalKey
+        self.trapKey = trapKey
+        self.dataProvider = dataProvider
+        self.regime = regime
+        self.killzone = killzone
+        self.htfBias = htfBias
+        self.fillSlippageR = fillSlippageR
+        self.frictionCostR = frictionCostR
+        self.signalRationale = signalRationale
+        self.confirmingStrategies = confirmingStrategies
+        self.opposingStrategies = opposingStrategies
+        self.strategyVotes = strategyVotes
+        self.rejectionDetails = rejectionDetails
+        self.suppressedReasons = suppressedReasons
+        self.trapVetoKey = trapVetoKey
+        self.fillTriggerType = fillTriggerType
+        self.fillCandleTimestamp = fillCandleTimestamp
+        self.mfeR = mfeR
+        self.maeR = maeR
+        self.barsHeld = barsHeld
+        self.exitTriggerType = exitTriggerType
+        self.exitCandleTimestamp = exitCandleTimestamp
+        self.exitCandleOHLC = exitCandleOHLC
+        self.exitReason = exitReason
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion, quarantineReason, canonicalKey, trapKey
+        case dataProvider, regime, killzone, htfBias
+        case fillSlippageR, frictionCostR
+        case signalRationale, confirmingStrategies, opposingStrategies, strategyVotes
+        case rejectionDetails, suppressedReasons, trapVetoKey
+        case fillTriggerType, fillCandleTimestamp
+        case mfeR, maeR, barsHeld
+        case exitTriggerType, exitCandleTimestamp, exitCandleOHLC, exitReason
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = (try? c.decodeIfPresent(Int.self, forKey: .schemaVersion)) ?? Self.currentVersion
+        quarantineReason = try c.decodeIfPresent(String.self, forKey: .quarantineReason)
+        canonicalKey = try c.decodeIfPresent(String.self, forKey: .canonicalKey)
+        trapKey = try c.decodeIfPresent(String.self, forKey: .trapKey)
+        dataProvider = try c.decodeIfPresent(String.self, forKey: .dataProvider)
+        regime = try c.decodeIfPresent(MarketRegime.self, forKey: .regime)
+        killzone = try c.decodeIfPresent(KillzoneSession.self, forKey: .killzone)
+        htfBias = try c.decodeIfPresent(TradeDirection.self, forKey: .htfBias)
+        fillSlippageR = try c.decodeIfPresent(Double.self, forKey: .fillSlippageR)
+        frictionCostR = try c.decodeIfPresent(Double.self, forKey: .frictionCostR)
+        signalRationale = try c.decodeIfPresent(String.self, forKey: .signalRationale)
+        confirmingStrategies = (try? c.decodeIfPresent([String].self, forKey: .confirmingStrategies)) ?? []
+        opposingStrategies = (try? c.decodeIfPresent([String].self, forKey: .opposingStrategies)) ?? []
+        strategyVotes = (try? c.decodeIfPresent([StrategyVote].self, forKey: .strategyVotes)) ?? []
+        rejectionDetails = (try? c.decodeIfPresent([String].self, forKey: .rejectionDetails)) ?? []
+        suppressedReasons = (try? c.decodeIfPresent([String].self, forKey: .suppressedReasons)) ?? []
+        trapVetoKey = try c.decodeIfPresent(String.self, forKey: .trapVetoKey)
+        fillTriggerType = try c.decodeIfPresent(String.self, forKey: .fillTriggerType)
+        fillCandleTimestamp = try c.decodeIfPresent(TimeInterval.self, forKey: .fillCandleTimestamp)
+        mfeR = try c.decodeIfPresent(Double.self, forKey: .mfeR)
+        maeR = try c.decodeIfPresent(Double.self, forKey: .maeR)
+        barsHeld = (try? c.decodeIfPresent(Int.self, forKey: .barsHeld)) ?? 0
+        exitTriggerType = try c.decodeIfPresent(String.self, forKey: .exitTriggerType)
+        exitCandleTimestamp = try c.decodeIfPresent(TimeInterval.self, forKey: .exitCandleTimestamp)
+        exitCandleOHLC = try c.decodeIfPresent(String.self, forKey: .exitCandleOHLC)
+        exitReason = try c.decodeIfPresent(String.self, forKey: .exitReason)
+    }
+}
+
 public struct TrackedJournalTrade: Codable, Sendable, Equatable, Hashable, Identifiable {
     public var id: String
     public var symbol: String
@@ -95,6 +242,14 @@ public struct TrackedJournalTrade: Codable, Sendable, Equatable, Hashable, Ident
     public var filterReason: String?
     public var matchedStrategyIDs: [String]
 
+    // v2.1 Causal Quarantine, Bounded Fill Slippage & Forensics (all backward-compatible via decodeIfPresent)
+    public var isLookaheadQuarantined: Bool
+    public var quarantineReason: String?
+    public var canonicalKey: String?
+    public var trapKey: String?
+    public var fillSlippageR: Double?
+    public var forensics: JournalForensicsPayload?
+
     public init(
         id: String = UUID().uuidString,
         symbol: String,
@@ -128,7 +283,13 @@ public struct TrackedJournalTrade: Codable, Sendable, Equatable, Hashable, Ident
         closedAt: TimeInterval? = nil,
         lastEvaluatedAt: TimeInterval? = nil,
         filterReason: String? = nil,
-        matchedStrategyIDs: [String] = []
+        matchedStrategyIDs: [String] = [],
+        isLookaheadQuarantined: Bool = false,
+        quarantineReason: String? = nil,
+        canonicalKey: String? = nil,
+        trapKey: String? = nil,
+        fillSlippageR: Double? = nil,
+        forensics: JournalForensicsPayload? = nil
     ) {
         self.id = id
         self.symbol = symbol
@@ -163,6 +324,12 @@ public struct TrackedJournalTrade: Codable, Sendable, Equatable, Hashable, Ident
         self.lastEvaluatedAt = lastEvaluatedAt ?? createdAt
         self.filterReason = filterReason
         self.matchedStrategyIDs = matchedStrategyIDs
+        self.isLookaheadQuarantined = isLookaheadQuarantined
+        self.quarantineReason = quarantineReason ?? forensics?.quarantineReason
+        self.canonicalKey = canonicalKey ?? forensics?.canonicalKey
+        self.trapKey = trapKey ?? forensics?.trapKey
+        self.fillSlippageR = fillSlippageR ?? forensics?.fillSlippageR
+        self.forensics = forensics
     }
 
     enum CodingKeys: String, CodingKey {
@@ -173,6 +340,7 @@ public struct TrackedJournalTrade: Codable, Sendable, Equatable, Hashable, Ident
         case activeStrategyProfileKey, orderFlowStatus, orderFlowSummary, orderFlowCapturedAt
         case createdAt, filledAt, tp1HitAt, closedAt, lastEvaluatedAt
         case filterReason, matchedStrategyIDs
+        case isLookaheadQuarantined, quarantineReason, canonicalKey, trapKey, fillSlippageR, forensics
     }
 
     public init(from decoder: Decoder) throws {
@@ -214,6 +382,13 @@ public struct TrackedJournalTrade: Codable, Sendable, Equatable, Hashable, Ident
         lastEvaluatedAt = (try? c.decodeIfPresent(TimeInterval.self, forKey: .lastEvaluatedAt)) ?? createdAt
         filterReason = try c.decodeIfPresent(String.self, forKey: .filterReason)
         matchedStrategyIDs = (try? c.decodeIfPresent([String].self, forKey: .matchedStrategyIDs)) ?? []
+        isLookaheadQuarantined = (try? c.decodeIfPresent(Bool.self, forKey: .isLookaheadQuarantined)) ?? false
+        let decodedForensics = try c.decodeIfPresent(JournalForensicsPayload.self, forKey: .forensics)
+        forensics = decodedForensics
+        quarantineReason = (try? c.decodeIfPresent(String.self, forKey: .quarantineReason)) ?? decodedForensics?.quarantineReason
+        canonicalKey = (try? c.decodeIfPresent(String.self, forKey: .canonicalKey)) ?? decodedForensics?.canonicalKey
+        trapKey = (try? c.decodeIfPresent(String.self, forKey: .trapKey)) ?? decodedForensics?.trapKey
+        fillSlippageR = (try? c.decodeIfPresent(Double.self, forKey: .fillSlippageR)) ?? decodedForensics?.fillSlippageR
     }
 
     public var anchorEntryPrice: Double {
@@ -236,11 +411,32 @@ public struct TrackedJournalTrade: Codable, Sendable, Equatable, Hashable, Ident
         ActiveStrategyProfile.normalizedKey(activeStrategyProfileKey)
     }
 
+    public var effectiveCanonicalKey: String {
+        CanonicalSignalKey.make(for: self)
+    }
+
     /// Best known R-multiple for stats aggregation (realized R when locked/closed, else -1 for loss or live R).
     public var effectiveRMultiple: Double {
         if let r = realizedR, r.isFinite { return r }
         if status == .loss { return -1.0 }
         return liveRMultiple.isFinite ? liveRMultiple : 0.0
+    }
+
+    /// Consolidated `JournalForensicsPayload` reflecting current trade metadata for SwiftData persistence.
+    public func resolvedForensicsPayload() -> JournalForensicsPayload {
+        var payload = forensics ?? JournalForensicsPayload()
+        payload.quarantineReason = quarantineReason ?? payload.quarantineReason
+        payload.canonicalKey = canonicalKey ?? effectiveCanonicalKey
+        payload.trapKey = trapKey ?? payload.trapKey
+        payload.fillSlippageR = fillSlippageR ?? payload.fillSlippageR
+        if payload.frictionCostR == nil {
+            payload.frictionCostR = EntryFillPolicy.roundTripCostR(
+                entryPrice: entryPrice,
+                stopLoss: stopLoss,
+                roundTripCostBps: assetClass.defaultRoundTripCostBps
+            )
+        }
+        return payload
     }
 }
 
@@ -257,13 +453,49 @@ public enum SignalJournalEngine {
         2.0 * pendingExpirySeconds(for: timeframe)
     }
 
+    /// Validates causal timestamp ordering before every store write (fail-closed persistence invariant).
+    /// - Returns `nil` when valid, or a descriptive violation reason string when invalid.
+    public static func validateTimestampInvariants(_ trade: TrackedJournalTrade) -> String? {
+        guard trade.createdAt.isFinite, trade.signalBarTimestamp.isFinite else {
+            return "Non-finite timestamp on \(trade.id)"
+        }
+        let nextBarOpen = trade.signalBarTimestamp + trade.timeframe.seconds
+        if let filledAt = trade.filledAt {
+            guard filledAt.isFinite else { return "Non-finite filledAt on \(trade.id)" }
+            let withinCreatedTolerance = filledAt + 1.0 >= trade.createdAt
+            let legitimateClosedBarFill = (filledAt + 1.0 >= nextBarOpen) && ((trade.createdAt - filledAt) <= trade.timeframe.seconds + 1.0)
+            if !withinCreatedTolerance && !legitimateClosedBarFill {
+                return "filledAt (\(Int(filledAt))) precedes createdAt (\(Int(trade.createdAt))) beyond tolerance on \(trade.id)"
+            }
+        }
+        if let closedAt = trade.closedAt {
+            guard closedAt.isFinite else { return "Non-finite closedAt on \(trade.id)" }
+            let floor = max(trade.createdAt, trade.filledAt ?? trade.createdAt)
+            if closedAt + 1.0 < floor {
+                return "closedAt (\(Int(closedAt))) precedes max(createdAt, filledAt) (\(Int(floor))) on \(trade.id)"
+            }
+        }
+        return nil
+    }
+
+    /// Identifies historical lookahead/inverted `.trapAlerts` rows for the one-time quarantine migration
+    /// (`journal_migration_v2_quarantine_lookahead`).
+    public static func detectLookaheadQuarantineReason(_ trade: TrackedJournalTrade) -> String? {
+        if let inv = validateTimestampInvariants(trade) {
+            return inv
+        }
+        if trade.section == .trapAlerts {
+            let lag = trade.createdAt - trade.signalBarTimestamp
+            if lag > 2.0 * trade.timeframe.seconds {
+                return "Stale lookahead trap capture (lag \(Int(lag))s > 2x \(trade.timeframe.rawValue))"
+            }
+        }
+        return nil
+    }
+
     /// Creates a tracked automatic journal entry from a `TradeSignal`.
-    /// - Rejects `.neutral` direction and signals lacking valid finite `TradeLevels` (never logs neutral scans).
-    /// - **Standard Limit-Order Fill:** When `currentPrice` is at or behind the entry zone on the stop-loss side
-    ///   (`stopLoss < currentPrice <= entryZoneHigh` for LONG; `entryZoneLow <= currentPrice < stopLoss` for SHORT),
-    ///   fills immediately at the actual live price (`fillPrice = currentPrice`) and initializes directly as `.live`.
-    ///   If `currentPrice` is already at/beyond `stopLoss`, fills at `entryMid` and resolves conservatively as `.loss`.
-    ///   If `currentPrice` is ahead of entry toward TP1, initializes as `.pending` waiting for a pullback.
+    /// - Rejects `.neutral` direction, invalid levels, and any setup already past the bounded entry band
+    ///   (`.invalidatedPreEntry`, including `alreadyStoppedOut` falling knives — NEVER logs an instant `.loss`).
     public static func createEntry(
         from signal: TradeSignal,
         section: JournalSection,
@@ -296,23 +528,46 @@ public enum SignalJournalEngine {
             return max(0, signal.barCloseEpochSeconds - signal.timeframe.seconds)
         }()
 
-        let immediateFill = isPriceEligibleForImmediateLimitFill(
+        // Bounded two-sided EntryFillPolicy: reject alreadyStoppedOut & falling knives at creation
+        let fillDecision = EntryFillPolicy.evaluateTick(
             price: safeCurrent,
             direction: signal.direction,
             entryZoneLow: orderedLow,
             entryZoneHigh: orderedHigh,
+            entryPrice: lv.entryMid,
             stopLoss: lv.stopLoss
         )
-        let alreadyStoppedOut = isStopLossHit(
-            price: safeCurrent,
-            stopLoss: lv.stopLoss,
-            direction: signal.direction
-        )
-        let initialStatus: JournalTradeStatus = immediateFill ? .live : .pending
-        let fillPrice: Double? = immediateFill ? safeCurrent : (alreadyStoppedOut ? lv.entryMid : nil)
-        let filledAt: TimeInterval? = (immediateFill || alreadyStoppedOut) ? now : nil
+        let initialStatus: JournalTradeStatus
+        let fillPrice: Double?
+        let filledAt: TimeInterval?
+        let fillSlippageR: Double?
+        let fillTriggerType: String?
 
-        let entryID = "\(signal.symbol)|\(signal.timeframe.rawValue)|\(section.rawValue)|\(Int(signalBarTs))"
+        switch fillDecision {
+        case .invalidatedPreEntry:
+            return nil
+        case .fill(let price, let slippageR):
+            initialStatus = .live
+            fillPrice = price
+            filledAt = now
+            fillSlippageR = slippageR
+            fillTriggerType = "immediate_zone_fill"
+        case .pending:
+            initialStatus = .pending
+            fillPrice = nil
+            filledAt = nil
+            fillSlippageR = nil
+            fillTriggerType = nil
+        }
+
+        let closedBarEpoch = signalBarTs + signal.timeframe.seconds
+        let canonical = CanonicalSignalKey.make(
+            symbol: signal.symbol,
+            timeframe: signal.timeframe,
+            section: section,
+            direction: signal.direction,
+            closedBarEpochSeconds: closedBarEpoch
+        )
         let ofCaptured: TimeInterval? = (signal.marketClass == .crypto && signal.orderFlowSummary != nil)
             ? (signal.orderFlowSummary?.capturedAtEpochSeconds ?? now)
             : nil
@@ -325,8 +580,84 @@ public enum SignalJournalEngine {
             return nil
         }()
 
-        var trade = TrackedJournalTrade(
-            id: entryID,
+        let costR = EntryFillPolicy.roundTripCostR(
+            entryPrice: lv.entryMid,
+            stopLoss: lv.stopLoss,
+            roundTripCostBps: signal.marketClass.defaultRoundTripCostBps
+        )
+        let trapKey: String? = {
+            guard section == .trapAlerts,
+                  let td = signal.trapDirection,
+                  let matchingTrap = signal.overlays.traps.last(where: { $0.direction == td && $0.isActionable })
+            else { return nil }
+            return "\(matchingTrap.symbol)|\(signal.timeframe.rawValue)|\(matchingTrap.direction.rawValue)|\(Int(matchingTrap.triggerEpochSeconds))"
+        }()
+
+        let trapVetoKey: String? = {
+            guard let opposingTrap = signal.overlays.traps.last(where: {
+                $0.isActionable && $0.direction.institutionalDirection == signal.direction.opposite
+            }) else { return nil }
+            return "\(opposingTrap.symbol)|\(signal.timeframe.rawValue)|\(opposingTrap.direction.rawValue)|\(Int(opposingTrap.triggerEpochSeconds))"
+        }()
+
+        let confirmingIDs = signal.alignedStrategies.map(\.id)
+        let confirmingIDSet = Set(confirmingIDs.map { $0.lowercased() })
+        let opposingModules = (signal.strengthBreakdown?.moduleContributions ?? []).filter {
+            $0.isActive && $0.rawScore < 0 && !confirmingIDSet.contains($0.id.lowercased())
+        }
+        let opposingIDs = opposingModules.map(\.id)
+
+        var strategyVotes: [StrategyVote] = signal.alignedStrategies.map { c in
+            StrategyVote(
+                strategyID: c.id,
+                pillar: c.pillar.rawValue,
+                vote: "confirm",
+                weight: c.weight,
+                detail: c.detail
+            )
+        }
+        for mod in opposingModules {
+            let pillarName = StrategyID(contributionId: mod.id)?.pillar.rawValue ?? "orderFlow"
+            strategyVotes.append(StrategyVote(
+                strategyID: mod.id,
+                pillar: pillarName,
+                vote: "oppose",
+                weight: mod.effectiveWeight,
+                detail: "\(mod.displayName) opposes setup (score \(String(format: "%.2f", mod.rawScore)))"
+            ))
+        }
+
+        let narrativeSummary = (signal.narrative ?? SignalNarrativeBuilder.build(for: signal)).summary
+        var suppressedList: [String] = []
+        if section == .weakAndFiltered {
+            suppressedList = signal.rejectionReasons
+            if let reason = resolvedFilterReason, !suppressedList.contains(reason) {
+                suppressedList.append(reason)
+            }
+        }
+
+        let forensics = JournalForensicsPayload(
+            canonicalKey: canonical,
+            trapKey: trapKey,
+            dataProvider: signal.dataProvider,
+            regime: signal.regime,
+            killzone: signal.killzone,
+            htfBias: signal.htfBias,
+            fillSlippageR: fillSlippageR,
+            frictionCostR: costR,
+            signalRationale: narrativeSummary,
+            confirmingStrategies: confirmingIDs,
+            opposingStrategies: opposingIDs,
+            strategyVotes: strategyVotes,
+            rejectionDetails: signal.rejectionReasons,
+            suppressedReasons: suppressedList,
+            trapVetoKey: trapVetoKey,
+            fillTriggerType: fillTriggerType,
+            fillCandleTimestamp: filledAt
+        )
+
+        return TrackedJournalTrade(
+            id: canonical,
             symbol: signal.symbol,
             assetClass: signal.marketClass,
             timeframe: signal.timeframe,
@@ -356,18 +687,22 @@ public enum SignalJournalEngine {
             filledAt: filledAt,
             tp1HitAt: nil,
             closedAt: nil,
-            lastEvaluatedAt: signalBarTs + signal.timeframe.seconds,
+            lastEvaluatedAt: closedBarEpoch,
             filterReason: resolvedFilterReason,
-            matchedStrategyIDs: signal.matchedStrategyIDs.map(\.rawValue)
+            matchedStrategyIDs: signal.matchedStrategyIDs.map(\.rawValue),
+            isLookaheadQuarantined: false,
+            quarantineReason: nil,
+            canonicalKey: canonical,
+            trapKey: trapKey,
+            fillSlippageR: fillSlippageR,
+            forensics: forensics
         )
-        if alreadyStoppedOut {
-            applyLoss(&trade, closedAt: now)
-        }
-        return trade
     }
 
-    /// Creates a tracked automatic `.trapAlerts` journal entry from an actionable `BehavioralTrap`,
-    /// synthesizing deterministic ATR-anchored levels via `TradeLevelCalculator.synthesizeTrapLevels`.
+    /// Creates a tracked automatic `.trapAlerts` (or `.weakAndFiltered`) journal entry from an actionable `BehavioralTrap`.
+    /// - Enforces a hard dual-layer recency gate (`latestClosedBar.openTime - signalBarTs <= tf.seconds` AND `now - signalBarTs <= 2 * tf.seconds`).
+    /// - Requires an explicit dynamic `score` computed inside `SignalEngine` (no hardcoded `65.0` default).
+    /// - Rejects already stopped-out or out-of-band entries (`return nil`) rather than logging instant `.loss`.
     public static func createTrapEntry(
         from trap: BehavioralTrap,
         asset: AssetDescriptor,
@@ -376,12 +711,42 @@ public enum SignalJournalEngine {
         atr: Double,
         currentPrice: Double,
         now: TimeInterval,
-        score: Double = 65.0,
+        score: Double,
+        section: JournalSection = .trapAlerts,
+        filterReason: String? = nil,
         activeStrategyProfileKey: String = "",
         orderFlowStatus: String = "off",
-        orderFlowSummary: ChartOrderFlowSummary? = nil
+        orderFlowSummary: ChartOrderFlowSummary? = nil,
+        dataProvider: String? = nil,
+        regime: MarketRegime? = nil,
+        killzone: KillzoneSession? = nil,
+        htfBias: TradeDirection? = nil
     ) -> TrackedJournalTrade? {
-        guard trap.isActionable else { return nil }
+        guard trap.isActionable, score.isFinite else { return nil }
+
+        let signalBarTs: TimeInterval = {
+            if let matched = candles.first(where: { abs($0.closeTimeEpochSeconds - trap.triggerEpochSeconds) < 1.0 }) {
+                return matched.openTimeEpochSeconds
+            }
+            if trap.triggerBarIndex >= 0 && trap.triggerBarIndex < candles.count {
+                let candidate = candles[trap.triggerBarIndex]
+                if abs(candidate.closeTimeEpochSeconds - trap.triggerEpochSeconds) <= timeframe.seconds {
+                    return candidate.openTimeEpochSeconds
+                }
+            }
+            return max(0, trap.triggerEpochSeconds - timeframe.seconds)
+        }()
+
+        // Dual-layer recency gate: kill lookahead traps from historical bars before creating journal rows
+        if let latestClosedBar = candles.last(where: \.isClosed) ?? candles.last {
+            if (latestClosedBar.openTimeEpochSeconds - signalBarTs) > timeframe.seconds {
+                return nil
+            }
+        }
+        if (now - signalBarTs) > (2.0 * timeframe.seconds) {
+            return nil
+        }
+
         guard let lv = TradeLevelCalculator.synthesizeTrapLevels(
             trap: trap,
             candles: candles,
@@ -399,48 +764,101 @@ public enum SignalJournalEngine {
             ? currentPrice
             : (candles.last?.close ?? lv.entryMid)
 
-        let signalBarTs: TimeInterval = {
-            if trap.triggerBarIndex >= 0 && trap.triggerBarIndex < candles.count {
-                return candles[trap.triggerBarIndex].openTimeEpochSeconds
-            }
-            if let lastOpen = candles.last?.openTimeEpochSeconds {
-                return lastOpen
-            }
-            return max(0, trap.triggerEpochSeconds - timeframe.seconds)
-        }()
-
-        let immediateFill = isPriceEligibleForImmediateLimitFill(
+        // Bounded two-sided EntryFillPolicy: reject alreadyStoppedOut & falling knives at creation
+        let fillDecision = EntryFillPolicy.evaluateTick(
             price: safeCurrent,
             direction: dir,
             entryZoneLow: orderedLow,
             entryZoneHigh: orderedHigh,
+            entryPrice: lv.entryMid,
             stopLoss: lv.stopLoss
         )
-        let alreadyStoppedOut = isStopLossHit(
-            price: safeCurrent,
-            stopLoss: lv.stopLoss,
-            direction: dir
+        let initialStatus: JournalTradeStatus
+        let fillPrice: Double?
+        let filledAt: TimeInterval?
+        let fillSlippageR: Double?
+        let fillTriggerType: String?
+
+        switch fillDecision {
+        case .invalidatedPreEntry:
+            return nil
+        case .fill(let price, let slippageR):
+            initialStatus = .live
+            fillPrice = price
+            filledAt = now
+            fillSlippageR = slippageR
+            fillTriggerType = "immediate_zone_fill"
+        case .pending:
+            initialStatus = .pending
+            fillPrice = nil
+            filledAt = nil
+            fillSlippageR = nil
+            fillTriggerType = nil
+        }
+
+        let closedBarEpoch = signalBarTs + timeframe.seconds
+        let canonical = CanonicalSignalKey.make(
+            symbol: asset.symbol,
+            timeframe: timeframe,
+            section: section,
+            direction: dir,
+            closedBarEpochSeconds: closedBarEpoch
         )
-        let entryID = "\(asset.symbol)|\(timeframe.rawValue)|\(JournalSection.trapAlerts.rawValue)|\(Int(signalBarTs))"
+        let trapKey = "\(trap.symbol)|\(timeframe.rawValue)|\(trap.direction.rawValue)|\(Int(trap.triggerEpochSeconds))"
         let strategyTag = StrategyID.forTrapKind(trap.triggerKind)?.rawValue
         let ofCaptured: TimeInterval? = (asset.marketClass == .crypto && orderFlowSummary != nil)
             ? (orderFlowSummary?.capturedAtEpochSeconds ?? now)
             : nil
 
-        var trade = TrackedJournalTrade(
-            id: entryID,
+        let costR = EntryFillPolicy.roundTripCostR(
+            entryPrice: lv.entryMid,
+            stopLoss: lv.stopLoss,
+            roundTripCostBps: asset.marketClass.defaultRoundTripCostBps
+        )
+        let resolvedReason = filterReason ?? "\(trap.direction.rawValue) · \(trap.triggerKind.rawValue)"
+        let resolvedKillzone = killzone ?? SessionCalendar.killzone(for: asset.marketClass, at: trap.triggerEpochSeconds)
+        let trapVote = StrategyVote(
+            strategyID: strategyTag ?? trap.triggerKind.rawValue,
+            pillar: StrategyPillar.trap.rawValue,
+            vote: "confirm",
+            weight: 1.25,
+            detail: trap.detail
+        )
+
+        let forensics = JournalForensicsPayload(
+            canonicalKey: canonical,
+            trapKey: trapKey,
+            dataProvider: dataProvider,
+            regime: regime,
+            killzone: resolvedKillzone,
+            htfBias: htfBias,
+            fillSlippageR: fillSlippageR,
+            frictionCostR: costR,
+            signalRationale: trap.detail,
+            confirmingStrategies: strategyTag.map { [$0] } ?? [],
+            opposingStrategies: [],
+            strategyVotes: [trapVote],
+            rejectionDetails: (section == .weakAndFiltered) ? [resolvedReason] : [],
+            suppressedReasons: (section == .weakAndFiltered) ? [resolvedReason] : [],
+            trapVetoKey: nil,
+            fillTriggerType: fillTriggerType,
+            fillCandleTimestamp: filledAt
+        )
+
+        return TrackedJournalTrade(
+            id: canonical,
             symbol: asset.symbol,
             assetClass: asset.marketClass,
             timeframe: timeframe,
             direction: dir,
-            section: .trapAlerts,
-            status: immediateFill ? .live : .pending,
+            section: section,
+            status: initialStatus,
             score: score,
             signalBarTimestamp: signalBarTs,
             entryZoneLow: orderedLow,
             entryZoneHigh: orderedHigh,
             entryPrice: lv.entryMid,
-            fillPrice: immediateFill ? safeCurrent : (alreadyStoppedOut ? lv.entryMid : nil),
+            fillPrice: fillPrice,
             stopLoss: lv.stopLoss,
             target1: lv.tp1,
             target2: lv.tp2,
@@ -455,17 +873,19 @@ public enum SignalJournalEngine {
             orderFlowSummary: orderFlowSummary,
             orderFlowCapturedAt: ofCaptured,
             createdAt: now,
-            filledAt: (immediateFill || alreadyStoppedOut) ? now : nil,
+            filledAt: filledAt,
             tp1HitAt: nil,
             closedAt: nil,
-            lastEvaluatedAt: signalBarTs + timeframe.seconds,
-            filterReason: "\(trap.direction.rawValue) · \(trap.triggerKind.rawValue)",
-            matchedStrategyIDs: strategyTag.map { [$0] } ?? []
+            lastEvaluatedAt: closedBarEpoch,
+            filterReason: resolvedReason,
+            matchedStrategyIDs: strategyTag.map { [$0] } ?? [],
+            isLookaheadQuarantined: false,
+            quarantineReason: nil,
+            canonicalKey: canonical,
+            trapKey: trapKey,
+            fillSlippageR: fillSlippageR,
+            forensics: forensics
         )
-        if alreadyStoppedOut {
-            applyLoss(&trade, closedAt: now)
-        }
-        return trade
     }
 
     /// Evaluates a single live price tick against an open journal trade.
@@ -489,84 +909,88 @@ public enum SignalJournalEngine {
         switch updated.status {
         case .pending:
             if (now - updated.createdAt) >= pendingExpirySeconds(for: updated.timeframe) {
-                updated.status = .expired
-                updated.closedAt = now
-                updated.livePnLPercent = 0.0
-                updated.liveRMultiple = 0.0
+                expirePending(&updated, closedAt: now, reason: "Fill window expired")
                 return updated
             }
 
-            let limitTriggered = isLimitFillTriggered(
+            let decision = EntryFillPolicy.evaluateTick(
                 price: livePrice,
                 direction: updated.direction,
                 entryZoneLow: updated.entryZoneLow,
-                entryZoneHigh: updated.entryZoneHigh
+                entryZoneHigh: updated.entryZoneHigh,
+                entryPrice: updated.entryPrice,
+                stopLoss: updated.stopLoss
             )
-            let crossedZone: Bool = {
-                guard previousPrice.isFinite, previousPrice > 0 else { return false }
-                let lo = min(previousPrice, livePrice)
-                let hi = max(previousPrice, livePrice)
-                return lo <= updated.entryZoneHigh && hi >= updated.entryZoneLow
-            }()
 
-            if limitTriggered || crossedZone {
-                // If tick reached/crossed entry and simultaneously hit stop loss, fill and count as .loss
-                if isStopLossHit(price: livePrice, stopLoss: updated.stopLoss, direction: updated.direction) {
-                    let prevEligible = isPriceEligibleForImmediateLimitFill(
+            switch decision {
+            case .invalidatedPreEntry:
+                // Falling knife / gapped past adverse tolerance floor/ceiling: invalidate pre-entry (never market-fill falling knives)
+                expirePending(&updated, closedAt: now, reason: "Invalidated pre-entry (beyond adverse tolerance)")
+                return updated
+
+            case .fill(let fillP, let slippageR):
+                updated.status = .live
+                updated.fillPrice = fillP
+                updated.fillSlippageR = slippageR
+                updated.filledAt = now
+                updateForensics(&updated) { f in
+                    f.fillSlippageR = slippageR
+                    f.fillTriggerType = "live_tick_zone_fill"
+                    f.fillCandleTimestamp = now
+                }
+                applyLiveMetrics(&updated, markPrice: livePrice)
+                return updated
+
+            case .pending:
+                // Check if price crossed completely through the entry zone onto the TP side between ticks
+                let crossedZone: Bool = {
+                    guard previousPrice.isFinite, previousPrice > 0 else { return false }
+                    let lo = min(previousPrice, livePrice)
+                    let hi = max(previousPrice, livePrice)
+                    return lo <= updated.entryZoneHigh && hi >= updated.entryZoneLow
+                }()
+                if crossedZone {
+                    let prevDecision = EntryFillPolicy.evaluateTick(
                         price: previousPrice,
                         direction: updated.direction,
                         entryZoneLow: updated.entryZoneLow,
                         entryZoneHigh: updated.entryZoneHigh,
+                        entryPrice: updated.entryPrice,
                         stopLoss: updated.stopLoss
                     )
-                    updated.fillPrice = prevEligible ? previousPrice : updated.entryPrice
-                    updated.filledAt = now
-                    applyLoss(&updated, closedAt: now)
+                    if case .fill(let fillP, let slippageR) = prevDecision {
+                        updated.status = .live
+                        updated.fillPrice = fillP
+                        updated.fillSlippageR = slippageR
+                        updated.filledAt = now
+                        updateForensics(&updated) { f in
+                            f.fillSlippageR = slippageR
+                            f.fillTriggerType = "live_tick_cross_fill"
+                            f.fillCandleTimestamp = now
+                        }
+                        applyLiveMetrics(&updated, markPrice: livePrice)
+                        return updated
+                    }
+                }
+
+                // Pre-fill miss on TP side: price hit TP1 without ever pulling back to entry -> .expired
+                if isTargetHit(price: livePrice, target: updated.target1, direction: updated.direction) {
+                    expirePending(&updated, closedAt: now, reason: "Invalidated pre-entry (TP1 touched before fill)")
                     return updated
                 }
 
-                let fill: Double
-                if limitTriggered {
-                    // Price is at or behind entry (between entry and SL): fill at actual live price
-                    fill = livePrice
-                } else {
-                    // Price crossed the entry zone onto the TP side between ticks
-                    let prevEligible = isPriceEligibleForImmediateLimitFill(
-                        price: previousPrice,
-                        direction: updated.direction,
-                        entryZoneLow: updated.entryZoneLow,
-                        entryZoneHigh: updated.entryZoneHigh,
-                        stopLoss: updated.stopLoss
-                    )
-                    fill = prevEligible ? previousPrice : updated.entryPrice
-                }
-                updated.status = .live
-                updated.fillPrice = fill
-                updated.filledAt = now
-                applyLiveMetrics(&updated, markPrice: livePrice)
-                return updated
-            }
-
-            // Pre-fill miss on TP side: price hit TP1 without ever pulling back to entry -> .expired
-            if isTargetHit(price: livePrice, target: updated.target1, direction: updated.direction) {
-                updated.status = .expired
-                updated.closedAt = now
-                updated.realizedR = nil
                 updated.livePnLPercent = 0.0
                 updated.liveRMultiple = 0.0
                 return updated
             }
 
-            updated.livePnLPercent = 0.0
-            updated.liveRMultiple = 0.0
-            return updated
-
         case .live:
+            updateExcursion(&updated, price: livePrice)
             applyLiveMetrics(&updated, markPrice: livePrice)
 
             // Pessimistic: check SL first
             if isStopLossHit(price: livePrice, stopLoss: updated.stopLoss, direction: updated.direction) {
-                applyLoss(&updated, closedAt: now)
+                applyLoss(&updated, closedAt: now, triggerType: "live_tick_sl", candle: nil)
                 return updated
             }
 
@@ -576,22 +1000,21 @@ public enum SignalJournalEngine {
                 updated.tp1HitAt = updated.tp1HitAt ?? now
 
                 if updated.hasDistinctTP2 && isTargetHit(price: livePrice, target: updated.target2, direction: updated.direction) {
-                    let tp2R = computeNetRealizedR(price: updated.target2, entry: updated)
-                    updated.status = .winTP2
-                    updated.closedAt = now
-                    updated.lastEvaluatedAt = max(updated.lastEvaluatedAt, now)
-                    updated.realizedR = tp2R
-                    applyLiveMetrics(&updated, markPrice: updated.target2)
+                    applyTP2Win(&updated, closedAt: now, triggerType: "live_tick_tp2", candle: nil)
                 } else if !updated.hasDistinctTP2 {
-                    let netTP1R = computeNetRealizedR(price: updated.target1, entry: updated)
-                    updated.status = .winTP1
-                    updated.closedAt = now
-                    updated.lastEvaluatedAt = max(updated.lastEvaluatedAt, now)
-                    updated.realizedR = netTP1R
-                    applyLiveMetrics(&updated, markPrice: updated.target1)
+                    applyTP1Win(&updated, closedAt: now, triggerType: "live_tick_tp1", candle: nil, reason: "Target 1 reached")
                 } else {
                     updated.status = .winTrackingTP2
-                    updated.realizedR = computeNetRealizedR(price: updated.target1, entry: updated)
+                    updated.realizedR = EntryFillPolicy.partialTP1LockedR(
+                        tp1: updated.target1,
+                        fillAnchor: updated.anchorEntryPrice,
+                        entryPrice: updated.entryPrice,
+                        stopLoss: updated.stopLoss,
+                        direction: updated.direction,
+                        roundTripCostBps: updated.assetClass.defaultRoundTripCostBps,
+                        hasDistinctTP2: true
+                    )
+                    applyLiveMetrics(&updated, markPrice: livePrice)
                 }
             }
             return updated
@@ -599,16 +1022,12 @@ public enum SignalJournalEngine {
         case .winTrackingTP2:
             // Hard invariant: once isWinLocked == true, NEVER transition to .loss
             updated.isWinLocked = true
+            updateExcursion(&updated, price: livePrice)
             applyLiveMetrics(&updated, markPrice: livePrice)
 
-            // TP2 hit -> full WIN (TP2)
+            // TP2 hit -> full WIN (TP2) using unified 50/50 partial-TP accounting
             if updated.hasDistinctTP2 && isTargetHit(price: livePrice, target: updated.target2, direction: updated.direction) {
-                let tp2R = computeNetRealizedR(price: updated.target2, entry: updated)
-                updated.status = .winTP2
-                updated.closedAt = now
-                updated.lastEvaluatedAt = max(updated.lastEvaluatedAt, now)
-                updated.realizedR = tp2R
-                applyLiveMetrics(&updated, markPrice: updated.target2)
+                applyTP2Win(&updated, closedAt: now, triggerType: "live_tick_tp2", candle: nil)
                 return updated
             }
 
@@ -618,11 +1037,8 @@ public enum SignalJournalEngine {
             let runnerExpired = (now - runnerOrigin) >= tp2RunnerExpirySeconds(for: updated.timeframe)
 
             if pulledBackToBreakeven || runnerExpired {
-                updated.status = .winTP1
-                updated.closedAt = now
-                updated.lastEvaluatedAt = max(updated.lastEvaluatedAt, now)
-                updated.realizedR = computeNetRealizedR(price: updated.target1, entry: updated)
-                applyLiveMetrics(&updated, markPrice: updated.target1)
+                let reason = pulledBackToBreakeven ? "TP1 locked; runner stopped at breakeven" : "TP1 locked; runner window expired"
+                applyTP1Win(&updated, closedAt: now, triggerType: pulledBackToBreakeven ? "live_tick_be" : "runner_expiry", candle: nil, reason: reason)
             }
             return updated
 
@@ -632,11 +1048,9 @@ public enum SignalJournalEngine {
     }
 
     /// Gap-safe closed-candle reconciler executed on app foreground resume and after every scan.
-    /// Walks strictly subsequent closed candles (`candle.openTimeEpochSeconds > entry.signalBarTimestamp`
-    /// and `candle.closeTimeEpochSeconds >= entry.lastEvaluatedAt`) with pessimistic same-bar resolution:
-    /// - Same-candle Entry + SL -> filled + `.loss` (TP ignored on fill bar).
-    /// - Same-candle SL + TP1 while `.live` -> `.loss`.
-    /// - Same-candle TP2 + breakeven/SL while `.winTrackingTP2` -> `.winTP1` (never `.loss`).
+    /// - Evaluates `.pending` fills and expiry strictly on closed bars with `bar.openTimeEpochSeconds >= (signalBarTimestamp + timeframe.seconds)`.
+    /// - Evaluates `.live` / `.winTrackingTP2` exits strictly on closed bars with `bar.closeTimeEpochSeconds > filledAt`,
+    ///   preserving the fill-bar SL-only containment guard (`filledAt > bar.openTimeEpochSeconds && filledAt <= bar.closeTimeEpochSeconds`).
     public static func reconcile(
         entry: TrackedJournalTrade,
         againstClosedCandles candles: [Candle],
@@ -645,11 +1059,12 @@ public enum SignalJournalEngine {
     ) -> TrackedJournalTrade {
         guard entry.status.isOpen else { return entry }
         var current = entry
+        let firstPostSignalBarOpen = current.signalBarTimestamp + current.timeframe.seconds
 
         let eligible = candles
             .filter {
                 $0.isClosed &&
-                $0.openTimeEpochSeconds > current.signalBarTimestamp &&
+                $0.openTimeEpochSeconds >= firstPostSignalBarOpen &&
                 $0.closeTimeEpochSeconds > current.lastEvaluatedAt &&
                 $0.high.isFinite && $0.low.isFinite && $0.close.isFinite && $0.high >= $0.low
             }
@@ -663,70 +1078,71 @@ public enum SignalJournalEngine {
 
             switch current.status {
             case .pending:
-                let expiryCutoff = current.createdAt + pendingExpirySeconds(for: current.timeframe)
+                let expiryCutoff = firstPostSignalBarOpen + pendingExpirySeconds(for: current.timeframe)
                 if bar.openTimeEpochSeconds >= expiryCutoff {
-                    current.status = .expired
-                    current.closedAt = expiryCutoff
-                    current.livePnLPercent = 0.0
-                    current.liveRMultiple = 0.0
+                    expirePending(&current, closedAt: max(expiryCutoff, current.createdAt), reason: "Fill window expired", candle: bar)
                     continue
                 }
 
-                let limitFilled = isBarLimitFillTriggered(
+                let decision = EntryFillPolicy.evaluateBar(
                     bar: bar,
                     direction: current.direction,
                     entryZoneLow: current.entryZoneLow,
-                    entryZoneHigh: current.entryZoneHigh
+                    entryZoneHigh: current.entryZoneHigh,
+                    entryPrice: current.entryPrice,
+                    stopLoss: current.stopLoss
                 )
-                if limitFilled {
-                    let barFillPrice: Double
-                    if isPriceEligibleForImmediateLimitFill(
-                        price: bar.open,
-                        direction: current.direction,
-                        entryZoneLow: current.entryZoneLow,
-                        entryZoneHigh: current.entryZoneHigh,
-                        stopLoss: current.stopLoss
-                    ) {
-                        barFillPrice = bar.open
-                    } else if current.direction == .long {
-                        barFillPrice = min(current.entryZoneHigh, max(bar.low, current.entryPrice))
-                    } else {
-                        barFillPrice = max(current.entryZoneLow, min(bar.high, current.entryPrice))
-                    }
-                    let slSafeFill = isStopLossHit(price: barFillPrice, stopLoss: current.stopLoss, direction: current.direction)
-                        ? current.entryPrice
-                        : barFillPrice
-                    current.fillPrice = slSafeFill
+
+                switch decision {
+                case .invalidatedPreEntry:
+                    expirePending(&current, closedAt: max(barClose, current.createdAt), reason: "Invalidated pre-entry (bar opened beyond adverse tolerance)", candle: bar)
+                    continue
+
+                case .fill(let fillP, let slippageR):
+                    current.fillPrice = fillP
+                    current.fillSlippageR = slippageR
                     current.filledAt = barClose
                     current.status = .live
+                    updateForensics(&current) { f in
+                        f.fillSlippageR = slippageR
+                        f.fillTriggerType = "closed_bar_zone_fill"
+                        f.fillCandleTimestamp = bar.openTimeEpochSeconds
+                        f.barsHeld += 1
+                    }
+                    updateExcursion(&current, bar: bar)
 
                     // Conservative Fill-Bar Rule: check SL ONLY on the fill candle (never TP on the same bar)
                     let slHit = (current.direction == .long)
                         ? (bar.low <= current.stopLoss)
                         : (bar.high >= current.stopLoss)
                     if slHit {
-                        applyLoss(&current, closedAt: barClose)
+                        applyLoss(&current, closedAt: max(barClose, current.createdAt), triggerType: "fill_bar_sl", candle: bar)
                     } else {
                         applyLiveMetrics(&current, markPrice: bar.close)
                     }
                     continue
-                }
 
-                // Pre-fill miss on TP side: TP1 hit without pulling back to entry, or timeout elapsed
-                let tp1BeforeFill = (current.direction == .long)
-                    ? (bar.high >= current.target1)
-                    : (bar.low <= current.target1)
-                let timedOut = (barClose >= expiryCutoff)
+                case .pending:
+                    // Pre-fill miss on TP side: TP1 hit without pulling back to entry, or timeout elapsed
+                    let tp1BeforeFill = (current.direction == .long)
+                        ? (bar.high >= current.target1)
+                        : (bar.low <= current.target1)
+                    let timedOut = (barClose >= expiryCutoff)
 
-                if tp1BeforeFill || timedOut {
-                    current.status = .expired
-                    current.closedAt = barClose
-                    current.realizedR = nil
-                    current.livePnLPercent = 0.0
-                    current.liveRMultiple = 0.0
+                    if tp1BeforeFill || timedOut {
+                        let reason = tp1BeforeFill ? "Invalidated pre-entry (TP1 touched before fill)" : "Fill window expired"
+                        expirePending(&current, closedAt: max(barClose, current.createdAt), reason: reason, candle: bar)
+                    }
                 }
 
             case .live:
+                // Strictly post-fill closed bars (`bar.closeTimeEpochSeconds > filledAt`)
+                if let filledAt = current.filledAt, barClose <= filledAt {
+                    continue
+                }
+                updateForensics(&current) { $0.barsHeld += 1 }
+                updateExcursion(&current, bar: bar)
+
                 let slHit = (current.direction == .long)
                     ? (bar.low <= current.stopLoss)
                     : (bar.high >= current.stopLoss)
@@ -738,7 +1154,7 @@ public enum SignalJournalEngine {
                 }()
                 if isFillBar {
                     if slHit {
-                        applyLoss(&current, closedAt: barClose)
+                        applyLoss(&current, closedAt: max(barClose, current.createdAt), triggerType: "fill_bar_sl", candle: bar)
                     } else {
                         applyLiveMetrics(&current, markPrice: bar.close)
                     }
@@ -754,27 +1170,27 @@ public enum SignalJournalEngine {
 
                 // Conservative same-bar SL + TP1 -> .loss
                 if slHit {
-                    applyLoss(&current, closedAt: barClose)
+                    applyLoss(&current, closedAt: max(barClose, current.createdAt), triggerType: "closed_bar_sl", candle: bar)
                 } else if tp2Hit {
-                    let tp2R = computeNetRealizedR(price: current.target2, entry: current)
                     current.isWinLocked = true
                     current.tp1HitAt = current.tp1HitAt ?? barClose
-                    current.status = .winTP2
-                    current.closedAt = barClose
-                    current.realizedR = tp2R
-                    applyLiveMetrics(&current, markPrice: current.target2)
+                    applyTP2Win(&current, closedAt: max(barClose, current.createdAt), triggerType: "closed_bar_tp2", candle: bar)
                 } else if tp1Hit {
-                    let tp1R = computeNetRealizedR(price: current.target1, entry: current)
                     current.isWinLocked = true
                     current.tp1HitAt = barClose
                     if !current.hasDistinctTP2 {
-                        current.status = .winTP1
-                        current.closedAt = barClose
-                        current.realizedR = tp1R
-                        applyLiveMetrics(&current, markPrice: current.target1)
+                        applyTP1Win(&current, closedAt: max(barClose, current.createdAt), triggerType: "closed_bar_tp1", candle: bar, reason: "Target 1 reached")
                     } else {
                         current.status = .winTrackingTP2
-                        current.realizedR = tp1R
+                        current.realizedR = EntryFillPolicy.partialTP1LockedR(
+                            tp1: current.target1,
+                            fillAnchor: current.anchorEntryPrice,
+                            entryPrice: current.entryPrice,
+                            stopLoss: current.stopLoss,
+                            direction: current.direction,
+                            roundTripCostBps: current.assetClass.defaultRoundTripCostBps,
+                            hasDistinctTP2: true
+                        )
                         applyLiveMetrics(&current, markPrice: bar.close)
                     }
                 } else {
@@ -782,8 +1198,13 @@ public enum SignalJournalEngine {
                 }
 
             case .winTrackingTP2:
+                if let filledAt = current.filledAt, barClose <= filledAt {
+                    continue
+                }
                 current.isWinLocked = true
-                let tp1R = computeNetRealizedR(price: current.target1, entry: current)
+                updateForensics(&current) { $0.barsHeld += 1 }
+                updateExcursion(&current, bar: bar)
+
                 let pullbackHit = isBarPullbackToBreakevenOrSL(bar: bar, entry: current)
                 let tp2Hit = current.hasDistinctTP2 && ((current.direction == .long)
                     ? (bar.high >= current.target2)
@@ -793,21 +1214,11 @@ public enum SignalJournalEngine {
 
                 // Conservative same-bar TP2 + breakeven/SL -> lock WIN (TP1) (never .loss!)
                 if pullbackHit {
-                    current.status = .winTP1
-                    current.closedAt = barClose
-                    current.realizedR = tp1R
-                    applyLiveMetrics(&current, markPrice: current.target1)
+                    applyTP1Win(&current, closedAt: max(barClose, current.createdAt), triggerType: "closed_bar_be", candle: bar, reason: "TP1 locked; runner stopped at breakeven")
                 } else if tp2Hit {
-                    let tp2R = computeNetRealizedR(price: current.target2, entry: current)
-                    current.status = .winTP2
-                    current.closedAt = barClose
-                    current.realizedR = tp2R
-                    applyLiveMetrics(&current, markPrice: current.target2)
+                    applyTP2Win(&current, closedAt: max(barClose, current.createdAt), triggerType: "closed_bar_tp2", candle: bar)
                 } else if runnerExpired {
-                    current.status = .winTP1
-                    current.closedAt = barClose
-                    current.realizedR = tp1R
-                    applyLiveMetrics(&current, markPrice: current.target1)
+                    applyTP1Win(&current, closedAt: max(barClose, current.createdAt), triggerType: "runner_expiry", candle: bar, reason: "TP1 locked; runner window expired")
                 } else {
                     applyLiveMetrics(&current, markPrice: bar.close)
                 }
@@ -819,22 +1230,15 @@ public enum SignalJournalEngine {
 
         // Check elapsed-time expiries as of `now` even if no new closed bar arrived yet
         if current.status == .pending && (now - current.createdAt) >= pendingExpirySeconds(for: current.timeframe) {
-            current.status = .expired
-            current.closedAt = now
+            expirePending(&current, closedAt: now, reason: "Fill window expired")
             current.lastEvaluatedAt = max(current.lastEvaluatedAt, now)
-            current.livePnLPercent = 0.0
-            current.liveRMultiple = 0.0
             return current
         }
         if current.status == .winTrackingTP2 {
             let runnerOrigin = current.tp1HitAt ?? current.filledAt ?? current.createdAt
             if (now - runnerOrigin) >= tp2RunnerExpirySeconds(for: current.timeframe) {
-                let tp1R = computeNetRealizedR(price: current.target1, entry: current)
-                current.status = .winTP1
-                current.closedAt = now
-                current.realizedR = tp1R
+                applyTP1Win(&current, closedAt: now, triggerType: "runner_expiry", candle: nil, reason: "TP1 locked; runner window expired")
                 current.lastEvaluatedAt = max(current.lastEvaluatedAt, now)
-                applyLiveMetrics(&current, markPrice: current.target1)
                 return current
             }
         }
@@ -842,15 +1246,6 @@ public enum SignalJournalEngine {
         // Finally apply live price tick if trade is still open
         if let lp = livePrice, lp.isFinite, lp > 0, current.status.isOpen {
             current = evaluateLiveTick(entry: current, livePrice: lp, now: now)
-        } else if current.status == .pending,
-                  isLimitFillTriggered(
-                      price: current.currentPrice,
-                      direction: current.direction,
-                      entryZoneLow: current.entryZoneLow,
-                      entryZoneHigh: current.entryZoneHigh
-                  ) {
-            // Upgrade any pre-existing persisted .pending entry whose stored price is already at/behind entry
-            current = evaluateLiveTick(entry: current, livePrice: current.currentPrice, now: now)
         } else if current.status.isOpen && current.status != .pending {
             applyLiveMetrics(&current, markPrice: current.currentPrice)
         }
@@ -858,106 +1253,26 @@ public enum SignalJournalEngine {
         return current
     }
 
-    // MARK: - Private Math & Limit-Fill Helpers
+    // MARK: - Private Math, Partial-TP & Forensics Helpers
 
-    /// True when `price` is at or behind the entry zone on the stop-loss side, strictly before stop loss,
-    /// meaning a resting limit order fills immediately at the actual live price.
-    /// - LONG (Buy Limit): `stopLoss < price <= entryZoneHigh`
-    /// - SHORT (Sell Limit): `entryZoneLow <= price < stopLoss`
-    private static func isPriceEligibleForImmediateLimitFill(
-        price: Double,
-        direction: TradeDirection,
-        entryZoneLow: Double,
-        entryZoneHigh: Double,
-        stopLoss: Double
-    ) -> Bool {
-        guard price.isFinite, price > 0 else { return false }
-        let orderedLow = min(entryZoneLow, entryZoneHigh)
-        let orderedHigh = max(entryZoneLow, entryZoneHigh)
-        switch direction {
-        case .long:
-            return price <= orderedHigh && price > stopLoss
-        case .short:
-            return price >= orderedLow && price < stopLoss
-        case .neutral:
-            return false
+    private static func expirePending(
+        _ entry: inout TrackedJournalTrade,
+        closedAt: TimeInterval,
+        reason: String,
+        candle: Candle? = nil
+    ) {
+        entry.status = .expired
+        entry.closedAt = max(closedAt, entry.createdAt)
+        entry.realizedR = nil
+        entry.livePnLPercent = 0.0
+        entry.liveRMultiple = 0.0
+        let exitTimestamp = candle?.openTimeEpochSeconds ?? entry.closedAt
+        updateForensics(&entry) { f in
+            f.exitTriggerType = "expired"
+            f.exitCandleTimestamp = exitTimestamp
+            f.exitCandleOHLC = candle.map(formatOHLC)
+            f.exitReason = reason
         }
-    }
-
-    /// True when a live tick has reached or passed the entry limit price (including through to stop loss).
-    /// - LONG (Buy Limit): `price <= entryZoneHigh`
-    /// - SHORT (Sell Limit): `price >= entryZoneLow`
-    private static func isLimitFillTriggered(
-        price: Double,
-        direction: TradeDirection,
-        entryZoneLow: Double,
-        entryZoneHigh: Double
-    ) -> Bool {
-        guard price.isFinite, price > 0 else { return false }
-        let orderedLow = min(entryZoneLow, entryZoneHigh)
-        let orderedHigh = max(entryZoneLow, entryZoneHigh)
-        switch direction {
-        case .long:
-            return price <= orderedHigh
-        case .short:
-            return price >= orderedLow
-        case .neutral:
-            return false
-        }
-    }
-
-    /// True when a closed candle traded at or behind the entry limit price.
-    /// - LONG (Buy Limit): `bar.low <= entryZoneHigh`
-    /// - SHORT (Sell Limit): `bar.high >= entryZoneLow`
-    private static func isBarLimitFillTriggered(
-        bar: Candle,
-        direction: TradeDirection,
-        entryZoneLow: Double,
-        entryZoneHigh: Double
-    ) -> Bool {
-        let orderedLow = min(entryZoneLow, entryZoneHigh)
-        let orderedHigh = max(entryZoneLow, entryZoneHigh)
-        switch direction {
-        case .long:
-            return bar.low <= orderedHigh
-        case .short:
-            return bar.high >= orderedLow
-        case .neutral:
-            return false
-        }
-    }
-
-    private static func riskDistance(for entry: TrackedJournalTrade) -> Double {
-        let anchor = entry.anchorEntryPrice
-        let minEps = max(anchor * 1e-9, Double.leastNormalMagnitude)
-        let dist = abs(anchor - entry.stopLoss)
-        if dist.isFinite && dist > minEps {
-            return dist
-        }
-        let fallback = abs(entry.entryPrice - entry.stopLoss)
-        return max(fallback, minEps)
-    }
-
-    private static func computeR(price: Double, entry: TrackedJournalTrade) -> Double {
-        let anchor = entry.anchorEntryPrice
-        let risk = riskDistance(for: entry)
-        let delta = (entry.direction == .long) ? (price - anchor) : (anchor - price)
-        let r = delta / risk
-        return r.isFinite ? r : 0.0
-    }
-
-    private static func roundTripCostR(for entry: TrackedJournalTrade) -> Double {
-        let anchor = entry.anchorEntryPrice
-        let costPct = entry.assetClass.defaultRoundTripCostBps / 100.0
-        let riskPct = (riskDistance(for: entry) / max(anchor, Double.leastNormalMagnitude)) * 100.0
-        let costR = costPct / max(riskPct, 0.01)
-        return costR.isFinite ? costR : 0.0
-    }
-
-    private static func computeNetRealizedR(price: Double, entry: TrackedJournalTrade) -> Double {
-        let grossR = computeR(price: price, entry: entry)
-        let net = grossR - roundTripCostR(for: entry)
-        return net.isFinite ? net : 0.0
     }
 
     private static func applyLiveMetrics(_ entry: inout TrackedJournalTrade, markPrice: Double) {
@@ -967,33 +1282,181 @@ public enum SignalJournalEngine {
             entry.liveRMultiple = 0.0
             return
         }
-        let delta = (entry.direction == .long) ? (markPrice - anchor) : (anchor - markPrice)
-        let pct = (delta / anchor) * 100.0
-        let r = delta / riskDistance(for: entry)
-        entry.livePnLPercent = pct.isFinite ? pct : 0.0
+        let plannedRiskPct = EntryFillPolicy.plannedRiskPercent(entryPrice: entry.entryPrice, stopLoss: entry.stopLoss)
+        let r: Double
+        if entry.status == .winTrackingTP2 && entry.hasDistinctTP2 {
+            r = EntryFillPolicy.blendedTrackingTP2LiveR(
+                tp1: entry.target1,
+                markPrice: markPrice,
+                fillAnchor: anchor,
+                entryPrice: entry.entryPrice,
+                stopLoss: entry.stopLoss,
+                direction: entry.direction,
+                roundTripCostBps: entry.assetClass.defaultRoundTripCostBps
+            )
+        } else {
+            r = EntryFillPolicy.grossR(
+                markPrice: markPrice,
+                fillAnchor: anchor,
+                entryPrice: entry.entryPrice,
+                stopLoss: entry.stopLoss,
+                direction: entry.direction
+            )
+        }
         entry.liveRMultiple = r.isFinite ? r : 0.0
+        let pct = entry.liveRMultiple * plannedRiskPct
+        entry.livePnLPercent = pct.isFinite ? pct : 0.0
     }
 
-    private static func applyLoss(_ entry: inout TrackedJournalTrade, closedAt: TimeInterval) {
+    private static func applyTP1Win(
+        _ entry: inout TrackedJournalTrade,
+        closedAt: TimeInterval,
+        triggerType: String,
+        candle: Candle?,
+        reason: String
+    ) {
+        let finalR = EntryFillPolicy.finalizedTP1NetR(
+            tp1: entry.target1,
+            fillAnchor: entry.anchorEntryPrice,
+            entryPrice: entry.entryPrice,
+            stopLoss: entry.stopLoss,
+            direction: entry.direction,
+            roundTripCostBps: entry.assetClass.defaultRoundTripCostBps,
+            hasDistinctTP2: entry.hasDistinctTP2
+        )
+        let plannedRiskPct = EntryFillPolicy.plannedRiskPercent(entryPrice: entry.entryPrice, stopLoss: entry.stopLoss)
+        entry.isWinLocked = true
+        entry.status = .winTP1
+        entry.closedAt = max(closedAt, max(entry.createdAt, entry.filledAt ?? entry.createdAt))
+        entry.lastEvaluatedAt = max(entry.lastEvaluatedAt, entry.closedAt ?? closedAt)
+        entry.realizedR = finalR
+        // Gross-vs-net parity: freeze terminal liveRMultiple & livePnLPercent strictly NET of friction
+        entry.liveRMultiple = finalR
+        entry.livePnLPercent = finalR * plannedRiskPct
+        let exitTimestamp = candle?.openTimeEpochSeconds ?? entry.closedAt
+        updateForensics(&entry) { f in
+            f.exitTriggerType = triggerType
+            f.exitCandleTimestamp = exitTimestamp
+            f.exitCandleOHLC = candle.map(formatOHLC)
+            f.exitReason = reason
+        }
+    }
+
+    private static func applyTP2Win(
+        _ entry: inout TrackedJournalTrade,
+        closedAt: TimeInterval,
+        triggerType: String,
+        candle: Candle?
+    ) {
+        let finalR = EntryFillPolicy.finalizedTP2NetR(
+            tp1: entry.target1,
+            tp2: entry.target2,
+            fillAnchor: entry.anchorEntryPrice,
+            entryPrice: entry.entryPrice,
+            stopLoss: entry.stopLoss,
+            direction: entry.direction,
+            roundTripCostBps: entry.assetClass.defaultRoundTripCostBps,
+            hasDistinctTP2: entry.hasDistinctTP2
+        )
+        let plannedRiskPct = EntryFillPolicy.plannedRiskPercent(entryPrice: entry.entryPrice, stopLoss: entry.stopLoss)
+        entry.isWinLocked = true
+        entry.status = .winTP2
+        entry.closedAt = max(closedAt, max(entry.createdAt, entry.filledAt ?? entry.createdAt))
+        entry.lastEvaluatedAt = max(entry.lastEvaluatedAt, entry.closedAt ?? closedAt)
+        entry.realizedR = finalR
+        // Gross-vs-net parity: freeze terminal liveRMultiple & livePnLPercent strictly NET of friction
+        entry.liveRMultiple = finalR
+        entry.livePnLPercent = finalR * plannedRiskPct
+        let exitTimestamp = candle?.openTimeEpochSeconds ?? entry.closedAt
+        updateForensics(&entry) { f in
+            f.exitTriggerType = triggerType
+            f.exitCandleTimestamp = exitTimestamp
+            f.exitCandleOHLC = candle.map(formatOHLC)
+            f.exitReason = "Target 2 reached (50/50 blended TP1+TP2)"
+        }
+    }
+
+    private static func applyLoss(
+        _ entry: inout TrackedJournalTrade,
+        closedAt: TimeInterval,
+        triggerType: String,
+        candle: Candle?
+    ) {
         // Defense in depth: locked winners can NEVER become .loss
         guard !entry.isWinLocked else {
-            entry.status = .winTP1
-            entry.closedAt = closedAt
-            entry.lastEvaluatedAt = max(entry.lastEvaluatedAt, closedAt)
-            entry.realizedR = computeNetRealizedR(price: entry.target1, entry: entry)
-            applyLiveMetrics(&entry, markPrice: entry.target1)
+            applyTP1Win(&entry, closedAt: closedAt, triggerType: "locked_win_guard", candle: candle, reason: "TP1 locked; runner stopped at breakeven")
             return
         }
-        let costR = roundTripCostR(for: entry)
-        let costPct = entry.assetClass.defaultRoundTripCostBps / 100.0
+        let finalR = EntryFillPolicy.finalizedLossNetR(
+            fillAnchor: entry.anchorEntryPrice,
+            entryPrice: entry.entryPrice,
+            stopLoss: entry.stopLoss,
+            direction: entry.direction,
+            roundTripCostBps: entry.assetClass.defaultRoundTripCostBps
+        )
+        let plannedRiskPct = EntryFillPolicy.plannedRiskPercent(entryPrice: entry.entryPrice, stopLoss: entry.stopLoss)
         entry.status = .loss
-        entry.closedAt = closedAt
-        entry.lastEvaluatedAt = max(entry.lastEvaluatedAt, closedAt)
-        entry.realizedR = -1.0 - costR
-        let anchor = entry.anchorEntryPrice
-        let slPct = (abs(anchor - entry.stopLoss) / max(anchor, Double.leastNormalMagnitude)) * 100.0
-        entry.livePnLPercent = slPct.isFinite ? -(slPct + costPct) : 0.0
-        entry.liveRMultiple = -1.0 - costR
+        entry.closedAt = max(closedAt, max(entry.createdAt, entry.filledAt ?? entry.createdAt))
+        entry.lastEvaluatedAt = max(entry.lastEvaluatedAt, entry.closedAt ?? closedAt)
+        entry.realizedR = finalR
+        // Gross-vs-net parity: freeze terminal liveRMultiple & livePnLPercent strictly NET of friction
+        entry.liveRMultiple = finalR
+        entry.livePnLPercent = finalR * plannedRiskPct
+        let exitTimestamp = candle?.openTimeEpochSeconds ?? entry.closedAt
+        updateForensics(&entry) { f in
+            f.exitTriggerType = triggerType
+            f.exitCandleTimestamp = exitTimestamp
+            f.exitCandleOHLC = candle.map(formatOHLC)
+            f.exitReason = "Stop loss hit"
+        }
+    }
+
+    private static func updateForensics(_ entry: inout TrackedJournalTrade, _ mutate: (inout JournalForensicsPayload) -> Void) {
+        var payload = entry.resolvedForensicsPayload()
+        mutate(&payload)
+        entry.forensics = payload
+    }
+
+    private static func updateExcursion(_ entry: inout TrackedJournalTrade, bar: Candle) {
+        let favPrice = (entry.direction == .long) ? bar.high : bar.low
+        let advPrice = (entry.direction == .long) ? bar.low : bar.high
+        let favR = EntryFillPolicy.grossR(
+            markPrice: favPrice,
+            fillAnchor: entry.anchorEntryPrice,
+            entryPrice: entry.entryPrice,
+            stopLoss: entry.stopLoss,
+            direction: entry.direction
+        )
+        let advR = EntryFillPolicy.grossR(
+            markPrice: advPrice,
+            fillAnchor: entry.anchorEntryPrice,
+            entryPrice: entry.entryPrice,
+            stopLoss: entry.stopLoss,
+            direction: entry.direction
+        )
+        updateForensics(&entry) { f in
+            f.mfeR = max(f.mfeR ?? favR, favR)
+            f.maeR = min(f.maeR ?? advR, advR)
+        }
+    }
+
+    private static func updateExcursion(_ entry: inout TrackedJournalTrade, price: Double) {
+        let r = EntryFillPolicy.grossR(
+            markPrice: price,
+            fillAnchor: entry.anchorEntryPrice,
+            entryPrice: entry.entryPrice,
+            stopLoss: entry.stopLoss,
+            direction: entry.direction
+        )
+        guard r.isFinite else { return }
+        updateForensics(&entry) { f in
+            f.mfeR = max(f.mfeR ?? r, r)
+            f.maeR = min(f.maeR ?? r, r)
+        }
+    }
+
+    private static func formatOHLC(_ bar: Candle) -> String {
+        String(format: "O:%.5f H:%.5f L:%.5f C:%.5f", bar.open, bar.high, bar.low, bar.close)
     }
 
     private static func isStopLossHit(price: Double, stopLoss: Double, direction: TradeDirection) -> Bool {

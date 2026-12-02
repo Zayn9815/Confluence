@@ -25,8 +25,14 @@ public enum TrapLifecycleEngine {
 
         let atrSeries = TrendMomentumDetector.computeATR(candles: Array(candles[0...lastIdx]), period: 14)
         let ema20Series = TrendMomentumDetector.computeEMA(values: candles[0...lastIdx].map(\.close), period: 20)
+        let barDurationSeconds: TimeInterval = {
+            let d = candles[lastIdx].closeTimeEpochSeconds - candles[lastIdx].openTimeEpochSeconds
+            return (d.isFinite && d >= 60.0) ? d : 3_600.0
+        }()
         let safeLifetimeHours = (lifetimeHours.isFinite && lifetimeHours > 0) ? lifetimeHours : 48.0
-        let lifetimeSeconds = safeLifetimeHours * 3_600.0
+        let lifetimeSeconds: TimeInterval = (lifetimeHours == 48.0)
+            ? max(12.0 * 3_600.0, min(72.0 * 3_600.0, barDurationSeconds * 16.0))
+            : (safeLifetimeHours * 3_600.0)
 
         var traps: [BehavioralTrap] = []
 
@@ -114,11 +120,12 @@ public enum TrapLifecycleEngine {
             let wickRatioUpper = bar.upperWick / bar.rangeSize
             let wickRatioLower = bar.lowerWick / bar.rangeSize
 
-            // 2a. Post-News Whipsaw Trap (bar spans within 15m of a macro release and reverses sharply)
-            let matchingMacro = recentNewsImpulses.first { imp in
+            // 2a. Post-News Whipsaw Trap (intraday bars <= 1H spanning within 15m of a macro release and reversing sharply)
+            let isIntradayBar = (bar.closeTimeEpochSeconds - bar.openTimeEpochSeconds) <= 3_600.0
+            let matchingMacro = isIntradayBar ? recentNewsImpulses.first { imp in
                 imp.clusterEpochSeconds <= bar.closeTimeEpochSeconds &&
                 (bar.openTimeEpochSeconds - imp.clusterEpochSeconds) <= 900
-            }
+            } : nil
             if detectNews, let macro = matchingMacro, bar.rangeSize >= atr * 1.4 {
                 if wickRatioUpper >= 0.45 && bar.close < bar.open {
                     let level = bar.open + bar.rangeSize * 0.25

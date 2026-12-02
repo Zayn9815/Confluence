@@ -1,8 +1,19 @@
 import Foundation
 
 public enum MacroSurpriseEngine {
+    /// Default macro surprise TTL (4 hours); high-impact CPI/NFP/FOMC spikes expire faster (2 hours).
+    public static func catalystTTLSeconds(for indicator: CanonicalMacroIndicator?) -> TimeInterval {
+        switch indicator {
+        case .cpi, .coreCpi, .nfp, .centralBankRate:
+            return 2.0 * 3_600.0
+        default:
+            return 4.0 * 3_600.0
+        }
+    }
+
     /// Evaluates Stage-2 Actual-vs-Forecast surprise for a single published event.
-    /// Strictly returns `nil` when `actual == nil` or `forecast == nil` (NEVER coerces nil to 0).
+    /// Strictly returns `nil` when `actual == nil` or `forecast == nil` (NEVER coerces nil to 0)
+    /// or when the release has exceeded its strict TTL (4h default, 2h for CPI/NFP/FOMC).
     public static func evaluateSurprise(
         event: EconomicEvent,
         nowEpochSeconds: TimeInterval,
@@ -16,15 +27,36 @@ public enum MacroSurpriseEngine {
             return nil
         }
 
+        let canonical = event.canonicalIndicator ?? MacroPolarityTable.canonicalIndicator(for: event.name)
+        let elapsedSeconds = nowEpochSeconds - event.scheduledEpochSeconds
+        let ttlSeconds = catalystTTLSeconds(for: canonical)
+        guard elapsedSeconds >= 0 && elapsedSeconds <= ttlSeconds else {
+            return nil
+        }
+
         let delta = actual - forecast
         let denom = max(abs(forecast), 0.1)
         let surprisePct = (delta / denom) * 100.0
 
-        let canonical = event.canonicalIndicator ?? MacroPolarityTable.canonicalIndicator(for: event.name)
         let higherIsHawkish = canonical.map { MacroPolarityTable.isHigherHawkish(for: $0) } ?? true
 
+        // Category-aware materiality check: a 25 bps rate hike or 0.1pp unemployment jump is high-impact even when raw % of forecast is small
+        let isMaterialSurprise: Bool = {
+            if abs(delta) < 1e-6 { return false }
+            switch canonical {
+            case .centralBankRate:
+                return abs(delta) >= 0.10 || abs(surprisePct) >= 1.5
+            case .unemploymentRate:
+                return abs(delta) >= 0.09 || abs(surprisePct) >= 1.5
+            case .cpi, .coreCpi, .ppi, .pce, .corePce:
+                return abs(delta) >= 0.05 || abs(surprisePct) >= 1.5
+            default:
+                return abs(surprisePct) >= 1.5
+            }
+        }()
+
         let stance: MacroStance
-        if abs(delta) < 1e-6 || abs(surprisePct) < 1.5 {
+        if !isMaterialSurprise {
             stance = .neutral
         } else if (delta > 0 && higherIsHawkish) || (delta < 0 && !higherIsHawkish) {
             stance = .hawkish
@@ -33,7 +65,6 @@ public enum MacroSurpriseEngine {
         }
 
         let impacts = MacroPolarityTable.directionalImpacts(currency: event.currency, stance: stance)
-        let elapsedSeconds = nowEpochSeconds - event.scheduledEpochSeconds
         let inWhipsaw = elapsedSeconds >= 0 && elapsedSeconds <= Double(whipsawWindowMinutes * 60)
 
         let arrowParts = impacts.prefix(4).map { impact -> String in

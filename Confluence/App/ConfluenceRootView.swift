@@ -43,27 +43,41 @@ public struct ConfluenceRootView: View {
             set: { if !$0 { coordinator.settings.payload.hasCompletedOnboarding = true } }
         )
 
-        TabView(selection: $selectedTab) {
-            SignalsTabView(coordinator: coordinator, palette: palette)
-                .tabItem { Label("Signals", systemImage: "waveform.path.ecg") }
+        ZStack(alignment: .bottom) {
+            TabView(selection: $selectedTab) {
+                SignalsTabView(
+                    coordinator: coordinator,
+                    palette: palette,
+                    isTabActive: selectedTab == 0,
+                    onSelectTab: { target in
+                        selectTab(target)
+                    }
+                )
+                .toolbar(.hidden, for: .tabBar)
                 .tag(0)
 
-            NewsCalendarTabView(coordinator: coordinator, palette: palette)
-                .tabItem { Label("News", systemImage: "calendar.badge.clock") }
-                .tag(1)
+                NewsCalendarTabView(coordinator: coordinator, palette: palette)
+                    .toolbar(.hidden, for: .tabBar)
+                    .tag(1)
 
-            MarketsScannerTabView(coordinator: coordinator, palette: palette)
-                .tabItem { Label("Markets", systemImage: "square.grid.2x2") }
-                .tag(2)
+                MarketsScannerTabView(coordinator: coordinator, palette: palette)
+                    .toolbar(.hidden, for: .tabBar)
+                    .tag(2)
 
-            StatsCalibrationTabView(coordinator: coordinator, palette: palette)
-                .tabItem { Label("Stats", systemImage: "chart.bar.xaxis") }
-                .tag(3)
+                StatsCalibrationTabView(coordinator: coordinator, palette: palette)
+                    .toolbar(.hidden, for: .tabBar)
+                    .tag(3)
 
-            SettingsTabView(coordinator: coordinator, palette: palette)
-                .tabItem { Label("Settings", systemImage: "slider.horizontal.3") }
-                .tag(4)
+                SettingsTabView(coordinator: coordinator, palette: palette)
+                    .toolbar(.hidden, for: .tabBar)
+                    .tag(4)
+            }
+
+            sovereignFloatingBottomDock
+                .padding(.horizontal, 14)
+                .padding(.bottom, 6)
         }
+        .ignoresSafeArea(.keyboard, edges: .bottom)
         .environment(\.confluencePalette, palette)
         .tint(palette.champagneGold)
         .preferredColorScheme(coordinator.settings.payload.appearanceMode.colorScheme)
@@ -119,6 +133,70 @@ public struct ConfluenceRootView: View {
                 .dragToDismiss(true)
                 .closeOnTap(true)
         }
+    }
+
+    private func selectTab(_ index: Int) {
+        guard selectedTab != index else { return }
+        if reduceMotion {
+            selectedTab = index
+        } else {
+            withAnimation(.snappy(duration: 0.22)) {
+                selectedTab = index
+            }
+        }
+    }
+
+    private var sovereignFloatingBottomDock: some View {
+        HStack(spacing: 2) {
+            dockTabButton(title: "Signals", icon: "dot.radiowaves.left.and.right", tag: 0, activeTint: palette.themePreset.isLiquidGlassModern ? Color(hex: 0x0EA5E9) : palette.champagneGold)
+            dockTabButton(title: "Journal", icon: "book.closed.fill", tag: 3, activeTint: palette.themePreset.isLiquidGlassModern ? Color(hex: 0x6366F1) : palette.champagneGold)
+            dockTabButton(title: "News", icon: "newspaper.fill", tag: 1, activeTint: palette.themePreset.isLiquidGlassModern ? Color(hex: 0xEC4899) : palette.champagneGold)
+            dockTabButton(title: "Markets", icon: "chart.bar.fill", tag: 2, activeTint: palette.themePreset.isLiquidGlassModern ? palette.longEmerald : palette.champagneGold)
+            dockTabButton(title: "Settings", icon: "gearshape.fill", tag: 4, activeTint: palette.themePreset.isLiquidGlassModern ? Color(hex: 0x4652DF) : palette.champagneGold)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .frame(height: 64)
+        .sovereignGlassCard(
+            palette: palette,
+            accent: nil,
+            cornerRadius: 32,
+            glowIntensity: 0.14
+        )
+    }
+
+    private func dockTabButton(title: String, icon: String, tag: Int, activeTint: Color) -> some View {
+        let isSelected = (selectedTab == tag)
+        return Button {
+            selectTab(tag)
+        } label: {
+            VStack(spacing: 3) {
+                Image(systemName: icon)
+                    .font(.system(size: 17, weight: isSelected ? .bold : .medium))
+                    .foregroundStyle(isSelected ? activeTint : palette.secondaryInk.opacity(0.75))
+                    .shadow(color: isSelected ? activeTint.opacity(palette.isLight ? 0.25 : 0.55) : .clear, radius: 6)
+                Text(title)
+                    .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? palette.primaryInk : palette.secondaryInk)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background {
+                if isSelected {
+                    Capsule()
+                        .fill(
+                            palette.isLight
+                                ? activeTint.opacity(0.11)
+                                : activeTint.opacity(0.18)
+                        )
+                        .padding(.vertical, 2)
+                        .padding(.horizontal, 2)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func floatingBannerView(_ banner: FloatingAlertBanner) -> some View {

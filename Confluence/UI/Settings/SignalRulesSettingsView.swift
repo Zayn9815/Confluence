@@ -12,7 +12,7 @@ public struct SignalRulesSettingsView: View {
     @State private var hasGeminiKey = false
     @State private var coreFloorNotice: String? = nil
 
-    private let confidencePresets: [Double] = [65, 70, 80, 90]
+    private let confidencePresets: [Double] = [70, 75, 80, 85]
     private let calibrationConfidencePresets: [Double] = [0, 70, 80, 90]
 
     public init(coordinator: MarketScannerCoordinator, palette: ConfluencePalette) {
@@ -63,7 +63,7 @@ public struct SignalRulesSettingsView: View {
                         } label: {
                             Text("\(Int(preset))+")
                                 .font(.caption.weight(.bold).monospacedDigit())
-                                .foregroundStyle(isSelected ? palette.canvas : palette.primaryInk)
+                                .foregroundStyle(isSelected ? palette.onAccentInk : palette.primaryInk)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 7)
                                 .background(isSelected ? palette.champagneGold : palette.elevatedSurface, in: Capsule())
@@ -77,7 +77,7 @@ public struct SignalRulesSettingsView: View {
                     HStack {
                         Text("Minimum strength threshold")
                         Spacer()
-                        Text("\(Int(coordinator.settings.payload.minimumConfidencePercent.rounded()))/100")
+                        Text("\(Int(max(70.0, coordinator.settings.payload.minimumConfidencePercent).rounded()))/100")
                             .font(.subheadline.weight(.bold).monospacedDigit())
                             .foregroundStyle(palette.longEmerald)
                             .fixedSize(horizontal: true, vertical: false)
@@ -85,14 +85,14 @@ public struct SignalRulesSettingsView: View {
                             .padding(.vertical, 4)
                             .background(palette.longEmerald.opacity(0.14), in: Capsule())
                     }
-                    Slider(value: $coordinator.settings.payload.minimumConfidencePercent, in: 55...95, step: 1)
+                    Slider(value: $coordinator.settings.payload.minimumConfidencePercent, in: 70...95, step: 1)
                 }
 
                 if isAdvanced {
                     Stepper(
-                        "Fine adjust: \(Int(coordinator.settings.payload.minimumConfidencePercent.rounded()))",
+                        "Fine adjust: \(Int(max(70.0, coordinator.settings.payload.minimumConfidencePercent).rounded()))",
                         value: $coordinator.settings.payload.minimumConfidencePercent,
-                        in: 55...95,
+                        in: 70...95,
                         step: 1
                     )
                     .font(.caption)

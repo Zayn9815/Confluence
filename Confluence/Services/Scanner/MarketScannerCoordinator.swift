@@ -1,5 +1,6 @@
 import Foundation
 import BackgroundTasks
+import os
 import SwiftUI
 import SignalEngine
 
@@ -23,12 +24,51 @@ public struct FeedHealthEntry: Identifiable, Sendable {
     public let healthy: Bool
     public let latencyMs: Double
     public let detail: String
+    public let successCount: Int
+    public let failureCount: Int
+    public let fallbackCount: Int
+    public let lastLatencyMs: Double
+    public let droppedFormingBars: Int
+    public let closedBarCount: Int
+    public let lastBarTimestampISO8601: String?
+    public let lastError: String?
+
+    public init(
+        name: String,
+        healthy: Bool,
+        latencyMs: Double,
+        detail: String,
+        successCount: Int = 0,
+        failureCount: Int = 0,
+        fallbackCount: Int = 0,
+        lastLatencyMs: Double? = nil,
+        droppedFormingBars: Int = 0,
+        closedBarCount: Int = 0,
+        lastBarTimestampISO8601: String? = nil,
+        lastError: String? = nil
+    ) {
+        self.name = name
+        self.healthy = healthy
+        self.latencyMs = latencyMs
+        self.detail = detail
+        self.successCount = successCount
+        self.failureCount = failureCount
+        self.fallbackCount = fallbackCount
+        self.lastLatencyMs = lastLatencyMs ?? latencyMs
+        self.droppedFormingBars = droppedFormingBars
+        self.closedBarCount = closedBarCount
+        self.lastBarTimestampISO8601 = lastBarTimestampISO8601
+        self.lastError = lastError
+    }
 }
 
 @MainActor
 @Observable
 public final class MarketScannerCoordinator {
     public static let backgroundTaskIdentifier = "com.bilal.confluence.refresh"
+    public static let manualScanDebounceSeconds: TimeInterval = 5.0
+    public static let macroNewsRefreshTTLSeconds: TimeInterval = 900.0 // 15 minutes
+    public static let maxScanAssetConcurrency: Int = 3
 
     public var settings: AppSettingsStore
     public let store: ConfluenceDataStore
@@ -36,7 +76,7 @@ public final class MarketScannerCoordinator {
     public let crashLogStore: CrashLogStore
 
     private let http: URLSessionHTTPClient
-    private let twelveData: TwelveDataAdapter
+    private let reachability: NetworkReachabilityMonitor
     private let cryptoRouter: CryptoOHLCVRouter
     private let tradFiRouter: TradFiOHLCVRouter
     private let okxPositioning: OKXPositioningAdapter
@@ -48,6 +88,10 @@ public final class MarketScannerCoordinator {
     private let deepseekClient: OpenAICompatibleJudgeClient
     private let openRouterClient: OpenAICompatibleJudgeClient
     private var dismissedSignalFingerprints: Set<String> = []
+    private var feedHealthMap: [String: FeedHealthEntry] = [:]
+    private var lastManualScanStartedAt: Date?
+    private var lastMacroNewsRefreshAt: Date?
+    private var macroNewsRefreshTask: Task<Void, Never>?
 
     // Live terminal state (strictly real fetched / computed data — zero mock signals or prints)
     public var signals: [TradeSignal] = []
@@ -104,10 +148,6 @@ public final class MarketScannerCoordinator {
     public var discoveredAIModels: [AIProviderOption: [AIModelInfo]] = [:]
     public var isTestingAIKey: Bool = false
     public var aiKeyTestMessage: String? = nil
-    public var twelveDataQuota: TwelveDataQuotaStatus?
-    public var twelveDataLocalDailyUsed: Int = 0
-    public var twelveDataTestMessage: String?
-    public var isTestingTwelveData: Bool = false
 
     public let livePriceService: LivePriceService
     public let liveOrderFlowService: LiveOrderFlowService
@@ -137,10 +177,9 @@ public final class MarketScannerCoordinator {
         self.crashLogStore = CrashLogStore(store: store)
         let client = URLSessionHTTPClient()
         self.http = client
-        let td = TwelveDataAdapter(http: client)
-        self.twelveData = td
-        self.cryptoRouter = CryptoOHLCVRouter(http: client, twelveData: td)
-        self.tradFiRouter = TradFiOHLCVRouter(http: client, twelveData: td)
+        self.reachability = NetworkReachabilityMonitor()
+        self.cryptoRouter = CryptoOHLCVRouter(http: client)
+        self.tradFiRouter = TradFiOHLCVRouter(http: client)
         self.okxPositioning = OKXPositioningAdapter(http: client)
         self.cftcCOT = CFTCCOTAdapter(http: client)
         let ofAdapter = CryptoOrderFlowAdapter(http: client)
@@ -160,24 +199,77 @@ public final class MarketScannerCoordinator {
             self.recomputeCalibration()
             self.acquireActivePositionsLiveFeed()
         }
+        self.journalCoordinator.onDiagnosticWarning = { [weak self] msg in
+            guard let self else { return }
+            self.diagnosticLog.log(.warn, category: .engine, message: msg)
+        }
 
         wireNotificationRouter()
         wireLivePriceMonitor()
         loadPersistedState()
     }
 
-    /// Cancels any in-flight scan, switches the active entry timeframe (15m / 30m / 1H),
-    /// clears stale per-timeframe candle caches, and immediately triggers a fresh scan.
+    /// Cancels any in-flight scan, switches the active entry timeframe (15m / 30m / 1H / 4H / 1D),
+    /// keeps `htfTimeframe` strictly higher than `entryTimeframe`, clears stale candle caches,
+    /// and immediately triggers a fresh scan.
     public func handleEntryTimeframeChanged(to newTF: Timeframe) {
         guard settings.payload.entryTimeframe != newTF || !isScanning else { return }
+        if isScanning {
+            diagnosticLog.log(.warn, category: .engine, message: "Cancelling in-flight scan due to timeframe switch -> \(newTF.displayLabel).")
+        }
         activeScanTask?.cancel()
         activeScanTask = nil
+        scanGeneration &+= 1
         isScanning = false
         settings.payload.entryTimeframe = newTF
+        let safeHTF = AppSettingsStore.effectiveHTFTimeframe(for: newTF, configured: settings.payload.htfTimeframe)
+        if settings.payload.htfTimeframe != safeHTF {
+            settings.payload.htfTimeframe = safeHTF
+        }
         cachedClosedCandlesBySymbol.removeAll(keepingCapacity: true)
+        cachedHTFCandlesBySymbol.removeAll(keepingCapacity: true)
+        lastManualScanStartedAt = Date()
         activeScanTask = Task { [weak self] in
             await self?.scanAllMarkets(isBackground: false)
         }
+    }
+
+    private func recordFeedHealth(
+        key: String,
+        displayName: String? = nil,
+        success: Bool,
+        didFallback: Bool = false,
+        latencyMs: Double,
+        detail: String,
+        droppedFormingBars: Int = 0,
+        closedBarCount: Int = 0,
+        lastBarEpochSeconds: TimeInterval? = nil,
+        errorText: String? = nil
+    ) {
+        let prev = feedHealthMap[key]
+        let prevSuccess = prev?.successCount ?? 0
+        let prevFailure = prev?.failureCount ?? 0
+        let prevFallback = prev?.fallbackCount ?? 0
+        let prevDropped = prev?.droppedFormingBars ?? 0
+        let lastBarISO: String? = lastBarEpochSeconds.map {
+            Date(timeIntervalSince1970: $0).ISO8601Format()
+        } ?? prev?.lastBarTimestampISO8601
+        let updated = FeedHealthEntry(
+            name: displayName ?? prev?.name ?? key,
+            healthy: success,
+            latencyMs: latencyMs,
+            detail: detail,
+            successCount: prevSuccess + (success ? 1 : 0),
+            failureCount: prevFailure + (success ? 0 : 1),
+            fallbackCount: prevFallback + (didFallback ? 1 : 0),
+            lastLatencyMs: latencyMs,
+            droppedFormingBars: prevDropped + droppedFormingBars,
+            closedBarCount: closedBarCount > 0 ? closedBarCount : (prev?.closedBarCount ?? 0),
+            lastBarTimestampISO8601: lastBarISO,
+            lastError: success ? prev?.lastError : errorText
+        )
+        feedHealthMap[key] = updated
+        feedHealthResults = feedHealthMap.values.sorted { $0.name < $1.name }
     }
 
     /// Trims non-visible in-memory candle and order-flow caches under iOS memory pressure (iPhone 12 4GB RAM guard).
@@ -295,12 +387,24 @@ public final class MarketScannerCoordinator {
     }
 
     public func startScan(isBackground: Bool = false, forceRestart: Bool = false) {
-        if isScanning && !forceRestart { return }
+        if !isBackground && !forceRestart {
+            if isScanning { return }
+            if let lastStart = lastManualScanStartedAt,
+               Date().timeIntervalSince(lastStart) < Self.manualScanDebounceSeconds {
+                return
+            }
+        }
         if forceRestart {
+            if isScanning {
+                diagnosticLog.log(.warn, category: isBackground ? .background : .engine, message: "Cancelling in-flight scan to restart.")
+            }
             activeScanTask?.cancel()
             activeScanTask = nil
             scanGeneration &+= 1
             isScanning = false
+        }
+        if !isBackground {
+            lastManualScanStartedAt = Date()
         }
         activeScanTask = Task { [weak self] in
             await self?.scanAllMarkets(isBackground: isBackground)
@@ -429,8 +533,6 @@ public final class MarketScannerCoordinator {
         acquireActivePositionsLiveFeed()
         Task {
             self.geminiDailyCallsUsed = await geminiClient.dailyUsageCount()
-            self.twelveDataLocalDailyUsed = await twelveData.localDailyUsage()
-            self.twelveDataQuota = await twelveData.cachedQuotaStatus()
             await refreshNotificationStatus()
         }
     }
@@ -471,6 +573,10 @@ public final class MarketScannerCoordinator {
             )
         }
         return signals
+    }
+
+    public func cachedCandles(for symbol: String) -> [Candle] {
+        cachedClosedCandlesBySymbol[symbol] ?? []
     }
 
     public func lastKnownPrice(for symbol: String) -> Double? {
@@ -572,7 +678,7 @@ public final class MarketScannerCoordinator {
         let activeProfile = settings.activeStrategyProfile
         let signalsByFP = store.fetchSignalsByFingerprint(limit: 500)
         let enriched: [SignalOutcomeRecord] = outcomeRecords.map { rec in
-            if rec.riskRewardRatio != nil && rec.entryBarCloseEpochSeconds != nil && !rec.activeStrategyProfileKey.isEmpty {
+            if rec.riskRewardRatio != nil && rec.entryBarCloseEpochSeconds != nil && !rec.activeStrategyProfileKey.isEmpty && rec.canonicalKey != nil {
                 return rec
             }
             let sig = signalsByFP[rec.signalId]
@@ -602,14 +708,27 @@ public final class MarketScannerCoordinator {
                 origin: sig?.origin ?? rec.origin,
                 activeStrategyProfileKey: rec.activeStrategyProfileKey.isEmpty ? (sig?.activeStrategyProfileKey ?? "") : rec.activeStrategyProfileKey,
                 enabledStrategyIDsCSV: rec.enabledStrategyIDsCSV,
-                orderFlowStatus: rec.orderFlowStatus == "off" ? (sig?.orderFlowStatus ?? rec.orderFlowStatus) : rec.orderFlowStatus
+                orderFlowStatus: rec.orderFlowStatus == "off" ? (sig?.orderFlowStatus ?? rec.orderFlowStatus) : rec.orderFlowStatus,
+                canonicalKey: rec.canonicalKey ?? sig.map { CanonicalSignalKey.make(for: $0) },
+                fillSlippageR: rec.fillSlippageR
             )
         }
         let trackedEntries = journalCoordinator.allEntries
+        let reconciled = PassiveOutcomeEvaluator.reconcileWithJournal(
+            records: enriched,
+            journalEntries: trackedEntries
+        )
         self.journalSectionStats = WinRateBreakdown.byJournalSection(entries: trackedEntries)
 
+        let forwardTraps = trapLogs.filter { !$0.isBackfilled }
+        let trapStats = TrapAccuracyStats(
+            respectedCount: forwardTraps.filter { $0.postTrapOutcome == .respected }.count,
+            invalidatedCount: forwardTraps.filter { $0.postTrapOutcome == .invalidated }.count,
+            backfilledExcludedCount: trapLogs.count - forwardTraps.count
+        )
+
         let recordCalibrator = ConfidenceCalibrator.fit(
-            records: enriched,
+            records: reconciled,
             filter: .headlineFixed,
             activeProfileKey: activeProfile.profileKey
         )
@@ -618,34 +737,42 @@ public final class MarketScannerCoordinator {
         } else {
             self.confidenceCalibrator = ConfidenceCalibrator.fit(journalEntries: trackedEntries)
         }
-        self.headlineCalibrationSummary = PassiveOutcomeEvaluator.summarize(records: enriched, filter: .headlineFixed)
-        self.calibrationSummary = PassiveOutcomeEvaluator.summarize(records: enriched, filter: filter)
-        self.strategyBreakdowns = PassiveOutcomeEvaluator.analyzeStrategyPerformance(records: enriched, filter: filter)
-        self.outcomeBySignalId = Dictionary(uniqueKeysWithValues: enriched.map { ($0.signalId, $0) })
-        let trapSummaryItems = trapLogs.map {
+        self.headlineCalibrationSummary = PassiveOutcomeEvaluator.summarize(
+            records: reconciled,
+            trapStats: trapStats,
+            filter: .headlineFixed
+        )
+        self.calibrationSummary = PassiveOutcomeEvaluator.summarize(
+            records: reconciled,
+            trapStats: trapStats,
+            filter: filter
+        )
+        self.strategyBreakdowns = PassiveOutcomeEvaluator.analyzeStrategyPerformance(records: reconciled, filter: filter)
+        self.outcomeBySignalId = Dictionary(reconciled.map { ($0.signalId, $0) }, uniquingKeysWith: { _, latest in latest })
+        let trapSummaryItems = forwardTraps.map {
             TrapOutcomeSummaryItem(id: $0.trapKey, outcome: $0.postTrapOutcome)
         }
         self.originWinRates = WinRateBreakdown.byOrigin(
-            records: enriched,
+            records: reconciled,
             trapOutcomes: trapSummaryItems,
             filter: .headlineFixed
         )
         self.strengthBuckets = WinRateBreakdown.byStrengthBucket(
-            records: enriched,
+            records: reconciled,
             filter: .headlineFixed
         )
         self.profileWinRateComparison = WinRateBreakdown.byActiveProfile(
-            records: enriched,
+            records: reconciled,
             activeProfileKey: activeProfile.profileKey,
             filter: .headlineFixed
         )
         let journalOFDelta = WinRateBreakdown.cryptoOrderFlowEdgeDelta(entries: trackedEntries)
-        let recordOFDelta = WinRateBreakdown.cryptoOrderFlowEdgeDelta(records: enriched, filter: .headlineFixed)
+        let recordOFDelta = WinRateBreakdown.cryptoOrderFlowEdgeDelta(records: reconciled, filter: .headlineFixed)
         self.cryptoOrderFlowEdgeDelta = journalOFDelta.totalSamples >= recordOFDelta.totalSamples
             ? journalOFDelta
             : recordOFDelta
         self.traderPsychologyReport = PsychologyReportBuilder.buildBehavioralAudit(
-            outcomes: enriched,
+            outcomes: reconciled,
             journalEntries: trackedEntries,
             activeProfile: activeProfile,
             entryTimeframe: settings.payload.entryTimeframe
@@ -883,6 +1010,276 @@ public final class MarketScannerCoordinator {
 
     // MARK: - Live Multi-Market Scan
 
+    private struct AssetScanResult: Sendable {
+        let asset: AssetDescriptor
+        let entryResult: OHLCVFetchResult
+        let sanitizedEntry: SanitizedCandleSeries
+        let htfCandles: [Candle]
+        let output: EngineAnalysisOutput
+        let okxSnap: OKXDerivativesSnapshot?
+        let cotRecords: [CFTCCOTRecord]
+        let orderFlowSnap: OrderFlowSnapshot?
+        let serverNow: TimeInterval
+    }
+
+    private enum AssetScanOutcome: Sendable {
+        case success(AssetScanResult)
+        case offline(AssetDescriptor, String)
+        case cancelled
+        case failure(AssetDescriptor, String, Double)
+    }
+
+    /// Refreshes Economic Calendar & Breaking News Radar asynchronously on a 15-minute TTL so OHLCV
+    /// market scanning never blocks on macro/news HTTP requests.
+    private func refreshMacroAndNewsIfStale(isBackground: Bool, force: Bool = false) {
+        let now = Date()
+        if !force,
+           let last = lastMacroNewsRefreshAt,
+           now.timeIntervalSince(last) < Self.macroNewsRefreshTTLSeconds,
+           (!settings.payload.economicCalendarEnabled || !calendarEvents.isEmpty) {
+            return
+        }
+        if macroNewsRefreshTask != nil && !force {
+            return
+        }
+        lastMacroNewsRefreshAt = now
+        macroNewsRefreshTask?.cancel()
+        macroNewsRefreshTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.macroNewsRefreshTask = nil }
+            let finnhubKey = await KeychainStore.shared.read(.finnhubAPIKey)
+
+            if self.settings.payload.economicCalendarEnabled {
+                let calStart = Date()
+                let calResult = await self.calendarService.fetchCalendarEvents(minimumImportance: .medium)
+                let calMs = Date().timeIntervalSince(calStart) * 1000.0
+                guard !Task.isCancelled else { return }
+                self.calendarEvents = calResult.events
+                self.calendarSourceLabel = calResult.sourceLabel
+                self.recordFeedHealth(
+                    key: "calendar",
+                    displayName: "Economic Calendar (\(calResult.sourceLabel))",
+                    success: !calResult.events.isEmpty,
+                    latencyMs: calMs,
+                    detail: "\(calResult.events.count) events",
+                    errorText: calResult.events.isEmpty ? "No events returned" : nil
+                )
+                let nowEpoch = Date().timeIntervalSince1970
+                let clusters = MacroSurpriseEngine.buildClusters(events: calResult.events, nowEpochSeconds: nowEpoch)
+                self.calendarClusters = clusters
+                self.scheduledPreNewsCount = await PreNewsNotificationScheduler.shared.reschedulePreNewsCountdowns(
+                    events: calResult.events,
+                    settings: self.settings.payload,
+                    nowEpochSeconds: nowEpoch
+                )
+
+                for cluster in clusters where abs(nowEpoch - cluster.clusterEpochSeconds) <= 3600 {
+                    let id = "confluence.macro.\(cluster.currency).\(Int(cluster.clusterEpochSeconds))"
+                    let item = NotificationItemSnapshot(
+                        id: id,
+                        createdAt: Date(timeIntervalSince1970: cluster.clusterEpochSeconds),
+                        type: .newsReleaseImpact,
+                        title: "Macro Release · \(cluster.currency)",
+                        subtitle: cluster.headlineStrip,
+                        symbol: cluster.currency,
+                        eventID: cluster.results.first?.event.id ?? id,
+                        isRead: false
+                    )
+                    if self.recordNotification(item), isBackground {
+                        await PreNewsNotificationScheduler.shared.postMacroReleaseNotification(cluster, settings: self.settings.payload)
+                    }
+                }
+
+                if let shield = self.imminentPreNewsEvent, shield.minutesUntilRelease <= 15 {
+                    let id = "confluence.prenews.imminent.\(shield.event.id)"
+                    let item = NotificationItemSnapshot(
+                        id: id,
+                        createdAt: Date(),
+                        type: .preNewsCountdown,
+                        title: "Pre-News Volatility Shield · \(shield.event.currency)",
+                        subtitle: "\(shield.event.name) in \(max(1, shield.minutesUntilRelease))m",
+                        symbol: shield.event.currency,
+                        eventID: shield.event.id,
+                        isRead: false
+                    )
+                    self.recordNotification(item)
+                }
+            }
+
+            if self.settings.payload.breakingNewsRadarEnabled {
+                let newsStart = Date()
+                let newsRes = await self.newsService.fetchNewsAndSentiment(finnhubAPIKey: finnhubKey)
+                let newsMs = Date().timeIntervalSince(newsStart) * 1000.0
+                guard !Task.isCancelled else { return }
+                self.breakingNews = newsRes.items
+                self.fearGreed = newsRes.fearGreed
+                self.recordFeedHealth(
+                    key: "news",
+                    displayName: "Breaking News & Sentiment",
+                    success: !newsRes.items.isEmpty,
+                    latencyMs: newsMs,
+                    detail: "\(newsRes.items.count) headlines",
+                    errorText: newsRes.items.isEmpty ? "No headlines returned" : nil
+                )
+            }
+        }
+    }
+
+    private nonisolated static func scanSingleAsset(
+        asset: AssetDescriptor,
+        entryTF: Timeframe,
+        htfTF: Timeframe,
+        cryptoPrimary: CryptoExchangePreference,
+        tradFiPref: TradFiProviderPreference,
+        positioningOn: Bool,
+        engineConfig: EngineConfig,
+        calendarEvents: [EconomicEvent],
+        breakingNews: [BreakingNewsItem],
+        fearGreed: FearGreedSnapshot?,
+        http: URLSessionHTTPClient,
+        cryptoRouter: CryptoOHLCVRouter,
+        tradFiRouter: TradFiOHLCVRouter,
+        okxPositioning: OKXPositioningAdapter,
+        cftcCOT: CFTCCOTAdapter,
+        orderFlowAdapter: CryptoOrderFlowAdapter,
+        logHook: @escaping ProviderLogHook
+    ) async -> AssetScanOutcome {
+        let start = Date()
+        do {
+            try Task.checkCancellation()
+            let entryRes: OHLCVFetchResult
+            let htfCandlesRaw: [Candle]
+
+            if asset.marketClass == .crypto {
+                if htfTF.seconds > entryTF.seconds {
+                    async let eTask = cryptoRouter.fetchCandles(
+                        asset: asset,
+                        timeframe: entryTF,
+                        primary: cryptoPrimary,
+                        onLog: logHook
+                    )
+                    async let hTask = cryptoRouter.fetchCandles(
+                        asset: asset,
+                        timeframe: htfTF,
+                        primary: cryptoPrimary,
+                        onLog: logHook
+                    )
+                    let (e, h) = try await (eTask, hTask)
+                    entryRes = e
+                    htfCandlesRaw = h.candles
+                } else {
+                    entryRes = try await cryptoRouter.fetchCandles(
+                        asset: asset,
+                        timeframe: entryTF,
+                        primary: cryptoPrimary,
+                        onLog: logHook
+                    )
+                    htfCandlesRaw = []
+                }
+            } else {
+                if htfTF.seconds > entryTF.seconds {
+                    async let eTask = tradFiRouter.fetchCandles(
+                        asset: asset,
+                        timeframe: entryTF,
+                        preference: tradFiPref,
+                        onLog: logHook
+                    )
+                    async let hTask = tradFiRouter.fetchCandles(
+                        asset: asset,
+                        timeframe: htfTF,
+                        preference: tradFiPref,
+                        onLog: logHook
+                    )
+                    let (e, h) = try await (eTask, hTask)
+                    entryRes = e
+                    htfCandlesRaw = h.candles
+                } else {
+                    entryRes = try await tradFiRouter.fetchCandles(
+                        asset: asset,
+                        timeframe: entryTF,
+                        preference: tradFiPref,
+                        onLog: logHook
+                    )
+                    htfCandlesRaw = []
+                }
+            }
+
+            try Task.checkCancellation()
+
+            var okxSnap: OKXDerivativesSnapshot? = nil
+            var cotRecords: [CFTCCOTRecord] = []
+            if positioningOn {
+                if let swapId = asset.okxSwapInstId {
+                    let oiPeriod = (entryTF == .d1) ? "1Dutc" : (entryTF == .h4 ? "4H" : "1H")
+                    okxSnap = try? await okxPositioning.fetchSnapshot(instId: swapId, period: oiPeriod)
+                } else if let code = asset.cftcContractCode {
+                    cotRecords = (try? await cftcCOT.records(for: code)) ?? []
+                }
+            }
+
+            var cryptoOrderFlowSnap: OrderFlowSnapshot? = nil
+            if engineConfig.isOrderFlowEnabled && asset.marketClass == .crypto {
+                cryptoOrderFlowSnap = await orderFlowAdapter.fetchSnapshot(symbol: asset.symbol, assetClass: asset.marketClass)
+            }
+
+            try Task.checkCancellation()
+            let clockSkew = await http.estimatedClockSkewSeconds()
+            let serverNow = Date().timeIntervalSince1970 + clockSkew
+
+            let sanitized = CandleHygieneEngine.sanitize(
+                rawCandles: entryRes.candles,
+                symbol: asset.symbol,
+                marketClass: asset.marketClass,
+                timeframe: entryTF,
+                providerName: entryRes.providerName,
+                serverNowEpochSeconds: serverNow,
+                clockSkewSeconds: clockSkew,
+                asset: asset
+            )
+            let analyzed = SignalEngine.analyze(
+                asset: asset,
+                rawEntryCandles: entryRes.candles,
+                rawHTFCandles: htfCandlesRaw,
+                timeframe: entryTF,
+                htfTimeframe: htfTF,
+                okxDerivatives: okxSnap,
+                cftcCOTRecords: cotRecords,
+                calendarEvents: calendarEvents,
+                breakingNews: breakingNews,
+                fearGreed: asset.marketClass == .crypto ? fearGreed : nil,
+                config: engineConfig,
+                dataProvider: entryRes.providerName,
+                serverNowEpochSeconds: serverNow,
+                clockSkewSeconds: clockSkew,
+                orderFlowSnapshot: cryptoOrderFlowSnap,
+                isLiveEvaluation: true
+            )
+
+            return .success(AssetScanResult(
+                asset: asset,
+                entryResult: entryRes,
+                sanitizedEntry: sanitized,
+                htfCandles: htfCandlesRaw,
+                output: analyzed,
+                okxSnap: okxSnap,
+                cotRecords: cotRecords,
+                orderFlowSnap: cryptoOrderFlowSnap,
+                serverNow: serverNow
+            ))
+        } catch is CancellationError {
+            return .cancelled
+        } catch let urlErr as URLError where urlErr.code == .cancelled {
+            return .cancelled
+        } catch {
+            if Task.isCancelled { return .cancelled }
+            if NetworkReachabilityMonitor.isOfflineError(error) {
+                return .offline(asset, error.localizedDescription)
+            }
+            let elapsedMs = Date().timeIntervalSince(start) * 1000.0
+            return .failure(asset, error.localizedDescription, elapsedMs)
+        }
+    }
+
     public func scanAllMarkets(isBackground: Bool = false) async {
         guard !isScanning else { return }
         // Zero-strategy guard: abort before any network call.
@@ -892,6 +1289,13 @@ public final class MarketScannerCoordinator {
             diagnosticLog.log(.warn, category: isBackground ? .background : .engine, message: "Scan skipped: 0 strategies enabled.")
             return
         }
+        // Instant offline preflight (< 0.1s exit, single WARN log, zero error spam)
+        guard reachability.isOnline else {
+            lastScanError = "Device is offline."
+            diagnosticLog.log(.warn, category: isBackground ? .background : .engine, message: "Scan skipped: device is offline.")
+            return
+        }
+
         scanGeneration &+= 1
         let generation = scanGeneration
         isScanning = true
@@ -900,10 +1304,11 @@ public final class MarketScannerCoordinator {
         scanProgressByMarket = [:]
 
         let scanStart = Date()
+        let assets = settings.activeWatchlistAssets
         diagnosticLog.log(
             .info,
             category: isBackground ? .background : .engine,
-            message: "Started \(isBackground ? "background" : "foreground") scan (\(settings.activeWatchlistAssets.count) assets)."
+            message: "Started \(isBackground ? "background" : "foreground") scan (\(assets.count) assets)."
         )
 
         defer {
@@ -913,9 +1318,6 @@ public final class MarketScannerCoordinator {
             }
         }
 
-        let assets = settings.activeWatchlistAssets
-        let twelveKey = await KeychainStore.shared.read(.twelveDataAPIKey)
-        let finnhubKey = await KeychainStore.shared.read(.finnhubAPIKey)
         let activeAIProvider = settings.payload.aiProvider
         let aiAPIKey = await KeychainStore.shared.read(activeAIProvider.keychainKey)
 
@@ -928,231 +1330,215 @@ public final class MarketScannerCoordinator {
             }
         }
 
-        // 1. Refresh Economic Calendar & Breaking News Radar
-        if settings.payload.economicCalendarEnabled {
-            let calResult = await calendarService.fetchCalendarEvents(minimumImportance: .medium)
-            self.calendarEvents = calResult.events
-            self.calendarSourceLabel = calResult.sourceLabel
-            let nowEpoch = Date().timeIntervalSince1970
-            let clusters = MacroSurpriseEngine.buildClusters(events: calResult.events, nowEpochSeconds: nowEpoch)
-            self.calendarClusters = clusters
-            self.scheduledPreNewsCount = await PreNewsNotificationScheduler.shared.reschedulePreNewsCountdowns(
-                events: calResult.events,
-                settings: settings.payload,
-                nowEpochSeconds: nowEpoch
-            )
-
-            // Persist newly published macro release impulses into Bell Inbox (deduplicated by cluster ID)
-            for cluster in clusters where abs(nowEpoch - cluster.clusterEpochSeconds) <= 3600 {
-                let id = "confluence.macro.\(cluster.currency).\(Int(cluster.clusterEpochSeconds))"
-                let item = NotificationItemSnapshot(
-                    id: id,
-                    createdAt: Date(timeIntervalSince1970: cluster.clusterEpochSeconds),
-                    type: .newsReleaseImpact,
-                    title: "Macro Release · \(cluster.currency)",
-                    subtitle: cluster.headlineStrip,
-                    symbol: cluster.currency,
-                    eventID: cluster.results.first?.event.id ?? id,
-                    isRead: false
-                )
-                if recordNotification(item), isBackground {
-                    await PreNewsNotificationScheduler.shared.postMacroReleaseNotification(cluster, settings: settings.payload)
-                }
-            }
-
-            // Persist imminent exact-clock high-impact pre-news warning into Bell Inbox (deduplicated)
-            if let shield = imminentPreNewsEvent, shield.minutesUntilRelease <= 15 {
-                let id = "confluence.prenews.imminent.\(shield.event.id)"
-                let item = NotificationItemSnapshot(
-                    id: id,
-                    createdAt: Date(),
-                    type: .preNewsCountdown,
-                    title: "Pre-News Volatility Shield · \(shield.event.currency)",
-                    subtitle: "\(shield.event.name) in \(max(1, shield.minutesUntilRelease))m",
-                    symbol: shield.event.currency,
-                    eventID: shield.event.id,
-                    isRead: false
-                )
-                recordNotification(item)
+        // 1. Refresh Economic Calendar & Breaking News (await up to 2.5s on initial empty scan so Pre-News Shield works on Scan #1)
+        refreshMacroAndNewsIfStale(isBackground: isBackground)
+        if settings.payload.economicCalendarEnabled && calendarEvents.isEmpty, let macroTask = macroNewsRefreshTask {
+            await withTaskGroup(of: Void.self) { waitGroup in
+                waitGroup.addTask { await macroTask.value }
+                waitGroup.addTask { try? await Task.sleep(for: .seconds(2.5)) }
+                _ = await waitGroup.next()
+                waitGroup.cancelAll()
             }
         }
 
-        if settings.payload.breakingNewsRadarEnabled {
-            let newsRes = await newsService.fetchNewsAndSentiment(finnhubAPIKey: finnhubKey)
-            self.breakingNews = newsRes.items
-            self.fearGreed = newsRes.fearGreed
-        }
-
-        // 2. Build out-of-sample reliability weights & engine config
+        // 2. Build out-of-sample reliability weights with Beta-Binomial Empirical Bayes shrinkage (alpha0=10, beta0=10, n>=15)
         var weights: [String: Double] = [:]
-        for stat in calibrationSummary.strategyRankings where stat.totalResolved >= 5 {
-            weights[stat.strategyId] = max(0.65, min(1.40, 0.5 + stat.winRate))
+        for stat in calibrationSummary.strategyRankings where stat.totalResolved >= 15 {
+            let shrunkWinRate = (Double(stat.wins) + 10.0) / (Double(stat.totalResolved) + 20.0)
+            weights[stat.strategyId] = max(0.75, min(1.30, 0.5 + shrunkWinRate))
         }
 
         let engineConfig = settings.buildEngineConfig(reliabilityWeights: weights)
         let dedupHistory = store.recentDeduplicationHistory()
         let entryTF = settings.payload.entryTimeframe
-        let htfTF = settings.payload.htfTimeframe
+        let htfTF = engineConfig.htfTimeframe
         let cryptoPrimary = settings.payload.cryptoPrimaryExchange
         let tradFiPref = settings.payload.tradFiProviderPreference
         let positioningOn = settings.payload.positioningFeedsEnabled
+        let calendarSnapshot = calendarEvents
+        let newsSnapshot = breakingNews
+        let fgSnapshot = fearGreed
 
-        // 3. Scan each enabled asset & update passive outcomes against sanitized closed candles
+        let enabledAssets = MarketClass.allCases
+            .filter { settings.payload.enabledMarkets.contains($0) }
+            .flatMap { market in assets.filter { $0.marketClass == market } }
+
+        var totalByMarket: [MarketClass: Int] = [:]
+        var doneByMarket: [MarketClass: Int] = [:]
+        for asset in enabledAssets {
+            totalByMarket[asset.marketClass, default: 0] += 1
+        }
+        for (market, count) in totalByMarket {
+            scanProgressByMarket[market] = "Scanning 0/\(count)..."
+        }
+
+        // 3. Parallel bounded TaskGroup (maxConcurrency = 3) with in-flight offline circuit breaker
         var scannedSignals: [TradeSignal] = []
         var scannedTraps: [BehavioralTrap] = []
         var sanitizedClosedBySymbol: [String: [Candle]] = [:]
+        var regimeBySymbol: [String: MarketRegime] = [:]
+        var providerBySymbol: [String: String] = [:]
         var errors: [String] = []
+        let offlineTrip = OSAllocatedUnfairLock<Bool>(initialState: false)
+        var abortedOffline = false
 
-        for market in MarketClass.allCases where settings.payload.enabledMarkets.contains(market) {
-            let marketAssets = assets.filter { $0.marketClass == market }
-            guard !marketAssets.isEmpty else { continue }
-            scanProgressByMarket[market] = "Scanning 0/\(marketAssets.count)..."
+        let httpClient = self.http
+        let cRouter = self.cryptoRouter
+        let tRouter = self.tradFiRouter
+        let okxAdapter = self.okxPositioning
+        let cotAdapter = self.cftcCOT
+        let ofAdapter = self.orderFlowAdapter
 
-            var done = 0
-            for asset in marketAssets {
-                do {
-                    let entryRes: OHLCVFetchResult
-                    let htfRes: OHLCVFetchResult
+        // Existing linked TRAP_ALERT TP1 hits so TrapEvaluationHelper can credit post-activation TP1 hits
+        let tp1HitTrapKeys = Set(
+            journalCoordinator.allEntries
+                .filter { $0.section == .trapAlerts && ($0.status == .winTP1 || $0.status == .winTP2 || $0.status == .winTrackingTP2) }
+                .compactMap(\.trapKey)
+        )
 
-                    if asset.marketClass == .crypto {
-                        async let eTask = cryptoRouter.fetchCandles(
-                            asset: asset,
-                            timeframe: entryTF,
-                            primary: cryptoPrimary,
-                            twelveDataKey: twelveKey,
-                            onLog: logHook
+        var nextIndex = 0
+        await withTaskGroup(of: AssetScanOutcome.self) { group in
+            func enqueueNext() {
+                guard nextIndex < enabledAssets.count else { return }
+                let alreadyOffline = offlineTrip.withLock { $0 }
+                guard !alreadyOffline, !Task.isCancelled else { return }
+                let asset = enabledAssets[nextIndex]
+                nextIndex += 1
+                group.addTask(priority: .userInitiated) {
+                    await Self.scanSingleAsset(
+                        asset: asset,
+                        entryTF: entryTF,
+                        htfTF: htfTF,
+                        cryptoPrimary: cryptoPrimary,
+                        tradFiPref: tradFiPref,
+                        positioningOn: positioningOn,
+                        engineConfig: engineConfig,
+                        calendarEvents: calendarSnapshot,
+                        breakingNews: newsSnapshot,
+                        fearGreed: fgSnapshot,
+                        http: httpClient,
+                        cryptoRouter: cRouter,
+                        tradFiRouter: tRouter,
+                        okxPositioning: okxAdapter,
+                        cftcCOT: cotAdapter,
+                        orderFlowAdapter: ofAdapter,
+                        logHook: logHook
+                    )
+                }
+            }
+
+            let initialCount = min(Self.maxScanAssetConcurrency, enabledAssets.count)
+            for _ in 0..<initialCount {
+                enqueueNext()
+            }
+
+            while let outcome = await group.next() {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
+
+                switch outcome {
+                case .cancelled:
+                    break
+
+                case .offline(let asset, let reason):
+                    let wasTripped = offlineTrip.withLock { state in
+                        let prev = state
+                        state = true
+                        return prev
+                    }
+                    if !wasTripped {
+                        abortedOffline = true
+                        self.lastScanError = "Device went offline during scan."
+                        self.diagnosticLog.log(
+                            .warn,
+                            category: isBackground ? .background : .feed,
+                            message: "Scan aborted: network connection lost while fetching \(asset.symbol) (\(reason))."
                         )
-                        async let hTask = cryptoRouter.fetchCandles(
-                            asset: asset,
-                            timeframe: htfTF,
-                            primary: cryptoPrimary,
-                            twelveDataKey: twelveKey,
-                            onLog: logHook
+                        self.recordFeedHealth(
+                            key: "ohlcv_\(asset.marketClass.rawValue)",
+                            displayName: "\(asset.marketClass.displayName) OHLCV",
+                            success: false,
+                            latencyMs: 0,
+                            detail: "Offline",
+                            errorText: reason
                         )
-                        (entryRes, htfRes) = try await (eTask, hTask)
-                    } else {
-                        async let eTask = tradFiRouter.fetchCandles(
-                            asset: asset,
-                            timeframe: entryTF,
-                            twelveDataKey: twelveKey,
-                            preference: tradFiPref,
-                            allowProxyForChart: false,
-                            onLog: logHook
-                        )
-                        async let hTask = tradFiRouter.fetchCandles(
-                            asset: asset,
-                            timeframe: htfTF,
-                            twelveDataKey: twelveKey,
-                            preference: tradFiPref,
-                            allowProxyForChart: false,
-                            onLog: logHook
-                        )
-                        (entryRes, htfRes) = try await (eTask, hTask)
+                        group.cancelAll()
                     }
 
-                    // Positioning feeds (keyless OKX v5 or weekly cached CFTC COT)
-                    var okxSnap: OKXDerivativesSnapshot? = nil
-                    var cotRecords: [CFTCCOTRecord] = []
-                    if positioningOn {
-                        if let swapId = asset.okxSwapInstId {
-                            let oiPeriod = (entryTF == .d1) ? "1Dutc" : (entryTF == .h4 ? "4H" : "1H")
-                            okxSnap = try? await okxPositioning.fetchSnapshot(instId: swapId, period: oiPeriod)
-                        } else if let code = asset.cftcContractCode {
-                            cotRecords = (try? await cftcCOT.records(for: code)) ?? []
-                        }
+                case .failure(let asset, let errText, let elapsedMs):
+                    let msg = "\(asset.symbol): \(errText)"
+                    errors.append(msg)
+                    diagnosticLog.log(.error, category: .feed, message: msg)
+                    recordFeedHealth(
+                        key: "ohlcv_\(asset.marketClass.rawValue)",
+                        displayName: "\(asset.marketClass.displayName) OHLCV",
+                        success: false,
+                        latencyMs: elapsedMs,
+                        detail: "\(asset.symbol) failed",
+                        errorText: errText
+                    )
+                    doneByMarket[asset.marketClass, default: 0] += 1
+                    let d = doneByMarket[asset.marketClass, default: 0]
+                    let t = totalByMarket[asset.marketClass, default: 1]
+                    scanProgressByMarket[asset.marketClass] = "\(d)/\(t) done"
+                    enqueueNext()
+
+                case .success(let res):
+                    let asset = res.asset
+                    if let snap = res.orderFlowSnap {
+                        cachedOrderFlowBySymbol[asset.symbol] = snap
                     }
+                    sanitizedClosedBySymbol[asset.symbol] = Array(res.sanitizedEntry.candles.suffix(Self.maxCachedBarsPerSymbol))
+                    cachedHTFCandlesBySymbol[asset.symbol] = Array(res.htfCandles.suffix(Self.maxCachedBarsPerSymbol))
+                    cachedProviderBySymbol[asset.symbol] = res.entryResult.providerName
+                    providerBySymbol[asset.symbol] = res.entryResult.providerName
+                    regimeBySymbol[asset.symbol] = res.output.regimeAssessment.regime
 
-                    // Crypto-Only Order Flow REST snapshot (NEVER opens WebSockets for batch scans; ZERO network on Forex/TradFi)
-                    var cryptoOrderFlowSnap: OrderFlowSnapshot? = nil
-                    if engineConfig.isOrderFlowEnabled && asset.marketClass == .crypto {
-                        cryptoOrderFlowSnap = await orderFlowAdapter.fetchSnapshot(symbol: asset.symbol, assetClass: asset.marketClass)
-                        if let snap = cryptoOrderFlowSnap {
-                            cachedOrderFlowBySymbol[asset.symbol] = snap
-                        }
-                    }
+                    recordFeedHealth(
+                        key: "ohlcv_\(res.entryResult.providerName)",
+                        displayName: "OHLCV · \(res.entryResult.providerName)",
+                        success: true,
+                        didFallback: res.entryResult.didFallback,
+                        latencyMs: res.entryResult.latencyMs,
+                        detail: "\(asset.symbol) \(entryTF.displayLabel) · \(res.sanitizedEntry.candles.count) closed bars",
+                        droppedFormingBars: res.sanitizedEntry.report.droppedOpenBars,
+                        closedBarCount: res.sanitizedEntry.candles.count,
+                        lastBarEpochSeconds: res.sanitizedEntry.candles.last?.closeTimeEpochSeconds
+                    )
 
-                    let clockSkew = await http.estimatedClockSkewSeconds()
-                    let serverNow = Date().timeIntervalSince1970 + clockSkew
-
-                    try Task.checkCancellation()
-                    let entryCandlesSnapshot = entryRes.candles
-                    let htfCandlesSnapshot = htfRes.candles
-                    let entryProviderSnapshot = entryRes.providerName
-                    let calendarSnapshot = calendarEvents
-                    let newsSnapshot = breakingNews
-                    let fgSnapshot = asset.marketClass == .crypto ? fearGreed : nil
-                    let okxSnapSnapshot = okxSnap
-                    let cotRecordsSnapshot = cotRecords
-                    let orderFlowSnapSnapshot = cryptoOrderFlowSnap
-
-                    let (sanitizedEntry, output) = await Task.detached(priority: .userInitiated) {
-                        let sanitized = CandleHygieneEngine.sanitize(
-                            rawCandles: entryCandlesSnapshot,
-                            symbol: asset.symbol,
-                            marketClass: asset.marketClass,
-                            timeframe: entryTF,
-                            providerName: entryProviderSnapshot,
-                            serverNowEpochSeconds: serverNow,
-                            clockSkewSeconds: clockSkew,
-                            asset: asset
-                        )
-                        let analyzed = SignalEngine.analyze(
-                            asset: asset,
-                            rawEntryCandles: entryCandlesSnapshot,
-                            rawHTFCandles: htfCandlesSnapshot,
-                            timeframe: entryTF,
-                            htfTimeframe: htfTF,
-                            okxDerivatives: okxSnapSnapshot,
-                            cftcCOTRecords: cotRecordsSnapshot,
-                            calendarEvents: calendarSnapshot,
-                            breakingNews: newsSnapshot,
-                            fearGreed: fgSnapshot,
-                            config: engineConfig,
-                            dataProvider: entryProviderSnapshot,
-                            serverNowEpochSeconds: serverNow,
-                            clockSkewSeconds: clockSkew,
-                            orderFlowSnapshot: orderFlowSnapSnapshot,
-                            isLiveEvaluation: true
-                        )
-                        return (sanitized, analyzed)
-                    }.value
-                    try Task.checkCancellation()
-                    sanitizedClosedBySymbol[asset.symbol] = Array(sanitizedEntry.candles.suffix(Self.maxCachedBarsPerSymbol))
-                    cachedHTFCandlesBySymbol[asset.symbol] = Array(htfCandlesSnapshot.suffix(Self.maxCachedBarsPerSymbol))
-                    cachedProviderBySymbol[asset.symbol] = entryProviderSnapshot
-
-                    if sanitizedEntry.report.droppedOpenBars > 0 {
+                    if res.sanitizedEntry.report.droppedOpenBars > 0 {
                         diagnosticLog.log(
                             .info,
                             category: .engine,
-                            message: "\(asset.symbol) \(entryTF.displayLabel) (\(entryRes.providerName)): dropped \(sanitizedEntry.report.droppedOpenBars) forming bar(s)."
+                            message: "\(asset.symbol) \(entryTF.displayLabel) (\(res.entryResult.providerName)): dropped \(res.sanitizedEntry.report.droppedOpenBars) forming bar(s)."
                         )
                     }
 
-                    // Record 4-stage Behavioral Traps + evaluate post-trap respect
-                    let atrApprox = sanitizedEntry.candles.suffix(14).map { $0.high - $0.low }.reduce(0, +) / Double(max(1, min(14, sanitizedEntry.candles.count)))
-                    let posContext = okxSnap.map { "OKX Funding \(String(format: "%.4f%%", $0.currentFundingRate * 100))" }
-                        ?? (!cotRecords.isEmpty ? "CFTC COT Active" : "Price-Action Only")
-                    for trap in output.activeTraps {
+                    // Record 4-stage Behavioral Traps + evaluate post-trap respect strictly forward
+                    let atrApprox = res.sanitizedEntry.candles.suffix(14).map { $0.high - $0.low }.reduce(0, +) / Double(max(1, min(14, res.sanitizedEntry.candles.count)))
+                    let posContext = res.okxSnap.map { "OKX Funding \(String(format: "%.4f%%", $0.currentFundingRate * 100))" }
+                        ?? (!res.cotRecords.isEmpty ? "CFTC COT Active" : "Price-Action Only")
+                    for trap in res.output.activeTraps {
+                        let trapKey = "\(trap.symbol)|\(entryTF.rawValue)|\(trap.direction.rawValue)|\(Int(trap.triggerEpochSeconds))"
                         let respect = TrapEvaluationHelper.evaluateTrapRespect(
                             trap: trap,
-                            subsequentClosedCandles: sanitizedEntry.candles,
-                            atrReference: atrApprox
+                            subsequentClosedCandles: res.sanitizedEntry.candles,
+                            atrReference: atrApprox,
+                            linkedTP1Hit: tp1HitTrapKeys.contains(trapKey)
                         )
                         store.upsertTrapLog(
                             trap: trap,
                             timeframe: entryTF,
                             positioningContext: posContext,
+                            candles: res.sanitizedEntry.candles,
                             postTrapOutcome: respect
                         )
                     }
-                    scannedTraps.append(contentsOf: output.activeTraps)
+                    scannedTraps.append(contentsOf: res.output.activeTraps)
 
-                    if var signal = output.signal {
-                        if dismissedSignalFingerprints.contains(signal.fingerprint) {
-                            continue
-                        }
-
+                    if var signal = res.output.signal, !dismissedSignalFingerprints.contains(signal.fingerprint) {
                         // Display-only Platt probability (never alters raw confidencePercent or gating!)
                         if confidenceCalibrator.isActive,
                            let calProb = confidenceCalibrator.calibratedProbability(forRawScore: signal.confidencePercent) {
@@ -1163,7 +1549,7 @@ public final class MarketScannerCoordinator {
                             fingerprint: signal.fingerprint,
                             symbol: signal.symbol,
                             direction: signal.direction,
-                            nowEpochSeconds: serverNow,
+                            nowEpochSeconds: res.serverNow,
                             recentHistory: dedupHistory,
                             cooldownSeconds: engineConfig.signalCooldownSeconds
                         )
@@ -1195,26 +1581,27 @@ public final class MarketScannerCoordinator {
                             await dispatchArrivalFeedback(for: signal, isBackground: isBackground)
                         }
                     }
-                } catch is CancellationError {
-                    return
-                } catch let urlErr as URLError where urlErr.code == .cancelled {
-                    return
-                } catch {
-                    if Task.isCancelled { return }
-                    let msg = "\(asset.symbol): \(error.localizedDescription)"
-                    errors.append(msg)
-                    diagnosticLog.log(.error, category: .feed, message: msg)
-                }
 
-                done += 1
-                scanProgressByMarket[market] = "\(done)/\(marketAssets.count) done"
+                    doneByMarket[asset.marketClass, default: 0] += 1
+                    let d = doneByMarket[asset.marketClass, default: 0]
+                    let t = totalByMarket[asset.marketClass, default: 1]
+                    scanProgressByMarket[asset.marketClass] = "\(d)/\(t) done"
+                    enqueueNext()
+                }
             }
+        }
+
+        if Task.isCancelled || abortedOffline {
+            return
         }
 
         // 4. Passively evaluate prior signals (strong, traps, weak/filtered for stats, and news setups)
         // strictly against sanitized closed candles (zero lookahead). Weak/filtered signals stay hidden from
         // the feed and never fire notifications when "Show Weak / Filtered" is OFF.
-        let existingOutcomesById = Dictionary(uniqueKeysWithValues: store.fetchOutcomeRecords().map { ($0.signalId, $0) })
+        let existingOutcomesById = Dictionary(
+            store.fetchOutcomeRecords().map { ($0.signalId, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
         let persisted = store.fetchSignals(limit: 250)
         for prior in persisted where prior.levels != nil {
             if let existing = existingOutcomesById[prior.fingerprint], existing.isTerminal {
@@ -1223,12 +1610,23 @@ public final class MarketScannerCoordinator {
             guard prior.timeframe == entryTF,
                   let freshBars = sanitizedClosedBySymbol[prior.symbol], !freshBars.isEmpty
             else { continue }
-            let outcome = PassiveOutcomeEvaluator.evaluate(signal: prior, subsequentClosedCandles: freshBars)
+            // Merge cached replay window so sliding-window scans past 300 bars never lose the original fill window
+            let cachedBars = store.fetchReplayCandles(fingerprint: prior.fingerprint)?.candles ?? []
+            let combinedBars: [Candle] = cachedBars.isEmpty
+                ? freshBars
+                : ConfluenceDataStore.deduplicateAndSortCandles(cachedBars + freshBars)
+            // Continuity guard: skip stateless re-evaluation if earliest available post-signal bar skipped past the fill window
+            let fillWindowSec = Double(PassiveOutcomeEvaluator.defaultFillWindowBars(for: prior.timeframe)) * prior.timeframe.seconds
+            if let firstPost = combinedBars.first(where: { $0.openTimeEpochSeconds >= prior.barCloseEpochSeconds }),
+               (firstPost.openTimeEpochSeconds - prior.barCloseEpochSeconds) > fillWindowSec {
+                continue
+            }
+            let outcome = PassiveOutcomeEvaluator.evaluate(signal: prior, subsequentClosedCandles: combinedBars)
             if outcome.status != .pending {
                 store.updateOutcome(outcome)
                 let mergedWindow = Self.buildReplayWindow(
                     preEntryCandles: prior.recentCandles,
-                    subsequentCandles: freshBars,
+                    subsequentCandles: combinedBars,
                     exitEpochSeconds: outcome.resolvedAtEpochSeconds,
                     timeframe: prior.timeframe
                 )
@@ -1259,6 +1657,8 @@ public final class MarketScannerCoordinator {
             livePrices: livePriceMap,
             timeframe: entryTF,
             activeProfileKey: settings.activeStrategyProfile.profileKey,
+            regimeBySymbol: regimeBySymbol,
+            providerBySymbol: providerBySymbol,
             now: postScanNow
         )
         await journalCoordinator.reconcileClosedCandles(
@@ -1280,8 +1680,6 @@ public final class MarketScannerCoordinator {
         self.journalEntries = store.fetchJournalEntries(limit: 500)
         recomputeCalibration()
         recomputeCorrelations()
-        self.twelveDataLocalDailyUsed = await twelveData.localDailyUsage()
-        self.twelveDataQuota = await twelveData.cachedQuotaStatus()
 
         let elapsed = Date().timeIntervalSince(scanStart)
         diagnosticLog.log(
@@ -1351,7 +1749,6 @@ public final class MarketScannerCoordinator {
 
         let entryTF = settings.payload.entryTimeframe
         let htfTF = settings.payload.htfTimeframe
-        let twelveKey = await KeychainStore.shared.read(.twelveDataAPIKey)
 
         var entryCandles: [Candle] = []
         var htfCandles: [Candle] = []
@@ -1362,14 +1759,12 @@ public final class MarketScannerCoordinator {
                 async let eTask = cryptoRouter.fetchCandles(
                     asset: asset,
                     timeframe: entryTF,
-                    primary: settings.payload.cryptoPrimaryExchange,
-                    twelveDataKey: twelveKey
+                    primary: settings.payload.cryptoPrimaryExchange
                 )
                 async let hTask = cryptoRouter.fetchCandles(
                     asset: asset,
                     timeframe: htfTF,
-                    primary: settings.payload.cryptoPrimaryExchange,
-                    twelveDataKey: twelveKey
+                    primary: settings.payload.cryptoPrimaryExchange
                 )
                 let (eRes, hRes) = try await (eTask, hTask)
                 entryCandles = eRes.candles
@@ -1379,16 +1774,12 @@ public final class MarketScannerCoordinator {
                 async let eTask = tradFiRouter.fetchCandles(
                     asset: asset,
                     timeframe: entryTF,
-                    twelveDataKey: twelveKey,
-                    preference: settings.payload.tradFiProviderPreference,
-                    allowProxyForChart: false
+                    preference: settings.payload.tradFiProviderPreference
                 )
                 async let hTask = tradFiRouter.fetchCandles(
                     asset: asset,
                     timeframe: htfTF,
-                    twelveDataKey: twelveKey,
-                    preference: settings.payload.tradFiProviderPreference,
-                    allowProxyForChart: false
+                    preference: settings.payload.tradFiProviderPreference
                 )
                 let (eRes, hRes) = try await (eTask, hTask)
                 entryCandles = eRes.candles
@@ -1483,8 +1874,8 @@ public final class MarketScannerCoordinator {
     /// `SignalOutcomeRecord`, and persisted `TradeSignal` (so legacy v1.0 signals are included too).
     public func trades(forStrategyId strategyId: String) -> [StrategyTradeItem] {
         let signalsByFP = store.fetchSignalsByFingerprint(limit: 500)
-        let outcomesByFP = Dictionary(uniqueKeysWithValues: outcomeRecords.map { ($0.signalId, $0) })
-        let ledgerByFP = Dictionary(uniqueKeysWithValues: tradeLedger.map { ($0.fingerprint, $0) })
+        let outcomesByFP = Dictionary(outcomeRecords.map { ($0.signalId, $0) }, uniquingKeysWith: { _, latest in latest })
+        let ledgerByFP = Dictionary(tradeLedger.map { ($0.fingerprint, $0) }, uniquingKeysWith: { _, latest in latest })
 
         var fingerprints = Set<String>()
         for entry in tradeLedger where entry.alignedStrategyIDs.contains(strategyId) {
@@ -1606,8 +1997,7 @@ public final class MarketScannerCoordinator {
         let preEntry = trade.sourceSignal?.recentCandles ?? []
         if let fetched = try? await fetchChartCandles(
             symbol: trade.symbol,
-            timeframe: trade.timeframe,
-            providerChoice: .auto
+            timeframe: trade.timeframe
         ) {
             let merged = Self.buildReplayWindow(
                 preEntryCandles: preEntry,
@@ -1634,19 +2024,17 @@ public final class MarketScannerCoordinator {
         )
     }
 
-    // MARK: - Live In-Chart Provider & Timeframe Switcher
+    // MARK: - Live In-Chart Timeframe Switcher (Automatic Routing)
 
     public func fetchChartCandles(
         symbol: String,
         timeframe: Timeframe,
-        providerChoice: ChartProviderChoice,
         limit: Int = 500,
         endTimeEpochSeconds: TimeInterval? = nil
     ) async throws -> OHLCVFetchResult {
         guard let asset = WatchlistDefaults.descriptor(for: symbol) else {
             throw NetworkAdapterError.decodingFailed("Unknown symbol \(symbol)")
         }
-        let twelveKey = await KeychainStore.shared.read(.twelveDataAPIKey)
         let logHook: ProviderLogHook = { [weak self] sev, cat, msg in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -1660,40 +2048,19 @@ public final class MarketScannerCoordinator {
 
         let res: OHLCVFetchResult
         if asset.marketClass == .crypto {
-            let pref: CryptoExchangePreference
-            switch providerChoice {
-            case .auto: pref = settings.payload.cryptoPrimaryExchange
-            case .binanceVision: pref = .binanceVision
-            case .okx: pref = .okx
-            case .bybit: pref = .bybit
-            case .kraken: pref = .kraken
-            case .twelveData: pref = .twelveData
-            default: pref = .auto
-            }
             res = try await cryptoRouter.fetchCandles(
                 asset: asset,
                 timeframe: timeframe,
                 limit: limit,
                 endTimeEpochSeconds: endTimeEpochSeconds,
-                primary: pref,
-                twelveDataKey: twelveKey,
+                primary: settings.payload.cryptoPrimaryExchange,
                 onLog: logHook
             )
         } else {
-            let pref: TradFiProviderPreference
-            switch providerChoice {
-            case .auto: pref = settings.payload.tradFiProviderPreference
-            case .twelveData: pref = .twelveData
-            case .biquote: pref = .biquote
-            case .yahooFinance: pref = .yahooFinance
-            default: pref = .auto
-            }
             res = try await tradFiRouter.fetchCandles(
                 asset: asset,
                 timeframe: timeframe,
-                twelveDataKey: twelveKey,
-                preference: pref,
-                allowProxyForChart: (providerChoice == .twelveData),
+                preference: settings.payload.tradFiProviderPreference,
                 limit: limit,
                 endTimeEpochSeconds: endTimeEpochSeconds,
                 onLog: logHook
@@ -1714,7 +2081,8 @@ public final class MarketScannerCoordinator {
                 providerName: chartProvider,
                 serverNowEpochSeconds: serverNow,
                 clockSkewSeconds: clockSkew,
-                enforceMinimumBars: false
+                enforceMinimumBars: false,
+                asset: asset
             )
         }.value
         try Task.checkCancellation()
@@ -1723,7 +2091,18 @@ public final class MarketScannerCoordinator {
             livePriceService.seedReferenceClose(latestClose, for: asset.symbol)
         }
 
-        self.twelveDataLocalDailyUsed = await twelveData.localDailyUsage()
+        recordFeedHealth(
+            key: "ohlcv_\(res.providerName)",
+            displayName: "OHLCV · \(res.providerName)",
+            success: true,
+            didFallback: res.didFallback,
+            latencyMs: res.latencyMs,
+            detail: "Chart \(symbol) \(timeframe.displayLabel) · \(sanitized.candles.count) closed bars",
+            droppedFormingBars: sanitized.report.droppedOpenBars,
+            closedBarCount: sanitized.candles.count,
+            lastBarEpochSeconds: sanitized.candles.last?.closeTimeEpochSeconds
+        )
+
         diagnosticLog.log(
             .info,
             category: .feed,
@@ -1734,33 +2113,13 @@ public final class MarketScannerCoordinator {
             candles: sanitized.candles,
             providerName: res.providerName,
             latencyMs: res.latencyMs,
-            proxySymbolUsed: res.proxySymbolUsed
+            proxySymbolUsed: res.proxySymbolUsed,
+            serverDateEpochSeconds: res.serverDateEpochSeconds,
+            didFallback: res.didFallback
         )
     }
 
-    // MARK: - Twelve Data Quota Check & Feed Health
-
-    public func testTwelveDataKeyAndQuota() async {
-        guard !isTestingTwelveData else { return }
-        isTestingTwelveData = true
-        twelveDataTestMessage = nil
-        defer { isTestingTwelveData = false }
-
-        guard let key = await KeychainStore.shared.read(.twelveDataAPIKey), !key.isEmpty else {
-            twelveDataTestMessage = "No Twelve Data API key saved."
-            return
-        }
-        do {
-            let status = try await twelveData.testKeyAndQuota(apiKey: key)
-            self.twelveDataQuota = status
-            self.twelveDataLocalDailyUsed = await twelveData.localDailyUsage()
-            self.twelveDataTestMessage = "Connected · \(status.summaryText)"
-            diagnosticLog.log(.info, category: .feed, message: "Twelve Data /api_usage OK: \(status.summaryText)")
-        } catch {
-            self.twelveDataTestMessage = error.localizedDescription
-            diagnosticLog.log(.error, category: .feed, message: "Twelve Data /api_usage failed: \(error.localizedDescription)")
-        }
-    }
+    // MARK: - Feed Health & Positioning Refresh
 
     public func refreshCOTManually() async {
         try? await cftcCOT.refreshAllTrackedContracts()
@@ -1771,10 +2130,8 @@ public final class MarketScannerCoordinator {
         isCheckingHealth = true
         defer { isCheckingHealth = false }
 
-        var results: [FeedHealthEntry] = []
         let btc = WatchlistDefaults.descriptor(for: "BTC/USDT")!
         let gold = WatchlistDefaults.descriptor(for: "XAU/USD")!
-        let twelveKey = await KeychainStore.shared.read(.twelveDataAPIKey)
 
         // 1. Crypto OHLCV
         do {
@@ -1782,12 +2139,27 @@ public final class MarketScannerCoordinator {
                 asset: btc,
                 timeframe: .h1,
                 limit: 10,
-                primary: settings.payload.cryptoPrimaryExchange,
-                twelveDataKey: twelveKey
+                primary: settings.payload.cryptoPrimaryExchange
             )
-            results.append(FeedHealthEntry(name: "Crypto OHLCV (\(res.providerName))", healthy: true, latencyMs: res.latencyMs, detail: "\(res.candles.count) bars"))
+            recordFeedHealth(
+                key: "health_crypto",
+                displayName: "Crypto OHLCV (\(res.providerName))",
+                success: true,
+                didFallback: res.didFallback,
+                latencyMs: res.latencyMs,
+                detail: "\(res.candles.count) bars",
+                closedBarCount: res.candles.count,
+                lastBarEpochSeconds: res.candles.last?.closeTimeEpochSeconds
+            )
         } catch {
-            results.append(FeedHealthEntry(name: "Crypto OHLCV", healthy: false, latencyMs: 0, detail: error.localizedDescription))
+            recordFeedHealth(
+                key: "health_crypto",
+                displayName: "Crypto OHLCV",
+                success: false,
+                latencyMs: 0,
+                detail: error.localizedDescription,
+                errorText: error.localizedDescription
+            )
         }
 
         // 2. FX / Gold / Equities OHLCV
@@ -1795,12 +2167,27 @@ public final class MarketScannerCoordinator {
             let res = try await tradFiRouter.fetchCandles(
                 asset: gold,
                 timeframe: .h1,
-                twelveDataKey: twelveKey,
                 preference: settings.payload.tradFiProviderPreference
             )
-            results.append(FeedHealthEntry(name: "Metals/FX/Stocks (\(res.providerName))", healthy: true, latencyMs: res.latencyMs, detail: "\(res.candles.count) bars"))
+            recordFeedHealth(
+                key: "health_tradfi",
+                displayName: "Metals/FX/Stocks (\(res.providerName))",
+                success: true,
+                didFallback: res.didFallback,
+                latencyMs: res.latencyMs,
+                detail: "\(res.candles.count) bars",
+                closedBarCount: res.candles.count,
+                lastBarEpochSeconds: res.candles.last?.closeTimeEpochSeconds
+            )
         } catch {
-            results.append(FeedHealthEntry(name: "Metals/FX/Stocks OHLCV", healthy: false, latencyMs: 0, detail: error.localizedDescription))
+            recordFeedHealth(
+                key: "health_tradfi",
+                displayName: "Metals/FX/Stocks OHLCV",
+                success: false,
+                latencyMs: 0,
+                detail: error.localizedDescription,
+                errorText: error.localizedDescription
+            )
         }
 
         // 3. OKX Derivatives Positioning
@@ -1808,9 +2195,22 @@ public final class MarketScannerCoordinator {
         do {
             let snap = try await okxPositioning.fetchSnapshot(instId: "BTC-USDT-SWAP", period: "1H", forceRefresh: true)
             let ms = Date().timeIntervalSince(okxStart) * 1000
-            results.append(FeedHealthEntry(name: "OKX Funding & OI", healthy: true, latencyMs: ms, detail: "Funding \(String(format: "%.4f%%", snap.currentFundingRate * 100))"))
+            recordFeedHealth(
+                key: "health_okx",
+                displayName: "OKX Funding & OI",
+                success: true,
+                latencyMs: ms,
+                detail: "Funding \(String(format: "%.4f%%", snap.currentFundingRate * 100))"
+            )
         } catch {
-            results.append(FeedHealthEntry(name: "OKX Funding & OI", healthy: false, latencyMs: 0, detail: error.localizedDescription))
+            recordFeedHealth(
+                key: "health_okx",
+                displayName: "OKX Funding & OI",
+                success: false,
+                latencyMs: 0,
+                detail: error.localizedDescription,
+                errorText: error.localizedDescription
+            )
         }
 
         // 4. CFTC COT Socrata JSON
@@ -1818,26 +2218,53 @@ public final class MarketScannerCoordinator {
         do {
             let recs = try await cftcCOT.records(for: "088691", forceRefresh: true)
             let ms = Date().timeIntervalSince(cotStart) * 1000
-            results.append(FeedHealthEntry(name: "CFTC COT Socrata JSON", healthy: !recs.isEmpty, latencyMs: ms, detail: "\(recs.count) weekly reports"))
+            recordFeedHealth(
+                key: "health_cot",
+                displayName: "CFTC COT Socrata JSON",
+                success: !recs.isEmpty,
+                latencyMs: ms,
+                detail: "\(recs.count) weekly reports",
+                errorText: recs.isEmpty ? "0 weekly reports" : nil
+            )
         } catch {
-            results.append(FeedHealthEntry(name: "CFTC COT Socrata JSON", healthy: false, latencyMs: 0, detail: error.localizedDescription))
+            recordFeedHealth(
+                key: "health_cot",
+                displayName: "CFTC COT Socrata JSON",
+                success: false,
+                latencyMs: 0,
+                detail: error.localizedDescription,
+                errorText: error.localizedDescription
+            )
         }
 
         // 5. Economic Calendar
         let calStart = Date()
         let cal = await calendarService.fetchCalendarEvents(minimumImportance: .medium)
         let calMs = Date().timeIntervalSince(calStart) * 1000
-        results.append(FeedHealthEntry(name: "Economic Calendar (\(cal.sourceLabel))", healthy: !cal.events.isEmpty, latencyMs: calMs, detail: "\(cal.events.count) events"))
+        recordFeedHealth(
+            key: "calendar",
+            displayName: "Economic Calendar (\(cal.sourceLabel))",
+            success: !cal.events.isEmpty,
+            latencyMs: calMs,
+            detail: "\(cal.events.count) events",
+            errorText: cal.events.isEmpty ? "No events returned" : nil
+        )
 
         // 6. Breaking News Radar
         let newsStart = Date()
         let finnhubKey = await KeychainStore.shared.read(.finnhubAPIKey)
         let news = await newsService.fetchNewsAndSentiment(finnhubAPIKey: finnhubKey)
         let newsMs = Date().timeIntervalSince(newsStart) * 1000
-        results.append(FeedHealthEntry(name: "Breaking News & Sentiment", healthy: !news.items.isEmpty, latencyMs: newsMs, detail: "\(news.items.count) headlines"))
+        recordFeedHealth(
+            key: "news",
+            displayName: "Breaking News & Sentiment",
+            success: !news.items.isEmpty,
+            latencyMs: newsMs,
+            detail: "\(news.items.count) headlines",
+            errorText: news.items.isEmpty ? "No headlines returned" : nil
+        )
 
-        self.feedHealthResults = results
-        diagnosticLog.log(.info, category: .feed, message: "Feed health check completed: \(results.filter(\.healthy).count)/\(results.count) healthy.")
+        diagnosticLog.log(.info, category: .feed, message: "Feed health check completed: \(feedHealthResults.filter(\.healthy).count)/\(feedHealthResults.count) healthy.")
     }
 
     // MARK: - Arrival Feedback & Persistent Notification Sync

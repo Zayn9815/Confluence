@@ -70,9 +70,9 @@ public struct BrokerPriceOffset: Codable, Sendable, Equatable {
 
 public struct PersistedSettingsPayload: Codable, Sendable {
     // Section 1 — Appearance, Accessibility & Time Display
-    public var appearanceMode: AppearanceMode = .dark
+    public var appearanceMode: AppearanceMode = .light
     public var usePureBlackAMOLED: Bool = false
-    public var terminalThemePreset: TerminalThemePreset = .champagneObsidian
+    public var terminalThemePreset: TerminalThemePreset = .opalLiquidGlass
     public var liquidGlassIntensity: LiquidGlassIntensity = .standard
     public var useColorBlindSafePalette: Bool = false
     public var use24HourTime: Bool = false
@@ -154,8 +154,8 @@ public struct PersistedSettingsPayload: Codable, Sendable {
     // Section 6 — Live Feeds, Chart Options & Auto-Scan
     public var tradFiLiveFeedMode: TradFiLiveFeedMode = .autoStreamWithBackup
     public var cryptoLiveFeedMode: CryptoLiveFeedMode = .liveStream
-    public var defaultChartViewMode: DefaultChartViewMode = .confluence
-    public var chartEngine: ChartEngineOption = .candleKit
+    public var defaultChartViewMode: DefaultChartViewMode = .tradingView
+    public var chartEngine: ChartEngineOption = .tradingViewWeb
     public var tradingViewPreferDesktop: Bool = false
     public var showTradingViewOption: Bool = true
     public var scanOnOpenEnabled: Bool = true
@@ -447,13 +447,27 @@ public final class AppSettingsStore {
         )
     }
 
+    /// Resolves a strictly higher HTF timeframe for any entry timeframe (never inverted e.g. 4H HTF on 1D entry).
+    public static func effectiveHTFTimeframe(for entry: Timeframe, configured: Timeframe) -> Timeframe {
+        if configured.seconds > entry.seconds {
+            return configured
+        }
+        switch entry {
+        case .m15: return .h1
+        case .m30, .h1: return .h4
+        case .h4, .d1: return .d1
+        }
+    }
+
     public func buildEngineConfig(
         reliabilityWeights: [String: Double] = [:]
     ) -> EngineConfig {
+        let effectiveHTF = Self.effectiveHTFTimeframe(for: payload.entryTimeframe, configured: payload.htfTimeframe)
+        let strongFloor = max(70.0, payload.minimumConfidencePercent)
         return EngineConfig(
-            htfTimeframe: payload.htfTimeframe,
+            htfTimeframe: effectiveHTF,
             entryTimeframe: payload.entryTimeframe,
-            minimumConfidencePercent: payload.minimumConfidencePercent,
+            minimumConfidencePercent: strongFloor,
             minimumRiskReward: payload.minimumRiskReward,
             maxStopLossPercentCryptoStocks: payload.maxStopLossPercentCryptoStocks,
             maxStopLossPercentFXMetalsIndices: payload.maxStopLossPercentFXMetalsIndices,

@@ -48,7 +48,7 @@ public struct NewsCalendarTabView: View {
                     breakingRadarContent
                 }
             }
-            .background(palette.canvas)
+            .background(ObsidianSovereignBackdropView(palette: palette))
             .navigationTitle("News & Macro")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -145,7 +145,7 @@ public struct NewsCalendarTabView: View {
                     .padding(.horizontal, 14)
                     .padding(.bottom, 16)
                 }
-                .contentMargins(.bottom, 24, for: .scrollContent)
+                .contentMargins(.bottom, 104, for: .scrollContent)
                 .refreshable {
                     await coordinator.scanAllMarkets()
                 }
@@ -344,7 +344,7 @@ public struct NewsCalendarTabView: View {
             .padding(.horizontal, 14)
             .padding(.bottom, 16)
         }
-        .contentMargins(.bottom, 24, for: .scrollContent)
+        .contentMargins(.bottom, 104, for: .scrollContent)
         .refreshable {
             await coordinator.scanAllMarkets()
         }

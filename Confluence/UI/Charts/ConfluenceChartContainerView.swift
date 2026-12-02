@@ -66,40 +66,7 @@ public struct ConfluenceChartContainerView: View {
 
             // Lazy-instantiate ONLY the active engine (unselected engines are never created)
             switch selectedEngine {
-            case .candleKit:
-                CandleKitAdapterView(
-                    candles: closedCandles,
-                    formingCandle: formingCandle,
-                    overlayModel: overlayModel,
-                    timeframe: timeframe,
-                    pricePrecision: pricePrecision,
-                    palette: palette,
-                    isDark: isDark,
-                    resetTrigger: fitRequestToken,
-                    onCrosshairChange: { readout in
-                        crosshairReadout = readout
-                    }
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            case .dgCharts:
-                DGChartsAdapterView(
-                    candles: closedCandles,
-                    formingCandle: formingCandle,
-                    overlayModel: overlayModel,
-                    replayMarkers: replayMarkers,
-                    timeframe: timeframe,
-                    pricePrecision: pricePrecision,
-                    palette: palette,
-                    isDark: isDark,
-                    resetTrigger: fitRequestToken,
-                    onCrosshairChange: { readout in
-                        crosshairReadout = readout
-                    }
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            case .swiftTradingView:
+            case .nativeLevels:
                 SwiftTradingViewAdapterView(
                     candles: closedCandles,
                     formingCandle: formingCandle,

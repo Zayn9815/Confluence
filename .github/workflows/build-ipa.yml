@@ -11,9 +11,13 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-ipa-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
 jobs:
   build-test-ipa:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 40
 
     steps:
@@ -26,6 +30,7 @@ jobs:
           swift --version
           python3 scripts/generate_sounds.py
           python3 scripts/generate_assets.py
+          python3 scripts/generate_globe_textures.py
           for f in Confluence/Resources/Sounds/*.caf; do
             echo "Validating audio container: $f"
             afinfo "$f"
@@ -111,14 +116,18 @@ jobs:
             test -f "$APP_PATH/$caf" || { echo "Missing $caf in Confluence.app root!"; exit 1; }
           done
 
+          for tex in globe_continents_dots.png globe_emissive_glow.png; do
+            test -f "$APP_PATH/$tex" || { echo "Missing $tex in Confluence.app root!"; exit 1; }
+          done
+
           echo "Asserting zero removed chart framework bundles inside app bundle..."
-          REMOVED_BUNDLES=$(find "$APP_PATH" -maxdepth 4 \( -iname "*lightweight*" -o -iname "*SwiftTradingView*" \) -print)
+          REMOVED_BUNDLES=$(find "$APP_PATH" -maxdepth 4 \( -iname "*lightweight*" -o -iname "*SwiftTradingView*" -o -iname "*DGCharts*" -o -iname "*CandleKit*" \) -print)
           if [ -n "$REMOVED_BUNDLES" ]; then
             echo "FAIL: Found removed chart package artifacts in Confluence.app:"
             echo "$REMOVED_BUNDLES"
             exit 1
           fi
-          echo "Verified zero LightweightCharts or external SwiftTradingView bundles in Confluence.app."
+          echo "Verified zero LightweightCharts, DGCharts, CandleKit, or external SwiftTradingView bundles in Confluence.app."
 
           rm -rf build/Payload Confluence.ipa
           mkdir -p build/Payload

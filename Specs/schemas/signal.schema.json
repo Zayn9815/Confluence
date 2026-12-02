@@ -126,6 +126,10 @@
         "newYork",
         "londonClose",
         "asian",
+        "nyOpen",
+        "usLunch",
+        "usRTH",
+        "cryptoFunding",
         "offSession"
       ]
     },

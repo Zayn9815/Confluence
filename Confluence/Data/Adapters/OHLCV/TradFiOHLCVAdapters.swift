@@ -3,39 +3,27 @@ import SignalEngine
 
 public enum TradFiProviderPreference: String, Codable, Sendable, CaseIterable, Identifiable {
     case auto = "Auto (Recommended)"
-    case twelveData = "Twelve Data"
     case biquote = "biquote.io"
     case yahooFinance = "Yahoo Finance"
 
     public var id: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        // Any legacy "Twelve Data" or unknown provider preference silently migrates to .auto
+        if let exact = Self(rawValue: raw) {
+            self = exact
+        } else {
+            self = .auto
+        }
+    }
 
     public var shortLabel: String {
         switch self {
         case .auto: return "Auto"
-        case .twelveData: return "Twelve Data"
         case .biquote: return "biquote.io"
         case .yahooFinance: return "Yahoo Finance"
         }
-    }
-}
-
-public enum ChartProviderChoice: String, Codable, Sendable, CaseIterable, Identifiable {
-    case auto = "Auto"
-    case twelveData = "Twelve Data"
-    case biquote = "biquote.io"
-    case yahooFinance = "Yahoo Finance"
-    case binanceVision = "Binance Vision"
-    case okx = "OKX"
-    case bybit = "Bybit"
-    case kraken = "Kraken"
-
-    public var id: String { rawValue }
-
-    public static func choices(for marketClass: MarketClass) -> [ChartProviderChoice] {
-        if marketClass == .crypto {
-            return [.auto, .binanceVision, .okx, .bybit, .kraken, .twelveData]
-        }
-        return [.auto, .twelveData, .biquote, .yahooFinance]
     }
 }
 
@@ -53,44 +41,32 @@ private actor BiquoteAvailabilityCache {
 
 public struct TradFiOHLCVRouter: Sendable {
     private let http: any HTTPTransport
-    private let twelveData: TwelveDataAdapter
     private let biquoteCache = BiquoteAvailabilityCache()
 
-    public init(
-        http: any HTTPTransport,
-        twelveData: TwelveDataAdapter? = nil
-    ) {
+    public init(http: any HTTPTransport) {
         self.http = http
-        self.twelveData = twelveData ?? TwelveDataAdapter(http: http)
     }
 
     public func fetchCandles(
         asset: AssetDescriptor,
         timeframe: Timeframe,
-        twelveDataKey: String?,
         preference: TradFiProviderPreference = .auto,
-        allowProxyForChart: Bool = false,
         limit: Int = 200,
         endTimeEpochSeconds: TimeInterval? = nil,
         onLog: ProviderLogHook? = nil
     ) async throws -> OHLCVFetchResult {
-        let trimmedKey = twelveDataKey?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasTwelveKey = !(trimmedKey ?? "").isEmpty
-
+        // Route assets with `biquoteSymbol == nil` (e.g. SPY, QQQ) directly to Yahoo Finance (zero fallback WARN spam)
+        let hasBiquoteSymbol = (asset.biquoteSymbol != nil)
         let order: [TradFiProviderPreference]
-        switch preference {
-        case .auto:
-            // Default Auto Failover:
-            // 1. Twelve Data (if key saved & within daily quota)
-            // 2. biquote.io (default keyless primary)
-            // 3. Yahoo Finance (automatic fallback for unsupported biquote pairs like US equities)
-            order = hasTwelveKey ? [.twelveData, .biquote, .yahooFinance] : [.biquote, .yahooFinance]
-        case .twelveData:
-            order = [.twelveData, .biquote, .yahooFinance]
-        case .biquote:
-            order = [.biquote, .yahooFinance, .twelveData]
-        case .yahooFinance:
-            order = [.yahooFinance, .biquote, .twelveData]
+        if !hasBiquoteSymbol || endTimeEpochSeconds != nil {
+            order = [.yahooFinance]
+        } else {
+            switch preference {
+            case .auto, .biquote:
+                order = [.biquote, .yahooFinance]
+            case .yahooFinance:
+                order = [.yahooFinance, .biquote]
+            }
         }
 
         var errors: [String] = []
@@ -101,37 +77,10 @@ public struct TradFiOHLCVRouter: Sendable {
                 switch provider {
                 case .auto:
                     continue
-                case .twelveData:
-                    guard let key = trimmedKey, !key.isEmpty else {
-                        if preference == .twelveData {
-                            throw NetworkAdapterError.missingAPIKey("Twelve Data")
-                        }
-                        continue
-                    }
-                    let res = try await twelveData.fetchCandles(
-                        asset: asset,
-                        timeframe: timeframe,
-                        apiKey: key,
-                        allowProxySymbol: allowProxyForChart,
-                        outputSize: limit,
-                        endDateEpochSeconds: endTimeEpochSeconds
-                    )
-                    if let prior = firstFailedProvider {
-                        onLog?("WARN", "Fallback", "\(asset.symbol) \(timeframe.displayLabel): \(prior) unavailable -> \(res.providerName)")
-                    }
-                    return res
 
                 case .biquote:
-                    if endTimeEpochSeconds != nil {
-                        // biquote.io does not expose historical end-cursor paging; fall through to Yahoo/Twelve Data
-                        continue
-                    }
-                    guard let bqSym = asset.biquoteSymbol else {
-                        if firstFailedProvider == nil { firstFailedProvider = "biquote.io (no symbol)" }
-                        continue
-                    }
+                    guard let bqSym = asset.biquoteSymbol else { continue }
                     if await biquoteCache.isUnsupported(bqSym) {
-                        if firstFailedProvider == nil { firstFailedProvider = "biquote.io (cached unsupported)" }
                         continue
                     }
                     do {
@@ -140,10 +89,18 @@ public struct TradFiOHLCVRouter: Sendable {
                             await biquoteCache.markUnsupported(bqSym)
                             throw NetworkAdapterError.decodingFailed("biquote.io returned 0 bars for \(bqSym)")
                         }
+                        let fellBack = (firstFailedProvider != nil)
                         if let prior = firstFailedProvider {
                             onLog?("WARN", "Fallback", "\(asset.symbol) \(timeframe.displayLabel): \(prior) -> biquote.io")
                         }
-                        return res
+                        return OHLCVFetchResult(
+                            candles: res.candles,
+                            providerName: res.providerName,
+                            latencyMs: res.latencyMs,
+                            proxySymbolUsed: res.proxySymbolUsed,
+                            serverDateEpochSeconds: res.serverDateEpochSeconds,
+                            didFallback: fellBack
+                        )
                     } catch NetworkAdapterError.httpStatus(let code, _) where code == 404 {
                         await biquoteCache.markUnsupported(bqSym)
                         throw NetworkAdapterError.httpStatus(404, "biquote.io unsupported symbol \(bqSym)")
@@ -151,16 +108,27 @@ public struct TradFiOHLCVRouter: Sendable {
 
                 case .yahooFinance:
                     let res = try await fetchYahooFinance(asset: asset, timeframe: timeframe, endTimeEpochSeconds: endTimeEpochSeconds)
+                    let fellBack = (firstFailedProvider != nil)
                     if let prior = firstFailedProvider {
                         onLog?("WARN", "Fallback", "\(asset.symbol) \(timeframe.displayLabel): \(prior) -> Yahoo Finance")
                     }
-                    return res
+                    return OHLCVFetchResult(
+                        candles: res.candles,
+                        providerName: res.providerName,
+                        latencyMs: res.latencyMs,
+                        proxySymbolUsed: res.proxySymbolUsed,
+                        serverDateEpochSeconds: res.serverDateEpochSeconds,
+                        didFallback: fellBack
+                    )
                 }
             } catch is CancellationError {
                 throw CancellationError()
             } catch let urlErr as URLError where urlErr.code == .cancelled {
                 throw urlErr
             } catch {
+                if NetworkReachabilityMonitor.isOfflineError(error) {
+                    throw error
+                }
                 if firstFailedProvider == nil {
                     firstFailedProvider = provider.shortLabel
                 }
@@ -247,6 +215,9 @@ public struct TradFiOHLCVRouter: Sendable {
             } catch let urlErr as URLError where urlErr.code == .cancelled {
                 throw urlErr
             } catch {
+                if NetworkReachabilityMonitor.isOfflineError(error) {
+                    throw error
+                }
                 lastErr = error
             }
         }
@@ -312,8 +283,9 @@ public struct TradFiOHLCVRouter: Sendable {
 
         let volumes = quote.volume
         let count = min(timestamps.count, opens.count, highs.count, lows.count, closes.count)
-        var out: [Candle] = []
-        out.reserveCapacity(count)
+        let step = timeframe.seconds
+        var rawEntries: [(openSec: TimeInterval, o: Double, h: Double, l: Double, c: Double, vol: Double?)] = []
+        rawEntries.reserveCapacity(count)
 
         for i in 0..<count {
             guard let o = opens[i], let h = highs[i], let l = lows[i], let c = closes[i],
@@ -324,19 +296,44 @@ public struct TradFiOHLCVRouter: Sendable {
             }
             let openSec = timestamps[i]
             guard openSec.isFinite, openSec > 0 else { continue }
-            let closeSec = openSec + timeframe.seconds
             let rawVol: Double? = (volumes != nil && i < volumes!.count) ? volumes![i] : nil
             let validVol: Double? = rawVol.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
             let cleanVol: Double? = marketClass.isOTCVolumeUnavailable ? nil : validVol
+            rawEntries.append((openSec, o, h, l, c, cleanVol))
+        }
+
+        rawEntries.sort { $0.openSec < $1.openSec }
+
+        // Strip Yahoo's unaligned / duplicate trailing live-quote tick before applying the forming-bar filter
+        // so 30m SPY/QQQ series drop strictly 1 forming bar (not 2).
+        if timeframe != .d1 && rawEntries.count >= 2 {
+            while rawEntries.count >= 2 {
+                let last = rawEntries[rawEntries.count - 1]
+                let prev = rawEntries[rawEntries.count - 2]
+                let lastBucket = floor(last.openSec / step)
+                let prevBucket = floor(prev.openSec / step)
+                let isSameBucketDuplicate = (lastBucket == prevBucket)
+                let isUnalignedTrailingQuote = ((last.openSec - prev.openSec) < step) && ((last.openSec + step) > serverNowEpochSeconds)
+                if isSameBucketDuplicate || isUnalignedTrailingQuote {
+                    rawEntries.removeLast()
+                } else {
+                    break
+                }
+            }
+        }
+
+        var out: [Candle] = []
+        out.reserveCapacity(rawEntries.count)
+        for item in rawEntries {
+            let closeSec = item.openSec + step
             out.append(Candle(
-                openTimeEpochSeconds: openSec,
+                openTimeEpochSeconds: item.openSec,
                 closeTimeEpochSeconds: closeSec,
-                open: o, high: h, low: l, close: c,
-                volume: cleanVol,
+                open: item.o, high: item.h, low: item.l, close: item.c,
+                volume: item.vol,
                 isClosed: closeSec <= serverNowEpochSeconds
             ))
         }
-        out.sort { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }
         return out
     }
 

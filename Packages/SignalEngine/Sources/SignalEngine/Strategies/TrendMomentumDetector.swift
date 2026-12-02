@@ -320,24 +320,27 @@ public enum TrendMomentumDetector {
         trs.reserveCapacity(candles.count)
         for i in 0..<candles.count {
             if i == 0 {
-                trs.append(candles[0].rangeSize)
+                trs.append(max(0.0, candles[0].rangeSize.isFinite ? candles[0].rangeSize : 0.0))
             } else {
                 let c = candles[i]
                 let pc = candles[i - 1].close
-                trs.append(max(c.high - c.low, max(abs(c.high - pc), abs(c.low - pc))))
+                let tr = max(c.high - c.low, max(abs(c.high - pc), abs(c.low - pc)))
+                trs.append(max(0.0, tr.isFinite ? tr : 0.0))
             }
         }
         var out: [Double] = []
         out.reserveCapacity(trs.count - period + 1)
-        for i in (period - 1)..<trs.count {
-            var windowSum = 0.0
-            for j in (i - period + 1)...i {
-                let v = trs[j]
-                if v.isFinite && v > 0 {
-                    windowSum += v
-                }
+        var rma = 0.0
+        for j in 0..<period {
+            rma += trs[j]
+        }
+        rma = max(0.0, rma / Double(period))
+        out.append(rma)
+        if period < trs.count {
+            for i in period..<trs.count {
+                rma = max(0.0, ((rma * Double(period - 1)) + trs[i]) / Double(period))
+                out.append(rma)
             }
-            out.append(max(0.0, windowSum / Double(period)))
         }
         return out
     }

@@ -322,11 +322,59 @@ public enum BackupArchiveService {
 
     public static func buildTrackedJournalCSV(entries: [TrackedJournalTrade]) -> String {
         let iso = ISO8601DateFormatter()
-        var lines: [String] = [
-            "id,section,symbol,market,timeframe,direction,status,score,entry_low,entry_high,entry_price,fill_price,stop_loss,tp1,tp2,current_price,live_pnl_pct,live_r,realized_r,order_flow_status,filter_reason,created_at,filled_at,closed_at"
+        let baseHeaders = [
+            "id", "section", "symbol", "market", "timeframe", "direction", "status", "score",
+            "entry_low", "entry_high", "entry_price", "fill_price", "stop_loss", "tp1", "tp2",
+            "current_price", "live_pnl_pct", "live_r", "realized_r", "order_flow_status",
+            "filter_reason", "created_at", "filled_at", "closed_at"
         ]
+        let forensicHeaders = [
+            "data_provider",
+            "signal_bar_timestamp",
+            "regime",
+            "killzone",
+            "htf_bias",
+            "signal_rationale",
+            "confirming_strategies",
+            "opposing_strategies",
+            "strategy_votes",
+            "rejection_details",
+            "trap_veto_key",
+            "fill_trigger_type",
+            "fill_candle_timestamp",
+            "fill_slippage_r",
+            "friction_cost_r",
+            "mfe_r",
+            "mae_r",
+            "bars_held",
+            "exit_trigger_type",
+            "exit_candle_ohlc",
+            "exit_reason"
+        ]
+        var lines: [String] = [(baseHeaders + forensicHeaders).joined(separator: ",")]
         for j in entries {
+            let f = j.resolvedForensicsPayload()
+            let strategyVotesText = f.strategyVotes.map { vote in
+                "\(vote.strategyID):\(vote.pillar):\(vote.vote):\(String(format: "%.2f", vote.weight))"
+            }.joined(separator: ";")
+
+            var mergedRejections = f.rejectionDetails
+            for sup in f.suppressedReasons where !sup.isEmpty && !mergedRejections.contains(sup) {
+                mergedRejections.append(sup)
+            }
+
+            let exitCandleText: String = {
+                let tsPart = f.exitCandleTimestamp.map { iso.string(from: Date(timeIntervalSince1970: $0)) }
+                switch (tsPart, f.exitCandleOHLC) {
+                case (let ts?, let ohlc?): return "\(ts) | \(ohlc)"
+                case (nil, let ohlc?): return ohlc
+                case (let ts?, nil): return ts
+                case (nil, nil): return ""
+                }
+            }()
+
             let row: [String] = [
+                // Columns 1–24 (strictly unchanged)
                 j.id,
                 j.section.rawValue,
                 j.symbol,
@@ -350,7 +398,29 @@ public enum BackupArchiveService {
                 j.filterReason ?? "",
                 iso.string(from: Date(timeIntervalSince1970: j.createdAt)),
                 j.filledAt.map { iso.string(from: Date(timeIntervalSince1970: $0)) } ?? "",
-                j.closedAt.map { iso.string(from: Date(timeIntervalSince1970: $0)) } ?? ""
+                j.closedAt.map { iso.string(from: Date(timeIntervalSince1970: $0)) } ?? "",
+                // Columns 25–45 (v2.1 forensic telemetry)
+                f.dataProvider ?? "",
+                iso.string(from: Date(timeIntervalSince1970: j.signalBarTimestamp)),
+                f.regime?.rawValue ?? "",
+                f.killzone?.rawValue ?? "",
+                f.htfBias?.rawValue ?? "",
+                f.signalRationale ?? "",
+                f.confirmingStrategies.joined(separator: ";"),
+                f.opposingStrategies.joined(separator: ";"),
+                strategyVotesText,
+                mergedRejections.joined(separator: ";"),
+                f.trapVetoKey ?? "",
+                f.fillTriggerType ?? "",
+                f.fillCandleTimestamp.map { iso.string(from: Date(timeIntervalSince1970: $0)) } ?? "",
+                f.fillSlippageR.map { String(format: "%.4f", $0) } ?? "",
+                f.frictionCostR.map { String(format: "%.4f", $0) } ?? "",
+                f.mfeR.map { String(format: "%.3f", $0) } ?? "",
+                f.maeR.map { String(format: "%.3f", $0) } ?? "",
+                String(f.barsHeld),
+                f.exitTriggerType ?? "",
+                exitCandleText,
+                f.exitReason ?? ""
             ]
             lines.append(row.map(csvEscape).joined(separator: ","))
         }

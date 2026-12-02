@@ -6,7 +6,12 @@ final class StrategyFilteringTests: XCTestCase {
     func testProvenWinnersPresetAndCategoryCoverage() {
         XCTAssertEqual(
             StrategyID.provenWinners,
-            [.ictBos, .ictOrderBlock, .ictFvg, .ictPremiumEq, .trapOslerRoundNumber]
+            [
+                .ictBos, .ictMss, .ictOrderBlock, .ictFvg, .ictPremiumEq, .ictDiscountEq,
+                .candleDisplacement,
+                .momentumEmaPullback, .momentumRsiDivergence,
+                .trapOslerRoundNumber
+            ]
         )
         let categorized = StrategyCategory.allCases.flatMap(\.strategies)
         XCTAssertEqual(Set(categorized), Set(StrategyID.allCases))

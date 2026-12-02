@@ -12,13 +12,14 @@ final class Step2MasterUpgradeTests: XCTestCase {
         let decoded = try JSONDecoder().decode(ChartEngineOption.self, from: validJSON)
         XCTAssertEqual(decoded, .tradingViewWeb)
 
-        let legacyJSON = Data("\"lightweightCharts\"".utf8)
-        let legacyMigrated = try JSONDecoder().decode(ChartEngineOption.self, from: legacyJSON)
-        XCTAssertEqual(legacyMigrated, .candleKit)
+        let nativeJSON = Data("\"nativeLevels\"".utf8)
+        let nativeDecoded = try JSONDecoder().decode(ChartEngineOption.self, from: nativeJSON)
+        XCTAssertEqual(nativeDecoded, .nativeLevels)
 
-        let unknownJSON = Data("\"removed_future_engine_v9\"".utf8)
-        let fallback = try JSONDecoder().decode(ChartEngineOption.self, from: unknownJSON)
-        XCTAssertEqual(fallback, .candleKit)
+        for removed in ["\"candleKit\"", "\"dgCharts\"", "\"swiftTradingView\"", "\"lightweightCharts\"", "\"removed_future_engine_v9\""] {
+            let migrated = try JSONDecoder().decode(ChartEngineOption.self, from: Data(removed.utf8))
+            XCTAssertEqual(migrated, .tradingViewWeb, "Expected removed engine \(removed) to migrate to .tradingViewWeb")
+        }
     }
 
     // MARK: - CryptoOrderFlowVenueSymbols & Hard Non-Crypto Gate
@@ -114,7 +115,8 @@ final class Step2MasterUpgradeTests: XCTestCase {
         let decoded = try JSONDecoder().decode(PersistedSettingsPayload.self, from: legacyJSON)
         XCTAssertFalse(decoded.isOrderFlowEnabled)
         XCTAssertFalse(decoded.tradingViewPreferDesktop)
-        XCTAssertEqual(decoded.chartEngine, .candleKit)
+        XCTAssertEqual(decoded.chartEngine, .tradingViewWeb)
+        XCTAssertEqual(decoded.defaultChartViewMode, .tradingView)
     }
 
     @MainActor

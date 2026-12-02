@@ -384,6 +384,8 @@ public struct TradeSignal: Codable, Sendable, Equatable, Hashable, Identifiable 
     public let orderFlowStatus: String
     /// Optional compact Crypto-Only Order Flow summary for Chart HUD and AI Reflex Judge.
     public let orderFlowSummary: ChartOrderFlowSummary?
+    /// Plain-English deterministic trade narrative ("Why Consider This Trade" / "Why Not to Take This Trade").
+    public let narrative: SignalNarrative?
 
     public init(
         id: String,
@@ -424,7 +426,8 @@ public struct TradeSignal: Codable, Sendable, Equatable, Hashable, Identifiable 
         matchedStrategyIDs: [StrategyID]? = nil,
         activeStrategyProfileKey: String = "",
         orderFlowStatus: String = "off",
-        orderFlowSummary: ChartOrderFlowSummary? = nil
+        orderFlowSummary: ChartOrderFlowSummary? = nil,
+        narrative: SignalNarrative? = nil
     ) {
         self.id = id
         self.fingerprint = fingerprint
@@ -465,6 +468,7 @@ public struct TradeSignal: Codable, Sendable, Equatable, Hashable, Identifiable 
         self.activeStrategyProfileKey = activeStrategyProfileKey
         self.orderFlowStatus = orderFlowStatus
         self.orderFlowSummary = (marketClass == .crypto) ? orderFlowSummary : nil
+        self.narrative = narrative
     }
 
     enum CodingKeys: String, CodingKey {
@@ -475,7 +479,7 @@ public struct TradeSignal: Codable, Sendable, Equatable, Hashable, Identifiable 
         case postNewsCatalystBadge, overlays, recentCandles, aiJudgment, aiConfirmed
         case dataProvider, isMarketClosedSnapshot, marketClosedReason, strengthBreakdown
         case calibratedProbability, calibrationSampleCount, origin, matchedStrategyIDs
-        case activeStrategyProfileKey, orderFlowStatus, orderFlowSummary
+        case activeStrategyProfileKey, orderFlowStatus, orderFlowSummary, narrative
     }
 
     public init(from decoder: Decoder) throws {
@@ -524,6 +528,7 @@ public struct TradeSignal: Codable, Sendable, Equatable, Hashable, Identifiable 
         orderFlowStatus = (try? c.decodeIfPresent(String.self, forKey: .orderFlowStatus)) ?? "off"
         let decodedOF = try c.decodeIfPresent(ChartOrderFlowSummary.self, forKey: .orderFlowSummary)
         orderFlowSummary = (marketClass == .crypto) ? decodedOF : nil
+        narrative = try c.decodeIfPresent(SignalNarrative.self, forKey: .narrative)
     }
 
     public func withAIJudgment(_ judgment: ReflexJudgment, threshold: Double) -> TradeSignal {
@@ -568,7 +573,8 @@ public struct TradeSignal: Codable, Sendable, Equatable, Hashable, Identifiable 
             matchedStrategyIDs: matchedStrategyIDs,
             activeStrategyProfileKey: activeStrategyProfileKey,
             orderFlowStatus: orderFlowStatus,
-            orderFlowSummary: orderFlowSummary
+            orderFlowSummary: orderFlowSummary,
+            narrative: narrative
         )
     }
 
@@ -613,7 +619,8 @@ public struct TradeSignal: Codable, Sendable, Equatable, Hashable, Identifiable 
             matchedStrategyIDs: matchedStrategyIDs,
             activeStrategyProfileKey: activeStrategyProfileKey,
             orderFlowStatus: orderFlowStatus,
-            orderFlowSummary: orderFlowSummary
+            orderFlowSummary: orderFlowSummary,
+            narrative: narrative
         )
     }
 
@@ -657,7 +664,53 @@ public struct TradeSignal: Codable, Sendable, Equatable, Hashable, Identifiable 
             matchedStrategyIDs: matchedStrategyIDs,
             activeStrategyProfileKey: activeStrategyProfileKey,
             orderFlowStatus: orderFlowStatus,
-            orderFlowSummary: orderFlowSummary
+            orderFlowSummary: orderFlowSummary,
+            narrative: narrative
+        )
+    }
+
+    public func withNarrative(_ newNarrative: SignalNarrative?) -> TradeSignal {
+        TradeSignal(
+            id: id,
+            fingerprint: fingerprint,
+            symbol: symbol,
+            displayName: displayName,
+            marketClass: marketClass,
+            timeframe: timeframe,
+            htfTimeframe: htfTimeframe,
+            category: category,
+            direction: direction,
+            trapDirection: trapDirection,
+            tier: tier,
+            confidencePercent: confidencePercent,
+            regime: regime,
+            riskState: riskState,
+            killzone: killzone,
+            htfBias: htfBias,
+            generatedAtEpochSeconds: generatedAtEpochSeconds,
+            barCloseEpochSeconds: barCloseEpochSeconds,
+            levels: levels,
+            alignedStrategies: alignedStrategies,
+            rejectionReasons: rejectionReasons,
+            psychologyReport: psychologyReport,
+            preNewsBadge: preNewsBadge,
+            postNewsCatalystBadge: postNewsCatalystBadge,
+            overlays: overlays,
+            recentCandles: recentCandles,
+            aiJudgment: aiJudgment,
+            aiConfirmed: aiConfirmed,
+            dataProvider: dataProvider,
+            isMarketClosedSnapshot: isMarketClosedSnapshot,
+            marketClosedReason: marketClosedReason,
+            strengthBreakdown: strengthBreakdown,
+            calibratedProbability: calibratedProbability,
+            calibrationSampleCount: calibrationSampleCount,
+            origin: origin,
+            matchedStrategyIDs: matchedStrategyIDs,
+            activeStrategyProfileKey: activeStrategyProfileKey,
+            orderFlowStatus: orderFlowStatus,
+            orderFlowSummary: orderFlowSummary,
+            narrative: newNarrative
         )
     }
 

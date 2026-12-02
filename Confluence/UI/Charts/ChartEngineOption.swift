@@ -2,21 +2,19 @@ import Foundation
 import SwiftUI
 import SignalEngine
 
-/// Persisted chart rendering engine selection (wired in Settings & `ConfluenceChartContainerView`).
+/// Persisted chart rendering engine selection (wired in `ConfluenceChartContainerView` & `FullScreenChartSheet`).
 public enum ChartEngineOption: String, Codable, Sendable, CaseIterable, Identifiable {
-    case candleKit = "candleKit"
-    case dgCharts = "dgCharts"
-    case swiftTradingView = "swiftTradingView"
     case tradingViewWeb = "tradingViewWeb"
+    case nativeLevels = "nativeLevels"
 
     public static let appStorageKey = "com.bilal.confluence.chartEngine"
 
     public var id: String { rawValue }
 
     /// Resolves any persisted UserDefaults/JSON raw value safely, migrating removed legacy engines
-    /// (such as `"lightweightCharts"`) cleanly to `.candleKit`.
+    /// (`"candleKit"`, `"dgCharts"`, `"swiftTradingView"`, `"lightweightCharts"`, or unknown) cleanly to `.tradingViewWeb`.
     public static func fromStoredRawValue(_ raw: String) -> ChartEngineOption {
-        ChartEngineOption(rawValue: raw) ?? .candleKit
+        ChartEngineOption(rawValue: raw) ?? .tradingViewWeb
     }
 
     public init(from decoder: Decoder) throws {
@@ -25,30 +23,22 @@ public enum ChartEngineOption: String, Codable, Sendable, CaseIterable, Identifi
         self = Self.fromStoredRawValue(raw)
     }
 
-    /// Plain-English title shown in Settings pickers (free of restricted technical acronyms).
+    /// Plain-English title shown in UI (free of restricted technical acronyms).
     public var displayLabel: String {
         switch self {
-        case .candleKit:
-            return "CandleKit (Native SwiftUI Canvas)"
-        case .dgCharts:
-            return "DGCharts (Native CoreGraphics)"
-        case .swiftTradingView:
-            return "Swift Trading View (Multi-Pane)"
         case .tradingViewWeb:
-            return "TradingView Full Web (Persistent)"
+            return "TradingView Full Web"
+        case .nativeLevels:
+            return "Native Levels & Replay Canvas"
         }
     }
 
     public var attributionLabel: String {
         switch self {
-        case .candleKit:
-            return "CandleKit (Native SwiftUI)"
-        case .dgCharts:
-            return "DGCharts (Native CoreGraphics)"
-        case .swiftTradingView:
-            return "Swift Trading View (Multi-Pane)"
         case .tradingViewWeb:
             return "TradingView Full Web"
+        case .nativeLevels:
+            return "Confluence Native Levels Canvas"
         }
     }
 }
@@ -130,11 +120,10 @@ public struct ChartCrosshairReadout: Sendable, Equatable {
     }
 }
 
-/// Unambiguous alias to SignalEngine's `Candle` model (avoids module/type name collision with `CandleKitCore.Candle`).
+/// Unambiguous alias to SignalEngine's `Candle` model for native chart adapters.
 public typealias EngineCandle = Candle
 
-/// Shared chart adapter contract implemented by `CandleKitAdapterView`, `DGChartsAdapterView`,
-/// and `SwiftTradingViewAdapterView`.
+/// Shared native chart adapter contract implemented by `SwiftTradingViewAdapterView`.
 @MainActor
 public protocol ConfluenceChartAdapter: View {
     var candles: [Candle] { get }

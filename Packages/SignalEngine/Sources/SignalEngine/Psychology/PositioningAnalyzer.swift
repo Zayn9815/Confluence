@@ -125,18 +125,18 @@ public enum PositioningAnalyzer {
             break
         }
 
-        // Overcrowded funding override (extreme positive funding = overcrowded retail longs -> contrarian risk)
+        // Overcrowded funding override (extreme positive funding = overcrowded retail longs -> contrarian squeeze risk)
         let extremePositiveFunding = currentFunding >= 0.0005 || (currentFunding > 0 && (fundingPercentile ?? 50.0) >= 90.0)
         let extremeNegativeFunding = currentFunding <= -0.0003 || (currentFunding < 0 && (fundingPercentile ?? 50.0) <= 10.0)
 
         if extremePositiveFunding {
             badges.append("Overcrowded Retail Longs")
             retailDir = .long
-            if divergence != .freshLongs { proDir = .short }
+            proDir = .short
         } else if extremeNegativeFunding {
             badges.append("Overcrowded Retail Shorts")
             retailDir = .short
-            if divergence != .freshShorts { proDir = .long }
+            proDir = .long
         }
 
         let fundingBps = currentFunding * 10_000.0

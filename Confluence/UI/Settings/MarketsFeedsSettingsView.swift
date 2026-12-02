@@ -6,9 +6,7 @@ public struct MarketsFeedsSettingsView: View {
     @Bindable var coordinator: MarketScannerCoordinator
     let palette: ConfluencePalette
 
-    @State private var twelveDataKeyInput = ""
     @State private var finnhubKeyInput = ""
-    @State private var hasTwelveDataKey = false
     @State private var hasFinnhubKey = false
     @State private var showClearTradingViewAlert = false
     @State private var tradingViewCacheFeedback: String? = nil
@@ -29,92 +27,6 @@ public struct MarketsFeedsSettingsView: View {
                 }
             } header: {
                 SettingsSectionHeader(SettingHelpKey.enabledMarkets.copy.label, helpKey: .enabledMarkets)
-            }
-
-            if coordinator.settings.payload.showAdvancedSettings {
-                Section {
-                    Picker("Forex / Gold / Stocks / Indices", selection: $coordinator.settings.payload.tradFiProviderPreference) {
-                        ForEach(TradFiProviderPreference.allCases) { pref in
-                            Text(SettingHelpKey.displayLabel(for: pref)).tag(pref)
-                        }
-                    }
-
-                    Picker("Crypto data source", selection: $coordinator.settings.payload.cryptoPrimaryExchange) {
-                        ForEach(CryptoExchangePreference.allCases) { venue in
-                            Text(SettingHelpKey.displayLabel(for: venue)).tag(venue)
-                        }
-                    }
-                } header: {
-                    SettingsSectionHeader(SettingHelpKey.advancedProviderOverrides.copy.label, helpKey: .advancedProviderOverrides)
-                } footer: {
-                    Text(SettingHelpKey.advancedProviderOverrides.copy.subtitle)
-                }
-            }
-
-            Section {
-                HStack {
-                    SecureField(
-                        hasTwelveDataKey ? "Twelve Data key saved (••••)" : "Enter Twelve Data personal key",
-                        text: $twelveDataKeyInput
-                    )
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-
-                    Button("Save") {
-                        let trimmed = twelveDataKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty else { return }
-                        Task {
-                            try? await KeychainStore.shared.save(trimmed, for: .twelveDataAPIKey)
-                            twelveDataKeyInput = ""
-                            hasTwelveDataKey = await KeychainStore.shared.hasValue(for: .twelveDataAPIKey)
-                        }
-                    }
-                    .disabled(twelveDataKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-
-                Button {
-                    Task { await coordinator.testTwelveDataKeyAndQuota() }
-                } label: {
-                    HStack {
-                        Label("Test key & check daily limit", systemImage: "gauge.with.dots.needle.67percent")
-                        Spacer()
-                        if coordinator.isTestingTwelveData {
-                            ProgressView().controlSize(.small)
-                        }
-                    }
-                }
-                .disabled(coordinator.isTestingTwelveData)
-
-                if let msg = coordinator.twelveDataTestMessage {
-                    Text(msg)
-                        .font(.caption)
-                        .foregroundStyle(msg.hasPrefix("Connected") ? palette.longEmerald : palette.trapAmber)
-                }
-
-                HStack {
-                    Text("Calls used today")
-                    Spacer()
-                    Text("\(coordinator.twelveDataLocalDailyUsed) / 780")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(palette.secondaryInk)
-                }
-
-                if hasTwelveDataKey {
-                    Button(role: .destructive) {
-                        Task {
-                            try? await KeychainStore.shared.delete(.twelveDataAPIKey)
-                            hasTwelveDataKey = await KeychainStore.shared.hasValue(for: .twelveDataAPIKey)
-                            coordinator.twelveDataQuota = nil
-                            coordinator.twelveDataTestMessage = nil
-                        }
-                    } label: {
-                        Label("Remove saved Twelve Data key", systemImage: "trash")
-                    }
-                }
-            } header: {
-                SettingsSectionHeader(SettingHelpKey.twelveDataKey.copy.label, helpKey: .twelveDataKey)
-            } footer: {
-                Text(SettingHelpKey.twelveDataKey.copy.subtitle)
             }
 
             Section {
@@ -192,13 +104,8 @@ public struct MarketsFeedsSettingsView: View {
                     ConfluenceInfoButton(.chartEngine)
                 }
 
-                HStack(spacing: 6) {
-                    Picker(SettingHelpKey.defaultChartView.copy.label, selection: $coordinator.settings.payload.defaultChartViewMode) {
-                        ForEach(DefaultChartViewMode.allCases) { mode in
-                            Text(mode.displayLabel).tag(mode)
-                        }
-                    }
-                    ConfluenceInfoButton(.defaultChartView)
+                Toggle(isOn: $coordinator.settings.payload.tradingViewPreferDesktop) {
+                    Text("TradingView Desktop Web Mode")
                 }
 
                 Toggle(isOn: $coordinator.settings.payload.showTradingViewOption) {
@@ -222,7 +129,7 @@ public struct MarketsFeedsSettingsView: View {
             } header: {
                 Text("Live Price Feeds & Chart View")
             } footer: {
-                Text("Recommended defaults: Auto live feeds, CandleKit chart engine, and Confluence full-screen chart. Live feeds run only while the app is open (up to 8 symbols) and never use Twelve Data. Clearing the TradingView cache signs out your embedded TradingView Web session and deletes local web cookies.")
+                Text("TradingView Full Web opens embedded inside Confluence with your signal banner pinned at the top, preserving login, layouts, drawings, and cookies across restarts. Clearing the TradingView cache signs out your embedded session and deletes local web cookies.")
             }
 
             Section {
@@ -324,7 +231,6 @@ public struct MarketsFeedsSettingsView: View {
             Text("This signs out of TradingView inside Confluence, clears saved TradingView cookies and local layout URL, and resets the embedded TradingView browser.")
         }
         .task {
-            hasTwelveDataKey = await KeychainStore.shared.hasValue(for: .twelveDataAPIKey)
             hasFinnhubKey = await KeychainStore.shared.hasValue(for: .finnhubAPIKey)
         }
     }

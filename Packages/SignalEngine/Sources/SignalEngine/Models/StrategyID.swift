@@ -52,8 +52,13 @@ public enum StrategyID: String, CaseIterable, Identifiable, Codable, Sendable, H
 
     public var id: String { rawValue }
 
-    /// Preset of the historically strongest detectors (fresh-install default).
-    public static let provenWinners: Set<StrategyID> = [.ictBos, .ictOrderBlock, .ictFvg, .ictPremiumEq, .trapOslerRoundNumber]
+    /// Preset of the historically strongest detectors (fresh-install default: directionally symmetric across 4 orthogonal pillars).
+    public static let provenWinners: Set<StrategyID> = [
+        .ictBos, .ictMss, .ictOrderBlock, .ictFvg, .ictPremiumEq, .ictDiscountEq,
+        .candleDisplacement,
+        .momentumEmaPullback, .momentumRsiDivergence,
+        .trapOslerRoundNumber
+    ]
     public static let allSet: Set<StrategyID> = Set(StrategyID.allCases)
 
     public var displayName: String {
@@ -109,6 +114,25 @@ public enum StrategyID: String, CaseIterable, Identifiable, Codable, Sendable, H
         case .candlestickPatterns: return .candlestick
         case .momentumVolume: return .trendMomentum
         case .positioningMacro: return self == .macroSurpriseCatalyst ? .macroCatalyst : .behavioralTrap
+        }
+    }
+
+    /// Orthogonal strategy pillar for correlation capping & multi-pillar independence gating.
+    public var pillar: StrategyPillar {
+        switch self {
+        case .ictBos, .ictMss, .ictOrderBlock, .ictFvg, .ictLiquiditySweep, .ictPremiumEq, .ictDiscountEq:
+            return .structureICT
+        case .candleShootingStar, .candleBearishEngulfing, .candleBullishEngulfing,
+             .candleInsideBreakout, .candleDisplacement, .candleHammerPinbar:
+            return .priceAction
+        case .momentumAtrSqueeze, .momentumEmaPullback, .momentumRvol, .momentumRsiDivergence:
+            return .momentum
+        case .trapOslerRoundNumber, .trapNewsWhipsaw, .trapLiquiditySwingSweep, .trapAttentionFomo:
+            return .trap
+        case .positioningOkx, .positioningCot:
+            return .positioning
+        case .macroSurpriseCatalyst:
+            return .macro
         }
     }
 
@@ -183,9 +207,26 @@ public enum StrategyID: String, CaseIterable, Identifiable, Codable, Sendable, H
     }
 }
 
-/// Convenience lookup for UI provenance chips.
+/// Convenience lookup for UI provenance chips and orthogonal pillar mapping.
 extension StrategyContribution {
     public var strategyID: StrategyID? { StrategyID(contributionId: id) }
+
+    public var pillar: StrategyPillar {
+        if let sid = strategyID {
+            return sid.pillar
+        }
+        let lower = id.lowercased()
+        if lower.hasPrefix("positioning_") { return .positioning }
+        if lower.hasPrefix("trap_") { return .trap }
+        if lower.hasPrefix("macro_") { return .macro }
+        switch group {
+        case .ictSmc: return .structureICT
+        case .candlestick: return .priceAction
+        case .trendMomentum: return .momentum
+        case .behavioralTrap: return .trap
+        case .macroCatalyst: return .macro
+        }
+    }
 }
 
 extension StrategyID {
