@@ -133,7 +133,7 @@ public enum SignalEngine {
             signal: eval.signal,
             hygieneReport: entrySeries.report,
             regimeAssessment: eval.regime,
-            activeTraps: eval.traps.filter { $0.isActionable && ($0.score ?? 0.0) >= 50.0 },
+            activeTraps: eval.traps.filter { $0.isActionable && ($0.computedScore ?? 0.0) >= 50.0 },
             preNewsShield: eval.preShield,
             macroImpulse: eval.latestMacro
         )
