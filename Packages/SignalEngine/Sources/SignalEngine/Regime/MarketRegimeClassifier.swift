@@ -66,20 +66,26 @@ public enum MarketRegimeClassifier {
             }
         }
 
-        // 14-bar Wilder RMA ATR series (strictly causal & prefix-invariant, matching TradingView ATR)
+        // 14-bar Wilder RMA ATR series + scale-invariant ATR% series (prevents smooth exponential trends from faking vol expansion)
         let atrWindow = 14
         var atrSeries: [Double] = []
+        var atrPctSeries: [Double] = []
         atrSeries.reserveCapacity(max(0, lastIdx - atrWindow + 2))
+        atrPctSeries.reserveCapacity(max(0, lastIdx - atrWindow + 2))
         var runningATR = 0.0
         for j in 0..<atrWindow {
             runningATR += trs[j]
         }
         runningATR = max(0.0, runningATR / Double(atrWindow))
         atrSeries.append(runningATR)
+        let firstRefClose = candles[atrWindow - 1].close
+        atrPctSeries.append(firstRefClose > 0 ? (runningATR / firstRefClose) * 100.0 : 0.0)
         if atrWindow <= lastIdx {
             for i in atrWindow...lastIdx {
                 runningATR = max(0.0, ((runningATR * Double(atrWindow - 1)) + trs[i]) / Double(atrWindow))
                 atrSeries.append(runningATR)
+                let c = candles[i].close
+                atrPctSeries.append(c > 0 ? (runningATR / c) * 100.0 : 0.0)
             }
         }
 
@@ -88,15 +94,18 @@ public enum MarketRegimeClassifier {
         let relEps = max(Double.leastNormalMagnitude, lastClose * 1e-12)
         let atrPercent = lastClose > 0 ? (currentATR / lastClose) * 100.0 : 0.0
 
-        // Out-of-sample baseline excludes currentATR so sudden volatility spikes aren't dampened
+        // Out-of-sample baseline excludes current bar so sudden volatility spikes aren't dampened
         let priorATRSlice = atrSeries.count > 1 ? Array(atrSeries.dropLast().suffix(60)) : atrSeries
         let meanATR = priorATRSlice.reduce(0, +) / Double(max(priorATRSlice.count, 1))
-        let variance = priorATRSlice.reduce(0.0) { acc, val in
-            let d = val - meanATR
+        let priorATRPctSlice = atrPctSeries.count > 1 ? Array(atrPctSeries.dropLast().suffix(60)) : atrPctSeries
+        let meanATRPct = priorATRPctSlice.reduce(0, +) / Double(max(priorATRPctSlice.count, 1))
+        let variancePct = priorATRPctSlice.reduce(0.0) { acc, val in
+            let d = val - meanATRPct
             return acc + d * d
-        } / Double(max(priorATRSlice.count, 1))
-        let stdATR = sqrt(max(variance, 0.0))
-        let rawZ = stdATR > relEps ? (currentATR - meanATR) / stdATR : 0.0
+        } / Double(max(priorATRPctSlice.count, 1))
+        let stdATRPct = sqrt(max(variancePct, 0.0))
+        let pctEps = max(1e-6, meanATRPct * 1e-6)
+        let rawZ = stdATRPct > pctEps ? (atrPercent - meanATRPct) / stdATRPct : 0.0
         let atrZScore = rawZ.isFinite ? rawZ : 0.0
 
         // Kaufman Efficiency Ratio over 20 bars (0 = noisy mean-reverting, 1 = clean trend)
