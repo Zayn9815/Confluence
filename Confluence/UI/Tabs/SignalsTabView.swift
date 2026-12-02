@@ -370,6 +370,7 @@ public struct SignalsTabView: View {
             }
             .sheet(item: $chartSignal) { sig in
                 FullScreenChartSheet(signal: sig, palette: palette, coordinator: coordinator)
+                    .environment(\.confluencePalette, palette)
             }
             .sheet(item: $quickChartAsset) { asset in
                 FullScreenChartSheet(
@@ -379,6 +380,7 @@ public struct SignalsTabView: View {
                     palette: palette,
                     coordinator: coordinator
                 )
+                .environment(\.confluencePalette, palette)
             }
             .sheet(item: $sizerSignal) { sig in
                 if let lv = coordinator.settings.displayLevels(for: sig) ?? sig.levels {

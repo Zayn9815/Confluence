@@ -218,7 +218,8 @@ public struct FullScreenChartSheet: View {
             initialCandles: signal.recentCandles
         ))
         _activeProviderName = State(initialValue: signal.dataProvider)
-        _surfaceMode = State(initialValue: .tradingView)
+        let preferredEngine = coordinator?.settings.payload.chartEngine ?? .tradingViewWeb
+        _surfaceMode = State(initialValue: preferredEngine == .nativeLevels ? .levels : .tradingView)
     }
 
     public init(
@@ -267,11 +268,15 @@ public struct FullScreenChartSheet: View {
             initialCandles: initialCandles
         ))
         _activeProviderName = State(initialValue: "TradingView")
-        _surfaceMode = State(initialValue: .tradingView)
+        let preferredEngine = coordinator?.settings.payload.chartEngine ?? .tradingViewWeb
+        _surfaceMode = State(initialValue: preferredEngine == .nativeLevels ? .levels : .tradingView)
     }
 
     private var isReplayMode: Bool { replayContext != nil }
     private var shouldShowSignalLevels: Bool { proxySymbolUsed == nil }
+    private var showSurfaceSwitcherBar: Bool {
+        !isReplayMode && (coordinator?.settings.payload.showTradingViewOption ?? true)
+    }
 
     private var activeChartEngine: ChartEngineOption {
         if isReplayMode || surfaceMode == .levels {
@@ -282,6 +287,7 @@ public struct FullScreenChartSheet: View {
 
     private var activeOrderFlowSummary: ChartOrderFlowSummary? {
         guard !isReplayMode,
+              activeChartEngine == .nativeLevels,
               marketClass == .crypto,
               coordinator?.settings.payload.isOrderFlowEnabled == true
         else { return nil }
@@ -295,6 +301,21 @@ public struct FullScreenChartSheet: View {
     }
 
     private var activeOverlayModel: ChartSignalOverlayModel {
+        // Avoid observing high-frequency live quote/order-flow ticks while TradingView Web is active
+        if activeChartEngine == .tradingViewWeb {
+            return ChartSignalOverlayModel.build(
+                symbol: symbol,
+                marketClass: marketClass,
+                timeframe: session.timeframe,
+                direction: sourceSignal?.direction,
+                levels: nil,
+                overlays: ChartOverlayData(),
+                entryTimestamp: nil,
+                breakevenPrice: nil,
+                livePrice: nil,
+                orderFlowSummary: nil
+            )
+        }
         let dir: TradeDirection? = sourceSignal?.direction
             ?? replayContext?.trade.direction
             ?? effectiveLevels.map { $0.tp1 >= $0.entryMid ? .long : .short }
@@ -322,7 +343,7 @@ public struct FullScreenChartSheet: View {
             overlays: filteredOverlays,
             entryTimestamp: entryTS,
             breakevenPrice: nil,
-            livePrice: activeQuote?.price,
+            livePrice: nativeActiveQuote?.price,
             orderFlowSummary: activeLayers.contains(.walls) ? activeOrderFlowSummary : nil
         )
     }
@@ -342,13 +363,14 @@ public struct FullScreenChartSheet: View {
         }
     }
 
-    private var activeQuote: LivePriceQuote? {
-        guard !isReplayMode else { return nil }
+    /// Only read inside `.nativeLevels` mode so TradingView Full Web never re-renders on live price ticks.
+    private var nativeActiveQuote: LivePriceQuote? {
+        guard !isReplayMode, activeChartEngine == .nativeLevels else { return nil }
         return coordinator?.livePriceService.latest(for: symbol)
     }
 
     private var currentReferencePrice: Double? {
-        activeQuote?.price ?? session.formingCandle?.close ?? session.closedCandles.last?.close ?? levels?.entryMid
+        nativeActiveQuote?.price ?? session.formingCandle?.close ?? session.closedCandles.last?.close ?? levels?.entryMid
     }
 
     private var activePricePrecision: ChartPricePrecision {
@@ -391,7 +413,9 @@ public struct FullScreenChartSheet: View {
 
     public var body: some View {
         let prec = activePricePrecision
-        let scaleResult = session.computeScaleResult(levels: effectiveLevels, traps: shouldShowSignalLevels ? overlays.traps : [])
+        let scaleResult: ChartScaleResult? = (activeChartEngine == .nativeLevels)
+            ? session.computeScaleResult(levels: effectiveLevels, traps: shouldShowSignalLevels ? overlays.traps : [])
+            : nil
 
         NavigationStack {
             VStack(spacing: 0) {
@@ -401,12 +425,17 @@ public struct FullScreenChartSheet: View {
                     Divider().overlay(palette.border)
                 }
 
-                // Live Quote + Freshness + Collapsible Risk Strip
+                // Signal Summary + Live Quote + Collapsible Entry/SL/TP1/TP2 Strip
                 if let lv = effectiveLevels {
                     collapsibleRiskStrip(levels: lv, precision: prec, scaleResult: scaleResult)
                     Divider().overlay(palette.border)
-                } else if let quote = activeQuote {
-                    liveQuoteOnlyBar(quote: quote, precision: prec)
+                } else if !isReplayMode, let liveService = coordinator?.livePriceService {
+                    ChartSheetLiveQuoteOnlyBar(
+                        symbol: symbol,
+                        precision: prec,
+                        livePriceService: liveService,
+                        palette: palette
+                    )
                     Divider().overlay(palette.border)
                 }
 
@@ -420,7 +449,7 @@ public struct FullScreenChartSheet: View {
                 }
 
                 // TradingView | Levels Switcher & Deep-Link Bar
-                if !isReplayMode {
+                if showSurfaceSwitcherBar {
                     HStack(spacing: 8) {
                         Picker("Chart Mode", selection: $surfaceMode) {
                             Text("TradingView").tag(SurfaceMode.tradingView)
@@ -577,29 +606,22 @@ public struct FullScreenChartSheet: View {
             .task {
                 if !isReplayMode {
                     coordinator?.livePriceService.acquire(owner: "chart_\(symbol)_\(sheetInstanceId)", symbols: [symbol])
-                    if marketClass == .crypto, coordinator?.settings.payload.isOrderFlowEnabled == true {
-                        let focusDir: TradeDirection = sourceSignal?.direction
-                            ?? effectiveLevels.map { $0.tp1 >= $0.entryMid ? .long : .short }
-                            ?? .neutral
-                        coordinator?.liveOrderFlowService.focus(
-                            symbol: symbol,
-                            assetClass: marketClass,
-                            direction: focusDir,
-                            entryPrice: effectiveLevels?.entryMid,
-                            takeProfit1: effectiveLevels?.tp1
-                        )
-                    }
-                    // Short-circuit: NEVER fetch redundant OHLCV bars while TradingView Full Web is active
-                    if activeChartEngine == .nativeLevels && session.closedCandles.count < 120 {
-                        scheduleReloadChartData()
+                    if activeChartEngine == .nativeLevels {
+                        focusOrderFlowIfEligible()
+                        if session.closedCandles.count < 120 {
+                            scheduleReloadChartData()
+                        }
                     }
                 }
             }
             .onChange(of: surfaceMode) { _, newMode in
                 if newMode == .levels && !isReplayMode {
+                    focusOrderFlowIfEligible()
                     if session.closedCandles.count < 120 || lastLoadedNativeTimeframe != session.timeframe {
                         scheduleReloadChartData()
                     }
+                } else if newMode == .tradingView && !isReplayMode {
+                    coordinator?.liveOrderFlowService.unfocus(symbol: symbol)
                 }
             }
             .onDisappear {
@@ -610,53 +632,32 @@ public struct FullScreenChartSheet: View {
                     coordinator?.liveOrderFlowService.unfocus(symbol: symbol)
                 }
             }
-            .onChange(of: activeQuote) { _, newQuote in
-                guard let q = newQuote, !isReplayMode else { return }
+            .onChange(of: nativeActiveQuote) { _, newQuote in
+                guard let q = newQuote, !isReplayMode, activeChartEngine == .nativeLevels else { return }
                 session.ingestLiveQuote(q)
             }
         }
         .interactiveDismissDisabled(true)
     }
 
-    // MARK: - Collapsible Risk Strip & Live Freshness
-
-    private func liveFreshnessBadge(quote: LivePriceQuote?) -> some View {
-        let now = Date().timeIntervalSince1970
-        let freshness = quote?.freshness(nowEpochSeconds: now) ?? .offline
-        let text = quote?.statusBadgeText(nowEpochSeconds: now) ?? "OFFLINE"
-        let color: Color = {
-            switch freshness {
-            case .live: return quote?.isStreaming == true ? palette.longEmerald : palette.secondaryInk
-            case .delayed: return palette.trapAmber
-            case .offline: return palette.shortCrimson
-            }
-        }()
-        return HStack(spacing: 4) {
-            Circle().fill(color).frame(width: 6, height: 6)
-            Text(text)
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(color)
-        }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
-        .background(color.opacity(0.14), in: Capsule())
+    private func focusOrderFlowIfEligible() {
+        guard !isReplayMode,
+              marketClass == .crypto,
+              coordinator?.settings.payload.isOrderFlowEnabled == true
+        else { return }
+        let focusDir: TradeDirection = sourceSignal?.direction
+            ?? effectiveLevels.map { $0.tp1 >= $0.entryMid ? .long : .short }
+            ?? .neutral
+        coordinator?.liveOrderFlowService.focus(
+            symbol: symbol,
+            assetClass: marketClass,
+            direction: focusDir,
+            entryPrice: effectiveLevels?.entryMid,
+            takeProfit1: effectiveLevels?.tp1
+        )
     }
 
-    private func liveQuoteOnlyBar(quote: LivePriceQuote, precision: ChartPricePrecision) -> some View {
-        HStack {
-            Text("Live \(precision.format(quote.price))")
-                .font(.caption.weight(.bold).monospacedDigit())
-                .foregroundStyle(palette.primaryInk)
-            liveFreshnessBadge(quote: quote)
-            Spacer()
-            Text(quote.sourceLabel)
-                .font(.caption2)
-                .foregroundStyle(palette.tertiaryInk)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(palette.surface)
-    }
+    // MARK: - Collapsible Signal & Risk Strip
 
     private func collapsibleRiskStrip(
         levels lv: TradeLevels,
@@ -665,13 +666,29 @@ public struct FullScreenChartSheet: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                if let q = activeQuote {
-                    Text(prec.format(q.price))
-                        .font(.subheadline.weight(.bold).monospacedDigit())
-                        .foregroundStyle(palette.primaryInk)
+                if let sig = sourceSignal {
+                    let isLong = sig.direction == .long
+                    let dirColor = isLong ? palette.longEmerald : palette.shortCrimson
+                    HStack(spacing: 4) {
+                        Image(systemName: isLong ? "arrow.up.right" : "arrow.down.right")
+                            .font(.system(size: 9, weight: .bold))
+                        Text(isLong ? "BUY" : "SELL")
+                            .font(.system(size: 10, weight: .bold))
+                        Text("· \(Int(sig.confidencePercent.rounded()))%")
+                            .font(.system(size: 10, weight: .bold).monospacedDigit())
+                    }
+                    .foregroundStyle(dirColor)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(dirColor.opacity(0.14), in: Capsule())
                 }
-                if !isReplayMode {
-                    liveFreshnessBadge(quote: activeQuote)
+                if !isReplayMode, let liveService = coordinator?.livePriceService {
+                    ChartSheetLiveQuoteInlineLeaf(
+                        symbol: symbol,
+                        precision: prec,
+                        livePriceService: liveService,
+                        palette: palette
+                    )
                 }
                 Spacer()
                 Button {
@@ -680,7 +697,7 @@ public struct FullScreenChartSheet: View {
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Text("Risk & Levels")
+                        Text("Signal & Levels")
                             .font(.caption2.weight(.semibold))
                         Image(systemName: showRiskStrip ? "chevron.up" : "chevron.down")
                             .font(.system(size: 9, weight: .bold))
@@ -938,5 +955,79 @@ public struct FullScreenChartSheet: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+// MARK: - Isolated Live-Quote Leaf Views (Prevents WebSocket Ticks From Churning TradingView WKWebView)
+
+private struct ChartSheetLiveQuoteInlineLeaf: View {
+    let symbol: String
+    let precision: ChartPricePrecision
+    let livePriceService: LivePriceService
+    let palette: ConfluencePalette
+
+    var body: some View {
+        let quote = livePriceService.latest(for: symbol)
+        HStack(spacing: 6) {
+            if let q = quote {
+                Text(precision.format(q.price))
+                    .font(.subheadline.weight(.bold).monospacedDigit())
+                    .foregroundStyle(palette.primaryInk)
+                    .lineLimit(1)
+            }
+            ChartSheetFreshnessBadge(quote: quote, palette: palette)
+        }
+    }
+}
+
+private struct ChartSheetLiveQuoteOnlyBar: View {
+    let symbol: String
+    let precision: ChartPricePrecision
+    let livePriceService: LivePriceService
+    let palette: ConfluencePalette
+
+    var body: some View {
+        if let quote = livePriceService.latest(for: symbol) {
+            HStack(spacing: 8) {
+                Text("Live \(precision.format(quote.price))")
+                    .font(.caption.weight(.bold).monospacedDigit())
+                    .foregroundStyle(palette.primaryInk)
+                ChartSheetFreshnessBadge(quote: quote, palette: palette)
+                Spacer()
+                Text(quote.sourceLabel)
+                    .font(.caption2)
+                    .foregroundStyle(palette.tertiaryInk)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(palette.surface)
+        }
+    }
+}
+
+private struct ChartSheetFreshnessBadge: View {
+    let quote: LivePriceQuote?
+    let palette: ConfluencePalette
+
+    var body: some View {
+        let now = Date().timeIntervalSince1970
+        let freshness = quote?.freshness(nowEpochSeconds: now) ?? .offline
+        let text = quote?.statusBadgeText(nowEpochSeconds: now) ?? "OFFLINE"
+        let color: Color = {
+            switch freshness {
+            case .live: return quote?.isStreaming == true ? palette.longEmerald : palette.secondaryInk
+            case .delayed: return palette.trapAmber
+            case .offline: return palette.shortCrimson
+            }
+        }()
+        HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text(text)
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(color)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(color.opacity(0.14), in: Capsule())
     }
 }

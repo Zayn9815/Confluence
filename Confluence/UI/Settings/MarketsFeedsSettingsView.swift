@@ -95,6 +95,26 @@ public struct MarketsFeedsSettingsView: View {
                     ConfluenceInfoButton(.cryptoLiveFeed)
                 }
 
+                HStack(spacing: 6) {
+                    Picker(SettingHelpKey.chartEngine.copy.label, selection: $coordinator.settings.payload.chartEngine) {
+                        ForEach(ChartEngineOption.allCases) { engine in
+                            Text(engine.displayLabel).tag(engine)
+                        }
+                    }
+                    ConfluenceInfoButton(.chartEngine)
+                }
+
+                Toggle(isOn: $coordinator.settings.payload.tradingViewPreferDesktop) {
+                    Text("TradingView Desktop Web Mode")
+                }
+
+                Toggle(isOn: $coordinator.settings.payload.showTradingViewOption) {
+                    HStack(spacing: 6) {
+                        Text(SettingHelpKey.showTradingViewOption.copy.label)
+                        ConfluenceInfoButton(.showTradingViewOption)
+                    }
+                }
+
                 Button(role: .destructive) {
                     showClearTradingViewAlert = true
                 } label: {
@@ -109,7 +129,7 @@ public struct MarketsFeedsSettingsView: View {
             } header: {
                 Text("Live Price Feeds & Chart View")
             } footer: {
-                Text("Full-screen charts default to persistent TradingView Full Web with automatic pair sync, plus a built-in Levels & Replay view. Live feeds run only while the app is open (up to 8 symbols). Clearing the TradingView cache signs out your embedded TradingView Web session and deletes local web cookies.")
+                Text("TradingView Full Web opens embedded inside Confluence with your signal banner pinned at the top, preserving login, layouts, drawings, and cookies across restarts. Clearing the TradingView cache signs out your embedded session and deletes local web cookies.")
             }
 
             Section {

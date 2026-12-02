@@ -131,11 +131,12 @@ private final class TradingViewWebDelegateProxy: NSObject, WKNavigationDelegate,
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
-        preferences: WKWebpagePreferences
-    ) async -> (WKNavigationActionPolicy, WKWebpagePreferences) {
+        preferences: WKWebpagePreferences,
+        decisionHandler: @escaping @MainActor (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
+    ) {
         let preferDesktop = manager?.preferDesktop ?? false
         preferences.preferredContentMode = preferDesktop ? .desktop : .mobile
-        return (.allow, preferences)
+        decisionHandler(.allow, preferences)
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -179,17 +180,19 @@ private final class TradingViewWebDelegateProxy: NSObject, WKNavigationDelegate,
     func webView(
         _ webView: WKWebView,
         runJavaScriptAlertPanelWithMessage message: String,
-        initiatedByFrame frame: WKFrameInfo
-    ) async {
-        await presentAlert(message: message)
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor () -> Void
+    ) {
+        presentAlert(message: message, completion: completionHandler)
     }
 
     func webView(
         _ webView: WKWebView,
         runJavaScriptConfirmPanelWithMessage message: String,
-        initiatedByFrame frame: WKFrameInfo
-    ) async -> Bool {
-        await presentConfirm(message: message)
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor (Bool) -> Void
+    ) {
+        presentConfirm(message: message, completion: completionHandler)
     }
 
     // MARK: WKHTTPCookieStoreObserver
@@ -220,37 +223,39 @@ private final class TradingViewWebDelegateProxy: NSObject, WKNavigationDelegate,
         var didResume = false
     }
 
-    private func presentAlert(message: String) async {
-        guard let presenter = topMostViewController(), presenter.presentedViewController == nil else { return }
-        let state = ResumeOnce()
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let alert = UIAlertController(title: "TradingView", message: message, preferredStyle: .alert)
-            alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
-                guard !state.didResume else { return }
-                state.didResume = true
-                continuation.resume()
-            })
-            presenter.present(alert, animated: true)
+    private func presentAlert(message: String, completion: @escaping @MainActor () -> Void) {
+        guard let presenter = topMostViewController(), presenter.presentedViewController == nil else {
+            completion()
+            return
         }
+        let state = ResumeOnce()
+        let alert = UIAlertController(title: "TradingView", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
+            guard !state.didResume else { return }
+            state.didResume = true
+            completion()
+        })
+        presenter.present(alert, animated: true)
     }
 
-    private func presentConfirm(message: String) async -> Bool {
-        guard let presenter = topMostViewController(), presenter.presentedViewController == nil else { return false }
-        let state = ResumeOnce()
-        return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-            let alert = UIAlertController(title: "TradingView", message: message, preferredStyle: .alert)
-            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
-                guard !state.didResume else { return }
-                state.didResume = true
-                continuation.resume(returning: false)
-            })
-            alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
-                guard !state.didResume else { return }
-                state.didResume = true
-                continuation.resume(returning: true)
-            })
-            presenter.present(alert, animated: true)
+    private func presentConfirm(message: String, completion: @escaping @MainActor (Bool) -> Void) {
+        guard let presenter = topMostViewController(), presenter.presentedViewController == nil else {
+            completion(false)
+            return
         }
+        let state = ResumeOnce()
+        let alert = UIAlertController(title: "TradingView", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
+            guard !state.didResume else { return }
+            state.didResume = true
+            completion(false)
+        })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
+            guard !state.didResume else { return }
+            state.didResume = true
+            completion(true)
+        })
+        presenter.present(alert, animated: true)
     }
 }
 
@@ -286,6 +291,8 @@ public final class TradingViewWebSessionManager {
     private var forwardObservation: NSKeyValueObservation?
     private var hasLoadedInitialPage: Bool = false
     private var lastSyncedKey: String? = nil
+    private var lifecycleGeneration: UInt64 = 0
+    private var isReseedingCookies: Bool = false
     private var cookieFlushTask: Task<Void, Never>?
     private var idleTeardownTask: Task<Void, Never>?
     private var backgroundFlushTaskID: UIBackgroundTaskIdentifier = .invalid
@@ -309,10 +316,14 @@ public final class TradingViewWebSessionManager {
         isDark: Bool,
         chartPalette: ConfluenceChartPalette? = nil
     ) -> WKWebView {
+        lifecycleGeneration &+= 1
         idleTeardownTask?.cancel()
         idleTeardownTask = nil
-        self.preferDesktop = preferDesktop
+        if self.preferDesktop != preferDesktop {
+            self.preferDesktop = preferDesktop
+        }
         if let existing = webView {
+            existing.configuration.defaultWebpagePreferences.preferredContentMode = preferDesktop ? .desktop : .mobile
             applyTheme(isDark: isDark, chartPalette: chartPalette, to: existing)
             if !hasLoadedInitialPage {
                 seedCookiesAndLoadInitial(
@@ -371,22 +382,24 @@ public final class TradingViewWebSessionManager {
     }
 
     /// Called when the chart sheet dismantles: flushes cookies and schedules an idle WebView teardown
-    /// after 5 seconds off-screen so heavy WebKit RAM is reclaimed while preserving login & layouts.
+    /// after 120 seconds off-screen so switching between signals stays instant while reclaiming RAM
+    /// when charts aren't being used (login & layouts remain preserved in WebKit + Cookie Vault).
     public func detachFromHost() {
+        let gen = lifecycleGeneration
         scheduleCookieVaultFlush()
         idleTeardownTask?.cancel()
         idleTeardownTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(5))
-            guard !Task.isCancelled, let self else { return }
+            try? await Task.sleep(for: .seconds(120))
+            guard !Task.isCancelled, let self, self.lifecycleGeneration == gen else { return }
             if self.webView?.superview == nil {
-                await self.teardownWebViewKeepingCookies()
+                await self.teardownWebViewKeepingCookies(expectedGeneration: gen)
             }
         }
     }
 
-    private func teardownWebViewKeepingCookies() async {
+    private func teardownWebViewKeepingCookies(expectedGeneration: UInt64) async {
         await persistCookiesNow()
-        guard webView?.superview == nil else { return }
+        guard lifecycleGeneration == expectedGeneration, webView?.superview == nil else { return }
 
         urlObservation?.invalidate()
         urlObservation = nil
@@ -550,6 +563,7 @@ public final class TradingViewWebSessionManager {
     }
 
     fileprivate func scheduleCookieVaultFlush() {
+        guard !isReseedingCookies else { return }
         cookieFlushTask?.cancel()
         cookieFlushTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 500_000_000)
@@ -572,12 +586,17 @@ public final class TradingViewWebSessionManager {
         let records = await cookieVault.load()
         guard !records.isEmpty else { return }
 
+        isReseedingCookies = true
+        defer { isReseedingCookies = false }
+
         let now = Date().timeIntervalSince1970
+        let validCookies = records.compactMap { $0.toHTTPCookie(nowEpochSeconds: now) }
+        guard !validCookies.isEmpty else { return }
+
         let cookieStore = WKWebsiteDataStore.default().httpCookieStore
-        for rec in records {
-            if let cookie = rec.toHTTPCookie(nowEpochSeconds: now) {
-                await cookieStore.setCookie(cookie)
-            }
+        for cookie in validCookies {
+            if Task.isCancelled { break }
+            await cookieStore.setCookie(cookie)
         }
     }
 
@@ -586,6 +605,7 @@ public final class TradingViewWebSessionManager {
     /// Fully clears TradingView login session, cookies (both WebKit store and JSON Cookie Vault),
     /// saved last chart URL, and tears down the retained `WKWebView` so in-memory JS auth resets completely.
     public func clearSessionAndCache() async {
+        lifecycleGeneration &+= 1
         cookieFlushTask?.cancel()
         cookieFlushTask = nil
         idleTeardownTask?.cancel()
@@ -662,9 +682,32 @@ public final class TradingViewWebSessionManager {
         )
 
         Task { @MainActor [weak self, weak wv] in
-            await self?.reseedCookiesFromVault()
+            await self?.reseedCookiesWithTimeout(milliseconds: 1500)
             guard let wv else { return }
             wv.load(URLRequest(url: initialURL))
+        }
+    }
+
+    @MainActor
+    private final class TimeoutGate {
+        var didResume = false
+    }
+
+    private func reseedCookiesWithTimeout(milliseconds: Int) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let gate = TimeoutGate()
+            Task { @MainActor [weak self] in
+                await self?.reseedCookiesFromVault()
+                guard !gate.didResume else { return }
+                gate.didResume = true
+                continuation.resume()
+            }
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(milliseconds))
+                guard !gate.didResume else { return }
+                gate.didResume = true
+                continuation.resume()
+            }
         }
     }
 
@@ -887,6 +930,27 @@ public final class TradingViewWebSessionManager {
 
 // MARK: - Container-Hosted Persistent WKWebView Bridge
 
+private final class TradingViewHostContainerUIView: UIView {
+    private(set) var attachedWebView: WKWebView?
+
+    func mount(_ wv: WKWebView) {
+        guard wv.superview !== self else {
+            attachedWebView = wv
+            return
+        }
+        wv.removeFromSuperview()
+        wv.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(wv)
+        NSLayoutConstraint.activate([
+            wv.topAnchor.constraint(equalTo: topAnchor),
+            wv.leadingAnchor.constraint(equalTo: leadingAnchor),
+            wv.trailingAnchor.constraint(equalTo: trailingAnchor),
+            wv.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+        attachedWebView = wv
+    }
+}
+
 private struct TradingViewWebContainerView: UIViewRepresentable {
     let symbol: String
     let timeframe: Timeframe
@@ -894,46 +958,61 @@ private struct TradingViewWebContainerView: UIViewRepresentable {
     let isDark: Bool
     let chartPalette: ConfluenceChartPalette
 
-    func makeUIView(context: Context) -> UIView {
-        let host = UIView(frame: .zero)
-        host.backgroundColor = .clear
-        attachPersistentWebView(to: host)
+    @MainActor
+    final class Coordinator {
+        var mountTask: Task<Void, Never>?
+        var lastBackgroundHex: String?
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> TradingViewHostContainerUIView {
+        let host = TradingViewHostContainerUIView(frame: .zero)
+        host.backgroundColor = chartPalette.background.uiColor
+        context.coordinator.lastBackgroundHex = chartPalette.background.hexString
+
+        // Defer WKWebView creation & mounting by 1 runloop turn so SwiftUI's .sheet presentation
+        // animation stays 100% smooth (0 ms Main-Thread freeze) and NEVER mutates @Observable in makeUIView.
+        let sym = symbol
+        let tf = timeframe
+        let desktop = preferDesktop
+        let dark = isDark
+        let pal = chartPalette
+        context.coordinator.mountTask = Task { @MainActor [weak host] in
+            await Task.yield()
+            guard !Task.isCancelled, let host else { return }
+            let wv = TradingViewWebSessionManager.shared.obtainWebView(
+                initialSymbol: sym,
+                initialTimeframe: tf,
+                preferDesktop: desktop,
+                isDark: dark,
+                chartPalette: pal
+            )
+            host.mount(wv)
+            TradingViewWebSessionManager.shared.syncIfNeeded(symbol: sym, timeframe: tf, isDark: dark)
+        }
         return host
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {
-        let manager = TradingViewWebSessionManager.shared
-        manager.updateAppearance(isDark: isDark, chartPalette: chartPalette)
-        manager.setPreferDesktop(preferDesktop)
-        attachPersistentWebView(to: uiView)
+    func updateUIView(_ uiView: TradingViewHostContainerUIView, context: Context) {
+        // Strictly ZERO @Observable mutations and ZERO WebView allocations during updateUIView!
+        let nextHex = chartPalette.background.hexString
+        if context.coordinator.lastBackgroundHex != nextHex {
+            context.coordinator.lastBackgroundHex = nextHex
+            uiView.backgroundColor = chartPalette.background.uiColor
+            TradingViewWebSessionManager.shared.updateAppearance(isDark: isDark, chartPalette: chartPalette)
+        }
     }
 
-    static func dismantleUIView(_ uiView: UIView, coordinator: ()) {
+    static func dismantleUIView(_ uiView: TradingViewHostContainerUIView, coordinator: Coordinator) {
+        coordinator.mountTask?.cancel()
+        coordinator.mountTask = nil
         for subview in uiView.subviews where subview is WKWebView {
             subview.removeFromSuperview()
         }
         TradingViewWebSessionManager.shared.detachFromHost()
-    }
-
-    private func attachPersistentWebView(to host: UIView) {
-        let wv = TradingViewWebSessionManager.shared.obtainWebView(
-            initialSymbol: symbol,
-            initialTimeframe: timeframe,
-            preferDesktop: preferDesktop,
-            isDark: isDark,
-            chartPalette: chartPalette
-        )
-        if wv.superview !== host {
-            wv.removeFromSuperview()
-            wv.translatesAutoresizingMaskIntoConstraints = false
-            host.addSubview(wv)
-            NSLayoutConstraint.activate([
-                wv.topAnchor.constraint(equalTo: host.topAnchor),
-                wv.leadingAnchor.constraint(equalTo: host.leadingAnchor),
-                wv.trailingAnchor.constraint(equalTo: host.trailingAnchor),
-                wv.bottomAnchor.constraint(equalTo: host.safeAreaLayoutGuide.bottomAnchor)
-            ])
-        }
     }
 }
 
@@ -1043,16 +1122,12 @@ public struct TradingViewWebAdapterView: View {
             .padding(.vertical, 6)
             .background(palette.surface)
 
-            // Thin progress bar
-            if session.isLoading && session.estimatedProgress > 0 && session.estimatedProgress < 1.0 {
-                GeometryReader { geo in
-                    Rectangle()
-                        .fill(palette.champagneGold)
-                        .frame(width: max(6, geo.size.width * CGFloat(session.estimatedProgress)))
-                }
+            // Fixed-height 2pt progress bar (never shifts WKWebView layout height while loading)
+            ProgressView(value: min(1.0, max(0.0, session.estimatedProgress)))
+                .progressViewStyle(.linear)
+                .tint(palette.champagneGold)
                 .frame(height: 2)
-                .background(palette.border.opacity(0.4))
-            }
+                .opacity((session.isLoading && session.estimatedProgress > 0 && session.estimatedProgress < 1.0) ? 1.0 : 0.0)
 
             // Dismissible 1-line Sign-In Tip
             if !isSignInTipDismissed {
@@ -1115,11 +1190,11 @@ public struct TradingViewWebAdapterView: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .onAppear {
-            session.syncIfNeeded(symbol: symbol, timeframe: timeframe, isDark: isDark)
-        }
         .onChange(of: "\(symbol)|\(timeframe.rawValue)") { _, _ in
             session.syncIfNeeded(symbol: symbol, timeframe: timeframe, isDark: isDark)
+        }
+        .onChange(of: preferDesktop) { _, newValue in
+            session.setPreferDesktop(newValue)
         }
     }
 }
