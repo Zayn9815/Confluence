@@ -463,8 +463,9 @@ public final class MarketScannerCoordinator {
                 try? await Task.sleep(for: .seconds(sleepSec))
                 if Task.isCancelled { return }
                 if !self.isScanning {
-                    let scanTask = Task { @MainActor [weak self] in
-                        await self?.scanAllMarkets(isBackground: false)
+                    let scanTask: Task<Void, Never> = Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        await self.scanAllMarkets(isBackground: false)
                     }
                     self.activeScanTask = scanTask
                     await scanTask.value
@@ -1419,7 +1420,7 @@ public final class MarketScannerCoordinator {
 
         var nextIndex = 0
         await withTaskGroup(of: AssetScanOutcome.self) { group in
-            func enqueueNext() {
+            @MainActor func enqueueNext() {
                 guard nextIndex < enabledAssets.count else { return }
                 let alreadyOffline = offlineTrip.withLock { $0 }
                 guard !alreadyOffline, !Task.isCancelled, generation == scanGeneration else { return }
@@ -2379,8 +2380,9 @@ public final class MarketScannerCoordinator {
                 }
                 self.scheduleNextBackgroundRefresh()
                 self.activeScanTask?.cancel()
-                let bgScanTask = Task { @MainActor [weak self] in
-                    await self?.scanAllMarkets(isBackground: true)
+                let bgScanTask: Task<Void, Never> = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.scanAllMarkets(isBackground: true)
                 }
                 self.activeScanTask = bgScanTask
                 await withTaskCancellationHandler {
