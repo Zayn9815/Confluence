@@ -169,10 +169,16 @@ public struct StatsCalibrationTabView: View {
 
                             // 4. Interactive Per-Strategy Reliability Ranking -> Strategy Trades -> Chart Replay
                             VStack(alignment: .leading, spacing: 10) {
-                                HStack {
-                                    Text("Strategy Performance")
-                                        .font(.subheadline.weight(.bold))
-                                        .foregroundStyle(palette.primaryInk)
+                                HStack(alignment: .firstTextBaseline) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Strategy Performance")
+                                            .font(.subheadline.weight(.bold))
+                                            .foregroundStyle(palette.primaryInk)
+                                        Text(filterConfig.summarySubtitle)
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(palette.champagneGold)
+                                            .lineLimit(1)
+                                    }
                                     Spacer()
                                     if !custom.strategyRankings.isEmpty {
                                         Text("Tap to replay")

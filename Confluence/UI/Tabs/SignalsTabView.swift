@@ -115,6 +115,14 @@ public enum SignalFeedOrganizer {
         return out
     }
 
+    /// Canonical chronological anchor matching `TradeValidityEvaluator` and the card's `Given ...` timestamp.
+    private static func effectiveSignalTimestamp(for signal: TradeSignal) -> TimeInterval {
+        if signal.barCloseEpochSeconds.isFinite && signal.barCloseEpochSeconds > 0 {
+            return signal.barCloseEpochSeconds
+        }
+        return signal.generatedAtEpochSeconds
+    }
+
     /// Organizes signals by user-selected order (`latest` generated timestamp first vs. live `validity` ranking),
     /// optionally hides invalid setups (`activeOnly`), and optionally collapses multi-timeframe duplicates
     /// for the same symbol into a single grouped card (`groupByPair`).
@@ -186,11 +194,13 @@ public enum SignalFeedOrganizer {
         assessed.sort { lhs, rhs in
             switch sortOrder {
             case .latest:
+                let lhsAnchor = Self.effectiveSignalTimestamp(for: lhs.signal)
+                let rhsAnchor = Self.effectiveSignalTimestamp(for: rhs.signal)
+                if abs(lhsAnchor - rhsAnchor) > 1e-6 {
+                    return lhsAnchor > rhsAnchor
+                }
                 if abs(lhs.signal.generatedAtEpochSeconds - rhs.signal.generatedAtEpochSeconds) > 1e-6 {
                     return lhs.signal.generatedAtEpochSeconds > rhs.signal.generatedAtEpochSeconds
-                }
-                if abs(lhs.signal.barCloseEpochSeconds - rhs.signal.barCloseEpochSeconds) > 1e-6 {
-                    return lhs.signal.barCloseEpochSeconds > rhs.signal.barCloseEpochSeconds
                 }
                 if lhs.status.sortRank != rhs.status.sortRank {
                     return lhs.status.sortRank < rhs.status.sortRank
@@ -210,8 +220,10 @@ public enum SignalFeedOrganizer {
                 if abs(lhs.signal.confidencePercent - rhs.signal.confidencePercent) > 1e-6 {
                     return lhs.signal.confidencePercent > rhs.signal.confidencePercent
                 }
-                if abs(lhs.signal.barCloseEpochSeconds - rhs.signal.barCloseEpochSeconds) > 1e-6 {
-                    return lhs.signal.barCloseEpochSeconds > rhs.signal.barCloseEpochSeconds
+                let lhsAnchor = Self.effectiveSignalTimestamp(for: lhs.signal)
+                let rhsAnchor = Self.effectiveSignalTimestamp(for: rhs.signal)
+                if abs(lhsAnchor - rhsAnchor) > 1e-6 {
+                    return lhsAnchor > rhsAnchor
                 }
                 if lhs.signal.timeframe.seconds != rhs.signal.timeframe.seconds {
                     return lhs.signal.timeframe.seconds < rhs.signal.timeframe.seconds

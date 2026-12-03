@@ -443,7 +443,8 @@ public final class AppSettingsStore {
             winDefinition: payload.calibrationWinDefinition,
             categoryScope: payload.calibrationCategoryScope,
             minimumConfidencePercent: payload.calibrationMinConfidencePercent,
-            minimumRiskReward: payload.calibrationMinRiskReward
+            minimumRiskReward: payload.calibrationMinRiskReward,
+            excludeLegacyImmediateFill: true
         )
     }
 

@@ -960,7 +960,8 @@ final class V15M2ServicesTests: XCTestCase {
         let tracked: Set<String> = ["EUR/USD", "XAU/USD", "BTC/USDT"]
         let pool = [validOldHighScore, validMidGold, validEur15m, invalidNewest]
 
-        // 1. Latest First sorts strictly by generatedAtEpochSeconds descending regardless of validity or score
+        // 1. Latest First sorts strictly by signal barCloseEpochSeconds (matching Given time) descending,
+        //    so a freshly scanned older bar (e.g. 1D/weekend barClose 15,000s ago) NEVER jumps above fresher signals.
         let latestAll = SignalFeedOrganizer.organize(
             signals: pool,
             quotesBySymbol: quotes,
@@ -975,7 +976,7 @@ final class V15M2ServicesTests: XCTestCase {
             nowEpochSeconds: now,
             sortOrder: .latest
         )
-        XCTAssertEqual(latestAll.entries.map(\.id), ["fp-invalid-latest", "fp-eur-15m", "fp-valid-mid", "fp-valid-old"])
+        XCTAssertEqual(latestAll.entries.map(\.id), ["fp-eur-15m", "fp-valid-mid", "fp-valid-old", "fp-invalid-latest"])
 
         // 2. Latest First + Active Only hides invalid while keeping latest remaining order
         let latestActiveOnly = SignalFeedOrganizer.organize(
@@ -1010,7 +1011,7 @@ final class V15M2ServicesTests: XCTestCase {
             nowEpochSeconds: now,
             sortOrder: .latest
         )
-        XCTAssertEqual(latestGrouped.entries.map(\.id), ["fp-invalid-latest", "fp-eur-15m", "fp-valid-mid"])
+        XCTAssertEqual(latestGrouped.entries.map(\.id), ["fp-eur-15m", "fp-valid-mid", "fp-invalid-latest"])
 
         // 4. Valid First preserves validity ranking with valid highest-score on top & invalid sunk
         let validFirst = SignalFeedOrganizer.organize(
@@ -1039,6 +1040,172 @@ final class V15M2ServicesTests: XCTestCase {
         XCTAssertTrue(SignalFeedOrganizer.matchesPairQuery(MarketClass.metals.displayName, signal: validMidGold))
         XCTAssertFalse(SignalFeedOrganizer.matchesPairQuery("btc", signal: validOldHighScore))
         XCTAssertFalse(SignalFeedOrganizer.matchesPairQuery("NVDA", signal: invalidNewest))
+    }
+
+    @MainActor
+    func testStrategyTradesFilterMatchesBreakdownAndReconciledOutcomes() {
+        let suiteName = "confluence.test.strategytrades.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = ConfluenceDataStore(inMemory: true)
+        let settings = AppSettingsStore(defaults: defaults)
+        let base: TimeInterval = 1_760_000_000
+        let psych = PsychologyReport(
+            signalCategory: .strongSignal,
+            proDirection: .long,
+            retailCrowdDirection: .short,
+            provenanceBadge: "Price-Action Proxies",
+            whatHappened: "BOS",
+            beginnerPsychology: "Chasing",
+            proPsychology: "Accumulating",
+            behavioralBadges: [],
+            evidence: []
+        )
+        let levels = TradeLevels(
+            entryLow: 99.90,
+            entryHigh: 100.10,
+            entryMid: 100.00,
+            stopLoss: 99.00,
+            tp1: 102.00,
+            tp2: 103.50,
+            riskPercent: 1.0,
+            reward1Percent: 2.0,
+            reward2Percent: 3.5,
+            riskRewardRatio: 2.0,
+            tp2RiskRewardRatio: 3.5
+        )
+        let bosContrib = StrategyContribution(
+            id: StrategyID.ictBOS.rawValue,
+            name: "ICT BOS",
+            group: .ictSmc,
+            direction: .long,
+            weight: 1.0,
+            historicalWinRate: 0.6,
+            detail: "BOS"
+        )
+
+        let strongWinSig = TradeSignal(
+            id: "fp-bos-strong-win",
+            fingerprint: "fp-bos-strong-win",
+            symbol: "BTC/USDT",
+            displayName: "Bitcoin",
+            marketClass: .crypto,
+            timeframe: .h1,
+            htfTimeframe: .h4,
+            category: .strongSignal,
+            direction: .long,
+            tier: .highConviction,
+            confidencePercent: 82.0,
+            regime: .trending,
+            riskState: .safe,
+            killzone: .newYork,
+            htfBias: .long,
+            generatedAtEpochSeconds: base,
+            barCloseEpochSeconds: base,
+            levels: levels,
+            alignedStrategies: [bosContrib],
+            rejectionReasons: [],
+            psychologyReport: psych,
+            dataProvider: "TestFeed"
+        )
+        let weakLossSig = TradeSignal(
+            id: "fp-bos-weak-loss",
+            fingerprint: "fp-bos-weak-loss",
+            symbol: "QQQ",
+            displayName: "QQQ",
+            marketClass: .stocks,
+            timeframe: .h1,
+            htfTimeframe: .h4,
+            category: .weakSignal,
+            direction: .long,
+            tier: .weakFiltered,
+            confidencePercent: 61.0,
+            regime: .trending,
+            riskState: .safe,
+            killzone: .newYork,
+            htfBias: .long,
+            generatedAtEpochSeconds: base + 3600,
+            barCloseEpochSeconds: base + 3600,
+            levels: levels,
+            alignedStrategies: [bosContrib],
+            rejectionReasons: ["Below strong threshold"],
+            psychologyReport: psych,
+            dataProvider: "TestFeed"
+        )
+        store.upsertSignal(strongWinSig)
+        store.upsertSignal(weakLossSig)
+
+        let strongWinOutcome = SignalOutcomeRecord(
+            signalId: strongWinSig.fingerprint,
+            symbol: strongWinSig.symbol,
+            marketClass: .crypto,
+            category: .strongSignal,
+            direction: .long,
+            predictedProbability: 0.82,
+            status: .hitTP1,
+            netReturnPercent: 2.0,
+            rMultiple: 1.9,
+            strategyIds: [StrategyID.ictBOS.rawValue],
+            hadMacroCatalyst: false,
+            resolvedAtEpochSeconds: base + 7200,
+            timeframe: .h1,
+            riskRewardRatio: 2.0,
+            entryBarCloseEpochSeconds: base,
+            lifecycleStatus: .resolved,
+            filledAtEpochSeconds: base + 3600,
+            fillWindowBars: 12,
+            isLegacyImmediateFill: false
+        )
+        let weakLossOutcome = SignalOutcomeRecord(
+            signalId: weakLossSig.fingerprint,
+            symbol: weakLossSig.symbol,
+            marketClass: .stocks,
+            category: .weakSignal,
+            direction: .long,
+            predictedProbability: 0.61,
+            status: .hitSL,
+            netReturnPercent: -1.0,
+            rMultiple: -1.0,
+            strategyIds: [StrategyID.ictBOS.rawValue],
+            hadMacroCatalyst: false,
+            resolvedAtEpochSeconds: base + 10800,
+            timeframe: .h1,
+            riskRewardRatio: 2.0,
+            entryBarCloseEpochSeconds: base + 3600,
+            lifecycleStatus: .resolved,
+            filledAtEpochSeconds: base + 7200,
+            fillWindowBars: 12,
+            isLegacyImmediateFill: false
+        )
+        store.updateOutcome(strongWinOutcome)
+        store.updateOutcome(weakLossOutcome)
+
+        let coordinator = MarketScannerCoordinator(settings: settings, store: store)
+        let strongFilter = settings.buildCalibrationFilterConfig()
+        XCTAssertTrue(strongFilter.excludeLegacyImmediateFill)
+
+        // Under Strong-Only filter, trades list and breakdown MUST match 1W / 0L (excluding Weak/Filtered loss)
+        let strongTrades = coordinator.trades(forStrategyId: StrategyID.ictBOS.rawValue, filter: strongFilter)
+        let strongBreakdown = coordinator.strategyBreakdown(forStrategyId: StrategyID.ictBOS.rawValue, filter: strongFilter)
+        XCTAssertEqual(strongTrades.map(\.fingerprint), ["fp-bos-strong-win"])
+        XCTAssertEqual(strongBreakdown?.wins, 1)
+        XCTAssertEqual(strongBreakdown?.losses, 0)
+
+        // Under All Signals scope, BOTH trades appear and the header breakdown dynamically reflects 1W / 1L (50%)
+        let allScopeFilter = CalibrationFilterConfig(
+            winDefinition: strongFilter.winDefinition,
+            categoryScope: .allEvaluated,
+            minimumConfidencePercent: 0.0,
+            minimumRiskReward: 0.0,
+            excludeLegacyImmediateFill: true
+        )
+        let allTrades = coordinator.trades(forStrategyId: StrategyID.ictBOS.rawValue, filter: allScopeFilter)
+        let allBreakdown = coordinator.strategyBreakdown(forStrategyId: StrategyID.ictBOS.rawValue, filter: allScopeFilter)
+        XCTAssertEqual(allTrades.count, 2)
+        XCTAssertEqual(allBreakdown?.wins, 1)
+        XCTAssertEqual(allBreakdown?.losses, 1)
+        XCTAssertEqual(allBreakdown?.winRate ?? -1, 0.5, accuracy: 1e-6)
     }
 }
 

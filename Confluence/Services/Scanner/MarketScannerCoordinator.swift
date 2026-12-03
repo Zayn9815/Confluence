@@ -106,6 +106,7 @@ public final class MarketScannerCoordinator {
     public var confidenceCalibrator: ConfidenceCalibrator = .inactive
     public var outcomeRecords: [SignalOutcomeRecord] = []
     public var outcomeBySignalId: [String: SignalOutcomeRecord] = [:]
+    @ObservationIgnored private var reconciledOutcomes: [SignalOutcomeRecord] = []
     public var strategyBreakdowns: [StrategyDiagnosticBreakdown] = []
     public var tradeLedger: [TradeLedgerSnapshot] = []
     public var trapLogs: [TrapLogSnapshot] = []
@@ -761,6 +762,7 @@ public final class MarketScannerCoordinator {
             trapStats: trapStats,
             filter: filter
         )
+        self.reconciledOutcomes = reconciled
         self.strategyBreakdowns = PassiveOutcomeEvaluator.analyzeStrategyPerformance(records: reconciled, filter: filter)
         self.outcomeBySignalId = Dictionary(reconciled.map { ($0.signalId, $0) }, uniquingKeysWith: { _, latest in latest })
         let trapSummaryItems = forwardTraps.map {
@@ -1897,19 +1899,40 @@ public final class MarketScannerCoordinator {
         return Array(sorted.suffix(160))
     }
 
-    /// Returns all recorded trades that included `strategyId`, merging `TradeLedgerSnapshot`,
-    /// `SignalOutcomeRecord`, and persisted `TradeSignal` (so legacy v1.0 signals are included too).
-    public func trades(forStrategyId strategyId: String) -> [StrategyTradeItem] {
+    /// Returns the exact strategy breakdown for `strategyId` under any `CalibrationFilterConfig`
+    /// using the same journal-reconciled outcome pool as `Strategy Performance`.
+    public func strategyBreakdown(
+        forStrategyId strategyId: String,
+        filter: CalibrationFilterConfig
+    ) -> StrategyDiagnosticBreakdown? {
+        let source = reconciledOutcomes.isEmpty ? outcomeRecords : reconciledOutcomes
+        return PassiveOutcomeEvaluator.analyzeStrategyPerformance(records: source, filter: filter)
+            .first { $0.strategyId == strategyId }
+    }
+
+    /// Returns recorded trades that included `strategyId`, merging journal-reconciled `SignalOutcomeRecord`,
+    /// `TradeLedgerSnapshot`, automatic `TrackedJournalTrade`, and persisted `TradeSignal`.
+    /// When `filter` is provided, strictly matches the exact `CalibrationFilterConfig` used by `Strategy Performance`.
+    public func trades(
+        forStrategyId strategyId: String,
+        filter: CalibrationFilterConfig? = nil
+    ) -> [StrategyTradeItem] {
         let signalsByFP = store.fetchSignalsByFingerprint(limit: 500)
-        let outcomesByFP = Dictionary(outcomeRecords.map { ($0.signalId, $0) }, uniquingKeysWith: { _, latest in latest })
+        let outcomesByFP: [String: SignalOutcomeRecord] = outcomeBySignalId.isEmpty
+            ? Dictionary(outcomeRecords.map { ($0.signalId, $0) }, uniquingKeysWith: { _, latest in latest })
+            : outcomeBySignalId
         let ledgerByFP = Dictionary(tradeLedger.map { ($0.fingerprint, $0) }, uniquingKeysWith: { _, latest in latest })
+        let journalById = Dictionary(
+            journalCoordinator.allEntries.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
 
         var fingerprints = Set<String>()
+        for rec in outcomesByFP.values where rec.strategyIds.contains(strategyId) {
+            fingerprints.insert(rec.signalId)
+        }
         for entry in tradeLedger where entry.alignedStrategyIDs.contains(strategyId) {
             fingerprints.insert(entry.fingerprint)
-        }
-        for rec in outcomeRecords where rec.strategyIds.contains(strategyId) {
-            fingerprints.insert(rec.signalId)
         }
         for (fp, sig) in signalsByFP where sig.alignedStrategies.contains(where: { $0.id == strategyId }) && sig.levels != nil {
             fingerprints.insert(fp)
@@ -1920,6 +1943,7 @@ public final class MarketScannerCoordinator {
             let sig = signalsByFP[fp]
             let outcome = outcomesByFP[fp]
             let ledger = ledgerByFP[fp]
+            let journal = journalById[fp]
 
             let resolvedLevels: TradeLevels?
             if let sLevels = sig?.levels {
@@ -1943,6 +1967,26 @@ public final class MarketScannerCoordinator {
                     riskRewardRatio: r1Dist / safeRisk,
                     tp2RiskRewardRatio: r2Dist / safeRisk,
                     isTP2Enabled: abs(l.tp2 - l.tp1) > 1e-9
+                )
+            } else if let j = journal {
+                let riskDist = abs(j.entryPrice - j.stopLoss)
+                let r1Dist = abs(j.target1 - j.entryPrice)
+                let r2Dist = abs(j.target2 - j.entryPrice)
+                let safeMid = max(j.entryPrice, 1e-9)
+                let safeRisk = max(riskDist, 1e-9)
+                resolvedLevels = TradeLevels(
+                    entryLow: j.entryZoneLow,
+                    entryHigh: j.entryZoneHigh,
+                    entryMid: j.entryPrice,
+                    stopLoss: j.stopLoss,
+                    tp1: j.target1,
+                    tp2: j.target2,
+                    riskPercent: (riskDist / safeMid) * 100.0,
+                    reward1Percent: (r1Dist / safeMid) * 100.0,
+                    reward2Percent: (r2Dist / safeMid) * 100.0,
+                    riskRewardRatio: r1Dist / safeRisk,
+                    tp2RiskRewardRatio: r2Dist / safeRisk,
+                    isTP2Enabled: j.isTP2Enabled
                 )
             } else {
                 resolvedLevels = nil
@@ -1968,21 +2012,47 @@ public final class MarketScannerCoordinator {
                 status = .pending
             }
 
-            let symbol = sig?.symbol ?? ledger?.symbol ?? outcome?.symbol ?? ""
+            let symbol = sig?.symbol ?? ledger?.symbol ?? outcome?.symbol ?? journal?.symbol ?? ""
             guard !symbol.isEmpty else { continue }
-            let marketClass = sig?.marketClass ?? ledger?.marketClass ?? outcome?.marketClass ?? .crypto
-            let timeframe = sig?.timeframe ?? ledger?.timeframe ?? outcome?.timeframe ?? .h1
-            let direction = sig?.direction ?? ledger?.direction ?? outcome?.direction ?? .neutral
-            let category = sig?.category ?? outcome?.category ?? .strongSignal
-            let conf = sig?.confidencePercent ?? ledger?.confidencePercent ?? ((outcome?.predictedProbability ?? 0.7) * 100.0)
-            let netR = outcome?.rMultiple ?? ledger?.netRMultiple ?? 0.0
-            let provider = sig?.dataProvider ?? ledger?.dataProvider ?? outcome?.dataProvider ?? "Live Feed"
+            let marketClass = sig?.marketClass ?? ledger?.marketClass ?? outcome?.marketClass ?? journal?.assetClass ?? .crypto
+            let timeframe = sig?.timeframe ?? ledger?.timeframe ?? outcome?.timeframe ?? journal?.timeframe ?? .h1
+            let direction = sig?.direction ?? ledger?.direction ?? outcome?.direction ?? journal?.direction ?? .neutral
+            let conf = sig?.confidencePercent
+                ?? ledger?.confidencePercent
+                ?? journal?.score
+                ?? ((outcome?.predictedProbability ?? 0.7) * 100.0)
+            let category: SignalCategory = sig?.category
+                ?? outcome?.category
+                ?? journal.map { CanonicalSignalKey.category(for: $0.section) }
+                ?? (conf >= 70.0 ? .strongSignal : .weakSignal)
+
+            if let activeFilter = filter {
+                if let out = outcome {
+                    guard activeFilter.matchesRecord(out) else { continue }
+                } else {
+                    guard activeFilter.matchesCategory(category) else { continue }
+                    if activeFilter.minimumConfidencePercent > 0 && conf + 1e-6 < activeFilter.minimumConfidencePercent {
+                        continue
+                    }
+                    if activeFilter.minimumRiskReward > 0 && levels.riskRewardRatio + 1e-6 < activeFilter.minimumRiskReward {
+                        continue
+                    }
+                }
+            }
+
+            let netR = outcome?.rMultiple ?? ledger?.netRMultiple ?? journal?.realizedR ?? 0.0
+            let provider = sig?.dataProvider ?? ledger?.dataProvider ?? outcome?.dataProvider ?? journal?.forensics?.dataProvider ?? "Live Feed"
             let entryEpoch = sig?.barCloseEpochSeconds
                 ?? outcome?.entryBarCloseEpochSeconds
+                ?? journal.map { $0.signalBarTimestamp + $0.timeframe.seconds }
                 ?? ledger?.createdAt.timeIntervalSince1970
                 ?? Date().timeIntervalSince1970
-            let exitEpoch = outcome?.resolvedAtEpochSeconds ?? ledger?.exitedAt?.timeIntervalSince1970
-            let stratIDs = sig?.alignedStrategies.map(\.id) ?? ledger?.alignedStrategyIDs ?? outcome?.strategyIds ?? [strategyId]
+            let exitEpoch = outcome?.resolvedAtEpochSeconds ?? ledger?.exitedAt?.timeIntervalSince1970 ?? journal?.closedAt
+            let stratIDs = sig?.alignedStrategies.map(\.id)
+                ?? ledger?.alignedStrategyIDs
+                ?? outcome?.strategyIds
+                ?? journal?.matchedStrategyIDs
+                ?? [strategyId]
 
             items.append(StrategyTradeItem(
                 fingerprint: fp,

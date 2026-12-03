@@ -6,19 +6,28 @@ public enum StrategyTradeFilter: String, CaseIterable, Identifiable {
     case wins = "Wins"
     case losses = "Losses"
     case open = "Open"
+    case other = "Other"
+
+    public var id: String { rawValue }
+}
+
+public enum StrategyTradeScope: String, CaseIterable, Identifiable {
+    case counted = "Counted"
+    case allSignals = "All Signals"
 
     public var id: String { rawValue }
 }
 
 /// Interactive drill-down screen opened when tapping any row in `Strategy Reliability Ranking`.
-/// Lists every recorded trade containing that strategy and launches `FullScreenChartSheet` in
-/// **Trade Outcome Chart Replay Mode** when any trade is tapped.
+/// Lists recorded trades containing that strategy under either the exact Calibration Filter scope
+/// (`Counted`, matching the Strategy Performance row 1:1) or `All Signals`, with synchronized header stats.
 public struct StrategyTradesView: View {
     public let strategyId: String
     public let displayName: String
     @Bindable public var coordinator: MarketScannerCoordinator
     public let palette: ConfluencePalette
 
+    @State private var scope: StrategyTradeScope = .counted
     @State private var filter: StrategyTradeFilter = .all
     @State private var replayContext: TradeReplayContext? = nil
     @State private var loadingTradeId: String? = nil
@@ -35,59 +44,125 @@ public struct StrategyTradesView: View {
         self.palette = palette
     }
 
-    private var allTrades: [StrategyTradeItem] {
-        coordinator.trades(forStrategyId: strategyId)
+    private var configuredFilter: CalibrationFilterConfig {
+        coordinator.settings.buildCalibrationFilterConfig()
     }
 
-    private var filteredTrades: [StrategyTradeItem] {
-        allTrades.filter { trade in
-            switch filter {
-            case .all: return true
-            case .wins: return trade.status.isWin
-            case .losses: return trade.status.isLoss
-            case .open: return trade.status.isActive
-            }
+    private var activeScopeFilter: CalibrationFilterConfig {
+        switch scope {
+        case .counted:
+            return configuredFilter
+        case .allSignals:
+            return CalibrationFilterConfig(
+                winDefinition: configuredFilter.winDefinition,
+                categoryScope: .allEvaluated,
+                minimumConfidencePercent: 0.0,
+                minimumRiskReward: 0.0,
+                excludeLegacyImmediateFill: true
+            )
         }
     }
 
-    private var breakdown: StrategyDiagnosticBreakdown? {
-        coordinator.strategyBreakdowns.first { $0.strategyId == strategyId }
+    private func isCountedWin(_ status: TradeLedgerStatus, under cfg: CalibrationFilterConfig) -> Bool {
+        switch cfg.winDefinition {
+        case .tp1OrTp2: return status == .tp1Win || status == .tp2Win
+        case .tp2Only: return status == .tp2Win
+        }
+    }
+
+    private func matchesChip(_ trade: StrategyTradeItem, tab: StrategyTradeFilter, under cfg: CalibrationFilterConfig) -> Bool {
+        switch tab {
+        case .all:
+            return true
+        case .wins:
+            return isCountedWin(trade.status, under: cfg)
+        case .losses:
+            return trade.status.isLoss
+        case .open:
+            return trade.status.isActive
+        case .other:
+            return !isCountedWin(trade.status, under: cfg) && !trade.status.isLoss && !trade.status.isActive
+        }
     }
 
     public var body: some View {
+        let scopeFilter = activeScopeFilter
+        let allTrades = coordinator.trades(forStrategyId: strategyId, filter: scopeFilter)
+        let filteredTrades = allTrades.filter { matchesChip($0, tab: filter, under: scopeFilter) }
+        let breakdown = coordinator.strategyBreakdown(forStrategyId: strategyId, filter: scopeFilter)
+        let winCount = allTrades.filter { matchesChip($0, tab: .wins, under: scopeFilter) }.count
+        let lossCount = allTrades.filter { matchesChip($0, tab: .losses, under: scopeFilter) }.count
+        let openCount = allTrades.filter { matchesChip($0, tab: .open, under: scopeFilter) }.count
+        let otherCount = allTrades.filter { matchesChip($0, tab: .other, under: scopeFilter) }.count
+
         VStack(spacing: 0) {
+            // Scope Selector (Counted vs. All Signals) — keeps header & list 100% synchronized
+            Picker("Scope", selection: $scope) {
+                Text("Counted (\(configuredFilter.categoryScope.shortLabel))").tag(StrategyTradeScope.counted)
+                Text("All Signals").tag(StrategyTradeScope.allSignals)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 14)
+            .padding(.top, 8)
+            .padding(.bottom, 6)
+            .background(palette.surface)
+
             if let stats = breakdown {
-                strategySummaryHeader(stats)
+                strategySummaryHeader(stats, scopeSubtitle: scopeFilter.summarySubtitle)
+                Divider().overlay(palette.border)
+            } else {
+                HStack(spacing: 6) {
+                    Image(systemName: "info.circle")
+                        .font(.caption2)
+                        .foregroundStyle(palette.champagneGold)
+                    Text("No resolved filled trades yet under \(scopeFilter.summarySubtitle).")
+                        .font(.caption2)
+                        .foregroundStyle(palette.secondaryInk)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(palette.surface)
                 Divider().overlay(palette.border)
             }
 
-            // Filter Chips
-            HStack(spacing: 8) {
-                ForEach(StrategyTradeFilter.allCases) { tab in
-                    let isSelected = (filter == tab)
-                    Button {
-                        filter = tab
-                    } label: {
-                        Text("\(tab.rawValue) (\(count(for: tab)))")
-                            .font(.caption2.weight(.bold).monospacedDigit())
-                            .foregroundStyle(isSelected ? palette.onAccentInk : palette.secondaryInk)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(isSelected ? palette.champagneGold : palette.elevatedSurface, in: Capsule())
+            // Filter Chips (Wins + Losses + Open + Other == All)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    ForEach(StrategyTradeFilter.allCases) { tab in
+                        let isSelected = (filter == tab)
+                        let tabCount: Int = {
+                            switch tab {
+                            case .all: return allTrades.count
+                            case .wins: return winCount
+                            case .losses: return lossCount
+                            case .open: return openCount
+                            case .other: return otherCount
+                            }
+                        }()
+                        Button {
+                            filter = tab
+                        } label: {
+                            Text("\(tab.rawValue) (\(tabCount))")
+                                .font(.caption2.weight(.bold).monospacedDigit())
+                                .foregroundStyle(isSelected ? palette.onAccentInk : palette.secondaryInk)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(isSelected ? palette.champagneGold : palette.elevatedSurface, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
-                Spacer()
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
             .background(palette.canvas)
 
             if filteredTrades.isEmpty {
                 ContentUnavailableView(
                     "No \(filter.rawValue) Trades",
                     systemImage: "chart.line.uptrend.xyaxis",
-                    description: Text("No recorded setups match this filter for \(displayName).")
+                    description: Text("No recorded setups match \(scopeFilter.summarySubtitle) in this filter for \(displayName).")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(palette.canvas)
@@ -124,16 +199,7 @@ public struct StrategyTradesView: View {
         )
     }
 
-    private func count(for tab: StrategyTradeFilter) -> Int {
-        switch tab {
-        case .all: return allTrades.count
-        case .wins: return allTrades.filter { $0.status.isWin }.count
-        case .losses: return allTrades.filter { $0.status.isLoss }.count
-        case .open: return allTrades.filter { $0.status.isActive }.count
-        }
-    }
-
-    private func strategySummaryHeader(_ s: StrategyDiagnosticBreakdown) -> some View {
+    private func strategySummaryHeader(_ s: StrategyDiagnosticBreakdown, scopeSubtitle: String) -> some View {
         let wrText: String = {
             let pct = String(format: "%.1f%%", s.winRate * 100.0)
             if let ci = s.winRateCI {
@@ -142,6 +208,11 @@ public struct StrategyTradesView: View {
             return pct
         }()
         return VStack(alignment: .leading, spacing: 8) {
+            Text("Scope: \(scopeSubtitle)")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(palette.champagneGold)
+                .lineLimit(1)
+
             LazyVGrid(
                 columns: [
                     GridItem(.flexible(), spacing: 10),
@@ -187,6 +258,14 @@ public struct StrategyTradesView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private func categoryTagSpec(for category: SignalCategory) -> (label: String, color: Color) {
+        switch category {
+        case .strongSignal: return ("Strong", palette.champagneGold)
+        case .trapAlert: return ("Trap", palette.trapAmber)
+        case .weakSignal: return ("Filtered", palette.secondaryInk)
+        }
+    }
+
     private func tradeCard(_ trade: StrategyTradeItem) -> some View {
         let prec = ChartPricePrecision.resolve(
             symbol: trade.symbol,
@@ -194,6 +273,7 @@ public struct StrategyTradesView: View {
             referencePrice: trade.levels.entryMid
         )
         let outcomeColor = statusColor(trade.status)
+        let categoryTag = categoryTagSpec(for: trade.category)
         let isLoading = (loadingTradeId == trade.fingerprint)
 
         return Button {
@@ -206,10 +286,12 @@ public struct StrategyTradesView: View {
             }
         } label: {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Text(trade.symbol)
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(palette.primaryInk)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                         .layoutPriority(1)
                     Text(trade.timeframe.displayLabel)
                         .font(.caption2.weight(.semibold).monospacedDigit())
@@ -220,7 +302,13 @@ public struct StrategyTradesView: View {
                     Text(trade.direction.rawValue.uppercased())
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(trade.direction == .long ? palette.longEmerald : palette.shortCrimson)
-                    Spacer()
+                    Text(categoryTag.label)
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(categoryTag.color)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(categoryTag.color.opacity(0.14), in: Capsule())
+                    Spacer(minLength: 4)
 
                     Text(trade.status.rawValue)
                         .font(.caption2.weight(.bold))
@@ -228,6 +316,7 @@ public struct StrategyTradesView: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(outcomeColor.opacity(0.15), in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
                 }
 
                 // Price levels row (dynamic precision)
@@ -257,7 +346,7 @@ public struct StrategyTradesView: View {
                     Text(String(format: "%+.2fR", trade.netRMultiple))
                         .font(.caption.weight(.bold).monospacedDigit())
                         .foregroundStyle(trade.netRMultiple >= 0 ? palette.longEmerald : palette.shortCrimson)
-                    Text("· Score \(Int(trade.confidencePercent.rounded()))")
+                    Text("· Score \(Int(trade.confidencePercent.rounded()))%")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(palette.secondaryInk)
                     Spacer()

@@ -724,6 +724,7 @@ public struct SignalCardView: View {
             .opacity(isCardInvalid ? 0.58 : 1.0)
         }
         .padding(density == .compact ? 12 : 15)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .institutionalCard(palette: palette, accentBorder: accentBorder)
         .contentShape(Rectangle())
         .onTapGesture {
@@ -846,13 +847,13 @@ public struct SignalCardView: View {
                 symbol: signal.symbol,
                 marketClass: signal.marketClass,
                 palette: palette,
-                size: 26
+                size: 24
             )
             Text(signal.symbol)
                 .font(.headline.weight(.bold))
                 .foregroundStyle(palette.primaryInk)
                 .lineLimit(1)
-                .minimumScaleFactor(0.80)
+                .minimumScaleFactor(0.76)
 
             if groupedTimeframeOptions.count <= 1 {
                 Text(signal.timeframe.displayLabel)
@@ -1100,20 +1101,12 @@ public struct SignalCardView: View {
 
     // MARK: - Pinned Quick Action Row (Chart, Size, Copy, Order Flow, Details)
 
-    @ViewBuilder
     private func pinnedQuickActionRow(decimals dec: Int) -> some View {
-        if dynamicTypeSize.isAccessibilitySize {
-            ConfluenceFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-                quickActionButtons(decimals: dec)
-                expandDetailsButton
-            }
-        } else {
-            HStack(spacing: 6) {
-                quickActionButtons(decimals: dec)
-                Spacer(minLength: 4)
-                expandDetailsButton
-            }
+        ConfluenceFlowLayout(horizontalSpacing: 5, verticalSpacing: 6) {
+            quickActionButtons(decimals: dec)
+            expandDetailsButton
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
@@ -1125,14 +1118,18 @@ public struct SignalCardView: View {
                 onOpenChart()
             }
         } label: {
-            Label("Chart", systemImage: "chart.xyaxis.line")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(palette.champagneGold)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5.5)
-                .background(palette.champagneGold.opacity(palette.isLight ? 0.12 : 0.15), in: Capsule())
-                .overlay(Capsule().strokeBorder(palette.champagneGold.opacity(0.45), lineWidth: 0.75))
-                .fixedSize(horizontal: true, vertical: false)
+            HStack(spacing: 4) {
+                Image(systemName: "chart.xyaxis.line")
+                    .font(.system(size: 10.5, weight: .bold))
+                Text("Chart")
+                    .font(.system(size: 11, weight: .bold))
+            }
+            .foregroundStyle(palette.champagneGold)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(palette.champagneGold.opacity(palette.isLight ? 0.12 : 0.15), in: Capsule())
+            .overlay(Capsule().strokeBorder(palette.champagneGold.opacity(0.45), lineWidth: 0.75))
+            .fixedSize(horizontal: true, vertical: false)
         }
         .buttonStyle(.plain)
 
@@ -1140,14 +1137,18 @@ public struct SignalCardView: View {
             Button {
                 onOpenPositionSizer()
             } label: {
-                Label("Size", systemImage: "function")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(palette.primaryInk)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5.5)
-                    .background(palette.elevatedSurface, in: Capsule())
-                    .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.7))
-                    .fixedSize(horizontal: true, vertical: false)
+                HStack(spacing: 4) {
+                    Image(systemName: "function")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text("Size")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .foregroundStyle(palette.primaryInk)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(palette.elevatedSurface, in: Capsule())
+                .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.7))
+                .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(.plain)
         }
@@ -1169,14 +1170,18 @@ public struct SignalCardView: View {
                 }
             }
         } label: {
-            Label(didCopy ? "Copied" : "Copy", systemImage: didCopy ? "checkmark" : "doc.on.doc")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(didCopy ? palette.longEmerald : palette.primaryInk)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5.5)
-                .background(palette.elevatedSurface, in: Capsule())
-                .overlay(Capsule().strokeBorder(didCopy ? palette.longEmerald.opacity(0.5) : palette.border, lineWidth: 0.7))
-                .fixedSize(horizontal: true, vertical: false)
+            HStack(spacing: 4) {
+                Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text(didCopy ? "Copied" : "Copy")
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .foregroundStyle(didCopy ? palette.longEmerald : palette.primaryInk)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(palette.elevatedSurface, in: Capsule())
+            .overlay(Capsule().strokeBorder(didCopy ? palette.longEmerald.opacity(0.5) : palette.border, lineWidth: 0.7))
+            .fixedSize(horizontal: true, vertical: false)
         }
         .buttonStyle(.plain)
 
@@ -1184,14 +1189,18 @@ public struct SignalCardView: View {
             Button {
                 onOpenOrderFlow?(ofSummary)
             } label: {
-                Label("Flow", systemImage: "waveform.path.ecg")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(palette.primaryInk)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5.5)
-                    .background(palette.elevatedSurface, in: Capsule())
-                    .overlay(Capsule().strokeBorder(palette.champagneGold.opacity(0.4), lineWidth: 0.7))
-                    .fixedSize(horizontal: true, vertical: false)
+                HStack(spacing: 4) {
+                    Image(systemName: "waveform.path.ecg")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text("Flow")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .foregroundStyle(palette.primaryInk)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(palette.elevatedSurface, in: Capsule())
+                .overlay(Capsule().strokeBorder(palette.champagneGold.opacity(0.4), lineWidth: 0.7))
+                .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Order Flow Breakdown")
@@ -1212,8 +1221,8 @@ public struct SignalCardView: View {
                     .rotationEffect(.degrees(isExpanded ? 180 : 0))
                     .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: isExpanded)
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5.5)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
             .background(palette.elevatedSurface.opacity(0.85), in: Capsule())
             .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.7))
             .fixedSize(horizontal: true, vertical: false)
