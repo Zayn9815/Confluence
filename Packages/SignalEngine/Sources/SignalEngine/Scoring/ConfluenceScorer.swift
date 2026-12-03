@@ -210,7 +210,8 @@ public enum ConfluenceScorer {
         newsCatalyst: NewsCatalystAssessment? = nil,
         marketClosedReason: String? = nil,
         orderFlowSnapshot: OrderFlowSnapshot? = nil,
-        isLiveEvaluation: Bool = true
+        isLiveEvaluation: Bool = true,
+        postNewsWhipsaw: PostNewsWhipsawStatus? = nil
     ) -> TradeSignal? {
         guard let lastBar = candles.last else { return nil }
         let profile = config.activeStrategyProfile
@@ -447,6 +448,8 @@ public enum ConfluenceScorer {
         }
         if let imp = macroImpulse, imp.isWhipsawCautionActive {
             rejectionReasons.append("Post-news 5m whipsaw / mixed-print caution active")
+        } else if let postWhipsaw = postNewsWhipsaw, config.pauseSignalsDuringPreNewsWindow {
+            rejectionReasons.append("Post-News Whipsaw Guard active (\(postWhipsaw.badgeText))")
         }
         // Unresolved opposing behavioral trap blocks primary signal
         if let opposingTrap = actionableTraps.last(where: { $0.direction.institutionalDirection == dominantDirection.opposite }) {
@@ -680,7 +683,7 @@ public enum ConfluenceScorer {
             alignedStrategies: finalAligned,
             rejectionReasons: rejectionReasons,
             psychologyReport: psychReport,
-            preNewsBadge: preNewsShield?.badgeText,
+            preNewsBadge: preNewsShield?.badgeText ?? postNewsWhipsaw?.badgeText,
             postNewsCatalystBadge: combinedCatalystBadge,
             overlays: overlays,
             recentCandles: Array(candles.suffix(48)),

@@ -14,6 +14,19 @@ public struct JournalLiveTickMetrics: Sendable, Equatable {
     }
 }
 
+/// Isolated per-entry live tick slot so ticks on one open journal trade NEVER invalidate sibling cards.
+@MainActor
+@Observable
+public final class JournalLiveTickSlot {
+    public let entryID: String
+    public fileprivate(set) var metrics: JournalLiveTickMetrics?
+
+    public init(entryID: String, metrics: JournalLiveTickMetrics? = nil) {
+        self.entryID = entryID
+        self.metrics = metrics
+    }
+}
+
 /// 100% Automatic 3-Section Live Journal Coordinator (`Strong Signals`, `Weak & Filtered`, `Trap Alerts`).
 ///
 /// - **Auto-Capture & Strict Deduplication:** Uses `CanonicalSignalKey`, restricts Rule 2 blocking strictly to
@@ -23,8 +36,8 @@ public struct JournalLiveTickMetrics: Sendable, Equatable {
 /// - **Fail-Closed Causal Persistence & Quarantine Migration:** Validates timestamp invariants before every
 ///   store write and runs `journal_migration_v2_quarantine_lookahead` to quarantine historical lookahead rows.
 /// - **Battery-Safe Live Tracking (Zero Duplicate WebSockets):** Consumes `MarketScannerCoordinator`'s existing
-///   `LivePriceService` ticks, coalesced to `<= 2 Hz`, evaluated off `@MainActor`, updating granular per-entry
-///   `liveTicksByEntryID` so only tiny leaf number views redraw.
+///   `LivePriceService` ticks, coalesced to `<= 2 Hz`, evaluated off `@MainActor`, updating isolated per-entry
+///   `JournalLiveTickSlot` objects so only the affected leaf row redraws.
 @MainActor
 @Observable
 public final class SignalJournalCoordinator {
@@ -42,7 +55,6 @@ public final class SignalJournalCoordinator {
         .weakAndFiltered: [],
         .trapAlerts: []
     ]
-    public private(set) var liveTicksByEntryID: [String: JournalLiveTickMetrics] = [:]
     public private(set) var sectionStats: [JournalSectionStat] = WinRateBreakdown.byJournalSection(entries: [])
     public private(set) var suppressedSignals: [SuppressedSignalEvent] = []
     public private(set) var timestampInvariantViolations: Int = 0
@@ -50,9 +62,26 @@ public final class SignalJournalCoordinator {
     public var onStatsChanged: (() -> Void)?
     public var onDiagnosticWarning: ((String) -> Void)?
 
-    private var pendingQuotesBySymbol: [String: LivePriceQuote] = [:]
-    private var tickCoalesceTask: Task<Void, Never>?
-    private var lastDiskSyncAt: TimeInterval = 0
+    @ObservationIgnored private var tickSlotsByEntryID: [String: JournalLiveTickSlot] = [:]
+    @ObservationIgnored private var latestTicksCache: [String: JournalLiveTickMetrics] = [:]
+    @ObservationIgnored private var pendingQuotesBySymbol: [String: LivePriceQuote] = [:]
+    @ObservationIgnored private var tickCoalesceTask: Task<Void, Never>?
+    @ObservationIgnored private var lastDiskSyncAt: TimeInterval = 0
+
+    /// Returns the isolated `@Observable` tick slot for `entryID`.
+    /// Safe to read inside SwiftUI `View.body` (backed by `@ObservationIgnored` storage).
+    public func liveTickSlot(for entryID: String) -> JournalLiveTickSlot {
+        if let existing = tickSlotsByEntryID[entryID] {
+            return existing
+        }
+        let slot = JournalLiveTickSlot(entryID: entryID, metrics: latestTicksCache[entryID])
+        tickSlotsByEntryID[entryID] = slot
+        return slot
+    }
+
+    public var liveTicksByEntryID: [String: JournalLiveTickMetrics] {
+        latestTicksCache
+    }
 
     public init(store: ConfluenceDataStore, defaults: UserDefaults = .standard) {
         self.store = store
@@ -520,9 +549,7 @@ public final class SignalJournalCoordinator {
                 pnlPercent: next.livePnLPercent,
                 rMultiple: next.liveRMultiple
             )
-            if liveTicksByEntryID[next.id] != metrics {
-                liveTicksByEntryID[next.id] = metrics
-            }
+            updateTickSlot(entryID: next.id, metrics: metrics)
             if orig.status != next.status || latestInMemory.status != next.status {
                 statusChanged = true
                 entriesNeedingPersist.append(next)
@@ -637,6 +664,19 @@ public final class SignalJournalCoordinator {
         }
     }
 
+    private func updateTickSlot(entryID: String, metrics: JournalLiveTickMetrics) {
+        if latestTicksCache[entryID] != metrics {
+            latestTicksCache[entryID] = metrics
+        }
+        if let slot = tickSlotsByEntryID[entryID] {
+            if slot.metrics != metrics {
+                slot.metrics = metrics
+            }
+        } else {
+            tickSlotsByEntryID[entryID] = JournalLiveTickSlot(entryID: entryID, metrics: metrics)
+        }
+    }
+
     private func applyEntries(_ entries: [TrackedJournalTrade]) {
         let sorted = entries.sorted { $0.createdAt > $1.createdAt }
         self.allEntries = sorted
@@ -646,18 +686,27 @@ public final class SignalJournalCoordinator {
             .weakAndFiltered: [],
             .trapAlerts: []
         ]
-        var ticks: [String: JournalLiveTickMetrics] = [:]
-        ticks.reserveCapacity(sorted.count)
+        var activeIDs: Set<String> = []
+        activeIDs.reserveCapacity(sorted.count)
         for item in sorted {
             grouped[item.section, default: []].append(item)
-            ticks[item.id] = JournalLiveTickMetrics(
-                price: item.currentPrice,
-                pnlPercent: item.livePnLPercent,
-                rMultiple: item.liveRMultiple
+            activeIDs.insert(item.id)
+            updateTickSlot(
+                entryID: item.id,
+                metrics: JournalLiveTickMetrics(
+                    price: item.currentPrice,
+                    pnlPercent: item.livePnLPercent,
+                    rMultiple: item.liveRMultiple
+                )
             )
         }
+        if latestTicksCache.count > activeIDs.count {
+            latestTicksCache = latestTicksCache.filter { activeIDs.contains($0.key) }
+        }
+        if tickSlotsByEntryID.count > activeIDs.count {
+            tickSlotsByEntryID = tickSlotsByEntryID.filter { activeIDs.contains($0.key) }
+        }
         self.entriesBySection = grouped
-        self.liveTicksByEntryID = ticks
         self.sectionStats = WinRateBreakdown.byJournalSection(entries: sorted)
     }
 
@@ -705,7 +754,8 @@ public final class SignalJournalCoordinator {
             matchedStrategyIDs: signal.matchedStrategyIDs,
             activeStrategyProfileKey: signal.activeStrategyProfileKey,
             orderFlowStatus: signal.orderFlowStatus,
-            orderFlowSummary: signal.orderFlowSummary
+            orderFlowSummary: signal.orderFlowSummary,
+            narrative: signal.narrative
         )
     }
 

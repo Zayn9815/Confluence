@@ -146,9 +146,18 @@ public enum NewsTradeAnalyzer {
         )
 
         let secondsUntil = event.scheduledEpochSeconds - nowEpochSeconds
+        let elapsedSinceRelease = nowEpochSeconds - event.scheduledEpochSeconds
+        let whipsawSeconds = Double(max(0, whipsawWindowMinutes) * 60)
         let isPending = !event.isPublished && secondsUntil > -3_600
         let isPreReleaseBlackout = event.isExactClock && isPending && secondsUntil > 0 && secondsUntil <= 15 * 60
-        let isWhipsaw = isPreReleaseBlackout || (surprise?.isInPostNewsWhipsawWindow ?? false)
+        let isTimeBasedPostReleaseWhipsaw = event.isExactClock
+            && event.importance >= .medium
+            && whipsawSeconds > 0
+            && elapsedSinceRelease >= 0
+            && elapsedSinceRelease <= whipsawSeconds
+        let isWhipsaw = isPreReleaseBlackout
+            || isTimeBasedPostReleaseWhipsaw
+            || (surprise?.isInPostNewsWhipsawWindow ?? false)
 
         let headlineBias: NewsDirectionBias
         var whyBullets: [String] = []
@@ -184,13 +193,18 @@ public enum NewsTradeAnalyzer {
                 whyBullets.append("Conflicting components trigger stop runs on both sides before a clean closed-bar direction emerges.")
             }
             if isWhipsaw {
-                whyBullets.append("Post-release 5m whipsaw guard is active — spreads and stop-hunts dominate initial candles.")
+                whyBullets.append("Post-release \(whipsawWindowMinutes)m whipsaw guard is active — spreads and stop-hunts dominate initial candles.")
             }
         } else if !event.isPublished {
-            headlineBias = (event.importance == .high) ? .twoWayWhipsaw : .neutral
+            headlineBias = (event.importance == .high || isTimeBasedPostReleaseWhipsaw) ? .twoWayWhipsaw : .neutral
             let forecastStr = formatMacroNumber(event.forecast, unit: event.unit)
             let prevStr = formatMacroNumber(event.previous, unit: event.unit)
-            recap = "Upcoming \(event.currency) \(event.name) (Forecast: \(forecastStr), Previous: \(prevStr)). Actual is unpublished."
+            if isTimeBasedPostReleaseWhipsaw {
+                recap = "\(event.currency) \(event.name) release window is live (Forecast: \(forecastStr), Previous: \(prevStr)). Actual print pending — post-news whipsaw guard active."
+                whyBullets.append("Post-release \(whipsawWindowMinutes)m whipsaw guard is active even before actual figures publish — spreads and stop-hunts dominate initial candles.")
+            } else {
+                recap = "Upcoming \(event.currency) \(event.name) (Forecast: \(forecastStr), Previous: \(prevStr)). Actual is unpublished."
+            }
             whyBullets.append(
                 higherIsHawkish
                     ? "An actual print ABOVE forecast is hawkish for \(event.currency) (bearish for risk assets & Gold if USD); BELOW forecast is dovish."
@@ -198,8 +212,11 @@ public enum NewsTradeAnalyzer {
             )
             whyBullets.append("Never front-run an unpublished print: wait for the official release and a closed post-news candle.")
         } else {
-            headlineBias = .neutral
+            headlineBias = isTimeBasedPostReleaseWhipsaw ? .twoWayWhipsaw : .neutral
             recap = "\(event.currency) \(event.name) published without a consensus forecast comparison."
+            if isTimeBasedPostReleaseWhipsaw {
+                whyBullets.append("Post-release \(whipsawWindowMinutes)m whipsaw guard is active — spreads and stop-hunts dominate initial candles.")
+            }
             whyBullets.append("Without a consensus benchmark, verify directional reaction strictly via closed-bar market structure.")
         }
 
@@ -219,10 +236,14 @@ public enum NewsTradeAnalyzer {
                     rationale = rationaleForAsset(symbol: symbol, currency: event.currency, stance: res.currencyStance, direction: dir)
                 }
             } else {
-                bias = isPending && event.importance == .high ? .twoWayWhipsaw : .neutral
-                rationale = isPending
-                    ? "Pending \(event.currency) release — directional bias activates once Actual prints vs Forecast."
-                    : "No decisive macro surprise — rely on closed-bar technical structure."
+                bias = (isTimeBasedPostReleaseWhipsaw || (isPending && event.importance == .high)) ? .twoWayWhipsaw : .neutral
+                if isTimeBasedPostReleaseWhipsaw {
+                    rationale = "Post-release \(whipsawWindowMinutes)m whipsaw guard active — wait for spreads to normalize and a closed candle."
+                } else {
+                    rationale = isPending
+                        ? "Pending \(event.currency) release — directional bias activates once Actual prints vs Forecast."
+                        : "No decisive macro surprise — rely on closed-bar technical structure."
+                }
             }
             return NewsAssetImpactSummary(
                 symbol: symbol,

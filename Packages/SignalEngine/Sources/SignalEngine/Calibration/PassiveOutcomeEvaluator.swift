@@ -1057,7 +1057,11 @@ public enum PassiveOutcomeEvaluator {
             }
         }
 
-        let validJournal = journalEntries.filter { !$0.isLookaheadQuarantined }
+        // Exclude both lookahead-quarantined trades AND live-tick-driven resolutions so unclosed
+        // display/live ticks NEVER leak into closed-candle Win Rate or Brier calibration.
+        let validJournal = journalEntries.filter {
+            !$0.isLookaheadQuarantined && !$0.isLiveTickDrivenResolution
+        }
 
         for trade in validJournal {
             let key = CanonicalSignalKey.make(for: trade)

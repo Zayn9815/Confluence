@@ -422,6 +422,15 @@ public struct TrackedJournalTrade: Codable, Sendable, Equatable, Hashable, Ident
         return liveRMultiple.isFinite ? liveRMultiple : 0.0
     }
 
+    /// True when this trade's fill or resolution was triggered by an unclosed live tick (`live_tick_*`)
+    /// rather than strictly closed candles. Excluded from closed-candle `PassiveOutcomeEvaluator` and
+    /// `ConfidenceCalibrator` statistics so live ticks never contaminate Win Rate or Brier calibration.
+    public var isLiveTickDrivenResolution: Bool {
+        let exitTrigger = forensics?.exitTriggerType ?? ""
+        let fillTrigger = forensics?.fillTriggerType ?? ""
+        return exitTrigger.hasPrefix("live_tick_") || fillTrigger.hasPrefix("live_tick_")
+    }
+
     /// Consolidated `JournalForensicsPayload` reflecting current trade metadata for SwiftData persistence.
     public func resolvedForensicsPayload() -> JournalForensicsPayload {
         var payload = forensics ?? JournalForensicsPayload()
@@ -1014,6 +1023,7 @@ public enum SignalJournalEngine {
                         roundTripCostBps: updated.assetClass.defaultRoundTripCostBps,
                         hasDistinctTP2: true
                     )
+                    updateForensics(&updated) { $0.exitTriggerType = "live_tick_tp1_tracking" }
                     applyLiveMetrics(&updated, markPrice: livePrice)
                 }
             }
@@ -1191,6 +1201,7 @@ public enum SignalJournalEngine {
                             roundTripCostBps: current.assetClass.defaultRoundTripCostBps,
                             hasDistinctTP2: true
                         )
+                        updateForensics(&current) { $0.exitTriggerType = "closed_bar_tp1_tracking" }
                         applyLiveMetrics(&current, markPrice: bar.close)
                     }
                 } else {

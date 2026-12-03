@@ -19,7 +19,7 @@ private struct JournalLiveMetricsLeafView: View {
     let palette: ConfluencePalette
 
     var body: some View {
-        let tick = journalCoordinator.liveTicksByEntryID[entry.id]
+        let tick = journalCoordinator.liveTickSlot(for: entry.id).metrics
         let price = tick?.price ?? entry.currentPrice
         let pct = tick?.pnlPercent ?? entry.livePnLPercent
         let rMult: Double = entry.status.isOpen

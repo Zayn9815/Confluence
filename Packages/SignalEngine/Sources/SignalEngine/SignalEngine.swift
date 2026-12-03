@@ -233,6 +233,13 @@ public enum SignalEngine {
             blackoutMinutesBefore: config.preNewsBlackoutMinutesBefore
         )
 
+        let postWhipsaw = MacroSurpriseEngine.postNewsWhipsaw(
+            for: asset,
+            events: calendarEvents,
+            nowEpochSeconds: nowEpochSeconds,
+            whipsawMinutesAfter: config.postNewsWhipsawMinutesAfter
+        )
+
         let recentEvents = calendarEvents.filter { ev in
             asset.exposedMacroCurrencies.contains(ev.currency) &&
             ev.isPublished &&
@@ -316,7 +323,8 @@ public enum SignalEngine {
             newsCatalyst: newsCatalyst,
             marketClosedReason: marketClosedReason,
             orderFlowSnapshot: orderFlowSnapshot,
-            isLiveEvaluation: isLiveEvaluation
+            isLiveEvaluation: isLiveEvaluation,
+            postNewsWhipsaw: postWhipsaw
         )
 
         return DetailedSanitizedEvaluation(

@@ -203,6 +203,25 @@ public struct PreNewsShieldStatus: Codable, Sendable, Equatable {
     }
 }
 
+public struct PostNewsWhipsawStatus: Codable, Sendable, Equatable {
+    public let event: EconomicEvent
+    public let elapsedSeconds: TimeInterval
+    public let remainingSeconds: TimeInterval
+    public let badgeText: String
+
+    public init(
+        event: EconomicEvent,
+        elapsedSeconds: TimeInterval,
+        remainingSeconds: TimeInterval,
+        badgeText: String
+    ) {
+        self.event = event
+        self.elapsedSeconds = elapsedSeconds
+        self.remainingSeconds = remainingSeconds
+        self.badgeText = badgeText
+    }
+}
+
 public enum NewsSentiment: String, Codable, Sendable, Equatable {
     case bullish = "Bullish"
     case bearish = "Bearish"

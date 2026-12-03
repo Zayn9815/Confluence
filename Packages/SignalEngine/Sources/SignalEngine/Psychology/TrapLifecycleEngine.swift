@@ -25,14 +25,8 @@ public enum TrapLifecycleEngine {
 
         let atrSeries = TrendMomentumDetector.computeATR(candles: Array(candles[0...lastIdx]), period: 14)
         let ema20Series = TrendMomentumDetector.computeEMA(values: candles[0...lastIdx].map(\.close), period: 20)
-        let barDurationSeconds: TimeInterval = {
-            let d = candles[lastIdx].closeTimeEpochSeconds - candles[lastIdx].openTimeEpochSeconds
-            return (d.isFinite && d >= 60.0) ? d : 3_600.0
-        }()
         let safeLifetimeHours = (lifetimeHours.isFinite && lifetimeHours > 0) ? lifetimeHours : 48.0
-        let lifetimeSeconds: TimeInterval = (lifetimeHours == 48.0)
-            ? max(12.0 * 3_600.0, min(72.0 * 3_600.0, barDurationSeconds * 16.0))
-            : (safeLifetimeHours * 3_600.0)
+        let useDefaultScaledLifetime = (lifetimeHours == 48.0)
 
         var traps: [BehavioralTrap] = []
 
@@ -44,6 +38,11 @@ public enum TrapLifecycleEngine {
             guard bar.open.isFinite, bar.high.isFinite, bar.low.isFinite, bar.close.isFinite, bar.close > 0 else {
                 continue
             }
+            let rawBarDuration = bar.closeTimeEpochSeconds - bar.openTimeEpochSeconds
+            let barDurationSeconds: TimeInterval = (rawBarDuration.isFinite && rawBarDuration >= 60.0) ? rawBarDuration : 3_600.0
+            let barLifetimeSeconds: TimeInterval = useDefaultScaledLifetime
+                ? max(12.0 * 3_600.0, min(72.0 * 3_600.0, barDurationSeconds * 16.0))
+                : (safeLifetimeHours * 3_600.0)
             let atrIdx = max(0, i - 13)
             let rawATR = atrIdx < atrSeries.count ? atrSeries[atrIdx] : bar.rangeSize
             let atrFloor = max(bar.close * 0.0005, Double.leastNormalMagnitude)
@@ -140,7 +139,7 @@ public enum TrapLifecycleEngine {
                             triggerBarIndex: i,
                             triggerEpochSeconds: bar.closeTimeEpochSeconds,
                             state: .trigger,
-                            expiresAtEpochSeconds: bar.closeTimeEpochSeconds + lifetimeSeconds,
+                            expiresAtEpochSeconds: bar.closeTimeEpochSeconds + barLifetimeSeconds,
                             pierceATRMultiple: (bar.high - level) / atr,
                             rvolMultiple: rvol,
                             detail: "Post-news spike during \(macro.headlineStrip) reversed below open, trapping breakout buyers."
@@ -160,7 +159,7 @@ public enum TrapLifecycleEngine {
                             triggerBarIndex: i,
                             triggerEpochSeconds: bar.closeTimeEpochSeconds,
                             state: .trigger,
-                            expiresAtEpochSeconds: bar.closeTimeEpochSeconds + lifetimeSeconds,
+                            expiresAtEpochSeconds: bar.closeTimeEpochSeconds + barLifetimeSeconds,
                             pierceATRMultiple: (level - bar.low) / atr,
                             rvolMultiple: rvol,
                             detail: "Post-news flush during \(macro.headlineStrip) reclaimed above open, trapping panic sellers."
@@ -190,7 +189,7 @@ public enum TrapLifecycleEngine {
                             triggerBarIndex: i,
                             triggerEpochSeconds: bar.closeTimeEpochSeconds,
                             state: .trigger,
-                            expiresAtEpochSeconds: bar.closeTimeEpochSeconds + lifetimeSeconds,
+                            expiresAtEpochSeconds: bar.closeTimeEpochSeconds + barLifetimeSeconds,
                             pierceATRMultiple: (bar.high - nearestUpperRound) / atr,
                             rvolMultiple: rvol,
                             detail: "Pierced psychological round level \(formatLevel(nearestUpperRound, symbol: symbol)) by \(String(format: "%.2f", (bar.high - nearestUpperRound) / atr))x ATR and closed back below."
@@ -217,7 +216,7 @@ public enum TrapLifecycleEngine {
                             triggerBarIndex: i,
                             triggerEpochSeconds: bar.closeTimeEpochSeconds,
                             state: .trigger,
-                            expiresAtEpochSeconds: bar.closeTimeEpochSeconds + lifetimeSeconds,
+                            expiresAtEpochSeconds: bar.closeTimeEpochSeconds + barLifetimeSeconds,
                             pierceATRMultiple: (nearestLowerRound - bar.low) / atr,
                             rvolMultiple: rvol,
                             detail: "Swept stop cluster below psychological round level \(formatLevel(nearestLowerRound, symbol: symbol)) by \(String(format: "%.2f", (nearestLowerRound - bar.low) / atr))x ATR and reclaimed above."
@@ -243,7 +242,7 @@ public enum TrapLifecycleEngine {
                             triggerBarIndex: i,
                             triggerEpochSeconds: bar.closeTimeEpochSeconds,
                             state: .trigger,
-                            expiresAtEpochSeconds: bar.closeTimeEpochSeconds + lifetimeSeconds,
+                            expiresAtEpochSeconds: bar.closeTimeEpochSeconds + barLifetimeSeconds,
                             pierceATRMultiple: pierceATR,
                             rvolMultiple: rvol,
                             detail: "Swept prior swing liquidity at \(formatLevel(sweep.sweptLevel, symbol: symbol)) (\(String(format: "%.2f", pierceATR))x ATR) and closed back inside range."
@@ -273,7 +272,7 @@ public enum TrapLifecycleEngine {
                             triggerBarIndex: i,
                             triggerEpochSeconds: bar.closeTimeEpochSeconds,
                             state: .trigger,
-                            expiresAtEpochSeconds: bar.closeTimeEpochSeconds + lifetimeSeconds,
+                            expiresAtEpochSeconds: bar.closeTimeEpochSeconds + barLifetimeSeconds,
                             pierceATRMultiple: (bar.high - trapLevel) / atr,
                             rvolMultiple: rvol,
                             detail: "Attention spike (\(rvol.map { String(format: "%.1fx RVOL", $0) } ?? String(format: "%.1fx ATR", bar.rangeSize / atr))) extended \(String(format: "%.1f", distFromEMA))x ATR above EMA-20 with exhaustion upper wick."
@@ -292,7 +291,7 @@ public enum TrapLifecycleEngine {
                             triggerBarIndex: i,
                             triggerEpochSeconds: bar.closeTimeEpochSeconds,
                             state: .trigger,
-                            expiresAtEpochSeconds: bar.closeTimeEpochSeconds + lifetimeSeconds,
+                            expiresAtEpochSeconds: bar.closeTimeEpochSeconds + barLifetimeSeconds,
                             pierceATRMultiple: (trapLevel - bar.low) / atr,
                             rvolMultiple: rvol,
                             detail: "Capitulation spike (\(rvol.map { String(format: "%.1fx RVOL", $0) } ?? String(format: "%.1fx ATR", bar.rangeSize / atr))) stretched \(String(format: "%.1f", distBelowEMA))x ATR below EMA-20 with absorption lower wick."

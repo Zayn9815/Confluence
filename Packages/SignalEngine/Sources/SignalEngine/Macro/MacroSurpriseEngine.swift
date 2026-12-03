@@ -211,6 +211,67 @@ public enum MacroSurpriseEngine {
         )
     }
 
+    /// Evaluates the strict time-based post-news whipsaw window (`[0, whipsawMinutesAfter * 60]`)
+    /// for exact-clock releases affecting exposed currencies.
+    /// Fires even before `actual` publishes, when `forecast == nil` (e.g. speeches/statements),
+    /// or when `supportsActualRelease == false` (Forex Factory fallback), closing the `t = 0..5m` blackout hole.
+    public static func postNewsWhipsaw(
+        for exposedCurrencies: Set<String>,
+        events: [EconomicEvent],
+        nowEpochSeconds: TimeInterval,
+        whipsawMinutesAfter: Int = 5,
+        minimumImportance: MacroImportance = .high
+    ) -> PostNewsWhipsawStatus? {
+        guard whipsawMinutesAfter > 0, !exposedCurrencies.isEmpty, nowEpochSeconds.isFinite else {
+            return nil
+        }
+        let windowSeconds = Double(whipsawMinutesAfter * 60)
+        let activeEvents = events
+            .filter { ev in
+                ev.isExactClock &&
+                ev.importance >= minimumImportance &&
+                exposedCurrencies.contains(ev.currency) &&
+                ev.scheduledEpochSeconds.isFinite &&
+                nowEpochSeconds >= ev.scheduledEpochSeconds &&
+                (nowEpochSeconds - ev.scheduledEpochSeconds) <= windowSeconds
+            }
+            .sorted { lhs, rhs in
+                if lhs.importance != rhs.importance {
+                    return lhs.importance > rhs.importance
+                }
+                return lhs.scheduledEpochSeconds > rhs.scheduledEpochSeconds
+            }
+
+        guard let active = activeEvents.first else { return nil }
+        let elapsed = max(0.0, nowEpochSeconds - active.scheduledEpochSeconds)
+        let remaining = max(0.0, windowSeconds - elapsed)
+        let remMinutes = max(1, Int(ceil(remaining / 60.0)))
+        let badge = "\(active.countryCode) \(active.name) released · Post-news whipsaw (\(remMinutes)m left)"
+
+        return PostNewsWhipsawStatus(
+            event: active,
+            elapsedSeconds: elapsed,
+            remainingSeconds: remaining,
+            badgeText: badge
+        )
+    }
+
+    public static func postNewsWhipsaw(
+        for asset: AssetDescriptor,
+        events: [EconomicEvent],
+        nowEpochSeconds: TimeInterval,
+        whipsawMinutesAfter: Int = 5,
+        minimumImportance: MacroImportance = .high
+    ) -> PostNewsWhipsawStatus? {
+        postNewsWhipsaw(
+            for: asset.exposedMacroCurrencies,
+            events: events,
+            nowEpochSeconds: nowEpochSeconds,
+            whipsawMinutesAfter: whipsawMinutesAfter,
+            minimumImportance: minimumImportance
+        )
+    }
+
     /// Computes exact pre-news notification queue items strictly respecting iOS's 64-notification limit
     /// (enforcing a hard 40-slot budget for pre-news countdowns, `timeMode == .exact` only).
     public static func planPreNewsNotificationSlots(

@@ -230,13 +230,40 @@ public actor EconomicCalendarService {
 
         var out: [EconomicEvent] = []
         for r in rows {
-            guard let date = iso.date(from: r.date) else { continue }
+            let trimmedDate = r.date.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasTimeComponent = trimmedDate.contains("T")
+            guard let date = iso.date(from: trimmedDate) ?? dayFmt.date(from: String(trimmedDate.prefix(10))) else {
+                continue
+            }
+            let impactLower = r.impact.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let titleLower = r.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let imp: MacroImportance
-            switch r.impact.lowercased() {
+            switch impactLower {
             case "high": imp = .high
             case "medium": imp = .medium
             default: imp = .low
             }
+
+            let parsedForecast = parseNumericString(r.forecast)
+            let parsedPrevious = parseNumericString(r.previous)
+            let isMidnightPlaceholder = trimmedDate.contains("T00:00:00")
+            let timeMode: CalendarTimeMode
+            if impactLower == "holiday" || impactLower == "non-economic" || titleLower.contains("holiday") {
+                timeMode = .date
+            } else if !hasTimeComponent {
+                timeMode = .date
+            } else if titleLower.contains("tentative") ||
+                      titleLower.contains("all day") ||
+                      titleLower.contains("day 1") ||
+                      titleLower.contains("day 2") ||
+                      trimmedDate.lowercased().contains("tentative") {
+                timeMode = .tentative
+            } else if isMidnightPlaceholder && parsedForecast == nil && parsedPrevious == nil {
+                timeMode = .tentative
+            } else {
+                timeMode = .exact
+            }
+
             let ccy = r.country.uppercased()
             let countryCode: String
             switch ccy {
@@ -258,11 +285,11 @@ public actor EconomicCalendarService {
                 name: r.title,
                 canonicalIndicator: canonical,
                 importance: imp,
-                timeMode: .exact,
+                timeMode: timeMode,
                 scheduledEpochSeconds: date.timeIntervalSince1970,
                 actual: nil, // Forex Factory weekly export carries NO actual column
-                forecast: parseNumericString(r.forecast),
-                previous: parseNumericString(r.previous),
+                forecast: parsedForecast,
+                previous: parsedPrevious,
                 supportsActualRelease: false
             ))
         }

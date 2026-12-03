@@ -20,6 +20,54 @@ final class AdapterIntegrationTests: XCTestCase {
         )
     }
 
+    func testForexFactoryTimeModeGuardsHolidaysAndTentativeMidnightRows() throws {
+        let json = """
+        [
+          {
+            "title": "CPI m/m",
+            "country": "USD",
+            "date": "2026-11-25T08:30:00-05:00",
+            "impact": "High",
+            "forecast": "0.3%",
+            "previous": "0.2%"
+          },
+          {
+            "title": "Bank Holiday",
+            "country": "USD",
+            "date": "2026-11-26T00:00:00-05:00",
+            "impact": "Holiday",
+            "forecast": "",
+            "previous": ""
+          },
+          {
+            "title": "OPEC-JMMC Meetings",
+            "country": "USD",
+            "date": "2026-11-26T00:00:00-05:00",
+            "impact": "High",
+            "forecast": "",
+            "previous": ""
+          }
+        ]
+        """.data(using: .utf8)!
+
+        let events = try EconomicCalendarService.parseForexFactoryPayload(data: json, contentType: "application/json")
+        XCTAssertEqual(events.count, 3)
+
+        let cpi = events.first { $0.name == "CPI m/m" }
+        XCTAssertEqual(cpi?.timeMode, .exact)
+        XCTAssertEqual(cpi?.isExactClock, true)
+        XCTAssertEqual(cpi?.supportsActualRelease, false)
+        XCTAssertNil(cpi?.actual)
+
+        let holiday = events.first { $0.name == "Bank Holiday" }
+        XCTAssertEqual(holiday?.timeMode, .date)
+        XCTAssertEqual(holiday?.isExactClock, false)
+
+        let opec = events.first { $0.name == "OPEC-JMMC Meetings" }
+        XCTAssertEqual(opec?.timeMode, .tentative)
+        XCTAssertEqual(opec?.isExactClock, false)
+    }
+
     func testBiquoteCalendarPreservesNullActualAndNonExactTimeMode() throws {
         let json = """
         [

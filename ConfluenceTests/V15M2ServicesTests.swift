@@ -110,6 +110,147 @@ final class V15M2ServicesTests: XCTestCase {
         XCTAssertTrue(active4.isEmpty)
     }
 
+    @MainActor
+    func testLivePriceServicePerSymbolSlotsLRUEvictionAndTimestampSanitizer() async {
+        // 1. Upstream timestamp sanitizer preserves genuine stale timestamps while clamping bad/future clocks
+        let now: TimeInterval = 1_760_200_000
+        let fridayClose = now - 172_800 // 48h old
+        XCTAssertEqual(LivePriceEngine.sanitizeUpstreamTimestamp(fridayClose, now: now), fridayClose, accuracy: 0.001)
+        XCTAssertEqual(LivePriceEngine.sanitizeUpstreamTimestamp(now + 600, now: now), now, accuracy: 0.001)
+        XCTAssertEqual(LivePriceEngine.sanitizeUpstreamTimestamp(100, now: now), now, accuracy: 0.001)
+        XCTAssertEqual(LivePriceEngine.sanitizeUpstreamTimestamp(nil, now: now), now, accuracy: 0.001)
+
+        // 2. Per-symbol LiveQuoteSlot isolation + 8-symbol LRU eviction honesty
+        struct OfflineStubTransport: HTTPTransport {
+            func send(_ request: URLRequest, maxRetries: Int) async throws -> HTTPResponseData {
+                throw URLError(.notConnectedToInternet)
+            }
+            func estimatedClockSkewSeconds() async -> TimeInterval { 0.0 }
+        }
+        let service = LivePriceService(http: OfflineStubTransport())
+        service.updateModes(tradFi: .poll10s, crypto: .poll3s)
+
+        let btcSlot = service.slot(for: "BTC/USDT")
+        let eurSlot = service.slot(for: "EUR/USD")
+        XCTAssertTrue(btcSlot === service.slot(for: "BTC/USDT"), "slot(for:) must return stable per-symbol instance")
+
+        service.acquire(owner: "owner_a", symbols: ["BTC/USDT", "ETH/USDT", "SOL/USDT", "EUR/USD", "GBP/USD", "USD/JPY"])
+        service.acquire(owner: "owner_b", symbols: ["XAU/USD", "US500", "NAS100", "AAPL"])
+        await service.flushPendingCommands()
+
+        XCTAssertEqual(service.activeSymbols.count, 8)
+        XCTAssertTrue(service.isSymbolTracked("AAPL"))
+        XCTAssertTrue(service.isSymbolTracked("XAU/USD"))
+        // Oldest tail symbols beyond the 8-symbol LRU cap MUST honestly report untracked
+        XCTAssertFalse(service.isSymbolTracked("GBP/USD"))
+        XCTAssertFalse(service.isSymbolTracked("USD/JPY"))
+
+        // Ingesting a quote on BTC updates ONLY BTC's slot, leaving EUR's slot nil
+        let btcQuote = LivePriceQuote(
+            symbol: "BTC/USDT",
+            price: 68_500.0,
+            asOfEpochSeconds: now,
+            sourceLabel: "Test",
+            isStreaming: true
+        )
+        service.ingestExternalQuote(btcQuote)
+        XCTAssertEqual(btcSlot.quote?.price, 68_500.0)
+        XCTAssertNil(eurSlot.quote)
+
+        // Backgrounding immediately marks all symbols untracked
+        service.setForegroundActive(false)
+        XCTAssertFalse(service.isSymbolTracked("AAPL"))
+        XCTAssertFalse(service.isSymbolTracked("XAU/USD"))
+
+        // Clean up active owners
+        service.release(owner: "owner_b")
+        service.release(owner: "owner_a")
+        await service.flushPendingCommands()
+    }
+
+    @MainActor
+    func testSignalJournalCoordinatorPerEntrySlotAndNarrativePreservationOnDemotion() {
+        let store = ConfluenceDataStore(inMemory: true)
+        let coordinator = SignalJournalCoordinator(store: store)
+
+        let slotA = coordinator.liveTickSlot(for: "entry-a")
+        XCTAssertTrue(slotA === coordinator.liveTickSlot(for: "entry-a"))
+        XCTAssertNil(slotA.metrics)
+
+        let base: TimeInterval = 1_760_000_000
+        let psych = PsychologyReport(
+            signalCategory: .strongSignal,
+            proDirection: .long,
+            retailCrowdDirection: .short,
+            provenanceBadge: "Structure",
+            whatHappened: "Conflict test",
+            beginnerPsychology: "B",
+            proPsychology: "P",
+            behavioralBadges: [],
+            evidence: []
+        )
+        let narrative = SignalNarrative(
+            title: "Why Consider This Trade",
+            summary: "Institutional sweep with displacement.",
+            actionHint: "Wait for pullback."
+        )
+        let longSig = TradeSignal(
+            id: "sig-long",
+            fingerprint: "fp-long",
+            symbol: "EUR/USD",
+            displayName: "EUR/USD",
+            marketClass: .forex,
+            timeframe: .h1,
+            htfTimeframe: .h4,
+            category: .strongSignal,
+            direction: .long,
+            tier: .highConviction,
+            confidencePercent: 78.0,
+            regime: .trending,
+            riskState: .safe,
+            killzone: .london,
+            htfBias: .long,
+            generatedAtEpochSeconds: base,
+            barCloseEpochSeconds: base,
+            levels: nil,
+            alignedStrategies: [],
+            rejectionReasons: [],
+            psychologyReport: psych,
+            dataProvider: "Test",
+            narrative: narrative
+        )
+        let shortSig = TradeSignal(
+            id: "sig-short",
+            fingerprint: "fp-short",
+            symbol: "EUR/USD",
+            displayName: "EUR/USD",
+            marketClass: .forex,
+            timeframe: .h1,
+            htfTimeframe: .h4,
+            category: .strongSignal,
+            direction: .short,
+            tier: .highConviction,
+            confidencePercent: 74.0,
+            regime: .trending,
+            riskState: .safe,
+            killzone: .london,
+            htfBias: .short,
+            generatedAtEpochSeconds: base,
+            barCloseEpochSeconds: base,
+            levels: nil,
+            alignedStrategies: [],
+            rejectionReasons: [],
+            psychologyReport: psych,
+            dataProvider: "Test",
+            narrative: narrative
+        )
+
+        let resolved = coordinator.resolveDirectionConflicts([longSig, shortSig])
+        XCTAssertEqual(resolved.count, 2)
+        XCTAssertTrue(resolved.allSatisfy { $0.category == .weakSignal })
+        XCTAssertTrue(resolved.allSatisfy { $0.narrative == narrative }, "Demoting opposing signals must preserve narrative")
+    }
+
     // MARK: - On-Disk SwiftData v1.5 -> v1.6 Additive Migration Test (12 -> 13 tables)
 
     @MainActor
