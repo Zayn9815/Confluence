@@ -620,10 +620,10 @@ public struct SignalsTabView: View {
         })
     }
 
-    public var body: some View {
-        let now = feedValidityTick.timeIntervalSince1970
-        let allDisplaySignals = coordinator.displaySignals
-        let activeSearchQuery = trimmedSearchQuery
+    private func computeFilteredSnapshot(
+        from allDisplaySignals: [TradeSignal],
+        query activeSearchQuery: String
+    ) -> (strongCount: Int, trapCount: Int, weakCount: Int, baseFiltered: [TradeSignal]) {
         var strongCount = 0
         var trapCount = 0
         var weakCount = 0
@@ -649,6 +649,18 @@ public struct SignalsTabView: View {
                 if feedFilter == .weak { baseFiltered.append(sig) }
             }
         }
+
+        return (strongCount, trapCount, weakCount, baseFiltered)
+    }
+
+    public var body: some View {
+        let now = feedValidityTick.timeIntervalSince1970
+        let activeSearchQuery = trimmedSearchQuery
+        let snapshot = computeFilteredSnapshot(from: coordinator.displaySignals, query: activeSearchQuery)
+        let strongCount = snapshot.strongCount
+        let trapCount = snapshot.trapCount
+        let weakCount = snapshot.weakCount
+        let baseFiltered = snapshot.baseFiltered
 
         let journalStatusByCanonical = coordinator.journalCoordinator.statusByCanonicalKey
         let organized = SignalFeedOrganizer.organize(
