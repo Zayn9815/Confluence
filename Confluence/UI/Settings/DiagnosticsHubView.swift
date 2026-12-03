@@ -37,6 +37,8 @@ public struct DiagnosticsHubView: View {
     @State private var systemExportURL: URL?
     @State private var forensicsExportURL: URL?
     @State private var copiedFeedback: String?
+    @State private var cachedForensicsRecords: [TradeForensicsDetailRecord] = []
+    @State private var cachedForensicsSummary: ForensicsWindowSummary?
 
     private var appVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.0"
@@ -49,6 +51,16 @@ public struct DiagnosticsHubView: View {
     public init(coordinator: MarketScannerCoordinator, palette: ConfluencePalette) {
         self.coordinator = coordinator
         self.palette = palette
+    }
+
+    private func refreshForensicsCache() {
+        let records = TradeForensicsExporter.buildTradeRecords(window: dateWindow, coordinator: coordinator)
+        cachedForensicsRecords = records
+        cachedForensicsSummary = TradeForensicsExporter.summarize(
+            records: records,
+            crashCount: coordinator.crashLogStore.entries.count,
+            errorCount: coordinator.diagnosticLog.errorOnlyCount
+        )
     }
 
     public var body: some View {
@@ -73,8 +85,22 @@ public struct DiagnosticsHubView: View {
         }
         .navigationTitle("Logs & Analysis")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            refreshForensicsCache()
+        }
         .onChange(of: dateWindow) { _, _ in
             forensicsExportURL = nil
+            refreshForensicsCache()
+        }
+        .onChange(of: coordinator.journalCoordinator.allEntries.count) { _, _ in
+            forensicsExportURL = nil
+            refreshForensicsCache()
+        }
+        .onChange(of: coordinator.crashLogStore.entries.count) { _, _ in
+            refreshForensicsCache()
+        }
+        .onChange(of: coordinator.diagnosticLog.errorOnlyCount) { _, _ in
+            refreshForensicsCache()
         }
         .alert("Reset Logs, History & Caches?", isPresented: $showResetConfirmation) {
             Button("Cancel", role: .cancel) {}
@@ -85,6 +111,7 @@ public struct DiagnosticsHubView: View {
                 coordinator.loadPersistedState()
                 systemExportURL = nil
                 forensicsExportURL = nil
+                refreshForensicsCache()
             }
         } message: {
             Text("Clears signal history, calibration outcomes, automatic journal entries, runtime logs, and crash logs. Your Keychain API keys and Bell inbox remain untouched.")
@@ -125,9 +152,9 @@ public struct DiagnosticsHubView: View {
     // MARK: - SECTION 2: Trade Forensics (5-Day / 7-Day / 30-Day / All + Antigravity AI Bundle)
 
     private var tradeForensicsSection: some View {
-        let records = TradeForensicsExporter.buildTradeRecords(window: dateWindow, coordinator: coordinator)
-        let summary = TradeForensicsExporter.summarize(
-            records: records,
+        let records = cachedForensicsRecords
+        let summary = cachedForensicsSummary ?? TradeForensicsExporter.summarize(
+            records: [],
             crashCount: coordinator.crashLogStore.entries.count,
             errorCount: coordinator.diagnosticLog.errorOnlyCount
         )

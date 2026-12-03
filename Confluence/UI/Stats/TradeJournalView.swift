@@ -148,6 +148,7 @@ public struct TradeJournalView: View {
     @State private var selectedSection: JournalSection = .strongSignals
     @State private var statusFilter: JournalFilterTab = .all
     @State private var orderFlowPayload: OrderFlowSheetPayload? = nil
+    @State private var preparedCSVURL: URL? = nil
 
     public init(coordinator: MarketScannerCoordinator, palette: ConfluencePalette) {
         self.coordinator = coordinator
@@ -249,15 +250,29 @@ public struct TradeJournalView: View {
                         }
                     }
 
-                    if let csvURL = coordinator.exportJournalCSVURL(), !coordinator.journalCoordinator.allEntries.isEmpty {
-                        ShareLink(item: csvURL) {
-                            Label("CSV", systemImage: "square.and.arrow.up")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(palette.primaryInk)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 5)
-                                .background(palette.elevatedSurface, in: Capsule())
-                                .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.75))
+                    if !coordinator.journalCoordinator.allEntries.isEmpty {
+                        if let csvURL = preparedCSVURL {
+                            ShareLink(item: csvURL) {
+                                Label("Share CSV", systemImage: "square.and.arrow.up")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(palette.onAccentInk)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(palette.champagneGold, in: Capsule())
+                            }
+                        } else {
+                            Button {
+                                preparedCSVURL = coordinator.exportJournalCSVURL()
+                            } label: {
+                                Label("CSV", systemImage: "square.and.arrow.up")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(palette.primaryInk)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(palette.elevatedSurface, in: Capsule())
+                                    .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.75))
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -294,6 +309,9 @@ public struct TradeJournalView: View {
         .background(ObsidianSovereignBackdropView(palette: palette))
         .onAppear {
             coordinator.acquireActivePositionsLiveFeed()
+        }
+        .onChange(of: coordinator.journalCoordinator.allEntries.count) { _, _ in
+            preparedCSVURL = nil
         }
         .sheet(item: $orderFlowPayload) { payload in
             OrderFlowInsightSheet(

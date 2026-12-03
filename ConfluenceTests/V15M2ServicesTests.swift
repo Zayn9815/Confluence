@@ -593,5 +593,227 @@ final class V15M2ServicesTests: XCTestCase {
         XCTAssertEqual(TimeDisplayFormatter.formatValidityCountdown(remainingSeconds: -360), "Expired 6m ago")
         XCTAssertEqual(TimeDisplayFormatter.formatValidityCountdown(remainingSeconds: .nan), "Expired")
     }
+
+    func testPhase5FeedOrganizerValiditySortingGroupingMacroTickerAndDeepLinks() {
+        // 2026-06-10 14:10:00 UTC (Wednesday — FX & Crypto both open)
+        let now: TimeInterval = 1_781_100_600
+        let psych = PsychologyReport(
+            signalCategory: .strongSignal,
+            proDirection: .long,
+            retailCrowdDirection: .short,
+            provenanceBadge: "Price-Action Proxies",
+            whatHappened: "Sweep and displacement.",
+            beginnerPsychology: "Chasing breakouts.",
+            proPsychology: "Absorbed liquidity.",
+            behavioralBadges: ["Sweep"],
+            evidence: []
+        )
+        let levels = TradeLevels(
+            entryLow: 99.90,
+            entryHigh: 100.10,
+            entryMid: 100.00,
+            stopLoss: 99.00,
+            tp1: 102.00,
+            tp2: 103.50,
+            riskPercent: 1.0,
+            reward1Percent: 2.0,
+            reward2Percent: 3.5,
+            riskRewardRatio: 2.0,
+            tp2RiskRewardRatio: 3.5
+        )
+
+        func makeSig(
+            fp: String,
+            symbol: String,
+            marketClass: MarketClass,
+            timeframe: Timeframe,
+            category: SignalCategory = .strongSignal,
+            score: Double,
+            barClose: TimeInterval,
+            preNews: String? = nil,
+            postNews: String? = nil
+        ) -> TradeSignal {
+            TradeSignal(
+                id: fp,
+                fingerprint: fp,
+                symbol: symbol,
+                displayName: symbol,
+                marketClass: marketClass,
+                timeframe: timeframe,
+                htfTimeframe: .h4,
+                category: category,
+                direction: .long,
+                tier: .highConviction,
+                confidencePercent: score,
+                regime: .trending,
+                riskState: .safe,
+                killzone: .newYork,
+                htfBias: .long,
+                generatedAtEpochSeconds: barClose + 60,
+                barCloseEpochSeconds: barClose,
+                levels: levels,
+                alignedStrategies: [],
+                rejectionReasons: [],
+                psychologyReport: psych,
+                preNewsBadge: preNews,
+                postNewsCatalystBadge: postNews,
+                dataProvider: "TestFeed"
+            )
+        }
+
+        // Valid EUR/USD 1H (fresh barClose, quote right at entry)
+        let eur1H = makeSig(
+            fp: "fp-eur-1h",
+            symbol: "EUR/USD",
+            marketClass: .forex,
+            timeframe: .h1,
+            score: 76.0,
+            barClose: now - 600,
+            preNews: "USD CPI in 40m",
+            postNews: "USD NFP Surprise +2.1σ"
+        )
+        // Valid EUR/USD 15m (second timeframe for same pair, duplicate macro badges)
+        let eur15m = makeSig(
+            fp: "fp-eur-15m",
+            symbol: "EUR/USD",
+            marketClass: .forex,
+            timeframe: .m15,
+            score: 72.0,
+            barClose: now - 300,
+            preNews: "USD CPI in 40m",
+            postNews: "USD NFP Surprise +2.1σ"
+        )
+        // Invalid BTC/USDT 1H (higher score 92, but expired > 3h window)
+        let btcExpired = makeSig(
+            fp: "fp-btc-exp",
+            symbol: "BTC/USDT",
+            marketClass: .crypto,
+            timeframe: .h1,
+            score: 92.0,
+            barClose: now - 15_000,
+            preNews: "USD CPI in 40m"
+        )
+        // Weak signal for deep-link check
+        let weakSig = makeSig(
+            fp: "fp-weak-1",
+            symbol: "ETH/USDT",
+            marketClass: .crypto,
+            timeframe: .m30,
+            category: .weakSignal,
+            score: 58.0,
+            barClose: now - 600
+        )
+
+        let quotes: [String: LivePriceQuote] = [
+            "EUR/USD": LivePriceQuote(symbol: "EUR/USD", price: 100.00, asOfEpochSeconds: now - 5, sourceLabel: "Test", isStreaming: true),
+            "BTC/USDT": LivePriceQuote(symbol: "BTC/USDT", price: 100.00, asOfEpochSeconds: now - 5, sourceLabel: "Test", isStreaming: true)
+        ]
+        let tracked: Set<String> = ["EUR/USD", "BTC/USDT"]
+
+        // 1. Default (activeOnly: false, groupByPair: false): valid signals on top, invalid sunk below even with higher score
+        let flatAll = SignalFeedOrganizer.organize(
+            signals: [btcExpired, eur15m, eur1H],
+            quotesBySymbol: quotes,
+            trackedSymbols: tracked,
+            calendarEvents: [],
+            journalStatusByCanonical: [:],
+            outcomeByFingerprint: [:],
+            configuredMinimumRiskReward: 2.0,
+            activeOnly: false,
+            groupByPair: false,
+            selectedTimeframeBySymbol: [:],
+            nowEpochSeconds: now
+        )
+        XCTAssertEqual(flatAll.entries.map(\.id), ["fp-eur-1h", "fp-eur-15m", "fp-btc-exp"])
+        XCTAssertEqual(flatAll.hiddenInvalidCount, 0)
+        XCTAssertEqual(flatAll.activeCount, 2)
+        XCTAssertEqual(flatAll.invalidCount, 1)
+
+        // 2. Active Only ON hides Invalid · Do Not Trade and reports hiddenInvalidCount
+        let activeOnlyRes = SignalFeedOrganizer.organize(
+            signals: [btcExpired, eur15m, eur1H],
+            quotesBySymbol: quotes,
+            trackedSymbols: tracked,
+            calendarEvents: [],
+            journalStatusByCanonical: [:],
+            outcomeByFingerprint: [:],
+            configuredMinimumRiskReward: 2.0,
+            activeOnly: true,
+            groupByPair: false,
+            selectedTimeframeBySymbol: [:],
+            nowEpochSeconds: now
+        )
+        XCTAssertEqual(activeOnlyRes.entries.map(\.id), ["fp-eur-1h", "fp-eur-15m"])
+        XCTAssertEqual(activeOnlyRes.hiddenInvalidCount, 1)
+
+        // 3. Group by Pair collapses EUR/USD 15m + 1H into one card and honors selected timeframe
+        let groupedDefault = SignalFeedOrganizer.organize(
+            signals: [btcExpired, eur15m, eur1H],
+            quotesBySymbol: quotes,
+            trackedSymbols: tracked,
+            calendarEvents: [],
+            journalStatusByCanonical: [:],
+            outcomeByFingerprint: [:],
+            configuredMinimumRiskReward: 2.0,
+            activeOnly: false,
+            groupByPair: true,
+            selectedTimeframeBySymbol: [:],
+            nowEpochSeconds: now
+        )
+        XCTAssertEqual(groupedDefault.entries.count, 2)
+        XCTAssertEqual(groupedDefault.entries[0].primarySignal.fingerprint, "fp-eur-1h")
+        XCTAssertEqual(groupedDefault.entries[0].groupedSignals.map(\.timeframe), [.m15, .h1])
+        XCTAssertEqual(groupedDefault.entries[1].primarySignal.fingerprint, "fp-btc-exp")
+
+        let groupedSelect15m = SignalFeedOrganizer.organize(
+            signals: [btcExpired, eur15m, eur1H],
+            quotesBySymbol: quotes,
+            trackedSymbols: tracked,
+            calendarEvents: [],
+            journalStatusByCanonical: [:],
+            outcomeByFingerprint: [:],
+            configuredMinimumRiskReward: 2.0,
+            activeOnly: false,
+            groupByPair: true,
+            selectedTimeframeBySymbol: ["EUR/USD": .m15],
+            nowEpochSeconds: now
+        )
+        XCTAssertEqual(groupedSelect15m.entries[0].primarySignal.fingerprint, "fp-eur-15m")
+
+        // 4. Collapsible Macro Ticker deduplicates repeating banners across cards
+        let macroItems = SignalFeedOrganizer.buildMacroCatalystItems(
+            signals: [eur1H, eur15m, btcExpired],
+            imminentPreNews: nil,
+            calendarEvents: [],
+            nowEpochSeconds: now
+        )
+        XCTAssertEqual(macroItems.count, 2)
+        XCTAssertEqual(macroItems[0].text, "USD CPI in 40m")
+        XCTAssertEqual(macroItems[1].text, "USD NFP Surprise +2.1σ")
+
+        // 5. Deep-link resolver handles weak signals, disables activeOnly, and selects grouped timeframe
+        let linkGrouped = SignalFeedOrganizer.resolveDeepLink(
+            fingerprint: "fp-eur-15m",
+            category: .strongSignal,
+            allSignals: [eur1H, eur15m, btcExpired, weakSig],
+            currentActiveOnly: true
+        )
+        XCTAssertEqual(linkGrouped.feedFilter, .strong)
+        XCTAssertTrue(linkGrouped.shouldDisableActiveOnly)
+        XCTAssertEqual(linkGrouped.selectedSymbol, "EUR/USD")
+        XCTAssertEqual(linkGrouped.selectedTimeframe, .m15)
+
+        let linkWeak = SignalFeedOrganizer.resolveDeepLink(
+            fingerprint: "fp-weak-1",
+            category: nil,
+            allSignals: [eur1H, eur15m, btcExpired, weakSig],
+            currentActiveOnly: false
+        )
+        XCTAssertEqual(linkWeak.feedFilter, .weak)
+        XCTAssertFalse(linkWeak.shouldDisableActiveOnly)
+        XCTAssertEqual(linkWeak.selectedSymbol, "ETH/USDT")
+        XCTAssertEqual(linkWeak.selectedTimeframe, .m30)
+    }
 }
+
 

@@ -1,21 +1,395 @@
 import SwiftUI
 import SignalEngine
 
-public enum SignalFeedFilter: String, CaseIterable, Identifiable {
+public enum SignalFeedFilter: String, CaseIterable, Identifiable, Sendable {
     case strong = "Strong"
     case traps = "Traps"
     case weak = "Filtered"
 
     public var id: String { rawValue }
 
+    /// Concise 390pt-safe label (no misleading `%` on raw confluence scores).
     public var chipLabel: String {
         switch self {
-        case .strong: return "Strong 70%+"
-        case .traps: return "Traps 50%+"
-        case .weak: return "Filtered 50%+"
+        case .strong: return "Strong"
+        case .traps: return "Traps"
+        case .weak: return "Filtered"
         }
     }
 }
+
+// MARK: - Pure, Deterministic Feed Organizer (Validity Ranking, Active Only, Group by Pair, Macro Ticker & Deep-Link)
+
+public struct SignalFeedEntry: Identifiable, Sendable {
+    public let id: String
+    public let primarySignal: TradeSignal
+    public let validityStatus: TradeValidityStatus
+    public let groupedSignals: [TradeSignal]
+
+    public init(
+        id: String,
+        primarySignal: TradeSignal,
+        validityStatus: TradeValidityStatus,
+        groupedSignals: [TradeSignal]
+    ) {
+        self.id = id
+        self.primarySignal = primarySignal
+        self.validityStatus = validityStatus
+        self.groupedSignals = groupedSignals
+    }
+}
+
+public struct SignalFeedOrganizedResult: Sendable {
+    public let entries: [SignalFeedEntry]
+    public let hiddenInvalidCount: Int
+    public let activeCount: Int
+    public let invalidCount: Int
+}
+
+public struct SignalFeedDeepLinkResolution: Sendable, Equatable {
+    public let feedFilter: SignalFeedFilter
+    public let shouldDisableActiveOnly: Bool
+    public let selectedSymbol: String?
+    public let selectedTimeframe: Timeframe?
+}
+
+public struct MacroCatalystTickerItem: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let text: String
+    public let isUrgent: Bool
+}
+
+public enum SignalFeedOrganizer {
+    /// Sorts signals by live trade validity (`Valid · Take Now` -> `Wait · Pullback` -> `Caution · Risk` -> `Price Stale`
+    /// -> `Invalid · Do Not Trade`), optionally hides invalid setups (`activeOnly`), and optionally collapses
+    /// multi-timeframe duplicates for the same symbol into a single grouped card (`groupByPair`).
+    /// Strictly read-only & non-mutating: reads non-observed quote snapshots so live ticks never trigger full-feed redraws.
+    public static func organize(
+        signals: [TradeSignal],
+        quotesBySymbol: [String: LivePriceQuote],
+        trackedSymbols: Set<String>,
+        calendarEvents: [EconomicEvent],
+        journalStatusByCanonical: [String: JournalTradeStatus],
+        outcomeByFingerprint: [String: SignalOutcomeRecord],
+        configuredMinimumRiskReward: Double,
+        preNewsBlackoutMinutes: Int = 15,
+        postNewsWhipsawMinutes: Int = 5,
+        activeOnly: Bool,
+        groupByPair: Bool,
+        selectedTimeframeBySymbol: [String: Timeframe],
+        nowEpochSeconds: TimeInterval
+    ) -> SignalFeedOrganizedResult {
+        var assessed: [(signal: TradeSignal, status: TradeValidityStatus)] = []
+        assessed.reserveCapacity(signals.count)
+
+        var activeCount = 0
+        var invalidCount = 0
+
+        for sig in signals {
+            let quote = quotesBySymbol[sig.symbol]
+            let isTracked = trackedSymbols.contains(sig.symbol)
+            let sessionStatus: MarketSessionStatus = {
+                if let desc = WatchlistDefaults.descriptor(for: sig.symbol) {
+                    return SessionCalendar.sessionStatus(asset: desc, at: nowEpochSeconds)
+                }
+                return SessionCalendar.sessionStatus(marketClass: sig.marketClass, at: nowEpochSeconds)
+            }()
+
+            let context = TradeValidityContext(
+                nowEpochSeconds: nowEpochSeconds,
+                liveQuotePrice: quote?.price,
+                liveQuoteEpochSeconds: quote?.asOfEpochSeconds,
+                isLiveFeedTracked: isTracked,
+                isMarketOpen: sessionStatus.isOpen,
+                marketClosedReason: sessionStatus.closedReason,
+                calendarEvents: calendarEvents,
+                linkedJournalStatus: journalStatusByCanonical[CanonicalSignalKey.make(for: sig)],
+                linkedOutcomeStatus: outcomeByFingerprint[sig.fingerprint]?.status,
+                configuredMinimumRiskReward: configuredMinimumRiskReward,
+                maxQuoteStalenessSeconds: 60.0,
+                preNewsBlackoutMinutes: preNewsBlackoutMinutes,
+                postNewsWhipsawMinutes: postNewsWhipsawMinutes
+            )
+            let verdict = TradeValidityEvaluator.evaluate(signal: sig, context: context).status
+            if verdict.isInvalid {
+                invalidCount += 1
+            } else {
+                activeCount += 1
+            }
+            assessed.append((sig, verdict))
+        }
+
+        // Valid setups stay on top; Invalid · Do Not Trade sinks cleanly to the bottom.
+        assessed.sort { lhs, rhs in
+            if lhs.status.sortRank != rhs.status.sortRank {
+                return lhs.status.sortRank < rhs.status.sortRank
+            }
+            if abs(lhs.signal.confidencePercent - rhs.signal.confidencePercent) > 1e-6 {
+                return lhs.signal.confidencePercent > rhs.signal.confidencePercent
+            }
+            if abs(lhs.signal.barCloseEpochSeconds - rhs.signal.barCloseEpochSeconds) > 1e-6 {
+                return lhs.signal.barCloseEpochSeconds > rhs.signal.barCloseEpochSeconds
+            }
+            if lhs.signal.timeframe.seconds != rhs.signal.timeframe.seconds {
+                return lhs.signal.timeframe.seconds < rhs.signal.timeframe.seconds
+            }
+            return lhs.signal.fingerprint < rhs.signal.fingerprint
+        }
+
+        let visible: [(signal: TradeSignal, status: TradeValidityStatus)]
+        let hiddenInvalidCount: Int
+        if activeOnly {
+            visible = assessed.filter { !$0.status.isInvalid }
+            hiddenInvalidCount = invalidCount
+        } else {
+            visible = assessed
+            hiddenInvalidCount = 0
+        }
+
+        if !groupByPair {
+            let entries = visible.map { item in
+                SignalFeedEntry(
+                    id: item.signal.fingerprint,
+                    primarySignal: item.signal,
+                    validityStatus: item.status,
+                    groupedSignals: [item.signal]
+                )
+            }
+            return SignalFeedOrganizedResult(
+                entries: entries,
+                hiddenInvalidCount: hiddenInvalidCount,
+                activeCount: activeCount,
+                invalidCount: invalidCount
+            )
+        }
+
+        // Collapse multi-timeframe duplicates by symbol while preserving validity-ranked pair ordering.
+        var pairOrder: [String] = []
+        var itemsBySymbol: [String: [(signal: TradeSignal, status: TradeValidityStatus)]] = [:]
+        for item in visible {
+            if itemsBySymbol[item.signal.symbol] == nil {
+                pairOrder.append(item.signal.symbol)
+            }
+            itemsBySymbol[item.signal.symbol, default: []].append(item)
+        }
+
+        var entries: [SignalFeedEntry] = []
+        entries.reserveCapacity(pairOrder.count)
+
+        for symbol in pairOrder {
+            guard let group = itemsBySymbol[symbol], let best = group.first else { continue }
+
+            // Deduplicate by timeframe keeping the highest-ranked signal per timeframe.
+            var bestByTF: [Timeframe: (signal: TradeSignal, status: TradeValidityStatus)] = [:]
+            for item in group {
+                if bestByTF[item.signal.timeframe] == nil {
+                    bestByTF[item.signal.timeframe] = item
+                }
+            }
+            let sortedByTF = bestByTF.values.sorted { $0.signal.timeframe.seconds < $1.signal.timeframe.seconds }
+            let preferredTF = selectedTimeframeBySymbol[symbol]
+            let chosen = preferredTF.flatMap { tf in bestByTF[tf] } ?? best
+
+            entries.append(SignalFeedEntry(
+                id: chosen.signal.fingerprint,
+                primarySignal: chosen.signal,
+                validityStatus: chosen.status,
+                groupedSignals: sortedByTF.map(\.signal)
+            ))
+        }
+
+        return SignalFeedOrganizedResult(
+            entries: entries,
+            hiddenInvalidCount: hiddenInvalidCount,
+            activeCount: activeCount,
+            invalidCount: invalidCount
+        )
+    }
+
+    /// Consolidates repeating macro catalyst banners across signals and active calendar windows into one
+    /// deduplicated list for the collapsible top ticker.
+    public static func buildMacroCatalystItems(
+        signals: [TradeSignal],
+        imminentPreNews: PreNewsShieldStatus?,
+        calendarEvents: [EconomicEvent],
+        nowEpochSeconds: TimeInterval,
+        postNewsWhipsawMinutes: Int = 5
+    ) -> [MacroCatalystTickerItem] {
+        var out: [MacroCatalystTickerItem] = []
+        var seenNormalized: Set<String> = []
+
+        func appendUnique(id: String, text: String, isUrgent: Bool) {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let key = trimmed.lowercased()
+            guard !seenNormalized.contains(key) else { return }
+            seenNormalized.insert(key)
+            out.append(MacroCatalystTickerItem(id: id, text: trimmed, isUrgent: isUrgent))
+        }
+
+        if let shield = imminentPreNews {
+            let label = shield.isBlackoutActive
+                ? "\(shield.badgeText) · Pre-News Shield ON"
+                : shield.badgeText
+            appendUnique(id: "shield-\(shield.event.id)", text: label, isUrgent: shield.isBlackoutActive)
+        }
+
+        var exposedCurrencies: Set<String> = ["USD"]
+        for sig in signals {
+            exposedCurrencies.formUnion(TradeValidityEvaluator.resolvedExposedCurrencies(for: sig))
+        }
+        if let whipsaw = MacroSurpriseEngine.postNewsWhipsaw(
+            for: exposedCurrencies,
+            events: calendarEvents,
+            nowEpochSeconds: nowEpochSeconds,
+            whipsawMinutesAfter: postNewsWhipsawMinutes,
+            minimumImportance: .high
+        ) {
+            appendUnique(id: "whipsaw-\(whipsaw.event.id)", text: whipsaw.badgeText, isUrgent: true)
+        }
+
+        for sig in signals {
+            if let pre = sig.preNewsBadge {
+                appendUnique(id: "pre-\(pre.lowercased())", text: pre, isUrgent: true)
+            }
+            if let post = sig.postNewsCatalystBadge {
+                appendUnique(id: "post-\(post.lowercased())", text: post, isUrgent: false)
+            }
+        }
+
+        return out
+    }
+
+    /// Resolves tab filter, `Active Only` override, and grouped-pair timeframe selection so notification
+    /// deep-links always reveal and scroll to the target signal card.
+    public static func resolveDeepLink(
+        fingerprint: String,
+        category: SignalCategory?,
+        allSignals: [TradeSignal],
+        currentActiveOnly: Bool
+    ) -> SignalFeedDeepLinkResolution {
+        let target = allSignals.first { $0.fingerprint == fingerprint }
+        let effectiveCategory = target?.category ?? category
+
+        let resolvedFilter: SignalFeedFilter
+        switch effectiveCategory {
+        case .trapAlert:
+            resolvedFilter = .traps
+        case .weakSignal:
+            resolvedFilter = .weak
+        case .strongSignal, .none:
+            resolvedFilter = .strong
+        }
+
+        return SignalFeedDeepLinkResolution(
+            feedFilter: resolvedFilter,
+            shouldDisableActiveOnly: currentActiveOnly,
+            selectedSymbol: target?.symbol,
+            selectedTimeframe: target?.timeframe
+        )
+    }
+}
+
+// MARK: - Isolated Live Quote Leaf Views (Zero Full-Feed Redraws on Ticks)
+
+private struct SignalsWatchlistTickerChipLeaf: View {
+    let asset: AssetDescriptor
+    let cachedCandles: [Candle]
+    let livePriceService: LivePriceService
+    let palette: ConfluencePalette
+    let onTap: () -> Void
+
+    var body: some View {
+        let liveQuote = livePriceService.slot(for: asset.symbol).quote
+        let lastPrice = liveQuote?.price ?? cachedCandles.last?.close
+        let changePct: Double? = {
+            if let qPct = liveQuote?.changePercent, qPct.isFinite {
+                return qPct
+            }
+            guard let first = cachedCandles.first?.open, first > 0, let last = lastPrice else { return nil }
+            return ((last - first) / first) * 100.0
+        }()
+        let isPositive = (changePct ?? 0) >= 0
+        let prefix = (asset.marketClass == .forex) ? "" : "$"
+        let priceText: String = {
+            guard let p = lastPrice else { return "—" }
+            let prec = PriceFormatHelper.precision(for: asset.symbol, marketClass: asset.marketClass, referencePrice: p)
+            return "\(prefix)\(prec.format(p))"
+        }()
+
+        Button(action: onTap) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(asset.symbol)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(palette.primaryInk)
+                    .lineLimit(1)
+
+                HStack(spacing: 5) {
+                    Text(priceText)
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(palette.primaryInk.opacity(0.90))
+                        .lineLimit(1)
+                    if let pct = changePct {
+                        Text(String(format: "%+.1f%%", pct))
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(isPositive ? palette.longEmerald : palette.shortCrimson)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 15, glowIntensity: 0.08)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct SignalsOverviewRowLeaf: View {
+    let asset: AssetDescriptor
+    let cachedCandles: [Candle]
+    let livePriceService: LivePriceService
+    let palette: ConfluencePalette
+
+    var body: some View {
+        let price = livePriceService.slot(for: asset.symbol).quote?.price ?? cachedCandles.last?.close
+        let prec = PriceFormatHelper.precision(for: asset.symbol, marketClass: asset.marketClass, referencePrice: price)
+        let changePct: Double? = {
+            guard let p = price, p > 0, let anchor = cachedCandles.suffix(24).first?.open, anchor > 0 else { return nil }
+            let pct = ((p - anchor) / anchor) * 100.0
+            return pct.isFinite ? pct : nil
+        }()
+        let shortName: String = {
+            if asset.symbol.hasSuffix("/USDT") { return String(asset.symbol.dropLast(5)) }
+            if asset.symbol == "US500" { return "S&P 500" }
+            if asset.symbol == "NAS100" { return "Nasdaq" }
+            return asset.symbol
+        }()
+
+        HStack(spacing: 5) {
+            AssetBadgeIcon(symbol: asset.symbol, marketClass: asset.marketClass, palette: palette, size: 14)
+            Text(shortName)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(palette.primaryInk)
+                .lineLimit(1)
+            Spacer(minLength: 2)
+            Text(price.map { prec.format($0) } ?? "—")
+                .font(.system(size: 10, weight: .bold).monospacedDigit())
+                .foregroundStyle(palette.primaryInk)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            if let pct = changePct {
+                let isUp = pct >= 0
+                Text("\(isUp ? "+" : "")\(String(format: "%.2f", pct))%")
+                    .font(.system(size: 9, weight: .bold).monospacedDigit())
+                    .foregroundStyle(isUp ? palette.longEmerald : palette.shortCrimson)
+                    .lineLimit(1)
+            }
+        }
+    }
+}
+
+// MARK: - Signals Feed Tab View
 
 public struct SignalsTabView: View {
     @Bindable var coordinator: MarketScannerCoordinator
@@ -28,13 +402,21 @@ public struct SignalsTabView: View {
 
     @State private var selectedMarket: MarketClass? = nil // nil == All
     @State private var feedFilter: SignalFeedFilter = .strong
+    /// Keeps `Invalid · Do Not Trade` cards visible & sunk to bottom by default (`false`).
+    @State private var activeOnly: Bool = false
+    /// Optional multi-timeframe pair grouping collapsing duplicate timeframes into one card.
+    @AppStorage("confluence.signals.groupByPair") private var groupByPair: Bool = false
+    @State private var selectedGroupedTimeframeByPair: [String: Timeframe] = [:]
+    @State private var isMacroTickerExpanded: Bool = false
+
     @State private var expandedSignalIDs: Set<String> = []
     @State private var chartSignal: TradeSignal?
     @State private var quickChartAsset: AssetDescriptor?
     @State private var sizerSignal: TradeSignal?
     @State private var orderFlowPayload: OrderFlowSheetPayload?
     @State private var glossaryQuery: GlossarySheetQuery?
-    @State private var preNewsTick: Date = Date()
+    /// Single coarse 30s tick for feed validity ordering & macro ticker freshness (zero per-card 1s timers).
+    @State private var feedValidityTick: Date = Date()
 
     // Signal Deletion & Multi-Select State
     @State private var isSelecting: Bool = false
@@ -63,41 +445,30 @@ public struct SignalsTabView: View {
         }
     }
 
-    private var filteredSignals: [TradeSignal] {
-        coordinator.displaySignals.filter { sig in
-            guard sig.confidencePercent >= 50.0 else { return false }
-            if let market = selectedMarket, sig.marketClass != market {
-                return false
-            }
-            switch feedFilter {
-            case .strong: return sig.category == .strongSignal && sig.confidencePercent >= 70.0
-            case .traps: return sig.category == .trapAlert && sig.confidencePercent >= 50.0
-            case .weak: return sig.category == .weakSignal && sig.confidencePercent >= 50.0
-            }
+    private func categoryMatches(_ sig: TradeSignal, filter: SignalFeedFilter) -> Bool {
+        guard sig.confidencePercent >= 50.0 else { return false }
+        if let market = selectedMarket, sig.marketClass != market {
+            return false
+        }
+        switch filter {
+        case .strong: return sig.category == .strongSignal && sig.confidencePercent >= 70.0
+        case .traps: return sig.category == .trapAlert && sig.confidencePercent >= 50.0
+        case .weak: return sig.category == .weakSignal && sig.confidencePercent >= 50.0
         }
     }
 
+    private var filteredSignals: [TradeSignal] {
+        coordinator.displaySignals.filter { categoryMatches($0, filter: feedFilter) }
+    }
+
     private var hasActiveCrisis: Bool {
-        let now = Date().timeIntervalSince1970
+        let now = feedValidityTick.timeIntervalSince1970
         let activeTF = coordinator.settings.payload.entryTimeframe
         return coordinator.signals.contains { sig in
             sig.regime == .crisis
             && sig.timeframe == activeTF
-            && (now - sig.generatedAtEpochSeconds) <= max(activeTF.seconds * 3.0, 7_200.0)
+            && (now - sig.barCloseEpochSeconds) <= max(activeTF.seconds * 3.0, 7_200.0)
         }
-    }
-
-    private var isAnySheetPresented: Bool {
-        chartSignal != nil
-            || quickChartAsset != nil
-            || sizerSignal != nil
-            || orderFlowPayload != nil
-            || glossaryQuery != nil
-            || coordinator.isNotificationInboxPresented
-    }
-
-    private var liveSentiment: MarketSentimentSnapshot {
-        MarketSentimentSnapshot.compute(from: coordinator.signals)
     }
 
     /// Active watchlist instruments shown in the compact horizontal Liquid Glass ticker strip.
@@ -138,36 +509,74 @@ public struct SignalsTabView: View {
         return Array(chosen.prefix(4))
     }
 
+    private var trackedSymbolsSnapshot: Set<String> {
+        guard coordinator.livePriceService.isForegroundActive else { return [] }
+        let tradFiOn = coordinator.settings.payload.tradFiLiveFeedMode != .off
+        let cryptoOn = coordinator.settings.payload.cryptoLiveFeedMode != .off
+        return Set(coordinator.livePriceService.activeSymbols.filter { sym in
+            let isCrypto = WatchlistDefaults.descriptor(for: sym)?.marketClass == .crypto
+            return isCrypto ? cryptoOn : tradFiOn
+        })
+    }
+
     public var body: some View {
-        let _ = preNewsTick
+        let now = feedValidityTick.timeIntervalSince1970
+        let baseFiltered = filteredSignals
+        let journalStatusByCanonical: [String: JournalTradeStatus] = Dictionary(
+            coordinator.journalCoordinator.allEntries
+                .filter { !$0.isLookaheadQuarantined }
+                .map { ($0.effectiveCanonicalKey, $0.status) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let organized = SignalFeedOrganizer.organize(
+            signals: baseFiltered,
+            quotesBySymbol: coordinator.livePriceService.quotes,
+            trackedSymbols: trackedSymbolsSnapshot,
+            calendarEvents: coordinator.calendarEvents,
+            journalStatusByCanonical: journalStatusByCanonical,
+            outcomeByFingerprint: coordinator.outcomeBySignalId,
+            configuredMinimumRiskReward: coordinator.settings.payload.minimumRiskReward,
+            preNewsBlackoutMinutes: 15,
+            postNewsWhipsawMinutes: 5,
+            activeOnly: activeOnly,
+            groupByPair: groupByPair,
+            selectedTimeframeBySymbol: selectedGroupedTimeframeByPair,
+            nowEpochSeconds: now
+        )
+        let macroItems = SignalFeedOrganizer.buildMacroCatalystItems(
+            signals: baseFiltered,
+            imminentPreNews: coordinator.imminentPreNewsEvent,
+            calendarEvents: coordinator.calendarEvents,
+            nowEpochSeconds: now,
+            postNewsWhipsawMinutes: 5
+        )
+        let visibleEntries = organized.entries
+
         NavigationStack {
             ZStack {
                 ObsidianSovereignBackdropView(palette: palette)
 
                 ScrollViewReader { proxy in
                     ScrollView {
-                        VStack(spacing: 13) {
-                            // 1. Clean Minimalist Liquid Glass Header (Confluence + Scan pill + Bell + Menu)
+                        VStack(spacing: 12) {
+                            // 1. Zero-Clip 390pt Header (Confluence + Scan pill + Bell + Menu)
                             if isSelecting {
                                 selectionHeaderBar
                             } else {
-                                editorialHeader
+                                editorialHeader(visibleCount: visibleEntries.count)
                             }
 
-                            // 2. Horizontal Scrolling Liquid Glass Watchlist Ticker Chips
+                            // 2. Horizontal Scrolling Watchlist Ticker Chips (Isolated per-symbol live leaves)
                             liquidWatchlistTickerStrip
 
-                            // 3. Timeframe Capsule Bar (15m · 30m · 1H · 4H · 1D) + Category Tabs (Strong 70%+ / Traps 50%+ / Filtered 50%+)
-                            timeframeAndFilterRibbon
+                            // 3. Timeframe Capsule Bar + Zero-Clip Category Tabs + Active Only / Group by Pair Strip
+                            timeframeAndFilterRibbon(hiddenInvalidCount: organized.hiddenInvalidCount)
 
-                            // 4. Contextual Compact Alerts (only when genuinely active right now)
-                            if let shield = coordinator.imminentPreNewsEvent, shield.isBlackoutActive {
-                                compactAlertBanner(
-                                    icon: "exclamationmark.shield.fill",
-                                    text: "\(shield.badgeText) · Pre-News Shield ON",
-                                    accent: palette.trapAmber
-                                )
+                            // 4. Consolidated Collapsible Macro Catalysts Ticker (zero repeating card banners)
+                            if !macroItems.isEmpty {
+                                macroCatalystTicker(items: macroItems)
                             }
+
                             if hasActiveCrisis {
                                 compactAlertBanner(
                                     icon: "bolt.trianglebadge.exclamationmark.fill",
@@ -196,28 +605,43 @@ public struct SignalsTabView: View {
                                 .sovereignGlassCard(palette: palette, accent: palette.trapAmber, cornerRadius: 14, glowIntensity: 0.12)
                             }
 
-                            // 5. Signals Feed (LazyVStack)
+                            // 5. Signals Feed (LazyVStack, valid setups on top, invalid sunk below)
                             LazyVStack(spacing: 14) {
-                                if coordinator.isScanning && filteredSignals.isEmpty {
+                                if coordinator.isScanning && baseFiltered.isEmpty {
                                     ForEach(0..<2, id: \.self) { _ in
                                         skeletonCard
                                     }
-                                } else if filteredSignals.isEmpty {
+                                } else if visibleEntries.isEmpty && organized.hiddenInvalidCount > 0 {
+                                    allHiddenByActiveOnlyView(hiddenCount: organized.hiddenInvalidCount)
+                                } else if visibleEntries.isEmpty {
                                     emptyStateView
                                 } else {
-                                    let journalStatusByCanonical: [String: JournalTradeStatus] = Dictionary(
-                                        coordinator.journalCoordinator.allEntries
-                                            .filter { !$0.isLookaheadQuarantined }
-                                            .map { ($0.effectiveCanonicalKey, $0.status) },
-                                        uniquingKeysWith: { first, _ in first }
-                                    )
-                                    ForEach(filteredSignals) { sig in
+                                    ForEach(visibleEntries) { entry in
+                                        let sig = entry.primarySignal
                                         let isHighlighted = (coordinator.highlightedSignalFingerprint == sig.fingerprint)
                                         let isRowSelected = selectedFingerprints.contains(sig.fingerprint)
                                         let brokerOffset = coordinator.settings.brokerOffset(for: sig.symbol)
                                         let adjLevels = coordinator.settings.displayLevels(for: sig)
                                         let isBrokerAdj = coordinator.settings.payload.showBrokerAdjustedLevels && brokerOffset != nil
                                         let linkedJournalStatus = journalStatusByCanonical[CanonicalSignalKey.make(for: sig)]
+                                        let tfOptions: [SignalTimeframeOption] = groupByPair && entry.groupedSignals.count > 1
+                                            ? entry.groupedSignals.map { optionSig in
+                                                SignalTimeframeOption(
+                                                    id: optionSig.fingerprint,
+                                                    timeframe: optionSig.timeframe,
+                                                    isSelected: optionSig.timeframe == sig.timeframe,
+                                                    onSelect: {
+                                                        if reduceMotion {
+                                                            selectedGroupedTimeframeByPair[sig.symbol] = optionSig.timeframe
+                                                        } else {
+                                                            withAnimation(.snappy(duration: 0.18)) {
+                                                                selectedGroupedTimeframeByPair[sig.symbol] = optionSig.timeframe
+                                                            }
+                                                        }
+                                                    }
+                                                )
+                                            }
+                                            : []
 
                                         SignalCardView(
                                             signal: sig,
@@ -284,7 +708,8 @@ public struct SignalsTabView: View {
                                             linkedJournalStatus: linkedJournalStatus,
                                             configuredMinimumRiskReward: coordinator.settings.payload.minimumRiskReward,
                                             preNewsBlackoutMinutes: 15,
-                                            postNewsWhipsawMinutes: 5
+                                            postNewsWhipsawMinutes: 5,
+                                            groupedTimeframeOptions: tfOptions
                                         )
                                         .id(sig.fingerprint)
                                         .overlay(
@@ -295,19 +720,20 @@ public struct SignalsTabView: View {
                                 }
                             }
 
-                            // 7. Bottom Dual Summary Cards (Market Overview + Active Alerts)
+                            // 6. Bottom Dual Summary Cards (Market Overview + Active Alerts)
                             bottomDualSummaryCards
                                 .padding(.top, 2)
                         }
                         .padding(.horizontal, 14)
                         .padding(.top, 6)
-                        .padding(.bottom, isSelecting ? 86 : 12)
+                        .padding(.bottom, isSelecting ? 86 : 16)
                     }
-                    .contentMargins(.bottom, 108, for: .scrollContent)
+                    .contentMargins(.bottom, 112, for: .scrollContent)
                     .refreshable {
                         await coordinator.scanAllMarkets()
                     }
                     .onAppear {
+                        feedValidityTick = Date()
                         handlePendingDeepLink(coordinator.pendingDeepLink, proxy: proxy)
                     }
                     .onChange(of: coordinator.pendingDeepLink) { _, link in
@@ -323,7 +749,7 @@ public struct SignalsTabView: View {
             .toolbar(.hidden, for: .navigationBar)
             .safeAreaInset(edge: .bottom) {
                 if isSelecting {
-                    multiSelectActionBar
+                    multiSelectActionBar(visibleFingerprints: Set(visibleEntries.map(\.primarySignal.fingerprint)))
                         .padding(.bottom, 92)
                 }
             }
@@ -333,7 +759,7 @@ public struct SignalsTabView: View {
                 titleVisibility: .visible
             ) {
                 Button("Delete Selected (\(selectedFingerprints.count))", role: .destructive) {
-                    withAnimation(.easeInOut(duration: 0.2)) {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
                         coordinator.deleteSignals(fingerprints: selectedFingerprints)
                         expandedSignalIDs.subtract(selectedFingerprints)
                         exitSelectionMode()
@@ -349,9 +775,9 @@ public struct SignalsTabView: View {
                 titleVisibility: .visible
             ) {
                 Button("Delete \(feedFilter.rawValue)", role: .destructive) {
-                    withAnimation(.easeInOut(duration: 0.2)) {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
                         if selectedMarket != nil {
-                            let fps = Set(filteredSignals.map(\.fingerprint))
+                            let fps = Set(baseFiltered.map(\.fingerprint))
                             coordinator.deleteSignals(fingerprints: fps)
                             expandedSignalIDs.subtract(fps)
                         } else {
@@ -370,7 +796,7 @@ public struct SignalsTabView: View {
                 titleVisibility: .visible
             ) {
                 Button("Delete All Signals", role: .destructive) {
-                    withAnimation(.easeInOut(duration: 0.2)) {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
                         coordinator.deleteAllSignals()
                         expandedSignalIDs.removeAll()
                         exitSelectionMode()
@@ -422,36 +848,39 @@ public struct SignalsTabView: View {
                         }
                 }
             }
-            .task(id: coordinator.imminentPreNewsEvent?.event.id) {
-                guard coordinator.imminentPreNewsEvent != nil else { return }
-                while !Task.isCancelled && coordinator.imminentPreNewsEvent != nil {
+            .task(id: isTabActive) {
+                guard isTabActive else { return }
+                while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(30))
-                    preNewsTick = Date()
+                    if !Task.isCancelled {
+                        feedValidityTick = Date()
+                    }
                 }
             }
         }
     }
 
-    // MARK: - 1. Minimalist Liquid Glass Header
+    // MARK: - 1. Zero-Clip 390pt Header
 
-    private var editorialHeader: some View {
+    private func editorialHeader(visibleCount: Int) -> some View {
         let isDarkActive = (coordinator.settings.payload.appearanceMode == .dark)
             || (coordinator.settings.payload.appearanceMode == .system && colorScheme == .dark)
 
-        return HStack(spacing: 10) {
+        return HStack(spacing: 8) {
             Text("Confluence")
-                .font(.system(size: 28, weight: .bold))
+                .font(.system(size: 26, weight: .bold))
                 .foregroundStyle(palette.primaryInk)
                 .lineLimit(1)
+                .minimumScaleFactor(0.76)
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 4)
 
-            HStack(spacing: 8) {
-                // Frosted Liquid Glass Pill Scan Button
+            HStack(spacing: 7) {
+                // Zero-clip Scan Pill Button (fixedSize prevents "S..." truncation on 390pt)
                 Button {
                     Task { await coordinator.scanAllMarkets() }
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         if coordinator.isScanning {
                             ProgressView()
                                 .controlSize(.small)
@@ -464,16 +893,19 @@ public struct SignalsTabView: View {
                         Text(coordinator.isScanning ? "Scanning" : "Scan")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(palette.primaryInk)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 12)
                     .frame(height: 36)
                     .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 18, glowIntensity: 0.10)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(.plain)
                 .disabled(coordinator.isScanning)
                 .accessibilityLabel("Scan live markets")
 
-                // Circular Liquid Glass Notification Bell
+                // Notification Bell
                 Button {
                     coordinator.isNotificationInboxPresented = true
                 } label: {
@@ -487,7 +919,7 @@ public struct SignalsTabView: View {
                         if coordinator.unreadNotificationCount > 0 {
                             Text(coordinator.unreadNotificationCount > 99 ? "99+" : "\(coordinator.unreadNotificationCount)")
                                 .font(.system(size: 9, weight: .bold).monospacedDigit())
-                                .foregroundStyle(.white)
+                                .foregroundStyle(palette.onDestructiveInk)
                                 .padding(.horizontal, 4.5)
                                 .padding(.vertical, 1.5)
                                 .background(palette.shortCrimson, in: Capsule())
@@ -498,7 +930,7 @@ public struct SignalsTabView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("Notifications, \(coordinator.unreadNotificationCount) unread")
 
-                // Clean Overflow Menu (Light/Dark + Select + Delete)
+                // Overflow Menu (Light/Dark + Feed Toggles + Select + Delete)
                 Menu {
                     Button {
                         coordinator.settings.toggleDarkLightMode(currentlyDark: isDarkActive)
@@ -509,14 +941,28 @@ public struct SignalsTabView: View {
                     Divider()
 
                     Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
+                        activeOnly.toggle()
+                    } label: {
+                        Label(activeOnly ? "Show Invalid Signals" : "Active Only (Hide Invalid)", systemImage: activeOnly ? "eye" : "line.3.horizontal.decrease.circle")
+                    }
+
+                    Button {
+                        groupByPair.toggle()
+                    } label: {
+                        Label(groupByPair ? "Ungroup Timeframes" : "Group by Pair", systemImage: groupByPair ? "rectangle.stack.badge.minus" : "rectangle.stack")
+                    }
+
+                    Divider()
+
+                    Button {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
                             isSelecting = true
                             selectedFingerprints.removeAll()
                         }
                     } label: {
                         Label("Select Signals", systemImage: "checkmark.circle")
                     }
-                    .disabled(filteredSignals.isEmpty)
+                    .disabled(visibleCount == 0)
 
                     Button(role: .destructive) {
                         confirmDeleteCurrentTab = true
@@ -559,72 +1005,43 @@ public struct SignalsTabView: View {
         .padding(.vertical, 6)
     }
 
-    // MARK: - 2. Horizontal Scrolling Liquid Glass Watchlist Ticker Strip
+    // MARK: - 2. Horizontal Scrolling Watchlist Ticker Strip (Isolated Leaf Views)
 
     private var liquidWatchlistTickerStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
                 ForEach(heroAssets) { asset in
-                    liquidTickerChip(for: asset)
+                    SignalsWatchlistTickerChipLeaf(
+                        asset: asset,
+                        cachedCandles: coordinator.cachedCandles(for: asset.symbol),
+                        livePriceService: coordinator.livePriceService,
+                        palette: palette
+                    ) {
+                        quickChartAsset = asset
+                    }
                 }
             }
             .padding(.vertical, 2)
         }
     }
 
-    private func liquidTickerChip(for asset: AssetDescriptor) -> some View {
-        let liveQuote = coordinator.livePriceService.latest(for: asset.symbol)
-        let candles = coordinator.cachedCandles(for: asset.symbol)
-        let lastPrice = liveQuote?.price ?? candles.last?.close
-        let changePct: Double? = {
-            if let qPct = liveQuote?.changePercent, qPct.isFinite {
-                return qPct
-            }
-            guard let first = candles.first?.open, first > 0, let last = lastPrice else { return nil }
-            return ((last - first) / first) * 100.0
-        }()
-        let isPositive = (changePct ?? 0) >= 0
-        let prefix = (asset.marketClass == .forex) ? "" : "$"
-        let priceText: String = {
-            guard let p = lastPrice else { return "—" }
-            let prec = PriceFormatHelper.precision(for: asset.symbol, marketClass: asset.marketClass, referencePrice: p)
-            return "\(prefix)\(prec.format(p))"
-        }()
+    // MARK: - 3. Timeframe Capsule Bar, Zero-Clip Category Tabs & Feed Toggles
 
-        return Button {
-            quickChartAsset = asset
-        } label: {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(asset.symbol)
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(palette.primaryInk)
-                    .lineLimit(1)
+    private func timeframeAndFilterRibbon(hiddenInvalidCount: Int) -> some View {
+        let countStrong = coordinator.displaySignals.filter { categoryMatches($0, filter: .strong) }.count
+        let countTraps = coordinator.displaySignals.filter { categoryMatches($0, filter: .traps) }.count
+        let countWeak = coordinator.displaySignals.filter { categoryMatches($0, filter: .weak) }.count
 
-                HStack(spacing: 5) {
-                    Text(priceText)
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(palette.primaryInk.opacity(0.90))
-                        .lineLimit(1)
-                    if let pct = changePct {
-                        Text(String(format: "%+.1f%%", pct))
-                            .font(.caption2.weight(.bold).monospacedDigit())
-                            .foregroundStyle(isPositive ? palette.longEmerald : palette.shortCrimson)
-                            .lineLimit(1)
-                    }
-                }
+        func countFor(_ filter: SignalFeedFilter) -> Int {
+            switch filter {
+            case .strong: return countStrong
+            case .traps: return countTraps
+            case .weak: return countWeak
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 15, glowIntensity: 0.08)
         }
-        .buttonStyle(.plain)
-    }
 
-    // MARK: - 3. Frosted Capsule Timeframe Bar & Category Tabs
-
-    private var timeframeAndFilterRibbon: some View {
-        VStack(spacing: 10) {
-            // Frosted Glass Timeframe Capsule Bar (wired directly to handleEntryTimeframeChanged!)
+        return VStack(spacing: 9) {
+            // Row A: Frosted Glass Timeframe Capsule Bar
             HStack(spacing: 3) {
                 ForEach(Timeframe.allCases, id: \.self) { tf in
                     let isSelected = (coordinator.settings.payload.entryTimeframe == tf)
@@ -651,31 +1068,25 @@ public struct SignalsTabView: View {
             .padding(4)
             .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 24, glowIntensity: 0.08)
 
-            // Airy Category Tabs: Strong 70%+ | Traps 50%+ | Filtered 50%+ + Filter Sliders Menu
+            // Row B: Zero-Clip Category Tabs (Strong | Traps | Filtered)
             HStack(spacing: 6) {
                 ForEach(SignalFeedFilter.allCases) { f in
                     let isSelected = (feedFilter == f)
-                    let count: Int = {
-                        coordinator.displaySignals.filter { sig in
-                            guard sig.confidencePercent >= 50.0 else { return false }
-                            if let m = selectedMarket, sig.marketClass != m { return false }
-                            switch f {
-                            case .strong: return sig.category == .strongSignal && sig.confidencePercent >= 70.0
-                            case .traps: return sig.category == .trapAlert && sig.confidencePercent >= 50.0
-                            case .weak: return sig.category == .weakSignal && sig.confidencePercent >= 50.0
-                            }
-                        }.count
-                    }()
+                    let count = countFor(f)
                     Button {
-                        withAnimation(.snappy(duration: 0.2)) {
+                        if reduceMotion {
                             feedFilter = f
+                        } else {
+                            withAnimation(.snappy(duration: 0.2)) {
+                                feedFilter = f
+                            }
                         }
                     } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 5) {
                             Text(f.chipLabel)
-                                .font(.caption.weight(isSelected ? .bold : .medium))
+                                .font(.caption.weight(isSelected ? .bold : .semibold))
                                 .lineLimit(1)
-                                .minimumScaleFactor(0.85)
+                                .fixedSize(horizontal: true, vertical: false)
                             if count > 0 {
                                 Text("\(count)")
                                     .font(.system(size: 10, weight: .bold).monospacedDigit())
@@ -683,83 +1094,258 @@ public struct SignalsTabView: View {
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 1)
                                     .background(
-                                        Capsule().fill(palette.champagneGold.opacity(isSelected ? 0.14 : 0.08))
+                                        Capsule().fill(palette.champagneGold.opacity(isSelected ? 0.16 : 0.08))
                                     )
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                         }
                         .foregroundStyle(isSelected ? palette.primaryInk : palette.secondaryInk)
-                        .padding(.horizontal, 11)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 8)
                         .padding(.vertical, 8)
                         .background {
                             if isSelected {
                                 Capsule()
-                                    .fill(palette.isLight ? Color.white.opacity(0.92) : palette.elevatedSurface.opacity(0.9))
-                                    .overlay(Capsule().strokeBorder(Color.white.opacity(palette.isLight ? 0.95 : 0.22), lineWidth: 1))
-                                    .shadow(color: Color.black.opacity(palette.isLight ? 0.06 : 0.25), radius: 8, y: 3)
+                                    .fill(palette.isLight ? Color.white.opacity(0.92) : palette.elevatedSurface.opacity(0.95))
+                                    .overlay(Capsule().strokeBorder(palette.champagneGold.opacity(0.45), lineWidth: 0.9))
+                                    .shadow(color: Color.black.opacity(palette.isLight ? 0.06 : 0.25), radius: 6, y: 2)
+                            } else {
+                                Capsule()
+                                    .fill(palette.elevatedSurface.opacity(0.45))
+                                    .overlay(Capsule().strokeBorder(palette.border.opacity(0.55), lineWidth: 0.6))
                             }
                         }
                     }
                     .buttonStyle(.plain)
                 }
+            }
 
-                Spacer(minLength: 2)
-
-                // Compact Market & Density Filter Menu
-                Menu {
-                    Section("Market Class") {
-                        Button {
-                            selectedMarket = nil
-                        } label: {
-                            if selectedMarket == nil {
-                                Label("All Markets", systemImage: "checkmark")
-                            } else {
-                                Text("All Markets")
+            // Row C: Compact Feed Controls (Active Only + Group by Pair + Market/Density Filter)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    // Active Only Toggle (default OFF so Invalid cards remain visible & sunk)
+                    Button {
+                        if reduceMotion {
+                            activeOnly.toggle()
+                        } else {
+                            withAnimation(.snappy(duration: 0.2)) {
+                                activeOnly.toggle()
                             }
                         }
-                        ForEach(MarketClass.allCases, id: \.self) { market in
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: activeOnly ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: 10.5, weight: .bold))
+                            Text(activeOnly && hiddenInvalidCount > 0 ? "Active Only (\(hiddenInvalidCount) hidden)" : "Active Only")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .foregroundStyle(activeOnly ? palette.onAccentInk : palette.secondaryInk)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            activeOnly ? palette.champagneGold : palette.elevatedSurface.opacity(0.78),
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(activeOnly ? palette.champagneGold : palette.border, lineWidth: 0.7)
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    // Group by Pair Toggle (multi-timeframe collapse)
+                    Button {
+                        if reduceMotion {
+                            groupByPair.toggle()
+                        } else {
+                            withAnimation(.snappy(duration: 0.2)) {
+                                groupByPair.toggle()
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: groupByPair ? "rectangle.stack.fill" : "rectangle.stack")
+                                .font(.system(size: 10.5, weight: .bold))
+                            Text("Group by Pair")
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .foregroundStyle(groupByPair ? palette.onAccentInk : palette.secondaryInk)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            groupByPair ? palette.champagneGold : palette.elevatedSurface.opacity(0.78),
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(groupByPair ? palette.champagneGold : palette.border, lineWidth: 0.7)
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    // Market Class & Card Density Menu
+                    Menu {
+                        Section("Market Class") {
                             Button {
-                                selectedMarket = market
+                                selectedMarket = nil
                             } label: {
-                                if selectedMarket == market {
-                                    Label(market.displayName, systemImage: "checkmark")
+                                if selectedMarket == nil {
+                                    Label("All Markets", systemImage: "checkmark")
                                 } else {
-                                    Text(market.displayName)
+                                    Text("All Markets")
+                                }
+                            }
+                            ForEach(MarketClass.allCases, id: \.self) { market in
+                                Button {
+                                    selectedMarket = market
+                                } label: {
+                                    if selectedMarket == market {
+                                        Label(market.displayName, systemImage: "checkmark")
+                                    } else {
+                                        Text(market.displayName)
+                                    }
                                 }
                             }
                         }
-                    }
-                    Section("Card Density") {
-                        ForEach(CardDensity.allCases, id: \.self) { d in
-                            Button {
-                                coordinator.settings.payload.cardDensity = d
-                            } label: {
-                                if coordinator.settings.payload.cardDensity == d {
-                                    Label(d.rawValue, systemImage: "checkmark")
-                                } else {
-                                    Text(d.rawValue)
+                        Section("Card Density") {
+                            ForEach(CardDensity.allCases, id: \.self) { d in
+                                Button {
+                                    coordinator.settings.payload.cardDensity = d
+                                } label: {
+                                    if coordinator.settings.payload.cardDensity == d {
+                                        Label(d.rawValue, systemImage: "checkmark")
+                                    } else {
+                                        Text(d.rawValue)
+                                    }
                                 }
                             }
                         }
-                    }
-                } label: {
-                    Image(systemName: "line.3.horizontal.decrease.circle")
-                        .font(.system(size: 16, weight: .medium))
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "line.3.horizontal.decrease.circle")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(selectedMarket?.displayName ?? "All Markets")
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
                         .foregroundStyle(selectedMarket != nil ? palette.champagneGold : palette.secondaryInk)
-                        .frame(width: 32, height: 32)
-                        .sovereignGlassCard(palette: palette, accent: selectedMarket != nil ? palette.champagneGold : nil, cornerRadius: 16, glowIntensity: 0.08)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(palette.elevatedSurface.opacity(0.78), in: Capsule())
+                        .overlay(
+                            Capsule().strokeBorder(selectedMarket != nil ? palette.champagneGold.opacity(0.6) : palette.border, lineWidth: 0.7)
+                        )
+                    }
+                    .accessibilityLabel("Filter markets and card density")
                 }
-                .accessibilityLabel("Filter markets and card density")
+                .padding(.vertical, 1)
             }
         }
     }
 
-    // MARK: - 7. Bottom Dual Summary Cards (Market Overview + Active Alerts)
+    // MARK: - 4. Consolidated Collapsible Top Macro Catalysts Ticker
+
+    private func macroCatalystTicker(items: [MacroCatalystTickerItem]) -> some View {
+        let hasUrgent = items.contains(where: \.isUrgent)
+        let accent = hasUrgent ? palette.trapAmber : palette.champagneGold
+        let headline = items.first?.text ?? ""
+
+        return VStack(alignment: .leading, spacing: 8) {
+            Button {
+                if reduceMotion {
+                    isMacroTickerExpanded.toggle()
+                } else {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        isMacroTickerExpanded.toggle()
+                    }
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: hasUrgent ? "exclamationmark.shield.fill" : "calendar.badge.clock")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(accent)
+
+                    Text("Macro")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(accent)
+                        .fixedSize(horizontal: true, vertical: false)
+
+                    Text("\(items.count)")
+                        .font(.system(size: 9.5, weight: .bold).monospacedDigit())
+                        .foregroundStyle(palette.onAccentInk)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(accent, in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
+
+                    if !isMacroTickerExpanded {
+                        Text(headline)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(palette.primaryInk)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(palette.secondaryInk)
+                        .rotationEffect(.degrees(isMacroTickerExpanded ? 180 : 0))
+                        .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: isMacroTickerExpanded)
+                }
+            }
+            .buttonStyle(.plain)
+
+            if isMacroTickerExpanded {
+                Divider().overlay(palette.hairlineDivider)
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(items) { item in
+                        HStack(alignment: .top, spacing: 6) {
+                            Circle()
+                                .fill(item.isUrgent ? palette.trapAmber : palette.champagneGold)
+                                .frame(width: 5, height: 5)
+                                .padding(.top, 5)
+                            Text(item.text)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(palette.primaryInk)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    HStack {
+                        Spacer()
+                        Button {
+                            onSelectTab(1)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("Open Economic Calendar")
+                                    .font(.caption2.weight(.bold))
+                                Image(systemName: "arrow.right")
+                                    .font(.system(size: 9, weight: .bold))
+                            }
+                            .foregroundStyle(palette.champagneGold)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.top, 2)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .sovereignGlassCard(palette: palette, accent: accent, cornerRadius: 13, glowIntensity: 0.14)
+    }
+
+    // MARK: - 6. Bottom Dual Summary Cards (Market Overview + Active Alerts)
 
     private var bottomDualSummaryCards: some View {
         let alerts = liveActiveAlerts
 
         return HStack(alignment: .top, spacing: 10) {
-            // Left: Market Overview
+            // Left: Market Overview (Isolated per-symbol live leaves)
             Button {
                 onSelectTab(2)
             } label: {
@@ -781,11 +1367,15 @@ public struct SignalsTabView: View {
 
                     VStack(spacing: 6) {
                         ForEach(overviewAssets) { asset in
-                            overviewRow(for: asset)
+                            SignalsOverviewRowLeaf(
+                                asset: asset,
+                                cachedCandles: coordinator.cachedCandles(for: asset.symbol),
+                                livePriceService: coordinator.livePriceService,
+                                palette: palette
+                            )
                         }
                     }
 
-                    // Subtle golden wave footer silhouette
                     MiniGlowingSparkline(
                         values: coordinator.cachedCandles(for: overviewAssets.first?.symbol ?? "BTC/USDT").suffix(16).map(\.close),
                         accent: palette.champagneGold
@@ -816,7 +1406,7 @@ public struct SignalsTabView: View {
                         if !alerts.isEmpty {
                             Text("\(alerts.count)")
                                 .font(.system(size: 9, weight: .bold).monospacedDigit())
-                                .foregroundStyle(.white)
+                                .foregroundStyle(palette.onDestructiveInk)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1)
                                 .background(palette.shortCrimson, in: Capsule())
@@ -867,44 +1457,6 @@ public struct SignalsTabView: View {
                 .sovereignGlassCard(palette: palette, accent: alerts.isEmpty ? nil : palette.champagneGold, cornerRadius: 16, glowIntensity: 0.14)
             }
             .buttonStyle(.plain)
-        }
-    }
-
-    private func overviewRow(for asset: AssetDescriptor) -> some View {
-        let candles = coordinator.cachedCandles(for: asset.symbol)
-        let price = coordinator.livePriceService.latest(for: asset.symbol)?.price ?? candles.last?.close
-        let prec = PriceFormatHelper.precision(for: asset.symbol, marketClass: asset.marketClass, referencePrice: price)
-        let changePct: Double? = {
-            guard let p = price, p > 0, let anchor = candles.suffix(24).first?.open, anchor > 0 else { return nil }
-            let pct = ((p - anchor) / anchor) * 100.0
-            return pct.isFinite ? pct : nil
-        }()
-        let shortName: String = {
-            if asset.symbol.hasSuffix("/USDT") { return String(asset.symbol.dropLast(5)) }
-            if asset.symbol == "US500" { return "S&P 500" }
-            if asset.symbol == "NAS100" { return "Nasdaq" }
-            return asset.symbol
-        }()
-
-        return HStack(spacing: 5) {
-            AssetBadgeIcon(symbol: asset.symbol, marketClass: asset.marketClass, palette: palette, size: 14)
-            Text(shortName)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(palette.primaryInk)
-                .lineLimit(1)
-            Spacer(minLength: 2)
-            Text(price.map { prec.format($0) } ?? "—")
-                .font(.system(size: 10, weight: .bold).monospacedDigit())
-                .foregroundStyle(palette.primaryInk)
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-            if let pct = changePct {
-                let isUp = pct >= 0
-                Text("\(isUp ? "+" : "")\(String(format: "%.2f", pct))%")
-                    .font(.system(size: 9, weight: .bold).monospacedDigit())
-                    .foregroundStyle(isUp ? palette.longEmerald : palette.shortCrimson)
-                    .lineLimit(1)
-            }
         }
     }
 
@@ -1004,8 +1556,7 @@ public struct SignalsTabView: View {
         }
     }
 
-    private var multiSelectActionBar: some View {
-        let visibleFPs = Set(filteredSignals.map(\.fingerprint))
+    private func multiSelectActionBar(visibleFingerprints visibleFPs: Set<String>) -> some View {
         let allVisibleSelected = !visibleFPs.isEmpty && visibleFPs.isSubset(of: selectedFingerprints)
         return HStack(spacing: 10) {
             Button {
@@ -1056,16 +1607,24 @@ public struct SignalsTabView: View {
 
     private func handlePendingDeepLink(_ link: NavigationDeepLink?, proxy: ScrollViewProxy) {
         guard case let .signal(fp, category, _, _) = link else { return }
+        let resolution = SignalFeedOrganizer.resolveDeepLink(
+            fingerprint: fp,
+            category: category,
+            allSignals: coordinator.signals,
+            currentActiveOnly: activeOnly
+        )
         selectedMarket = nil
-        if category == .trapAlert {
-            feedFilter = .traps
-        } else {
-            feedFilter = .strong
+        feedFilter = resolution.feedFilter
+        if resolution.shouldDisableActiveOnly {
+            activeOnly = false
+        }
+        if let sym = resolution.selectedSymbol, let tf = resolution.selectedTimeframe {
+            selectedGroupedTimeframeByPair[sym] = tf
         }
         coordinator.highlightedSignalFingerprint = fp
         coordinator.pendingDeepLink = nil
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(120))
+            try? await Task.sleep(for: .milliseconds(150))
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.35)) {
                 proxy.scrollTo(fp, anchor: .top)
             }
@@ -1074,6 +1633,42 @@ public struct SignalsTabView: View {
                 coordinator.highlightedSignalFingerprint = nil
             }
         }
+    }
+
+    private func allHiddenByActiveOnlyView(hiddenCount: Int) -> some View {
+        VStack(spacing: 11) {
+            Image(systemName: "line.3.horizontal.decrease.circle")
+                .font(.system(size: 28, weight: .semibold))
+                .foregroundStyle(palette.champagneGold)
+            Text("No Active \(feedFilter.rawValue) Setups Right Now")
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(palette.primaryInk)
+                .multilineTextAlignment(.center)
+            Text("\(hiddenCount) \(hiddenCount == 1 ? "signal is" : "signals are") currently marked Invalid · Do Not Trade and hidden by Active Only.")
+                .font(.caption)
+                .foregroundStyle(palette.secondaryInk)
+                .multilineTextAlignment(.center)
+            Button {
+                if reduceMotion {
+                    activeOnly = false
+                } else {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        activeOnly = false
+                    }
+                }
+            } label: {
+                Text("Show Invalid Signals")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(palette.onAccentInk)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(palette.champagneGold, in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(22)
+        .frame(maxWidth: .infinity)
+        .sovereignGlassCard(palette: palette, accent: palette.champagneGold, cornerRadius: 18, glowIntensity: 0.14)
     }
 
     private var skeletonCard: some View {
