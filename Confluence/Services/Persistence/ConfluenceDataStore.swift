@@ -524,10 +524,14 @@ public final class ConfluenceDataStore {
     }
 
     private func pruneNotificationsIfNeeded() {
+        try? context.save()
+        let total = (try? context.fetchCount(FetchDescriptor<StoredNotificationItem>())) ?? 0
+        let excess = total - Self.maxStoredNotifications
+        guard excess > 0 else { return }
         var desc = FetchDescriptor<StoredNotificationItem>(
-            sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+            sortBy: [SortDescriptor(\.createdAt, order: .forward)]
         )
-        desc.fetchOffset = Self.maxStoredNotifications
+        desc.fetchLimit = excess
         guard let overflow = try? context.fetch(desc), !overflow.isEmpty else { return }
         for stale in overflow {
             context.delete(stale)
@@ -568,10 +572,14 @@ public final class ConfluenceDataStore {
     }
 
     private func pruneLogsIfNeeded() {
+        try? context.save()
+        let total = (try? context.fetchCount(FetchDescriptor<DiagnosticLogEntry>())) ?? 0
+        let excess = total - Self.maxStoredLogs
+        guard excess > 0 else { return }
         var desc = FetchDescriptor<DiagnosticLogEntry>(
-            sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
+            sortBy: [SortDescriptor(\.timestamp, order: .forward)]
         )
-        desc.fetchOffset = Self.maxStoredLogs
+        desc.fetchLimit = excess
         guard let overflow = try? context.fetch(desc), !overflow.isEmpty else { return }
         for stale in overflow {
             context.delete(stale)
@@ -694,10 +702,14 @@ public final class ConfluenceDataStore {
     }
 
     private func pruneTrapLogsIfNeeded() {
+        try? context.save()
+        let total = (try? context.fetchCount(FetchDescriptor<TrapLogEntry>())) ?? 0
+        let excess = total - Self.maxStoredTraps
+        guard excess > 0 else { return }
         var desc = FetchDescriptor<TrapLogEntry>(
-            sortBy: [SortDescriptor(\.triggeredAt, order: .reverse)]
+            sortBy: [SortDescriptor(\.triggeredAt, order: .forward)]
         )
-        desc.fetchOffset = Self.maxStoredTraps
+        desc.fetchLimit = excess
         guard let overflow = try? context.fetch(desc), !overflow.isEmpty else { return }
         for stale in overflow {
             context.delete(stale)
@@ -768,10 +780,14 @@ public final class ConfluenceDataStore {
     }
 
     private func pruneReplayCachesIfNeeded() {
+        try? context.save()
+        let total = (try? context.fetchCount(FetchDescriptor<TradeReplayCandleCache>())) ?? 0
+        let excess = total - Self.maxReplayCaches
+        guard excess > 0 else { return }
         var desc = FetchDescriptor<TradeReplayCandleCache>(
-            sortBy: [SortDescriptor(\.updatedAt, order: .reverse)]
+            sortBy: [SortDescriptor(\.updatedAt, order: .forward)]
         )
-        desc.fetchOffset = Self.maxReplayCaches
+        desc.fetchLimit = excess
         guard let overflow = try? context.fetch(desc), !overflow.isEmpty else { return }
         for stale in overflow {
             context.delete(stale)
@@ -831,10 +847,14 @@ public final class ConfluenceDataStore {
     }
 
     private func pruneCrashLogsIfNeeded() {
+        try? context.save()
+        let total = (try? context.fetchCount(FetchDescriptor<CrashLogEntry>())) ?? 0
+        let excess = total - Self.maxStoredCrashLogs
+        guard excess > 0 else { return }
         var desc = FetchDescriptor<CrashLogEntry>(
-            sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
+            sortBy: [SortDescriptor(\.timestamp, order: .forward)]
         )
-        desc.fetchOffset = Self.maxStoredCrashLogs
+        desc.fetchLimit = excess
         guard let overflow = try? context.fetch(desc), !overflow.isEmpty else { return }
         for stale in overflow {
             context.delete(stale)
@@ -1020,15 +1040,20 @@ public final class ConfluenceDataStore {
         let pendingRaw = JournalTradeStatus.pending.rawValue
         let liveRaw = JournalTradeStatus.live.rawValue
         let trackingRaw = JournalTradeStatus.winTrackingTP2.rawValue
+        let closedPredicate = #Predicate<TrackedSignalJournalEntry> {
+            $0.statusRaw != pendingRaw &&
+            $0.statusRaw != liveRaw &&
+            $0.statusRaw != trackingRaw
+        }
+        try? context.save()
+        let total = (try? context.fetchCount(FetchDescriptor<TrackedSignalJournalEntry>(predicate: closedPredicate))) ?? 0
+        let excess = total - safeLimit
+        guard excess > 0 else { return }
         var desc = FetchDescriptor<TrackedSignalJournalEntry>(
-            predicate: #Predicate {
-                $0.statusRaw != pendingRaw &&
-                $0.statusRaw != liveRaw &&
-                $0.statusRaw != trackingRaw
-            },
-            sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+            predicate: closedPredicate,
+            sortBy: [SortDescriptor(\.createdAt, order: .forward)]
         )
-        desc.fetchOffset = safeLimit
+        desc.fetchLimit = excess
         guard let overflow = try? context.fetch(desc), !overflow.isEmpty else { return }
         for stale in overflow {
             context.delete(stale)
