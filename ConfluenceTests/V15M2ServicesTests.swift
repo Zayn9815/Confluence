@@ -1076,7 +1076,7 @@ final class V15M2ServicesTests: XCTestCase {
             tp2RiskRewardRatio: 3.5
         )
         let bosContrib = StrategyContribution(
-            id: StrategyID.ictBOS.rawValue,
+            id: StrategyID.ictBos.rawValue,
             name: "ICT BOS",
             group: .ictSmc,
             direction: .long,
@@ -1146,7 +1146,7 @@ final class V15M2ServicesTests: XCTestCase {
             status: .hitTP1,
             netReturnPercent: 2.0,
             rMultiple: 1.9,
-            strategyIds: [StrategyID.ictBOS.rawValue],
+            strategyIds: [StrategyID.ictBos.rawValue],
             hadMacroCatalyst: false,
             resolvedAtEpochSeconds: base + 7200,
             timeframe: .h1,
@@ -1167,7 +1167,7 @@ final class V15M2ServicesTests: XCTestCase {
             status: .hitSL,
             netReturnPercent: -1.0,
             rMultiple: -1.0,
-            strategyIds: [StrategyID.ictBOS.rawValue],
+            strategyIds: [StrategyID.ictBos.rawValue],
             hadMacroCatalyst: false,
             resolvedAtEpochSeconds: base + 10800,
             timeframe: .h1,
@@ -1186,8 +1186,8 @@ final class V15M2ServicesTests: XCTestCase {
         XCTAssertTrue(strongFilter.excludeLegacyImmediateFill)
 
         // Under Strong-Only filter, trades list and breakdown MUST match 1W / 0L (excluding Weak/Filtered loss)
-        let strongTrades = coordinator.trades(forStrategyId: StrategyID.ictBOS.rawValue, filter: strongFilter)
-        let strongBreakdown = coordinator.strategyBreakdown(forStrategyId: StrategyID.ictBOS.rawValue, filter: strongFilter)
+        let strongTrades = coordinator.trades(forStrategyId: StrategyID.ictBos.rawValue, filter: strongFilter)
+        let strongBreakdown = coordinator.strategyBreakdown(forStrategyId: StrategyID.ictBos.rawValue, filter: strongFilter)
         XCTAssertEqual(strongTrades.map(\.fingerprint), ["fp-bos-strong-win"])
         XCTAssertEqual(strongBreakdown?.wins, 1)
         XCTAssertEqual(strongBreakdown?.losses, 0)
@@ -1200,8 +1200,8 @@ final class V15M2ServicesTests: XCTestCase {
             minimumRiskReward: 0.0,
             excludeLegacyImmediateFill: true
         )
-        let allTrades = coordinator.trades(forStrategyId: StrategyID.ictBOS.rawValue, filter: allScopeFilter)
-        let allBreakdown = coordinator.strategyBreakdown(forStrategyId: StrategyID.ictBOS.rawValue, filter: allScopeFilter)
+        let allTrades = coordinator.trades(forStrategyId: StrategyID.ictBos.rawValue, filter: allScopeFilter)
+        let allBreakdown = coordinator.strategyBreakdown(forStrategyId: StrategyID.ictBos.rawValue, filter: allScopeFilter)
         XCTAssertEqual(allTrades.count, 2)
         XCTAssertEqual(allBreakdown?.wins, 1)
         XCTAssertEqual(allBreakdown?.losses, 1)
