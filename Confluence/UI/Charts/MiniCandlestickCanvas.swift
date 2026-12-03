@@ -12,10 +12,12 @@ public struct MiniCandlestickCanvas: View, Equatable {
     let palette: ConfluencePalette
     let height: CGFloat
     let livePrice: Double?
+    let priceOffset: Double
 
     nonisolated public static func == (lhs: MiniCandlestickCanvas, rhs: MiniCandlestickCanvas) -> Bool {
         lhs.height == rhs.height &&
         lhs.livePrice == rhs.livePrice &&
+        lhs.priceOffset == rhs.priceOffset &&
         lhs.levels == rhs.levels &&
         lhs.overlays == rhs.overlays &&
         lhs.candles.count == rhs.candles.count &&
@@ -30,7 +32,8 @@ public struct MiniCandlestickCanvas: View, Equatable {
         overlays: ChartOverlayData,
         palette: ConfluencePalette,
         height: CGFloat = 112,
-        livePrice: Double? = nil
+        livePrice: Double? = nil,
+        priceOffset: Double = 0.0
     ) {
         self.candles = candles
         self.levels = levels
@@ -38,18 +41,25 @@ public struct MiniCandlestickCanvas: View, Equatable {
         self.palette = palette
         self.height = height
         self.livePrice = livePrice
+        self.priceOffset = priceOffset.isFinite ? priceOffset : 0.0
     }
 
     public var body: some View {
         Canvas { context, size in
             let slice = Array(candles.suffix(36))
             guard !slice.isEmpty else { return }
+            let offset = priceOffset
 
-            var minPrice = slice.map(\.low).min() ?? 0
-            var maxPrice = slice.map(\.high).max() ?? 1
-            let refClose = slice.last?.close ?? ((minPrice + maxPrice) * 0.5)
+            var minPrice = (slice.map(\.low).min() ?? 0) + offset
+            var maxPrice = (slice.map(\.high).max() ?? 1) + offset
+            let refClose = (slice.last?.close ?? ((minPrice + maxPrice) * 0.5 - offset)) + offset
+            let shiftedLive: Double? = livePrice.flatMap { lp in
+                guard lp.isFinite, lp > 0 else { return nil }
+                let adjusted = lp + offset
+                return (adjusted.isFinite && adjusted > 0) ? adjusted : nil
+            }
 
-            if let lp = livePrice, lp.isFinite, lp > 0, abs(lp - refClose) / max(refClose, 1e-9) <= 0.20 {
+            if let lp = shiftedLive, abs(lp - refClose) / max(abs(refClose), 1e-9) <= 0.20 {
                 minPrice = min(minPrice, lp)
                 maxPrice = max(maxPrice, lp)
             }
@@ -59,9 +69,10 @@ public struct MiniCandlestickCanvas: View, Equatable {
                 maxPrice = max(maxPrice, lv.stopLoss, lv.tp1, lv.entryHigh)
             }
             for trap in overlays.traps where trap.isActionable {
-                if abs(trap.level - refClose) / max(refClose, 1e-9) <= 0.20 {
-                    minPrice = min(minPrice, trap.level)
-                    maxPrice = max(maxPrice, trap.level)
+                let shiftedTrap = trap.level + offset
+                if abs(shiftedTrap - refClose) / max(abs(refClose), 1e-9) <= 0.20 {
+                    minPrice = min(minPrice, shiftedTrap)
+                    maxPrice = max(maxPrice, shiftedTrap)
                 }
             }
 
@@ -95,8 +106,8 @@ public struct MiniCandlestickCanvas: View, Equatable {
 
             // 2. Active FVG & Order Block Zones
             for zone in overlays.zones.prefix(3) {
-                let yTop = yFor(zone.top)
-                let yBot = yFor(zone.bottom)
+                let yTop = yFor(zone.top + offset)
+                let yBot = yFor(zone.bottom + offset)
                 let rect = CGRect(x: 0, y: min(yTop, yBot), width: size.width, height: max(2, abs(yBot - yTop)))
                 let fillColor: Color = (zone.direction == .long ? palette.chart.bullCandle.color : palette.chart.bearCandle.color).opacity(zone.kind == .orderBlock ? 0.14 : 0.08)
                 context.fill(Path(rect), with: .color(fillColor))
@@ -104,8 +115,9 @@ public struct MiniCandlestickCanvas: View, Equatable {
 
             // 3. Active Trap Lifecycle Lines (Trigger / Active / Returned)
             for trap in overlays.traps where trap.isActionable {
-                guard trap.level >= lowBound && trap.level <= highBound else { continue }
-                let y = yFor(trap.level)
+                let trapLevel = trap.level + offset
+                guard trapLevel >= lowBound && trapLevel <= highBound else { continue }
+                let y = yFor(trapLevel)
                 var line = Path()
                 line.move(to: CGPoint(x: 0, y: y))
                 line.addLine(to: CGPoint(x: size.width, y: y))
@@ -116,7 +128,7 @@ public struct MiniCandlestickCanvas: View, Equatable {
                 )
             }
 
-            // 4. Trade Levels (Entry Band, Stop loss, Target 1, Target 2)
+            // 4. Trade Levels (Entry Band, Stop loss, Target 1, Target 2 — already offset-adjusted by caller)
             if let lv = levels {
                 let entryTop = yFor(lv.entryHigh)
                 let entryBot = yFor(lv.entryLow)
@@ -131,7 +143,7 @@ public struct MiniCandlestickCanvas: View, Equatable {
             }
 
             // 5. Smooth causal short & medium MA curves for visual flow depth
-            let hasLive = livePrice != nil && (livePrice ?? 0) > 0
+            let hasLive = shiftedLive != nil
             let totalSlots = slice.count + (hasLive ? 1 : 0)
             let rightPadding: CGFloat = 6.0
             let plotWidth = max(size.width - rightPadding, 1)
@@ -144,9 +156,9 @@ public struct MiniCandlestickCanvas: View, Equatable {
                 for i in 0..<slice.count {
                     let cx = (CGFloat(i) + 0.5) * stepX
                     let fastStart = max(0, i - 4)
-                    let fastAvg = slice[fastStart...i].reduce(0.0) { $0 + $1.close } / Double(i - fastStart + 1)
+                    let fastAvg = (slice[fastStart...i].reduce(0.0) { $0 + $1.close } / Double(i - fastStart + 1)) + offset
                     let slowStart = max(0, i - 11)
-                    let slowAvg = slice[slowStart...i].reduce(0.0) { $0 + $1.close } / Double(i - slowStart + 1)
+                    let slowAvg = (slice[slowStart...i].reduce(0.0) { $0 + $1.close } / Double(i - slowStart + 1)) + offset
                     let fp = CGPoint(x: cx, y: yFor(fastAvg))
                     let sp = CGPoint(x: cx, y: yFor(slowAvg))
                     if i == 0 {
@@ -167,12 +179,12 @@ public struct MiniCandlestickCanvas: View, Equatable {
                 let color = bar.isBullish ? palette.longEmerald : palette.shortCrimson
 
                 var wick = Path()
-                wick.move(to: CGPoint(x: cx, y: yFor(bar.high)))
-                wick.addLine(to: CGPoint(x: cx, y: yFor(bar.low)))
+                wick.move(to: CGPoint(x: cx, y: yFor(bar.high + offset)))
+                wick.addLine(to: CGPoint(x: cx, y: yFor(bar.low + offset)))
                 context.stroke(wick, with: .color(color.opacity(0.88)), lineWidth: 1.0)
 
-                let oY = yFor(bar.open)
-                let cY = yFor(bar.close)
+                let oY = yFor(bar.open + offset)
+                let cY = yFor(bar.close + offset)
                 let bodyRect = CGRect(
                     x: cx - bodyWidth * 0.5,
                     y: min(oY, cY),
@@ -182,7 +194,7 @@ public struct MiniCandlestickCanvas: View, Equatable {
                 context.fill(Path(roundedRect: bodyRect, cornerRadius: 0.8), with: .color(color))
             }
 
-            if let lp = livePrice, lp.isFinite, lp > 0, lp >= lowBound, lp <= highBound {
+            if let lp = shiftedLive, lp >= lowBound, lp <= highBound {
                 let isUp = lp >= refClose
                 let liveColor = isUp ? palette.longEmerald : palette.shortCrimson
                 let y = yFor(lp)
@@ -225,7 +237,7 @@ public struct MiniCandlestickCanvas: View, Equatable {
 
     private var accessibilitySummary: String {
         let count = min(candles.count, 36)
-        let lastClose = candles.last.map { String(format: "%.2f", $0.close) } ?? "unavailable"
+        let lastClose = candles.last.map { String(format: "%.2f", $0.close + priceOffset) } ?? "unavailable"
         return "Mini candlestick chart showing \(count) recent closed bars, last close \(lastClose). Double tap to open full interactive chart."
     }
 

@@ -262,7 +262,7 @@ public enum TradeForensicsExporter {
                     }
                 }
                 if list.isEmpty {
-                    for vote in f.strategyVotes where vote.vote == "aligned" {
+                    for vote in f.strategyVotes where vote.vote == "confirm" || vote.vote == "aligned" {
                         let item = "\(StrategyID.displayName(forRawKey: vote.strategyID)): \(vote.detail)"
                         if !list.contains(item) { list.append(item) }
                     }

@@ -6,6 +6,7 @@ import Darwin
 
 private nonisolated(unsafe) var confluencePOSIXBreadcrumbPath: UnsafeMutablePointer<CChar>? = nil
 private nonisolated(unsafe) var confluenceExceptionBreadcrumbPath: String? = nil
+private nonisolated(unsafe) var confluencePreviousExceptionHandler: (@convention(c) (NSException) -> Void)? = nil
 
 /// Strictly async-signal-safe POSIX signal handler (ZERO Swift allocations or Foundation calls).
 private func confluencePOSIXSignalHandler(_ sig: Int32) {
@@ -33,18 +34,20 @@ private func confluencePOSIXSignalHandler(_ sig: Int32) {
 }
 
 private func confluenceUncaughtExceptionHandler(_ exception: NSException) {
-    guard let path = confluenceExceptionBreadcrumbPath else { return }
-    let name = exception.name.rawValue
-    let reason = exception.reason ?? "No reason provided"
-    let stack = exception.callStackSymbols.prefix(40).joined(separator: "\n")
-    let raw = """
-    EXCEPTION_NAME:\(name)
-    REASON:\(reason)
-    STACK:
-    \(stack)
-    """
-    let scrubbed = SecretRedactor.redact(raw)
-    try? Data(scrubbed.utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
+    if let path = confluenceExceptionBreadcrumbPath {
+        let name = exception.name.rawValue
+        let reason = exception.reason ?? "No reason provided"
+        let stack = exception.callStackSymbols.prefix(40).joined(separator: "\n")
+        let raw = """
+        EXCEPTION_NAME:\(name)
+        REASON:\(reason)
+        STACK:
+        \(stack)
+        """
+        let scrubbed = SecretRedactor.redact(raw)
+        try? Data(scrubbed.utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
+    }
+    confluencePreviousExceptionHandler?(exception)
 }
 
 // MARK: - MetricKit Subscriber Bridge (Swift 6 Strict Concurrency Safe)
@@ -85,11 +88,11 @@ public final class CrashLogStore {
     }
 
     public var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.0"
     }
 
     public var appBuild: String {
-        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "4"
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "7"
     }
 
     /// Starts native MetricKit diagnostic ingestion, imports any pending crash breadcrumbs from
@@ -243,6 +246,12 @@ public final class CrashLogStore {
 
         let exceptionPath = dir.appendingPathComponent(Self.exceptionBreadcrumbFilename).path
         confluenceExceptionBreadcrumbPath = exceptionPath
+        let existingHandler = NSGetUncaughtExceptionHandler()
+        if let existingHandler,
+           unsafeBitCast(existingHandler, to: UnsafeRawPointer.self)
+            != unsafeBitCast(confluenceUncaughtExceptionHandler as @convention(c) (NSException) -> Void, to: UnsafeRawPointer.self) {
+            confluencePreviousExceptionHandler = existingHandler
+        }
         NSSetUncaughtExceptionHandler(confluenceUncaughtExceptionHandler)
 
         let posixPath = dir.appendingPathComponent(Self.posixBreadcrumbFilename).path

@@ -11,6 +11,9 @@ public final class PreNewsNotificationScheduler {
     public static let preNewsPrefix = "confluence.prenews."
     public static let maxPreNewsSlots = 40
 
+    private var rescheduleGeneration: UInt64 = 0
+    private var rescheduleTail: Task<Int, Never>?
+
     public init() {}
 
     public func requestAuthorizationIfNeeded() async -> UNAuthorizationStatus {
@@ -99,14 +102,38 @@ public final class PreNewsNotificationScheduler {
         }
     }
 
-    /// Cancels stale `confluence.prenews.*` reminders and schedules exact-clock pre-news countdowns
-    /// for upcoming events (max 40 slots total).
+    /// Serialized, race-free reschedule that cancels stale `confluence.prenews.*` reminders and schedules
+    /// exact-clock pre-news countdowns for upcoming events (strictly bounded to <= 40 slots total).
     public func reschedulePreNewsCountdowns(
         events: [EconomicEvent],
         settings: PersistedSettingsPayload,
         nowEpochSeconds: TimeInterval = Date().timeIntervalSince1970
     ) async -> Int {
+        rescheduleGeneration &+= 1
+        let myGen = rescheduleGeneration
+        let previous = rescheduleTail
+        let task = Task { @MainActor [weak self] () -> Int in
+            _ = await previous?.value
+            guard let self, myGen == self.rescheduleGeneration else { return 0 }
+            return await self.performReschedulePreNewsCountdowns(
+                events: events,
+                settings: settings,
+                nowEpochSeconds: nowEpochSeconds,
+                generation: myGen
+            )
+        }
+        rescheduleTail = task
+        return await task.value
+    }
+
+    private func performReschedulePreNewsCountdowns(
+        events: [EconomicEvent],
+        settings: PersistedSettingsPayload,
+        nowEpochSeconds: TimeInterval,
+        generation: UInt64
+    ) async -> Int {
         let staleIds = await Self.fetchPendingPreNewsIdentifiers(prefix: Self.preNewsPrefix)
+        guard generation == rescheduleGeneration else { return 0 }
         if !staleIds.isEmpty {
             Self.removePendingIdentifiers(staleIds)
         }
@@ -128,6 +155,7 @@ public final class PreNewsNotificationScheduler {
 
         var scheduled = 0
         for slot in candidateSlots {
+            guard generation == rescheduleGeneration else { return scheduled }
             if scheduled >= Self.maxPreNewsSlots { break }
             let fireDate = Date(timeIntervalSince1970: slot.fireEpochSeconds)
             guard AlertRuleEvaluator.shouldAllowPreNews(rules: settings.alertRules, at: fireDate) else {

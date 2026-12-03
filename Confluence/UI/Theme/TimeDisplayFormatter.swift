@@ -66,4 +66,44 @@ public enum TimeDisplayFormatter {
             useUTC: useUTC
         )
     }
+
+    /// Formats the exact closed-bar signal timestamp plus relative age
+    /// (e.g., `Given 2:10 PM (12m ago)` or `Given Dec 2, 11:00 PM (5h ago)`).
+    /// Strictly anchored to `barCloseEpochSeconds`, never bar open time or scan wall-clock time.
+    public static func formatSignalGivenTime(
+        barCloseEpochSeconds: TimeInterval,
+        nowEpochSeconds: TimeInterval,
+        use24Hour: Bool,
+        useUTC: Bool
+    ) -> String {
+        guard barCloseEpochSeconds.isFinite else { return "Given —" }
+        var cal = gregorianCalendar
+        cal.timeZone = useUTC ? utcTimeZone : TimeZone.current
+        let signalDate = Date(timeIntervalSince1970: barCloseEpochSeconds)
+        let nowDate = Date(timeIntervalSince1970: nowEpochSeconds.isFinite ? nowEpochSeconds : barCloseEpochSeconds)
+        let sameDay = cal.isDate(signalDate, inSameDayAs: nowDate)
+
+        let stamp = sameDay
+            ? formatShortTime(epochSeconds: barCloseEpochSeconds, use24Hour: use24Hour, useUTC: useUTC)
+            : formatDateTime(epochSeconds: barCloseEpochSeconds, use24Hour: use24Hour, useUTC: useUTC)
+
+        let age = max(0.0, nowEpochSeconds - barCloseEpochSeconds)
+        let relative = age < 60.0
+            ? "just now"
+            : "\(TradeValidityEvaluator.formatCompactDuration(age)) ago"
+        return "Given \(stamp) (\(relative))"
+    }
+
+    /// Formats remaining or expired timeframe validity duration (e.g. `18m left` or `Expired 6m ago`).
+    public static func formatValidityCountdown(remainingSeconds: TimeInterval) -> String {
+        guard remainingSeconds.isFinite else { return "Expired" }
+        if remainingSeconds > 0 {
+            return "\(TradeValidityEvaluator.formatCompactDuration(remainingSeconds)) left"
+        }
+        let overdue = abs(remainingSeconds)
+        if overdue < 60.0 {
+            return "Expired"
+        }
+        return "Expired \(TradeValidityEvaluator.formatCompactDuration(overdue)) ago"
+    }
 }

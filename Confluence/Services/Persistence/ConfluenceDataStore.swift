@@ -524,11 +524,12 @@ public final class ConfluenceDataStore {
     }
 
     private func pruneNotificationsIfNeeded() {
-        let desc = FetchDescriptor<StoredNotificationItem>(
+        var desc = FetchDescriptor<StoredNotificationItem>(
             sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
         )
-        guard let all = try? context.fetch(desc), all.count > Self.maxStoredNotifications else { return }
-        for stale in all.dropFirst(Self.maxStoredNotifications) {
+        desc.fetchOffset = Self.maxStoredNotifications
+        guard let overflow = try? context.fetch(desc), !overflow.isEmpty else { return }
+        for stale in overflow {
             context.delete(stale)
         }
     }
@@ -693,11 +694,12 @@ public final class ConfluenceDataStore {
     }
 
     private func pruneTrapLogsIfNeeded() {
-        let desc = FetchDescriptor<TrapLogEntry>(
+        var desc = FetchDescriptor<TrapLogEntry>(
             sortBy: [SortDescriptor(\.triggeredAt, order: .reverse)]
         )
-        guard let all = try? context.fetch(desc), all.count > Self.maxStoredTraps else { return }
-        for stale in all.dropFirst(Self.maxStoredTraps) {
+        desc.fetchOffset = Self.maxStoredTraps
+        guard let overflow = try? context.fetch(desc), !overflow.isEmpty else { return }
+        for stale in overflow {
             context.delete(stale)
         }
     }
@@ -766,11 +768,12 @@ public final class ConfluenceDataStore {
     }
 
     private func pruneReplayCachesIfNeeded() {
-        let desc = FetchDescriptor<TradeReplayCandleCache>(
+        var desc = FetchDescriptor<TradeReplayCandleCache>(
             sortBy: [SortDescriptor(\.updatedAt, order: .reverse)]
         )
-        guard let all = try? context.fetch(desc), all.count > Self.maxReplayCaches else { return }
-        for stale in all.dropFirst(Self.maxReplayCaches) {
+        desc.fetchOffset = Self.maxReplayCaches
+        guard let overflow = try? context.fetch(desc), !overflow.isEmpty else { return }
+        for stale in overflow {
             context.delete(stale)
         }
     }
@@ -828,11 +831,12 @@ public final class ConfluenceDataStore {
     }
 
     private func pruneCrashLogsIfNeeded() {
-        let desc = FetchDescriptor<CrashLogEntry>(
+        var desc = FetchDescriptor<CrashLogEntry>(
             sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
         )
-        guard let all = try? context.fetch(desc), all.count > Self.maxStoredCrashLogs else { return }
-        for stale in all.dropFirst(Self.maxStoredCrashLogs) {
+        desc.fetchOffset = Self.maxStoredCrashLogs
+        guard let overflow = try? context.fetch(desc), !overflow.isEmpty else { return }
+        for stale in overflow {
             context.delete(stale)
         }
     }
@@ -970,18 +974,40 @@ public final class ConfluenceDataStore {
         }
         guard !accepted.isEmpty else { return violations }
 
-        let existingRows = (try? context.fetch(FetchDescriptor<TrackedSignalJournalEntry>())) ?? []
-        var byId: [String: TrackedSignalJournalEntry] = Dictionary(
-            existingRows.map { ($0.id, $0) },
-            uniquingKeysWith: { first, _ in first }
-        )
-        for trade in accepted {
-            if let existing = byId[trade.id] {
-                existing.apply(from: trade)
-            } else {
-                let row = TrackedSignalJournalEntry(from: trade)
-                context.insert(row)
-                byId[trade.id] = row
+        if accepted.count <= 25 {
+            var seenInBatch: [String: TrackedSignalJournalEntry] = [:]
+            for trade in accepted {
+                if let cached = seenInBatch[trade.id] {
+                    cached.apply(from: trade)
+                    continue
+                }
+                let targetId = trade.id
+                let desc = FetchDescriptor<TrackedSignalJournalEntry>(
+                    predicate: #Predicate { $0.id == targetId }
+                )
+                if let existing = try? context.fetch(desc).first {
+                    existing.apply(from: trade)
+                    seenInBatch[trade.id] = existing
+                } else {
+                    let row = TrackedSignalJournalEntry(from: trade)
+                    context.insert(row)
+                    seenInBatch[trade.id] = row
+                }
+            }
+        } else {
+            let existingRows = (try? context.fetch(FetchDescriptor<TrackedSignalJournalEntry>())) ?? []
+            var byId: [String: TrackedSignalJournalEntry] = Dictionary(
+                existingRows.map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            for trade in accepted {
+                if let existing = byId[trade.id] {
+                    existing.apply(from: trade)
+                } else {
+                    let row = TrackedSignalJournalEntry(from: trade)
+                    context.insert(row)
+                    byId[trade.id] = row
+                }
             }
         }
         try? context.save()
@@ -991,18 +1017,20 @@ public final class ConfluenceDataStore {
     /// Prunes closed/expired journal entries keeping the newest `keepingNewest` closed items (open trades are never pruned).
     public func pruneClosedJournalEntries(keepingNewest limit: Int = 500) {
         let safeLimit = max(0, limit)
-        let desc = FetchDescriptor<TrackedSignalJournalEntry>(
+        let pendingRaw = JournalTradeStatus.pending.rawValue
+        let liveRaw = JournalTradeStatus.live.rawValue
+        let trackingRaw = JournalTradeStatus.winTrackingTP2.rawValue
+        var desc = FetchDescriptor<TrackedSignalJournalEntry>(
+            predicate: #Predicate {
+                $0.statusRaw != pendingRaw &&
+                $0.statusRaw != liveRaw &&
+                $0.statusRaw != trackingRaw
+            },
             sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
         )
-        guard let allRows = try? context.fetch(desc) else { return }
-        let openStatuses: Set<String> = [
-            JournalTradeStatus.pending.rawValue,
-            JournalTradeStatus.live.rawValue,
-            JournalTradeStatus.winTrackingTP2.rawValue
-        ]
-        let closedRows = allRows.filter { !openStatuses.contains($0.statusRaw) }
-        guard closedRows.count > safeLimit else { return }
-        for stale in closedRows.dropFirst(safeLimit) {
+        desc.fetchOffset = safeLimit
+        guard let overflow = try? context.fetch(desc), !overflow.isEmpty else { return }
+        for stale in overflow {
             context.delete(stale)
         }
         try? context.save()

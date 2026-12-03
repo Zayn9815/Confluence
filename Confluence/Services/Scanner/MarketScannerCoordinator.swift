@@ -113,6 +113,8 @@ public final class MarketScannerCoordinator {
     public var journalSummary: JournalSummaryStats = JournalSummaryStats.compute(entries: [], totalSystemStrongSignals: 0)
     public var correlationWarningsByFingerprint: [String: [CorrelationPairWarning]] = [:]
     public var netExposureSummary: NetExposureSummary = NetExposureSummary(exposures: [], concentratedClusters: [], totalStrongSignals: 0)
+    private var cachedDisplaySignals: [TradeSignal] = []
+    private var cachedDisplaySignalsUsedClusterCap: Bool = false
     public var profileWinRateComparison: ProfileWinRateComparison = WinRateBreakdown.byActiveProfile(records: [], activeProfileKey: "")
     public var cryptoOrderFlowEdgeDelta: CryptoOrderFlowEdgeDelta = WinRateBreakdown.cryptoOrderFlowEdgeDelta(records: [])
     public var traderPsychologyReport: TraderPsychologyCoachReport = PsychologyReportBuilder.buildBehavioralAudit(outcomes: [], activeProfile: ActiveStrategyProfile())
@@ -461,7 +463,11 @@ public final class MarketScannerCoordinator {
                 try? await Task.sleep(for: .seconds(sleepSec))
                 if Task.isCancelled { return }
                 if !self.isScanning {
-                    await self.scanAllMarkets(isBackground: false)
+                    let scanTask = Task { @MainActor [weak self] in
+                        await self?.scanAllMarkets(isBackground: false)
+                    }
+                    self.activeScanTask = scanTask
+                    await scanTask.value
                 }
             }
         }
@@ -548,8 +554,9 @@ public final class MarketScannerCoordinator {
     }
 
     public func recomputeCorrelations() {
+        let useClusterCap = settings.payload.oneSignalPerCorrelatedCluster
         let activeList: [TradeSignal]
-        if settings.payload.oneSignalPerCorrelatedCluster {
+        if useClusterCap {
             activeList = CorrelationAnalyzer.filterOnePerCorrelatedCluster(
                 signals: signals,
                 candlesBySymbol: cachedClosedCandlesBySymbol
@@ -557,6 +564,8 @@ public final class MarketScannerCoordinator {
         } else {
             activeList = signals
         }
+        self.cachedDisplaySignals = activeList
+        self.cachedDisplaySignalsUsedClusterCap = useClusterCap
         self.correlationWarningsByFingerprint = CorrelationAnalyzer.analyzeActiveSignals(
             signals: activeList,
             candlesBySymbol: cachedClosedCandlesBySymbol
@@ -564,9 +573,13 @@ public final class MarketScannerCoordinator {
         self.netExposureSummary = CorrelationAnalyzer.netExposureSummary(signals: activeList)
     }
 
-    /// Signals displayed in the feed (honoring optional `oneSignalPerCorrelatedCluster` cap when enabled).
+    /// Signals displayed in the feed (O(1) cached result honoring `oneSignalPerCorrelatedCluster` without recomputing Pearson matrices in `View.body`).
     public var displaySignals: [TradeSignal] {
-        if settings.payload.oneSignalPerCorrelatedCluster {
+        let useClusterCap = settings.payload.oneSignalPerCorrelatedCluster
+        if useClusterCap == cachedDisplaySignalsUsedClusterCap {
+            return cachedDisplaySignals
+        }
+        if useClusterCap {
             return CorrelationAnalyzer.filterOnePerCorrelatedCluster(
                 signals: signals,
                 candlesBySymbol: cachedClosedCandlesBySymbol
@@ -808,11 +821,11 @@ public final class MarketScannerCoordinator {
             let fgSnap = self.fearGreed
             let nowEpoch = Date().timeIntervalSince1970
 
-            // Build candidate symbol -> cached candle map (from scan cache or existing signal snapshots)
+            // Build candidate symbol -> cached candle map strictly matching `entryTF`
             var entryBySym = self.cachedClosedCandlesBySymbol
             let htfBySym = self.cachedHTFCandlesBySymbol
             var providerBySym = self.cachedProviderBySymbol
-            for sig in self.signals {
+            for sig in self.signals where sig.timeframe == entryTF {
                 if entryBySym[sig.symbol] == nil && !sig.recentCandles.isEmpty {
                     entryBySym[sig.symbol] = sig.recentCandles
                 }
@@ -889,8 +902,8 @@ public final class MarketScannerCoordinator {
                     bySymbol[sig.symbol] = calibratedSig
                     self.store.upsertSignal(calibratedSig)
                 }
-                // Replace signals for re-evaluated symbols cleanly
-                var merged = self.signals.filter { bySymbol[$0.symbol] == nil }
+                // Replace only matching-timeframe signals for re-evaluated symbols, preserving other timeframes
+                var merged = self.signals.filter { !($0.timeframe == entryTF && bySymbol[$0.symbol] != nil) }
                 merged.insert(contentsOf: bySymbol.values, at: 0)
                 self.signals = merged.sorted { $0.generatedAtEpochSeconds > $1.generatedAtEpochSeconds }
                 self.recomputeCorrelations()
@@ -989,10 +1002,11 @@ public final class MarketScannerCoordinator {
         )
     }
 
-    /// Nearest upcoming exact-clock high-impact event within 60 minutes (for sticky Signals header strip).
+    /// Nearest upcoming exact-clock high-impact event within 60 minutes across ALL active watchlist assets.
     public var imminentPreNewsEvent: PreNewsShieldStatus? {
         let now = Date().timeIntervalSince1970
         let allActive = settings.activeWatchlistAssets
+        var earliest: PreNewsShieldStatus? = nil
         for asset in allActive {
             if let shield = MacroSurpriseEngine.preNewsShield(
                 for: asset,
@@ -1002,10 +1016,16 @@ public final class MarketScannerCoordinator {
                 bannerHorizonMinutes: 60,
                 minimumImportance: .high
             ) {
-                return shield
+                if let current = earliest {
+                    if shield.event.scheduledEpochSeconds < current.event.scheduledEpochSeconds {
+                        earliest = shield
+                    }
+                } else {
+                    earliest = shield
+                }
             }
         }
-        return nil
+        return earliest
     }
 
     // MARK: - Live Multi-Market Scan
@@ -1340,6 +1360,7 @@ public final class MarketScannerCoordinator {
                 waitGroup.cancelAll()
             }
         }
+        guard !Task.isCancelled, generation == scanGeneration else { return }
 
         // 2. Build out-of-sample reliability weights with Beta-Binomial Empirical Bayes shrinkage (alpha0=10, beta0=10, n>=15)
         var weights: [String: Double] = [:]
@@ -1401,7 +1422,7 @@ public final class MarketScannerCoordinator {
             func enqueueNext() {
                 guard nextIndex < enabledAssets.count else { return }
                 let alreadyOffline = offlineTrip.withLock { $0 }
-                guard !alreadyOffline, !Task.isCancelled else { return }
+                guard !alreadyOffline, !Task.isCancelled, generation == scanGeneration else { return }
                 let asset = enabledAssets[nextIndex]
                 nextIndex += 1
                 group.addTask(priority: .userInitiated) {
@@ -1433,7 +1454,7 @@ public final class MarketScannerCoordinator {
             }
 
             while let outcome = await group.next() {
-                if Task.isCancelled {
+                if Task.isCancelled || generation != scanGeneration {
                     group.cancelAll()
                     break
                 }
@@ -1571,6 +1592,10 @@ public final class MarketScannerCoordinator {
                             } else {
                                 diagnosticLog.log(.warn, category: .ai, message: "\(activeAIProvider.shortLabel) second-opinion skipped or failed for \(signal.symbol).")
                             }
+                            if Task.isCancelled || generation != scanGeneration {
+                                group.cancelAll()
+                                break
+                            }
                         }
 
                         store.upsertSignal(signal)
@@ -1591,7 +1616,7 @@ public final class MarketScannerCoordinator {
             }
         }
 
-        if Task.isCancelled || abortedOffline {
+        if Task.isCancelled || abortedOffline || generation != scanGeneration {
             return
         }
 
@@ -1667,6 +1692,7 @@ public final class MarketScannerCoordinator {
             livePrices: livePriceMap,
             now: postScanNow
         )
+        guard !Task.isCancelled, generation == scanGeneration else { return }
         if capturedJournalCount > 0 {
             diagnosticLog.log(.info, category: .engine, message: "Auto-journal captured \(capturedJournalCount) new setup(s).")
         }
@@ -2352,7 +2378,16 @@ public final class MarketScannerCoordinator {
                     return
                 }
                 self.scheduleNextBackgroundRefresh()
-                await self.scanAllMarkets(isBackground: true)
+                self.activeScanTask?.cancel()
+                let bgScanTask = Task { @MainActor [weak self] in
+                    await self?.scanAllMarkets(isBackground: true)
+                }
+                self.activeScanTask = bgScanTask
+                await withTaskCancellationHandler {
+                    await bgScanTask.value
+                } onCancel: {
+                    bgScanTask.cancel()
+                }
                 guardBox.completeOnce(success: !Task.isCancelled)
             }
             refreshTask.expirationHandler = {

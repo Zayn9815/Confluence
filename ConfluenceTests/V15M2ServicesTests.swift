@@ -422,4 +422,176 @@ final class V15M2ServicesTests: XCTestCase {
         XCTAssertEqual(decodedLegacy.schemaVersion, 1)
         XCTAssertTrue(decodedLegacy.trackedJournalEntries.isEmpty)
     }
+
+    // MARK: - Phase 3: SecretRedactor x-api-key, Earliest Pre-News, Forensics Votes & Targeted Journal Prune
+
+    @MainActor
+    func testPhase3SecretRedactorEarliestPreNewsForensicsConfirmVotesAndDataStorePrune() {
+        // 1. SecretRedactor scrubs x-api-key in both HTTP header and JSON forms
+        let leakyHeader = "x-api-key: SECRET_HEADER_TOKEN_12345"
+        let leakyJSON = #"{"x-api-key":"SECRET_JSON_TOKEN_67890"}"#
+        let cleanHeader = SecretRedactor.redact(leakyHeader)
+        let cleanJSON = SecretRedactor.redact(leakyJSON)
+        XCTAssertFalse(cleanHeader.contains("SECRET_HEADER_TOKEN_12345"))
+        XCTAssertTrue(cleanHeader.contains("[REDACTED]"))
+        XCTAssertFalse(cleanJSON.contains("SECRET_JSON_TOKEN_67890"))
+        XCTAssertTrue(cleanJSON.contains("[REDACTED]"))
+
+        // 2. imminentPreNewsEvent returns the EARLIEST event across ALL active watchlist assets
+        let store = ConfluenceDataStore(inMemory: true)
+        let settings = AppSettingsStore()
+        let coordinator = MarketScannerCoordinator(settings: settings, store: store)
+        let now = Date().timeIntervalSince1970
+        let usdLater = EconomicEvent(
+            semanticKey: "US|cpi|later",
+            source: .biquote,
+            countryCode: "US",
+            currency: "USD",
+            name: "US CPI",
+            canonicalIndicator: .cpi,
+            importance: .high,
+            timeMode: .exact,
+            scheduledEpochSeconds: now + 45 * 60,
+            actual: nil,
+            forecast: 2.8,
+            supportsActualRelease: true
+        )
+        let eurEarlier = EconomicEvent(
+            semanticKey: "EU|ecb|earlier",
+            source: .biquote,
+            countryCode: "EU",
+            currency: "EUR",
+            name: "ECB Rate Decision",
+            canonicalIndicator: .centralBankRate,
+            importance: .high,
+            timeMode: .exact,
+            scheduledEpochSeconds: now + 8 * 60,
+            actual: nil,
+            forecast: 3.0,
+            supportsActualRelease: true
+        )
+        coordinator.calendarEvents = [usdLater, eurEarlier]
+        let imminent = coordinator.imminentPreNewsEvent
+        XCTAssertEqual(imminent?.event.semanticKey, "EU|ecb|earlier", "Must select earliest event across all active assets")
+        XCTAssertEqual(imminent?.isBlackoutActive, true)
+
+        // 3. Targeted journal upsert (<=25 batch) + predicate/fetchOffset prune preserves open rows
+        let base: TimeInterval = 1_760_000_000
+        let votePayload = JournalForensicsPayload(
+            strategyVotes: [
+                StrategyVote(
+                    strategyID: StrategyID.ictBos.rawValue,
+                    pillar: StrategyPillar.structureICT.rawValue,
+                    vote: "confirm",
+                    weight: 1.2,
+                    detail: "Clean bullish BOS displacement"
+                )
+            ]
+        )
+        func makeTrade(id: String, status: JournalTradeStatus, offset: TimeInterval, forensics: JournalForensicsPayload? = nil) -> TrackedJournalTrade {
+            let created = base + offset
+            let closed: TimeInterval? = status.isClosed ? (created + 3_600) : nil
+            return TrackedJournalTrade(
+                id: id,
+                symbol: "BTC/USDT",
+                assetClass: .crypto,
+                timeframe: .h1,
+                direction: .long,
+                section: .strongSignals,
+                status: status,
+                score: 80.0,
+                signalBarTimestamp: created - 3_600,
+                entryZoneLow: 59_900,
+                entryZoneHigh: 60_100,
+                entryPrice: 60_000,
+                fillPrice: status == .pending ? nil : 60_000,
+                stopLoss: 59_000,
+                target1: 62_000,
+                target2: 63_500,
+                isTP2Enabled: true,
+                currentPrice: 60_500,
+                livePnLPercent: 0.8,
+                liveRMultiple: 0.5,
+                realizedR: status == .winTP1 ? 1.5 : (status == .loss ? -1.0 : nil),
+                isWinLocked: status == .winTP1 || status == .winTrackingTP2,
+                createdAt: created,
+                filledAt: status == .pending ? nil : created,
+                tp1HitAt: (status == .winTP1 || status == .winTrackingTP2) ? (created + 1_800) : nil,
+                closedAt: closed,
+                forensics: forensics
+            )
+        }
+
+        let openLive = makeTrade(id: "open-live", status: .live, offset: 100, forensics: votePayload)
+        let closed1 = makeTrade(id: "closed-1", status: .winTP1, offset: 200)
+        let closed2 = makeTrade(id: "closed-2", status: .loss, offset: 300)
+        let closed3 = makeTrade(id: "closed-3", status: .winTP1, offset: 400)
+        let closed4 = makeTrade(id: "closed-4", status: .loss, offset: 500)
+
+        let violations = store.upsertTrackedJournalEntries([openLive, closed1, closed2, closed3, closed4])
+        XCTAssertTrue(violations.isEmpty)
+
+        // Update an existing row via small-batch predicate lookup (must not duplicate)
+        let updatedOpen = makeTrade(id: "open-live", status: .winTrackingTP2, offset: 100, forensics: votePayload)
+        _ = store.upsertTrackedJournalEntries([updatedOpen])
+
+        // Prune closed entries keeping only 2 newest -> open-live MUST survive, closed-1 & closed-2 deleted
+        store.pruneClosedJournalEntries(keepingNewest: 2)
+        let remaining = store.loadTrackedJournalEntries()
+        let remainingIDs = Set(remaining.map(\.id))
+        XCTAssertEqual(remaining.count, 3)
+        XCTAssertTrue(remainingIDs.contains("open-live"))
+        XCTAssertTrue(remainingIDs.contains("closed-3"))
+        XCTAssertTrue(remainingIDs.contains("closed-4"))
+        XCTAssertEqual(remaining.first { $0.id == "open-live" }?.status, .winTrackingTP2)
+
+        // 4. TradeForensicsExporter picks up StrategyVote with vote == "confirm"
+        coordinator.journalCoordinator.loadFromStore()
+        let records = TradeForensicsExporter.buildTradeRecords(window: .all, coordinator: coordinator)
+        let openRecord = records.first { $0.id == "open-live" }
+        XCTAssertNotNil(openRecord)
+        XCTAssertTrue(
+            openRecord?.conceptsTriggered.contains(where: { $0.contains("Clean bullish BOS displacement") }) ?? false,
+            "TradeForensicsExporter must include confirm strategy votes"
+        )
+    }
+
+    func testPhase4SignalGivenTimeAndValidityCountdownFormatting() {
+        // 2026-06-10 14:10:00 UTC
+        let barClose: TimeInterval = 1_781_100_600
+        let twelveMinsLater = barClose + 720
+        let sameDayText = TimeDisplayFormatter.formatSignalGivenTime(
+            barCloseEpochSeconds: barClose,
+            nowEpochSeconds: twelveMinsLater,
+            use24Hour: false,
+            useUTC: true
+        )
+        XCTAssertEqual(sameDayText, "Given 2:10 PM UTC (12m ago)")
+
+        let sameDay24 = TimeDisplayFormatter.formatSignalGivenTime(
+            barCloseEpochSeconds: barClose,
+            nowEpochSeconds: barClose + 30,
+            use24Hour: true,
+            useUTC: true
+        )
+        XCTAssertEqual(sameDay24, "Given 14:10 UTC (just now)")
+
+        // Prior day signal must include date + relative age
+        let nextDayNow = barClose + 18 * 3_600
+        let priorDayText = TimeDisplayFormatter.formatSignalGivenTime(
+            barCloseEpochSeconds: barClose,
+            nowEpochSeconds: nextDayNow,
+            use24Hour: true,
+            useUTC: true
+        )
+        XCTAssertTrue(priorDayText.hasPrefix("Given Jun 10, 14:10 UTC (18h ago)"), "Got: \(priorDayText)")
+
+        // Validity countdown formatting (active vs expired)
+        XCTAssertEqual(TimeDisplayFormatter.formatValidityCountdown(remainingSeconds: 1_080), "18m left")
+        XCTAssertEqual(TimeDisplayFormatter.formatValidityCountdown(remainingSeconds: 45), "45s left")
+        XCTAssertEqual(TimeDisplayFormatter.formatValidityCountdown(remainingSeconds: -30), "Expired")
+        XCTAssertEqual(TimeDisplayFormatter.formatValidityCountdown(remainingSeconds: -360), "Expired 6m ago")
+        XCTAssertEqual(TimeDisplayFormatter.formatValidityCountdown(remainingSeconds: .nan), "Expired")
+    }
 }
+

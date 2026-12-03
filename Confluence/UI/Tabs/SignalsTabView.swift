@@ -205,12 +205,19 @@ public struct SignalsTabView: View {
                                 } else if filteredSignals.isEmpty {
                                     emptyStateView
                                 } else {
+                                    let journalStatusByCanonical: [String: JournalTradeStatus] = Dictionary(
+                                        coordinator.journalCoordinator.allEntries
+                                            .filter { !$0.isLookaheadQuarantined }
+                                            .map { ($0.effectiveCanonicalKey, $0.status) },
+                                        uniquingKeysWith: { first, _ in first }
+                                    )
                                     ForEach(filteredSignals) { sig in
                                         let isHighlighted = (coordinator.highlightedSignalFingerprint == sig.fingerprint)
                                         let isRowSelected = selectedFingerprints.contains(sig.fingerprint)
                                         let brokerOffset = coordinator.settings.brokerOffset(for: sig.symbol)
                                         let adjLevels = coordinator.settings.displayLevels(for: sig)
                                         let isBrokerAdj = coordinator.settings.payload.showBrokerAdjustedLevels && brokerOffset != nil
+                                        let linkedJournalStatus = journalStatusByCanonical[CanonicalSignalKey.make(for: sig)]
 
                                         SignalCardView(
                                             signal: sig,
@@ -272,7 +279,12 @@ public struct SignalsTabView: View {
                                             onOpenGlossaryTerm: { term in
                                                 glossaryQuery = GlossarySheetQuery(query: term)
                                             },
-                                            onOpenChart: { chartSignal = sig }
+                                            onOpenChart: { chartSignal = sig },
+                                            calendarEvents: coordinator.calendarEvents,
+                                            linkedJournalStatus: linkedJournalStatus,
+                                            configuredMinimumRiskReward: coordinator.settings.payload.minimumRiskReward,
+                                            preNewsBlackoutMinutes: 15,
+                                            postNewsWhipsawMinutes: 5
                                         )
                                         .id(sig.fingerprint)
                                         .overlay(

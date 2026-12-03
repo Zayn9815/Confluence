@@ -2,32 +2,18 @@ import Foundation
 import Observation
 import SignalEngine
 
-/// Foreground-only, focused single-symbol Crypto-Only live Order Flow WebSocket service.
-/// - **Hard Crypto-Only Gate:** Never opens sockets or network requests for non-crypto markets or when OFF.
-/// - **3-Venue Failover:** OKX v5 (`wss://ws.okx.com:8443/ws/v5/public`, 20s literal `"ping"` + 14s `sz=100` deep-book refresh)
-///   → Bybit v5 (`wss://stream.bybit.com/v5/public/linear`, 20s `{"op":"ping"}` + delta seq-gap resync)
-///   → Binance USD-M Futures (`wss://fstream.binance.com/...`).
-/// - **Anti-Spoofing Wall Persistence:** Tracks first-seen timestamps per wall level; marks confirmed ONLY after surviving `>= 6.0s`.
-/// - **Battery Discipline:** Coalesces `@Observable` updates to `<= 4 Hz` normally and `<= 1.5 Hz` in iOS Low Power Mode.
-///   Disconnects immediately on background (`scenePhase != .active`), screen exit, non-crypto switch, or toggle OFF.
-@MainActor
-@Observable
-public final class LiveOrderFlowService {
-    public private(set) var latestSnapshot: OrderFlowSnapshot?
-    public private(set) var latestAssessment: OrderFlowAssessment?
-    public private(set) var activeSymbol: String?
-    public private(set) var activeVenue: String?
-    public private(set) var isStreaming: Bool = false
+private struct OrderFlowFocusConfig: Sendable, Equatable {
+    var isEnabled: Bool
+    var assetClass: MarketClass
+    var direction: TradeDirection
+    var entryPrice: Double?
+    var takeProfit1: Double?
+    var isLowPowerMode: Bool
+}
 
-    private let adapter: CryptoOrderFlowAdapter
-    private var isForegroundActive: Bool = true
-    private var isEnabled: Bool = false
-    private var focusedSymbol: String?
-    private var focusedAssetClass: MarketClass?
-    private var focusedDirection: TradeDirection = .neutral
-    private var focusedEntryPrice: Double?
-    private var focusedTP1: Double?
-
+/// Background actor executing WebSocket receives, JSON parsing, orderbook merging/sorting,
+/// anti-spoofing wall persistence, and `OrderFlowAnalyzer.evaluate` strictly OFF `@MainActor`.
+private actor OrderFlowStreamProcessor {
     private struct WallBucketKey: Hashable, Sendable {
         let isBid: Bool
         let logBucket: Int64
@@ -40,116 +26,105 @@ public final class LiveOrderFlowService {
         }
     }
 
-    private var streamTask: Task<Void, Never>?
-    @ObservationIgnored private nonisolated(unsafe) var powerModeObserver: NSObjectProtocol?
-    private var isLowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
-    private var lastPublishTime: TimeInterval = 0
-    private var sessionGeneration: UInt64 = 0
+    private let adapter: CryptoOrderFlowAdapter
+    private let onPublish: @Sendable (UInt64, OrderFlowSnapshot, OrderFlowAssessment) async -> Void
+    private let onVenueState: @Sendable (UInt64, String?, Bool) async -> Void
 
-    // Rolling in-memory live state for the single focused crypto symbol
+    private var config: OrderFlowFocusConfig
+    private var generation: UInt64 = 0
+    private var streamTask: Task<Void, Never>?
+
     private var liveBids: [Double: Double] = [:]
     private var liveAsks: [Double: Double] = [:]
     private var liveTrades: [OrderFlowTrade] = []
     private var liveLiquidations: [OrderFlowLiquidation] = []
     private var wallFirstSeen: [WallBucketKey: TimeInterval] = [:]
     private var bybitLastSeq: Int64?
+    private var lastPublishTime: TimeInterval = 0
+    private var lastSnapshot: OrderFlowSnapshot?
 
     private static let wallConfirmationSeconds: TimeInterval = 6.0
     private static let maxRollingTrades = 120
     private static let maxRollingLiquidations = 40
 
-    public init(adapter: CryptoOrderFlowAdapter) {
-        self.adapter = adapter
-        self.powerModeObserver = NotificationCenter.default.addObserver(
-            forName: .NSProcessInfoPowerStateDidChange,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
-            }
-        }
-    }
-
-    deinit {
-        if let observer = powerModeObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
-    }
-
-    public func setEnabled(_ enabled: Bool) {
-        guard isEnabled != enabled else { return }
-        isEnabled = enabled
-        if !enabled {
-            stopStream(clearState: true)
-        } else {
-            restartStreamIfEligible()
-        }
-    }
-
-    public func setForegroundActive(_ active: Bool) {
-        guard isForegroundActive != active else { return }
-        isForegroundActive = active
-        if active {
-            restartStreamIfEligible()
-        } else {
-            stopStream(clearState: false)
-        }
-    }
-
-    /// Focuses the single live WebSocket session on a crypto symbol (e.g. while `FullScreenChartSheet` is open).
-    /// Immediately disconnects if `assetClass != .crypto` or `isEnabled == false`.
-    public func focus(
-        symbol: String,
-        assetClass: MarketClass,
-        direction: TradeDirection = .neutral,
-        entryPrice: Double? = nil,
-        takeProfit1: Double? = nil
+    init(
+        adapter: CryptoOrderFlowAdapter,
+        initialConfig: OrderFlowFocusConfig,
+        onPublish: @escaping @Sendable (UInt64, OrderFlowSnapshot, OrderFlowAssessment) async -> Void,
+        onVenueState: @escaping @Sendable (UInt64, String?, Bool) async -> Void
     ) {
-        self.focusedDirection = direction
-        self.focusedEntryPrice = entryPrice
-        self.focusedTP1 = takeProfit1
+        self.adapter = adapter
+        self.config = initialConfig
+        self.onPublish = onPublish
+        self.onVenueState = onVenueState
+    }
 
-        // Hard Crypto-Only gate
-        guard assetClass == .crypto else {
-            self.focusedSymbol = nil
-            self.focusedAssetClass = nil
-            stopStream(clearState: true)
-            return
-        }
-
-        let symbolChanged = (focusedSymbol != symbol)
-        self.focusedSymbol = symbol
-        self.focusedAssetClass = assetClass
-
-        if symbolChanged {
-            stopStream(clearState: true)
-            restartStreamIfEligible()
-        } else if streamTask == nil {
-            restartStreamIfEligible()
-        } else if let snap = latestSnapshot {
-            publishEvaluation(from: snap, force: true)
+    func updateConfig(_ newConfig: OrderFlowFocusConfig, reevaluateNow: Bool) async {
+        self.config = newConfig
+        if reevaluateNow, let snap = lastSnapshot {
+            await publishEvaluation(from: snap, generation: generation, force: true)
         }
     }
 
-    public func unfocus(symbol: String? = nil) {
-        if let symbol, focusedSymbol != symbol { return }
-        focusedSymbol = nil
-        focusedAssetClass = nil
-        stopStream(clearState: true)
-    }
-
-    public func stopStream(clearState: Bool) {
-        sessionGeneration &+= 1
+    func stop(generation newGen: UInt64, clearBuffers: Bool) {
+        guard newGen >= self.generation else { return }
+        self.generation = newGen
         streamTask?.cancel()
         streamTask = nil
-        isStreaming = false
-        if clearState {
-            activeSymbol = nil
-            activeVenue = nil
-            latestSnapshot = nil
-            latestAssessment = nil
+        if clearBuffers {
             resetBookBuffers()
+            lastSnapshot = nil
+        }
+    }
+
+    func start(symbol: String, config newConfig: OrderFlowFocusConfig, generation myGen: UInt64) {
+        guard myGen >= self.generation else { return }
+        stop(generation: myGen, clearBuffers: false)
+        self.config = newConfig
+        let syms = CryptoOrderFlowVenueSymbols.resolve(symbol: symbol)
+
+        streamTask = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            await self.runMainLoop(symbol: symbol, venueSymbols: syms, generation: myGen)
+        }
+    }
+
+    private func runMainLoop(
+        symbol: String,
+        venueSymbols: CryptoOrderFlowVenueSymbols,
+        generation myGen: UInt64
+    ) async {
+        // 1. Seed immediately with a fast REST snapshot so HUD appears within < 1s
+        if let initial = await adapter.fetchSnapshot(symbol: symbol, assetClass: .crypto) {
+            guard !Task.isCancelled, generation == myGen else { return }
+            seedBuffers(from: initial)
+            await publishEvaluation(from: initial, generation: myGen, force: true)
+        }
+
+        // 2. Live WebSocket loop with bounded exponential backoff + 3-venue failover
+        let venues = ["OKX", "Bybit", "Binance"]
+        var venueIndex = 0
+        var backoffSeconds: Double = 1.5
+
+        while !Task.isCancelled && generation == myGen {
+            let venue = venues[venueIndex % venues.count]
+            await onVenueState(myGen, venue, false)
+            let didReceiveMessages = await runVenueWebSocketSession(
+                venue: venue,
+                symbol: symbol,
+                venueSymbols: venueSymbols,
+                generation: myGen
+            )
+            if Task.isCancelled || generation != myGen { break }
+            await onVenueState(myGen, venue, false)
+
+            if didReceiveMessages {
+                backoffSeconds = 1.5
+            } else {
+                venueIndex += 1
+                backoffSeconds = min(20.0, backoffSeconds * 1.8)
+            }
+            try? await Task.sleep(for: .seconds(backoffSeconds))
         }
     }
 
@@ -160,59 +135,6 @@ public final class LiveOrderFlowService {
         liveLiquidations.removeAll(keepingCapacity: true)
         wallFirstSeen.removeAll(keepingCapacity: true)
         bybitLastSeq = nil
-    }
-
-    private func restartStreamIfEligible() {
-        stopStream(clearState: false)
-        guard isEnabled,
-              isForegroundActive,
-              focusedAssetClass == .crypto,
-              let symbol = focusedSymbol
-        else {
-            return
-        }
-
-        sessionGeneration &+= 1
-        let myGen = sessionGeneration
-        activeSymbol = symbol
-        let syms = CryptoOrderFlowVenueSymbols.resolve(symbol: symbol)
-
-        streamTask = Task { [weak self] in
-            guard let self else { return }
-
-            // 1. Seed immediately with a fast REST snapshot so HUD appears within < 1s
-            if let initial = await self.adapter.fetchSnapshot(symbol: symbol, assetClass: .crypto) {
-                guard !Task.isCancelled, self.sessionGeneration == myGen else { return }
-                self.seedBuffers(from: initial)
-                self.publishEvaluation(from: initial, force: true)
-            }
-
-            // 2. Live WebSocket loop with bounded exponential backoff + 3-venue failover
-            let venues = ["OKX", "Bybit", "Binance"]
-            var venueIndex = 0
-            var backoffSeconds: Double = 1.5
-
-            while !Task.isCancelled && self.sessionGeneration == myGen {
-                let venue = venues[venueIndex % venues.count]
-                self.activeVenue = venue
-                let didReceiveMessages = await self.runVenueWebSocketSession(
-                    venue: venue,
-                    symbol: symbol,
-                    venueSymbols: syms,
-                    generation: myGen
-                )
-                if Task.isCancelled || self.sessionGeneration != myGen { break }
-                self.isStreaming = false
-
-                if didReceiveMessages {
-                    backoffSeconds = 1.5
-                } else {
-                    venueIndex += 1
-                    backoffSeconds = min(20.0, backoffSeconds * 1.8)
-                }
-                try? await Task.sleep(for: .seconds(backoffSeconds))
-            }
-        }
     }
 
     // MARK: - 3-Venue Live WebSocket Runners
@@ -233,15 +155,15 @@ public final class LiveOrderFlowService {
         venue: String,
         symbol: String,
         venueSymbols: CryptoOrderFlowVenueSymbols,
-        generation: UInt64
+        generation myGen: UInt64
     ) async -> Bool {
         switch venue {
         case "OKX":
-            return await runOKXSession(symbol: symbol, venueSymbols: venueSymbols, generation: generation)
+            return await runOKXSession(symbol: symbol, venueSymbols: venueSymbols, generation: myGen)
         case "Bybit":
-            return await runBybitSession(symbol: symbol, venueSymbols: venueSymbols, generation: generation)
+            return await runBybitSession(symbol: symbol, venueSymbols: venueSymbols, generation: myGen)
         case "Binance":
-            return await runBinanceSession(symbol: symbol, venueSymbols: venueSymbols, generation: generation)
+            return await runBinanceSession(symbol: symbol, venueSymbols: venueSymbols, generation: myGen)
         default:
             return false
         }
@@ -250,7 +172,7 @@ public final class LiveOrderFlowService {
     private func runOKXSession(
         symbol: String,
         venueSymbols: CryptoOrderFlowVenueSymbols,
-        generation: UInt64
+        generation myGen: UInt64
     ) async -> Bool {
         guard let url = URL(string: "wss://ws.okx.com:8443/ws/v5/public") else { return false }
         let session = URLSession(configuration: .ephemeral)
@@ -280,7 +202,7 @@ public final class LiveOrderFlowService {
         }
 
         // CRITICAL: OKX literal "ping" text heartbeat every 20 seconds so connection never silently drops at 30s
-        let heartbeatTask = Task {
+        let heartbeatTask = Task(priority: .utility) {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(20))
                 if Task.isCancelled { break }
@@ -293,14 +215,16 @@ public final class LiveOrderFlowService {
         }
 
         // Periodic 14s sz=100 REST deep-book refresh (prevents books5 narrow-range blindness & delta drift)
-        let deepBookTask = Task { [weak self] in
+        let deepBookTask = Task(priority: .utility) { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(14))
                 if Task.isCancelled { break }
-                guard let self, self.sessionGeneration == generation else { break }
+                guard let self else { break }
+                let stillActive = await self.isCurrentGeneration(myGen)
+                guard stillActive else { break }
                 if let deep = await self.adapter.fetchDeepBook(symbol: symbol, assetClass: .crypto, venue: "OKX") {
-                    guard !Task.isCancelled, self.sessionGeneration == generation else { break }
-                    self.replaceDeepBook(bids: deep.bids, asks: deep.asks)
+                    guard !Task.isCancelled else { break }
+                    await self.replaceDeepBookIfCurrent(bids: deep.bids, asks: deep.asks, generation: myGen)
                 }
             }
         }
@@ -310,10 +234,11 @@ public final class LiveOrderFlowService {
         }
 
         var receivedAny = false
-        while !Task.isCancelled && sessionGeneration == generation {
+        var markedStreaming = false
+        while !Task.isCancelled && generation == myGen {
             do {
                 let message = try await receiveMessage(from: ws, session: session)
-                guard sessionGeneration == generation else { break }
+                guard generation == myGen else { break }
                 let text: String
                 switch message {
                 case .string(let s): text = s
@@ -323,8 +248,11 @@ public final class LiveOrderFlowService {
                 if text == "pong" { continue }
                 if handleOKXMessage(text, underlying: venueSymbols.okxUnderlying) {
                     receivedAny = true
-                    isStreaming = true
-                    emitLiveSnapshotIfDue(venue: "OKX")
+                    if !markedStreaming {
+                        markedStreaming = true
+                        await onVenueState(myGen, "OKX", true)
+                    }
+                    await emitLiveSnapshotIfDue(venue: "OKX", generation: myGen)
                 }
             } catch {
                 break
@@ -336,7 +264,7 @@ public final class LiveOrderFlowService {
     private func runBybitSession(
         symbol: String,
         venueSymbols: CryptoOrderFlowVenueSymbols,
-        generation: UInt64
+        generation myGen: UInt64
     ) async -> Bool {
         guard let url = URL(string: "wss://stream.bybit.com/v5/public/linear") else { return false }
         let session = URLSession(configuration: .ephemeral)
@@ -366,7 +294,7 @@ public final class LiveOrderFlowService {
             return false
         }
 
-        let heartbeatTask = Task {
+        let heartbeatTask = Task(priority: .utility) {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(20))
                 if Task.isCancelled { break }
@@ -381,10 +309,11 @@ public final class LiveOrderFlowService {
 
         bybitLastSeq = nil
         var receivedAny = false
-        while !Task.isCancelled && sessionGeneration == generation {
+        var markedStreaming = false
+        while !Task.isCancelled && generation == myGen {
             do {
                 let message = try await receiveMessage(from: ws, session: session)
-                guard sessionGeneration == generation else { break }
+                guard generation == myGen else { break }
                 let text: String
                 switch message {
                 case .string(let s): text = s
@@ -394,15 +323,18 @@ public final class LiveOrderFlowService {
                 let result = handleBybitMessage(text)
                 if result.needsResync {
                     if let deep = await adapter.fetchDeepBook(symbol: symbol, assetClass: .crypto, venue: "Bybit") {
-                        guard !Task.isCancelled, sessionGeneration == generation else { break }
+                        guard !Task.isCancelled, generation == myGen else { break }
                         replaceDeepBook(bids: deep.bids, asks: deep.asks)
                     }
                     bybitLastSeq = nil
                 }
                 if result.didUpdate {
                     receivedAny = true
-                    isStreaming = true
-                    emitLiveSnapshotIfDue(venue: "Bybit")
+                    if !markedStreaming {
+                        markedStreaming = true
+                        await onVenueState(myGen, "Bybit", true)
+                    }
+                    await emitLiveSnapshotIfDue(venue: "Bybit", generation: myGen)
                 }
             } catch {
                 break
@@ -414,7 +346,7 @@ public final class LiveOrderFlowService {
     private func runBinanceSession(
         symbol: String,
         venueSymbols: CryptoOrderFlowVenueSymbols,
-        generation: UInt64
+        generation myGen: UInt64
     ) async -> Bool {
         let lowerSym = venueSymbols.binanceFuturesSymbol.lowercased()
         guard let url = URL(string: "wss://fstream.binance.com/stream?streams=\(lowerSym)@depth20@500ms/\(lowerSym)@aggTrade/!forceOrder@arr") else {
@@ -428,26 +360,30 @@ public final class LiveOrderFlowService {
             session.invalidateAndCancel()
         }
 
-        let deepBookTask = Task { [weak self] in
+        let deepBookTask = Task(priority: .utility) { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(14))
                 if Task.isCancelled { break }
-                guard let self, self.sessionGeneration == generation else { break }
+                guard let self else { break }
+                let stillActive = await self.isCurrentGeneration(myGen)
+                guard stillActive else { break }
                 // Refresh limit=100 if top-20 span < 25 bps
-                if self.currentBookSpanBps() < 25.0,
+                let spanBps = await self.currentBookSpanBps()
+                if spanBps < 25.0,
                    let deep = await self.adapter.fetchDeepBook(symbol: symbol, assetClass: .crypto, venue: "Binance") {
-                    guard !Task.isCancelled, self.sessionGeneration == generation else { break }
-                    self.replaceDeepBook(bids: deep.bids, asks: deep.asks)
+                    guard !Task.isCancelled else { break }
+                    await self.replaceDeepBookIfCurrent(bids: deep.bids, asks: deep.asks, generation: myGen)
                 }
             }
         }
         defer { deepBookTask.cancel() }
 
         var receivedAny = false
-        while !Task.isCancelled && sessionGeneration == generation {
+        var markedStreaming = false
+        while !Task.isCancelled && generation == myGen {
             do {
                 let message = try await receiveMessage(from: ws, session: session)
-                guard sessionGeneration == generation else { break }
+                guard generation == myGen else { break }
                 let text: String
                 switch message {
                 case .string(let s): text = s
@@ -456,8 +392,11 @@ public final class LiveOrderFlowService {
                 }
                 if handleBinanceMessage(text, expectedSymbol: venueSymbols.binanceFuturesSymbol) {
                     receivedAny = true
-                    isStreaming = true
-                    emitLiveSnapshotIfDue(venue: "Binance")
+                    if !markedStreaming {
+                        markedStreaming = true
+                        await onVenueState(myGen, "Binance", true)
+                    }
+                    await emitLiveSnapshotIfDue(venue: "Binance", generation: myGen)
                 }
             } catch {
                 break
@@ -466,7 +405,16 @@ public final class LiveOrderFlowService {
         return receivedAny
     }
 
-    // MARK: - Message Parsers
+    private func isCurrentGeneration(_ gen: UInt64) -> Bool {
+        generation == gen
+    }
+
+    private func replaceDeepBookIfCurrent(bids: [OrderBookLevel], asks: [OrderBookLevel], generation gen: UInt64) {
+        guard generation == gen else { return }
+        replaceDeepBook(bids: bids, asks: asks)
+    }
+
+    // MARK: - Message Parsers (Strictly Off @MainActor)
 
     private func handleOKXMessage(_ text: String, underlying: String) -> Bool {
         guard let data = text.data(using: .utf8),
@@ -671,7 +619,6 @@ public final class LiveOrderFlowService {
               let maxNewAsk = asks.map(\.price).max(),
               maxNewBid < minNewAsk
         else { return }
-        // Refresh top-of-book window while preserving deeper resting levels and pruning any stale crossed levels
         liveBids = liveBids.filter { $0.key < minNewBid && $0.key < minNewAsk }
         for b in bids { liveBids[b.price] = b.quantity }
         liveAsks = liveAsks.filter { $0.key > maxNewAsk && $0.key > maxNewBid }
@@ -704,10 +651,9 @@ public final class LiveOrderFlowService {
         return min(bidSpan, askSpan)
     }
 
-    private func emitLiveSnapshotIfDue(venue: String) {
+    private func emitLiveSnapshotIfDue(venue: String, generation myGen: UInt64) async {
         let now = Date().timeIntervalSince1970
-        // Coalesce <= 4 Hz normally, <= 1.5 Hz in Low Power Mode
-        let minInterval: TimeInterval = isLowPowerMode ? (1.0 / 1.5) : 0.25
+        let minInterval: TimeInterval = config.isLowPowerMode ? (1.0 / 1.5) : 0.25
         guard (now - lastPublishTime) >= minInterval else { return }
 
         let bidLevels = liveBids.map { OrderBookLevel(price: $0.key, quantity: $0.value) }.sorted { $0.price > $1.price }
@@ -728,7 +674,7 @@ public final class LiveOrderFlowService {
             nowEpochSeconds: now
         ) else { return }
 
-        publishEvaluation(from: snapshot, force: false)
+        await publishEvaluation(from: snapshot, generation: myGen, force: false)
     }
 
     private func updateWallPersistenceAndConfirmedPrices(
@@ -754,7 +700,6 @@ public final class LiveOrderFlowService {
         scanSide(bids, isBid: true)
         scanSide(asks, isBid: false)
 
-        // Drop disappeared walls immediately (anti-spoofing flash-wall filter)
         wallFirstSeen = wallFirstSeen.filter { currentWallBuckets[$0.key] != nil }
 
         var confirmed: [Double] = []
@@ -770,23 +715,229 @@ public final class LiveOrderFlowService {
         return confirmed
     }
 
-    private func publishEvaluation(from snapshot: OrderFlowSnapshot, force: Bool) {
+    private func publishEvaluation(
+        from snapshot: OrderFlowSnapshot,
+        generation myGen: UInt64,
+        force: Bool
+    ) async {
+        guard generation == myGen else { return }
         let now = Date().timeIntervalSince1970
-        let minInterval: TimeInterval = isLowPowerMode ? (1.0 / 1.5) : 0.25
+        let minInterval: TimeInterval = config.isLowPowerMode ? (1.0 / 1.5) : 0.25
         if !force && (now - lastPublishTime) < minInterval { return }
         lastPublishTime = now
+        lastSnapshot = snapshot
 
         let assessment = OrderFlowAnalyzer.evaluate(
             snapshot: snapshot,
-            marketClass: focusedAssetClass ?? .crypto,
-            isOrderFlowEnabled: isEnabled,
+            marketClass: config.assetClass,
+            isOrderFlowEnabled: config.isEnabled,
             isLiveEvaluation: true,
-            candidateDirection: focusedDirection,
-            entryPrice: focusedEntryPrice,
-            takeProfit1: focusedTP1,
+            candidateDirection: config.direction,
+            entryPrice: config.entryPrice,
+            takeProfit1: config.takeProfit1,
             nowEpochSeconds: now
         )
-        self.latestSnapshot = snapshot
-        self.latestAssessment = assessment
+        await onPublish(myGen, snapshot, assessment)
+    }
+}
+
+/// Foreground-only, focused single-symbol Crypto-Only live Order Flow WebSocket service.
+/// - **Hard Crypto-Only Gate:** Never opens sockets or network requests for non-crypto markets or when OFF.
+/// - **Off-MainActor Processing:** All WebSocket JSON parsing, orderbook sorting, wall persistence, and
+///   `OrderFlowAnalyzer` computations run inside background actor `OrderFlowStreamProcessor`; `@MainActor`
+///   receives only coalesced `(OrderFlowSnapshot, OrderFlowAssessment)` results (`<= 4 Hz` / `<= 1.5 Hz` LPM).
+/// - **Battery Discipline:** Disconnects immediately on background (`scenePhase != .active`), screen exit,
+///   non-crypto switch, or toggle OFF.
+@MainActor
+@Observable
+public final class LiveOrderFlowService {
+    public private(set) var latestSnapshot: OrderFlowSnapshot?
+    public private(set) var latestAssessment: OrderFlowAssessment?
+    public private(set) var activeSymbol: String?
+    public private(set) var activeVenue: String?
+    public private(set) var isStreaming: Bool = false
+
+    @ObservationIgnored private var processor: OrderFlowStreamProcessor?
+    @ObservationIgnored private var isForegroundActive: Bool = true
+    @ObservationIgnored private var isEnabled: Bool = false
+    @ObservationIgnored private var focusedSymbol: String?
+    @ObservationIgnored private var focusedAssetClass: MarketClass?
+    @ObservationIgnored private var focusedDirection: TradeDirection = .neutral
+    @ObservationIgnored private var focusedEntryPrice: Double?
+    @ObservationIgnored private var focusedTP1: Double?
+    @ObservationIgnored private var isLowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
+    @ObservationIgnored private var sessionGeneration: UInt64 = 0
+    @ObservationIgnored private var isSessionActive: Bool = false
+    @ObservationIgnored private nonisolated(unsafe) var powerModeObserver: NSObjectProtocol?
+
+    public init(adapter: CryptoOrderFlowAdapter) {
+        let initialConfig = OrderFlowFocusConfig(
+            isEnabled: false,
+            assetClass: .crypto,
+            direction: .neutral,
+            entryPrice: nil,
+            takeProfit1: nil,
+            isLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled
+        )
+        self.processor = OrderFlowStreamProcessor(
+            adapter: adapter,
+            initialConfig: initialConfig,
+            onPublish: { [weak self] gen, snapshot, assessment in
+                await MainActor.run { [weak self] in
+                    guard let self, self.sessionGeneration == gen else { return }
+                    self.latestSnapshot = snapshot
+                    self.latestAssessment = assessment
+                }
+            },
+            onVenueState: { [weak self] gen, venue, streaming in
+                await MainActor.run { [weak self] in
+                    guard let self, self.sessionGeneration == gen else { return }
+                    if self.activeVenue != venue {
+                        self.activeVenue = venue
+                    }
+                    if self.isStreaming != streaming {
+                        self.isStreaming = streaming
+                    }
+                }
+            }
+        )
+        self.powerModeObserver = NotificationCenter.default.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+                self.syncConfigToProcessor(reevaluateNow: false)
+            }
+        }
+    }
+
+    deinit {
+        if let observer = powerModeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    public func setEnabled(_ enabled: Bool) {
+        guard isEnabled != enabled else { return }
+        isEnabled = enabled
+        if !enabled {
+            stopStream(clearState: true)
+        } else {
+            restartStreamIfEligible()
+        }
+    }
+
+    public func setForegroundActive(_ active: Bool) {
+        guard isForegroundActive != active else { return }
+        isForegroundActive = active
+        if active {
+            restartStreamIfEligible()
+        } else {
+            stopStream(clearState: false)
+        }
+    }
+
+    /// Focuses the single live WebSocket session on a crypto symbol (e.g. while `FullScreenChartSheet` is open).
+    /// Immediately disconnects if `assetClass != .crypto` or `isEnabled == false`.
+    public func focus(
+        symbol: String,
+        assetClass: MarketClass,
+        direction: TradeDirection = .neutral,
+        entryPrice: Double? = nil,
+        takeProfit1: Double? = nil
+    ) {
+        self.focusedDirection = direction
+        self.focusedEntryPrice = entryPrice
+        self.focusedTP1 = takeProfit1
+
+        // Hard Crypto-Only gate
+        guard assetClass == .crypto else {
+            self.focusedSymbol = nil
+            self.focusedAssetClass = nil
+            stopStream(clearState: true)
+            return
+        }
+
+        let symbolChanged = (focusedSymbol != symbol)
+        self.focusedSymbol = symbol
+        self.focusedAssetClass = assetClass
+
+        if symbolChanged {
+            stopStream(clearState: true)
+            restartStreamIfEligible()
+        } else if !isSessionActive {
+            restartStreamIfEligible()
+        } else {
+            syncConfigToProcessor(reevaluateNow: true)
+        }
+    }
+
+    public func unfocus(symbol: String? = nil) {
+        if let symbol, focusedSymbol != symbol { return }
+        focusedSymbol = nil
+        focusedAssetClass = nil
+        stopStream(clearState: true)
+    }
+
+    public func stopStream(clearState: Bool) {
+        sessionGeneration &+= 1
+        let gen = sessionGeneration
+        isSessionActive = false
+        isStreaming = false
+        if clearState {
+            activeSymbol = nil
+            activeVenue = nil
+            latestSnapshot = nil
+            latestAssessment = nil
+        }
+        if let processor {
+            Task(priority: .utility) {
+                await processor.stop(generation: gen, clearBuffers: clearState)
+            }
+        }
+    }
+
+    private func currentFocusConfig() -> OrderFlowFocusConfig {
+        OrderFlowFocusConfig(
+            isEnabled: isEnabled,
+            assetClass: focusedAssetClass ?? .crypto,
+            direction: focusedDirection,
+            entryPrice: focusedEntryPrice,
+            takeProfit1: focusedTP1,
+            isLowPowerMode: isLowPowerMode
+        )
+    }
+
+    private func syncConfigToProcessor(reevaluateNow: Bool) {
+        guard let processor else { return }
+        let cfg = currentFocusConfig()
+        Task(priority: .utility) {
+            await processor.updateConfig(cfg, reevaluateNow: reevaluateNow)
+        }
+    }
+
+    private func restartStreamIfEligible() {
+        stopStream(clearState: false)
+        guard isEnabled,
+              isForegroundActive,
+              focusedAssetClass == .crypto,
+              let symbol = focusedSymbol,
+              let processor
+        else {
+            return
+        }
+
+        sessionGeneration &+= 1
+        let myGen = sessionGeneration
+        isSessionActive = true
+        activeSymbol = symbol
+        let cfg = currentFocusConfig()
+
+        Task(priority: .utility) {
+            await processor.start(symbol: symbol, config: cfg, generation: myGen)
+        }
     }
 }

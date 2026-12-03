@@ -8,21 +8,31 @@ private struct LadderLiveMarkerLeaf: View {
     let direction: TradeDirection
     let minPrice: Double
     let maxPrice: Double
+    let priceOffset: Double
     let barWidth: CGFloat
     let livePriceService: LivePriceService
     let palette: ConfluencePalette
 
     var body: some View {
-        if let quote = livePriceService.latest(for: symbol), quote.price.isFinite, quote.price > 0 {
+        let slot = livePriceService.slot(for: symbol)
+        if let quote = slot.quote, quote.price.isFinite, quote.price > 0 {
+            let now = Date().timeIntervalSince1970
+            let isFresh = slot.isTracked && (now - quote.asOfEpochSeconds) <= 60.0
+            let adjusted = quote.price + priceOffset
             let span = max(maxPrice - minPrice, 1e-9)
             let raw = (direction == .short)
-                ? (maxPrice - quote.price) / span
-                : (quote.price - minPrice) / span
+                ? (maxPrice - adjusted) / span
+                : (adjusted - minPrice) / span
             let frac = min(1.0, max(0.0, raw))
             Circle()
-                .fill(palette.primaryInk)
+                .fill(isFresh ? palette.primaryInk : palette.elevatedSurface)
                 .frame(width: 9, height: 9)
-                .overlay(Circle().strokeBorder(palette.champagneGold, lineWidth: 1.5))
+                .overlay(
+                    Circle().strokeBorder(
+                        isFresh ? palette.champagneGold : palette.tertiaryInk,
+                        lineWidth: 1.6
+                    )
+                )
                 .offset(x: max(0, min(barWidth - 9, CGFloat(frac) * barWidth - 4.5)))
                 .allowsHitTesting(false)
         }
@@ -30,7 +40,7 @@ private struct LadderLiveMarkerLeaf: View {
 }
 
 /// Proportional SL -> Entry Zone (gold band) -> TP1 -> TP2 visual price ladder bar with
-/// isolated live price marker and collision-free 390pt price anchors.
+/// isolated live price marker, broker-offset alignment, and slim/full 390pt layouts.
 public struct SignalRiskRewardLadderView: View {
     public let symbol: String
     public let marketClass: MarketClass
@@ -39,6 +49,7 @@ public struct SignalRiskRewardLadderView: View {
     public let livePriceService: LivePriceService
     public let palette: ConfluencePalette
     public let showFullAnchors: Bool
+    public let priceOffset: Double
 
     public init(
         symbol: String,
@@ -47,7 +58,8 @@ public struct SignalRiskRewardLadderView: View {
         levels: TradeLevels,
         livePriceService: LivePriceService,
         palette: ConfluencePalette,
-        showFullAnchors: Bool = true
+        showFullAnchors: Bool = true,
+        priceOffset: Double = 0.0
     ) {
         self.symbol = symbol
         self.marketClass = marketClass
@@ -56,6 +68,7 @@ public struct SignalRiskRewardLadderView: View {
         self.livePriceService = livePriceService
         self.palette = palette
         self.showFullAnchors = showFullAnchors
+        self.priceOffset = priceOffset.isFinite ? priceOffset : 0.0
     }
 
     private func normalizedPosition(_ price: Double, minP: Double, maxP: Double) -> Double {
@@ -84,7 +97,7 @@ public struct SignalRiskRewardLadderView: View {
         let tp2Frac = normalizedPosition(farTarget, minP: minP, maxP: maxP)
         let prec = PriceFormatHelper.precision(for: symbol, marketClass: marketClass, referencePrice: levels.entryMid)
 
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: showFullAnchors ? 6 : 4) {
             GeometryReader { geo in
                 let w = max(1, geo.size.width)
                 let riskStart = min(slFrac, entryStart) * w
@@ -98,31 +111,31 @@ public struct SignalRiskRewardLadderView: View {
                     // Base rail
                     Capsule()
                         .fill(palette.border.opacity(0.45))
-                        .frame(height: 6)
+                        .frame(height: 5)
 
                     // Risk segment (SL -> Entry)
                     Capsule()
-                        .fill(palette.shortCrimson.opacity(0.65))
-                        .frame(width: riskWidth, height: 6)
+                        .fill(palette.shortCrimson.opacity(0.68))
+                        .frame(width: riskWidth, height: 5)
                         .offset(x: riskStart)
 
                     // Reward segment (Entry -> TP1/TP2)
                     Capsule()
-                        .fill(palette.longEmerald.opacity(0.7))
-                        .frame(width: rewardWidth, height: 6)
+                        .fill(palette.longEmerald.opacity(0.72))
+                        .frame(width: rewardWidth, height: 5)
                         .offset(x: rewardStart)
 
                     // Entry Zone Gold Band
                     RoundedRectangle(cornerRadius: 3, style: .continuous)
                         .fill(palette.champagneGold)
-                        .frame(width: entryW, height: 10)
+                        .frame(width: entryW, height: 9)
                         .offset(x: max(0, min(w - entryW, entryX)))
 
                     // TP1 notch when TP2 is enabled
                     if levels.isTP2Enabled {
                         Rectangle()
                             .fill(palette.longEmerald)
-                            .frame(width: 2.5, height: 12)
+                            .frame(width: 2.5, height: 11)
                             .offset(x: max(0, min(w - 2.5, CGFloat(tp1Frac) * w - 1.25)))
                     }
 
@@ -132,14 +145,15 @@ public struct SignalRiskRewardLadderView: View {
                         direction: direction,
                         minPrice: minP,
                         maxPrice: maxP,
+                        priceOffset: priceOffset,
                         barWidth: w,
                         livePriceService: livePriceService,
                         palette: palette
                     )
                 }
-                .frame(height: 12)
+                .frame(height: 11)
             }
-            .frame(height: 12)
+            .frame(height: 11)
 
             if showFullAnchors {
                 // Collision-free 2x2 anchor grid on 390pt iPhones (even for 5-decimal FX pairs)
@@ -159,13 +173,28 @@ public struct SignalRiskRewardLadderView: View {
                         anchorLabel("TP2", price: "Off", detail: "TP1 Only", color: palette.tertiaryInk)
                     }
                 }
+            } else {
+                // Slim collapsed rail legend (SL -> Entry -> T1 -> T2)
+                HStack(spacing: 4) {
+                    Text("SL")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(palette.shortCrimson)
+                    Spacer()
+                    Text("Entry")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(palette.champagneGold)
+                    Spacer()
+                    Text(levels.isTP2Enabled ? "T1 → T2" : "T1")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(palette.longEmerald)
+                }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(palette.elevatedSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(.horizontal, showFullAnchors ? 10 : 8)
+        .padding(.vertical, showFullAnchors ? 8 : 6)
+        .background(palette.elevatedSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .strokeBorder(palette.border, lineWidth: 0.5)
         )
         .accessibilityElement(children: .ignore)
