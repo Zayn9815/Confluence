@@ -276,23 +276,13 @@ private struct SignalValidityHeaderLeafView: View {
                 palette.border
             )
         case .invalidDoNotTrade:
-            if palette.isLight {
-                return (
-                    "xmark.octagon.fill",
-                    palette.shortCrimson,
-                    palette.onDestructiveInk,
-                    palette.shortCrimson,
-                    palette.shortCrimson
-                )
-            } else {
-                return (
-                    "xmark.octagon.fill",
-                    palette.shortCrimson,
-                    palette.shortCrimson,
-                    palette.shortCrimson.opacity(0.22),
-                    palette.shortCrimson.opacity(0.85)
-                )
-            }
+            return (
+                "xmark.octagon.fill",
+                palette.shortCrimson,
+                palette.onDestructiveInk,
+                palette.shortCrimson,
+                palette.shortCrimson
+            )
         }
     }
 

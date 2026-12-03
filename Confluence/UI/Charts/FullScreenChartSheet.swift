@@ -538,7 +538,14 @@ public struct FullScreenChartSheet: View {
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                    if activeChartEngine == .nativeLevels && (session.isLoadingInitial || session.isLoadingOlder) {
+                    if activeChartEngine == .nativeLevels && session.isLoadingInitial && session.closedCandles.isEmpty {
+                        ChartLoadingSkeletonView(
+                            symbol: symbol,
+                            timeframeLabel: session.timeframe.displayLabel,
+                            palette: palette
+                        )
+                        .allowsHitTesting(false)
+                    } else if activeChartEngine == .nativeLevels && (session.isLoadingInitial || session.isLoadingOlder) {
                         VStack {
                             HStack(spacing: 8) {
                                 ProgressView()

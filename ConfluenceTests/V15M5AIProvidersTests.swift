@@ -201,4 +201,29 @@ final class V15M5AIProvidersTests: XCTestCase {
         XCTAssertEqual(decoded.aiModelID, "gemini-4-neon")
         XCTAssertEqual(decoded.geminiDailyCallLimit, 40)
     }
+
+    func testAIDailyUsageTrackerExactDayKeyRefund() {
+        let suiteName = "confluence.test.ai.dayrefund.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let priorDayKey = "confluence.ai.calls.1999-12-31"
+        defaults.set(2, forKey: priorDayKey)
+
+        guard let reservedTodayKey = AIDailyUsageTracker.tryReserveSlotKey(dailyLimit: 3, suiteName: suiteName) else {
+            return XCTFail("Expected reservation under limit")
+        }
+        XCTAssertFalse(reservedTodayKey.isEmpty)
+        XCTAssertNotEqual(reservedTodayKey, priorDayKey)
+        XCTAssertEqual(AIDailyUsageTracker.currentCount(suiteName: suiteName), 1)
+
+        // Refunding a prior-day key must decrement ONLY that prior-day key, leaving today's count untouched
+        AIDailyUsageTracker.refundSlot(forKey: priorDayKey, suiteName: suiteName)
+        XCTAssertEqual(defaults.integer(forKey: priorDayKey), 1)
+        XCTAssertEqual(AIDailyUsageTracker.currentCount(suiteName: suiteName), 1)
+
+        // Refunding the exact reserved today key restores today's count cleanly
+        AIDailyUsageTracker.refundSlot(forKey: reservedTodayKey, suiteName: suiteName)
+        XCTAssertEqual(AIDailyUsageTracker.currentCount(suiteName: suiteName), 0)
+    }
 }

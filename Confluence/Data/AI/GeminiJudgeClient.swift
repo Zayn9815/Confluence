@@ -122,7 +122,7 @@ public actor GeminiJudgeClient: AIJudgeClient {
         guard !cleanKey.isEmpty else {
             throw NetworkAdapterError.missingAPIKey("Gemini")
         }
-        guard AIDailyUsageTracker.tryReserveSlot(dailyLimit: dailyLimit, suiteName: suiteName) else {
+        guard let reservedKey = AIDailyUsageTracker.tryReserveSlotKey(dailyLimit: dailyLimit, suiteName: suiteName) else {
             let used = AIDailyUsageTracker.currentCount(suiteName: suiteName)
             throw NetworkAdapterError.dailyLimitReached("AI (\(used)/\(dailyLimit))")
         }
@@ -182,12 +182,12 @@ public actor GeminiJudgeClient: AIJudgeClient {
         let res: HTTPResponseData
         do {
             do {
-                res = try await sendHandling429(try makeRequest(includeThinking: true))
+                res = try await sendHandling429(try makeRequest(includeThinking: true), maxRetries: 1)
             } catch NetworkAdapterError.httpStatus(let code, _) where code == 400 {
-                res = try await sendHandling429(try makeRequest(includeThinking: false))
+                res = try await sendHandling429(try makeRequest(includeThinking: false), maxRetries: 0)
             }
         } catch {
-            AIDailyUsageTracker.refundSlot(suiteName: suiteName)
+            AIDailyUsageTracker.refundSlot(forKey: reservedKey, suiteName: suiteName)
             throw error
         }
 
@@ -212,7 +212,7 @@ public actor GeminiJudgeClient: AIJudgeClient {
     ) async throws -> String {
         let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanKey.isEmpty else { throw NetworkAdapterError.missingAPIKey("Gemini") }
-        guard AIDailyUsageTracker.tryReserveSlot(dailyLimit: dailyLimit, suiteName: suiteName) else {
+        guard let reservedKey = AIDailyUsageTracker.tryReserveSlotKey(dailyLimit: dailyLimit, suiteName: suiteName) else {
             let used = AIDailyUsageTracker.currentCount(suiteName: suiteName)
             throw NetworkAdapterError.dailyLimitReached("AI (\(used)/\(dailyLimit))")
         }
@@ -246,20 +246,20 @@ public actor GeminiJudgeClient: AIJudgeClient {
         let res: HTTPResponseData
         do {
             do {
-                res = try await sendHandling429(try makeRequest(includeThinking: true))
+                res = try await sendHandling429(try makeRequest(includeThinking: true), maxRetries: 1)
             } catch NetworkAdapterError.httpStatus(let code, _) where code == 400 {
-                res = try await sendHandling429(try makeRequest(includeThinking: false))
+                res = try await sendHandling429(try makeRequest(includeThinking: false), maxRetries: 0)
             }
         } catch {
-            AIDailyUsageTracker.refundSlot(suiteName: suiteName)
+            AIDailyUsageTracker.refundSlot(forKey: reservedKey, suiteName: suiteName)
             throw error
         }
         return try extractCandidateText(from: res.data).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func sendHandling429(_ req: URLRequest) async throws -> HTTPResponseData {
+    private func sendHandling429(_ req: URLRequest, maxRetries: Int = 1) async throws -> HTTPResponseData {
         do {
-            return try await http.send(req, maxRetries: 1)
+            return try await http.send(req, maxRetries: maxRetries)
         } catch NetworkAdapterError.rateLimited {
             throw AIProviderError.rateLimited(provider: "Google Gemini")
         } catch NetworkAdapterError.httpStatus(let code, _) where code == 429 {

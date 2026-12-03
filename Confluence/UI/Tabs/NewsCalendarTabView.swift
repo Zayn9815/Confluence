@@ -15,6 +15,7 @@ public struct NewsCalendarTabView: View {
     @State private var impactFilter: MacroImportance = .medium
     @State private var selectedCurrency: String = "ALL"
     @State private var selectedAnalysisTarget: NewsAnalysisTarget?
+    @State private var highlightScrollTask: Task<Void, Never>?
 
     private let currencies = ["ALL", "USD", "EUR", "GBP", "JPY"]
 
@@ -69,8 +70,34 @@ public struct NewsCalendarTabView: View {
                     }
                 }
             }
+            .onChange(of: coordinator.highlightedNewsEventID, initial: true) { _, eventID in
+                guard eventID != nil else { return }
+                subTab = .calendar
+                selectedCurrency = "ALL"
+                impactFilter = .low
+            }
             .sheet(item: $selectedAnalysisTarget) { target in
                 NewsTradeAnalysisSheet(target: target, coordinator: coordinator, palette: palette)
+            }
+        }
+    }
+
+    private func scrollToHighlightedEvent(_ eventID: String?, proxy: ScrollViewProxy) {
+        guard let eventID, !eventID.isEmpty else { return }
+        subTab = .calendar
+        selectedCurrency = "ALL"
+        impactFilter = .low
+        highlightScrollTask?.cancel()
+        highlightScrollTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(140))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.3)) {
+                proxy.scrollTo(eventID, anchor: .top)
+            }
+            try? await Task.sleep(for: .seconds(2.5))
+            guard !Task.isCancelled else { return }
+            if coordinator.highlightedNewsEventID == eventID {
+                coordinator.highlightedNewsEventID = nil
             }
         }
     }
@@ -145,22 +172,15 @@ public struct NewsCalendarTabView: View {
                     .padding(.horizontal, 14)
                     .padding(.bottom, 16)
                 }
-                .contentMargins(.bottom, 104, for: .scrollContent)
+                .contentMargins(.bottom, 108, for: .scrollContent)
                 .refreshable {
                     await coordinator.scanAllMarkets()
                 }
-                .onChange(of: coordinator.highlightedNewsEventID) { _, eventID in
-                    guard let eventID else { return }
-                    selectedCurrency = "ALL"
-                    impactFilter = .low
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(120))
-                        proxy.scrollTo(eventID, anchor: .top)
-                        try? await Task.sleep(for: .seconds(2.5))
-                        if coordinator.highlightedNewsEventID == eventID {
-                            coordinator.highlightedNewsEventID = nil
-                        }
-                    }
+                .onAppear {
+                    scrollToHighlightedEvent(coordinator.highlightedNewsEventID, proxy: proxy)
+                }
+                .onChange(of: coordinator.highlightedNewsEventID, initial: true) { _, eventID in
+                    scrollToHighlightedEvent(eventID, proxy: proxy)
                 }
             }
         }
@@ -344,7 +364,7 @@ public struct NewsCalendarTabView: View {
             .padding(.horizontal, 14)
             .padding(.bottom, 16)
         }
-        .contentMargins(.bottom, 104, for: .scrollContent)
+        .contentMargins(.bottom, 108, for: .scrollContent)
         .refreshable {
             await coordinator.scanAllMarkets()
         }

@@ -305,7 +305,7 @@ public struct TradeJournalView: View {
             }
             .padding(14)
         }
-        .contentMargins(.bottom, 104, for: .scrollContent)
+        .contentMargins(.bottom, 108, for: .scrollContent)
         .background(ObsidianSovereignBackdropView(palette: palette))
         .onAppear {
             coordinator.acquireActivePositionsLiveFeed()

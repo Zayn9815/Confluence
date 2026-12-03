@@ -273,10 +273,15 @@ public final class TradingViewWebSessionManager {
     public private(set) var canGoForward: Bool = false
     public private(set) var estimatedProgress: Double = 0
     public private(set) var isLoading: Bool = false
+    public private(set) var hasCompletedFirstPaint: Bool = false
     public private(set) var currentURL: URL? = nil
     public private(set) var loadErrorMessage: String? = nil
     public private(set) var isCleanModeEnabled: Bool = false
     public private(set) var preferDesktop: Bool = false
+
+    public var hasRetainedWebView: Bool {
+        webView != nil
+    }
 
     private var webView: WKWebView?
     private var delegateProxy: TradingViewWebDelegateProxy?
@@ -393,6 +398,18 @@ public final class TradingViewWebSessionManager {
         }
     }
 
+    /// Immediately tears down an off-screen `WKWebView` on iOS memory pressure while preserving
+    /// TradingView session cookies and saved layout URL (never interrupts an actively mounted sheet).
+    public func handleMemoryWarning() {
+        guard webView != nil, webView?.superview == nil else { return }
+        let gen = lifecycleGeneration
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
+        Task { @MainActor [weak self] in
+            await self?.teardownWebViewKeepingCookies(expectedGeneration: gen)
+        }
+    }
+
     private func teardownWebViewKeepingCookies(expectedGeneration: UInt64) async {
         await persistCookiesNow()
         guard lifecycleGeneration == expectedGeneration, webView?.superview == nil else { return }
@@ -420,6 +437,7 @@ public final class TradingViewWebSessionManager {
         delegateProxy = nil
         scriptHandler = nil
         hasLoadedInitialPage = false
+        hasCompletedFirstPaint = false
         lastSyncedKey = nil
         isLoading = false
         estimatedProgress = 0
@@ -632,6 +650,7 @@ public final class TradingViewWebSessionManager {
         delegateProxy = nil
         scriptHandler = nil
         hasLoadedInitialPage = false
+        hasCompletedFirstPaint = false
         lastSyncedKey = nil
         canGoBack = false
         canGoForward = false
@@ -719,6 +738,9 @@ public final class TradingViewWebSessionManager {
             Task { @MainActor [weak self] in
                 self?.estimatedProgress = prog
                 self?.isLoading = (prog > 0 && prog < 1.0)
+                if prog >= 0.85 {
+                    self?.hasCompletedFirstPaint = true
+                }
             }
         }
         backObservation = wv.observe(\.canGoBack, options: [.new]) { [weak self] _, change in
@@ -748,6 +770,7 @@ public final class TradingViewWebSessionManager {
 
     fileprivate func handleNavigationFinish(url: URL?) {
         isLoading = false
+        hasCompletedFirstPaint = true
         estimatedProgress = 1.0
         loadErrorMessage = nil
         handleObservedURL(url)
@@ -767,6 +790,7 @@ public final class TradingViewWebSessionManager {
         if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 {
             return
         }
+        hasCompletedFirstPaint = true
         loadErrorMessage = nsError.localizedDescription
     }
 
@@ -1012,6 +1036,74 @@ private struct TradingViewWebContainerView: UIViewRepresentable {
     }
 }
 
+// MARK: - Chart Loading Shimmer Skeleton (Zero Blank Flash on Opening)
+
+public struct ChartLoadingSkeletonView: View {
+    public let symbol: String
+    public let timeframeLabel: String
+    public let palette: ConfluencePalette
+
+    public init(symbol: String, timeframeLabel: String, palette: ConfluencePalette) {
+        self.symbol = symbol
+        self.timeframeLabel = timeframeLabel
+        self.palette = palette
+    }
+
+    private static let barOffsets: [(height: CGFloat, yShift: CGFloat, isBull: Bool)] = [
+        (32, 18, true), (24, 8, false), (40, -6, true), (28, -14, true),
+        (22, -4, false), (46, -18, true), (30, -28, true), (26, -16, false),
+        (36, -24, true), (20, -10, false), (44, -26, true), (34, -36, true),
+        (25, -28, false), (38, -32, true), (29, -40, true)
+    ]
+
+    public var body: some View {
+        ZStack {
+            palette.canvas
+
+            VStack(spacing: 0) {
+                Spacer()
+                ForEach(0..<4, id: \.self) { _ in
+                    Rectangle()
+                        .fill(palette.hairlineDivider.opacity(0.45))
+                        .frame(height: 0.75)
+                    Spacer()
+                }
+            }
+            .padding(.horizontal, 16)
+
+            HStack(spacing: 8) {
+                ForEach(Array(Self.barOffsets.enumerated()), id: \.offset) { _, bar in
+                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                        .fill(
+                            (bar.isBull ? palette.longEmerald : palette.shortCrimson)
+                                .opacity(palette.isLight ? 0.22 : 0.28)
+                        )
+                        .frame(width: 8, height: bar.height)
+                        .offset(y: bar.yShift)
+                }
+            }
+            .nativeShimmer()
+
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(palette.champagneGold)
+                    Text("Loading \(symbol) · \(timeframeLabel)…")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(palette.primaryInk)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(palette.elevatedSurface.opacity(0.92), in: Capsule())
+                .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.75))
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Loading \(symbol) \(timeframeLabel) chart")
+    }
+}
+
 // MARK: - TradingView Full Web Adapter View (Liquid Glass Utility Bar)
 
 public struct TradingViewWebAdapterView: View {
@@ -1021,6 +1113,7 @@ public struct TradingViewWebAdapterView: View {
     public let isDark: Bool
     @Binding public var preferDesktop: Bool
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("tv_web_signin_tip_dismissed") private var isSignInTipDismissed: Bool = false
 
     private var session: TradingViewWebSessionManager {
@@ -1042,6 +1135,8 @@ public struct TradingViewWebAdapterView: View {
     }
 
     public var body: some View {
+        let showSkeleton = (!session.hasCompletedFirstPaint || (session.isLoading && session.estimatedProgress < 0.72)) && session.loadErrorMessage == nil
+
         VStack(spacing: 0) {
             // Compact Liquid Glass utility bar
             HStack(spacing: 6) {
@@ -1176,14 +1271,28 @@ public struct TradingViewWebAdapterView: View {
                 .background(palette.shortCrimson.opacity(0.14))
             }
 
-            // Persistent WebView (unobstructed chart canvas)
-            TradingViewWebContainerView(
-                symbol: symbol,
-                timeframe: timeframe,
-                preferDesktop: preferDesktop,
-                isDark: isDark,
-                chartPalette: palette.chart
-            )
+            // Persistent WebView + Shimmer Loading Skeleton Overlay
+            ZStack {
+                TradingViewWebContainerView(
+                    symbol: symbol,
+                    timeframe: timeframe,
+                    preferDesktop: preferDesktop,
+                    isDark: isDark,
+                    chartPalette: palette.chart
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if showSkeleton {
+                    ChartLoadingSkeletonView(
+                        symbol: symbol,
+                        timeframeLabel: timeframe.displayLabel,
+                        palette: palette
+                    )
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                }
+            }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: showSkeleton)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .onChange(of: "\(symbol)|\(timeframe.rawValue)") { _, _ in

@@ -393,9 +393,9 @@ public struct ConfluencePalette: Sendable {
         let amberColor = Color(hex: amberHex)
         let mutedSlate = Color(hex: mutedSlateHex)
 
-        // Adaptive ink on filled accent / destructive pills
+        // Adaptive ink on filled accent / destructive pills (WCAG 2.1 AA >= 4.5:1 across dark/light & Okabe-Ito)
         let onAccentInk: Color = isLight ? .white : (themePreset.isLiquidGlassModern ? Color(hex: 0x060812) : Color(hex: 0x06080D))
-        let onDestructiveInk: Color = .white
+        let onDestructiveInk: Color = isLight ? .white : Color(hex: 0x06080D)
 
         // Surface hierarchy by light / OLED / preset
         let canvasHex: UInt32
@@ -436,7 +436,8 @@ public struct ConfluencePalette: Sendable {
             }
             primaryInkHex = 0x0B1120
             secondaryInkHex = increaseContrast ? 0x1F2937 : 0x475569
-            tertiaryInkHex = increaseContrast ? 0x374151 : 0x64748B
+            // WCAG 2.1 AA Light tertiaryInk (#526075 >= 5.5:1 on #F4F7FC & #ECF2FA)
+            tertiaryInkHex = increaseContrast ? 0x374151 : 0x526075
         } else if isOLED {
             canvasHex = 0x000000
             surfaceHex = 0x090C11

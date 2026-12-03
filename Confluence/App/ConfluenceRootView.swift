@@ -8,6 +8,7 @@ public struct ConfluenceRootView: View {
     @Environment(\.colorScheme) private var systemScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var selectedTab: Int = 0
 
     public init(coordinator: MarketScannerCoordinator) {
@@ -73,6 +74,20 @@ public struct ConfluenceRootView: View {
                     .tag(4)
             }
 
+            // Bottom canvas fade scrim so scrolling card content never bleeds behind the dock
+            LinearGradient(
+                colors: [
+                    palette.canvas.opacity(0.0),
+                    palette.canvas.opacity(palette.isLight ? 0.84 : 0.88),
+                    palette.canvas
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 118)
+            .ignoresSafeArea(edges: .bottom)
+            .allowsHitTesting(false)
+
             sovereignFloatingBottomDock
                 .padding(.horizontal, 14)
                 .padding(.bottom, 6)
@@ -118,6 +133,7 @@ public struct ConfluenceRootView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             coordinator.trimNonVisibleCaches()
+            TradingViewWebSessionManager.shared.handleMemoryWarning()
         }
         .popup(isPresented: isBannerPresented) {
             if let banner = coordinator.activeBanner {
@@ -147,7 +163,11 @@ public struct ConfluenceRootView: View {
     }
 
     private var sovereignFloatingBottomDock: some View {
-        HStack(spacing: 2) {
+        let dockShape = RoundedRectangle(cornerRadius: 32, style: .continuous)
+        let useSolidDock = reduceTransparency || palette.glassIntensity == .off || palette.isPureBlackAMOLED
+        let dockFillOpacity: Double = useSolidDock ? 0.98 : (palette.isLight ? 0.92 : 0.90)
+
+        return HStack(spacing: 2) {
             dockTabButton(title: "Signals", icon: "dot.radiowaves.left.and.right", tag: 0, activeTint: palette.themePreset.isLiquidGlassModern ? Color(hex: 0x0EA5E9) : palette.champagneGold)
             dockTabButton(title: "Journal", icon: "book.closed.fill", tag: 3, activeTint: palette.themePreset.isLiquidGlassModern ? Color(hex: 0x6366F1) : palette.champagneGold)
             dockTabButton(title: "News", icon: "newspaper.fill", tag: 1, activeTint: palette.themePreset.isLiquidGlassModern ? Color(hex: 0xEC4899) : palette.champagneGold)
@@ -157,11 +177,22 @@ public struct ConfluenceRootView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
         .frame(height: 64)
-        .sovereignGlassCard(
-            palette: palette,
-            accent: nil,
-            cornerRadius: 32,
-            glowIntensity: 0.14
+        .background {
+            ZStack {
+                if !useSolidDock {
+                    dockShape.fill(.regularMaterial)
+                }
+                dockShape.fill(palette.surface.opacity(dockFillOpacity))
+            }
+            .shadow(color: Color.black.opacity(palette.isLight ? 0.12 : 0.45), radius: 14, y: 6)
+        }
+        .overlay(
+            dockShape.strokeBorder(
+                palette.isPureBlackAMOLED
+                    ? palette.border.opacity(0.9)
+                    : palette.champagneGold.opacity(palette.isLight ? 0.25 : 0.32),
+                lineWidth: 0.9
+            )
         )
     }
 

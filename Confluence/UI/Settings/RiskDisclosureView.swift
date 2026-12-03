@@ -42,6 +42,7 @@ public struct RiskDisclosureView: View {
             .padding(14)
         }
         .background(palette.canvas)
+        .contentMargins(.bottom, 108, for: .scrollContent)
         .navigationTitle("Risk Disclosure")
         .navigationBarTitleDisplayMode(.inline)
     }

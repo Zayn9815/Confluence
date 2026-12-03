@@ -31,14 +31,14 @@ public struct MarketsScannerTabView: View {
                             } label: {
                                 HStack(spacing: 6) {
                                     if coordinator.isScanning {
-                                        ProgressView().controlSize(.small).tint(palette.canvas)
+                                        ProgressView().controlSize(.small).tint(palette.onAccentInk)
                                     } else {
                                         Image(systemName: "radar")
                                     }
                                     Text(coordinator.isScanning ? "Scanning" : "Scan Now")
                                 }
                                 .font(.caption.weight(.bold))
-                                .foregroundStyle(palette.canvas)
+                                .foregroundStyle(palette.onAccentInk)
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 8)
                                 .background(palette.champagneGold, in: Capsule())
@@ -68,9 +68,9 @@ public struct MarketsScannerTabView: View {
                                         coordinator.handleEntryTimeframeChanged(to: newTF)
                                     }
                                 )) {
-                                    Text("15m").tag(Timeframe.m15)
-                                    Text("30m").tag(Timeframe.m30)
-                                    Text("1H").tag(Timeframe.h1)
+                                    ForEach(Timeframe.allCases, id: \.self) { tf in
+                                        Text(tf.displayLabel).tag(tf)
+                                    }
                                 }
                                 .pickerStyle(.segmented)
                             }
@@ -223,7 +223,7 @@ public struct MarketsScannerTabView: View {
                 }
                 .padding(14)
             }
-            .contentMargins(.bottom, 104, for: .scrollContent)
+            .contentMargins(.bottom, 108, for: .scrollContent)
             .background(ObsidianSovereignBackdropView(palette: palette))
             .navigationTitle("Markets & Scanner")
             .navigationBarTitleDisplayMode(.inline)

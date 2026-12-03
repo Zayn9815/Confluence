@@ -272,6 +272,7 @@ public struct HolographicSentimentGlobeView: View {
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isLowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
 
     public init(
         sentiment: MarketSentimentSnapshot,
@@ -286,7 +287,7 @@ public struct HolographicSentimentGlobeView: View {
     }
 
     private var shouldPauseScene: Bool {
-        scenePhase != .active || isExternallyPaused || reduceMotion
+        scenePhase != .active || isExternallyPaused || reduceMotion || isLowPowerMode
     }
 
     private var sentimentAccent: Color {
@@ -320,7 +321,7 @@ public struct HolographicSentimentGlobeView: View {
                 .frame(width: diameter * 1.24, height: diameter * 1.24)
                 .allowsHitTesting(false)
 
-            // 3. Real 3D SceneKit Holographic Globe (paused offscreen/background/Reduce Motion)
+            // 3. Real 3D SceneKit Holographic Globe (paused offscreen/background/Reduce Motion/Low Power Mode)
             HolographicGlobeSCNView(
                 isPaused: shouldPauseScene,
                 isLight: palette.isLight,
@@ -333,6 +334,9 @@ public struct HolographicSentimentGlobeView: View {
             sentimentHUD
         }
         .frame(width: diameter * 1.12, height: diameter * 1.12)
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name.NSProcessInfoPowerStateDidChange)) { _ in
+            isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(
             sentiment.hasData

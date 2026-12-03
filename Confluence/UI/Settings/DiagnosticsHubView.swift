@@ -80,8 +80,9 @@ public struct DiagnosticsHubView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 10)
-                .padding(.bottom, 32)
+                .padding(.bottom, 16)
             }
+            .contentMargins(.bottom, 108, for: .scrollContent)
         }
         .navigationTitle("Logs & Analysis")
         .navigationBarTitleDisplayMode(.inline)
@@ -321,7 +322,7 @@ public struct DiagnosticsHubView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             LinearGradient(
-                colors: [Color(hex: 0x0EA5E9), Color(hex: 0x4652DF), Color(hex: 0x7C3AED)],
+                colors: [Color(hex: 0x0369A1), Color(hex: 0x4652DF), Color(hex: 0x7C3AED)],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             ),
@@ -384,10 +385,11 @@ public struct DiagnosticsHubView: View {
                         HStack(spacing: 6) {
                             Text("\(rec.outcomeLabel)\(netRTag)")
                                 .font(.caption2.weight(.bold).monospacedDigit())
-                                .foregroundStyle(.white)
+                                .foregroundStyle(outcomeColor)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
-                                .background(outcomeColor, in: Capsule())
+                                .background(outcomeColor.opacity(0.16), in: Capsule())
+                                .overlay(Capsule().strokeBorder(outcomeColor.opacity(0.45), lineWidth: 0.75))
 
                             Text(rec.section)
                                 .font(.caption2.weight(.medium))
@@ -550,7 +552,7 @@ public struct DiagnosticsHubView: View {
                             Text("Share System Logs (JSON)")
                                 .font(.subheadline.weight(.bold))
                         }
-                        .foregroundStyle(.white)
+                        .foregroundStyle(palette.onAccentInk)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
                         .background(palette.champagneGold, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
@@ -568,7 +570,7 @@ public struct DiagnosticsHubView: View {
                             Text("Export System Logs (JSON)")
                                 .font(.subheadline.weight(.bold))
                         }
-                        .foregroundStyle(.white)
+                        .foregroundStyle(palette.onAccentInk)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
                         .background(palette.champagneGold, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
@@ -780,7 +782,7 @@ public struct DiagnosticsHubView: View {
             HStack {
                 Text(crash.source.rawValue.uppercased())
                     .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(palette.onDestructiveInk)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
                     .background(palette.shortCrimson, in: Capsule())

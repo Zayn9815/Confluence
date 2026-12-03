@@ -86,6 +86,7 @@ public struct AboutDeveloperSettingsView: View {
         }
         .scrollContentBackground(.hidden)
         .background(palette.canvas)
+        .contentMargins(.bottom, 108, for: .scrollContent)
         .navigationTitle("About & Developer")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showLicensesSheet) {

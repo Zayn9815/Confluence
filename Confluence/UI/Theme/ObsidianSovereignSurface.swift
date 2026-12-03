@@ -186,7 +186,7 @@ public struct ObsidianSovereignBackdropView: View {
 
     public var body: some View {
         ZStack {
-            if reduceTransparency {
+            if reduceTransparency || palette.isPureBlackAMOLED {
                 palette.canvas
             } else if palette.themePreset.isLiquidGlassModern {
                 // Futuristic iOS 26/27 Liquid Glass pastel/aurora mesh canvas (static cached GPU layer -> zero battery drain)
@@ -390,11 +390,13 @@ public struct SovereignGlassCardModifier: ViewModifier {
                     )
             } else {
                 // Prism Aurora Dark Liquid Glass: translucent refractive card with crisp iridescent edge
-                let fillOpacity: Double = (reduceTransparency || palette.glassIntensity == .off) ? 0.96 : 0.56
+                let fillOpacity: Double = (reduceTransparency || palette.glassIntensity == .off)
+                    ? 0.96
+                    : (palette.isPureBlackAMOLED ? 0.94 : 0.56)
                 content
                     .background {
                         ZStack {
-                            if !reduceTransparency && palette.glassIntensity != .off {
+                            if !reduceTransparency && palette.glassIntensity != .off && !palette.isPureBlackAMOLED {
                                 shape.fill(.ultraThinMaterial)
                             }
                             shape.fill(palette.surface.opacity(fillOpacity))
@@ -449,7 +451,9 @@ public struct SovereignGlassCardModifier: ViewModifier {
                     )
                 )
         } else {
-            let fillOpacity: Double = (reduceTransparency || palette.glassIntensity == .off) ? 1.0 : 0.78
+            let fillOpacity: Double = (reduceTransparency || palette.glassIntensity == .off)
+                ? 1.0
+                : (palette.isPureBlackAMOLED ? 0.94 : 0.78)
             let rimGradient = LinearGradient(
                 stops: [
                     .init(color: Color(hex: 0xFFF2C6, opacity: accent != nil ? 0.72 : 0.42), location: 0.0),
@@ -465,7 +469,7 @@ public struct SovereignGlassCardModifier: ViewModifier {
             content
                 .background {
                     ZStack {
-                        if !reduceTransparency && palette.glassIntensity != .off {
+                        if !reduceTransparency && palette.glassIntensity != .off && !palette.isPureBlackAMOLED {
                             shape.fill(.ultraThinMaterial)
                         }
                         shape.fill(palette.surface.opacity(fillOpacity))

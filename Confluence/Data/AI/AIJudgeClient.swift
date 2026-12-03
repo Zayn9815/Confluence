@@ -144,28 +144,38 @@ public enum AIDailyUsageTracker {
         }
     }
 
-    /// Atomically reserves a slot if `current < dailyLimit`, preventing TOCTOU overshoots across concurrent calls.
-    public static func tryReserveSlot(dailyLimit: Int, suiteName: String? = nil) -> Bool {
+    /// Atomically reserves a slot if `current < dailyLimit`, returning the exact UTC-day storage key
+    /// so a later failure around UTC midnight refunds the exact day that was reserved.
+    public static func tryReserveSlotKey(dailyLimit: Int, suiteName: String? = nil) -> String? {
         lock.withLock {
             let defaults = resolveDefaults(suiteName: suiteName)
             let key = todayKey()
             let current = defaults.integer(forKey: key)
-            guard current < dailyLimit else { return false }
+            guard current < dailyLimit else { return nil }
             defaults.set(current + 1, forKey: key)
-            return true
+            return key
         }
     }
 
-    /// Refunds a previously reserved slot if a network call failed before succeeding.
-    public static func refundSlot(suiteName: String? = nil) {
+    /// Atomically reserves a slot if `current < dailyLimit`, preventing TOCTOU overshoots across concurrent calls.
+    public static func tryReserveSlot(dailyLimit: Int, suiteName: String? = nil) -> Bool {
+        tryReserveSlotKey(dailyLimit: dailyLimit, suiteName: suiteName) != nil
+    }
+
+    /// Refunds a previously reserved slot for the exact UTC-day key returned by `tryReserveSlotKey`.
+    public static func refundSlot(forKey key: String, suiteName: String? = nil) {
         lock.withLock {
             let defaults = resolveDefaults(suiteName: suiteName)
-            let key = todayKey()
             let current = defaults.integer(forKey: key)
             if current > 0 {
                 defaults.set(current - 1, forKey: key)
             }
         }
+    }
+
+    /// Refunds a previously reserved slot if a network call failed before succeeding.
+    public static func refundSlot(suiteName: String? = nil) {
+        refundSlot(forKey: todayKey(), suiteName: suiteName)
     }
 }
 
@@ -297,7 +307,7 @@ public actor OpenAICompatibleJudgeClient: AIJudgeClient {
         guard !cleanKey.isEmpty else {
             throw NetworkAdapterError.missingAPIKey(provider.displayName)
         }
-        guard AIDailyUsageTracker.tryReserveSlot(dailyLimit: dailyLimit, suiteName: suiteName) else {
+        guard let reservedKey = AIDailyUsageTracker.tryReserveSlotKey(dailyLimit: dailyLimit, suiteName: suiteName) else {
             let used = AIDailyUsageTracker.currentCount(suiteName: suiteName)
             throw NetworkAdapterError.dailyLimitReached("AI (\(used)/\(dailyLimit))")
         }
@@ -322,7 +332,7 @@ public actor OpenAICompatibleJudgeClient: AIJudgeClient {
                 maxTokens: 1024
             )
         } catch {
-            AIDailyUsageTracker.refundSlot(suiteName: suiteName)
+            AIDailyUsageTracker.refundSlot(forKey: reservedKey, suiteName: suiteName)
             throw error
         }
 
@@ -348,7 +358,7 @@ public actor OpenAICompatibleJudgeClient: AIJudgeClient {
         guard !cleanKey.isEmpty else {
             throw NetworkAdapterError.missingAPIKey(provider.displayName)
         }
-        guard AIDailyUsageTracker.tryReserveSlot(dailyLimit: dailyLimit, suiteName: suiteName) else {
+        guard let reservedKey = AIDailyUsageTracker.tryReserveSlotKey(dailyLimit: dailyLimit, suiteName: suiteName) else {
             let used = AIDailyUsageTracker.currentCount(suiteName: suiteName)
             throw NetworkAdapterError.dailyLimitReached("AI (\(used)/\(dailyLimit))")
         }
@@ -364,7 +374,7 @@ public actor OpenAICompatibleJudgeClient: AIJudgeClient {
                 maxTokens: 256
             )
         } catch {
-            AIDailyUsageTracker.refundSlot(suiteName: suiteName)
+            AIDailyUsageTracker.refundSlot(forKey: reservedKey, suiteName: suiteName)
             throw error
         }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -415,9 +425,9 @@ public actor OpenAICompatibleJudgeClient: AIJudgeClient {
         // Attempt 1 (full structured params); on HTTP 400 retry once with relaxed params
         let firstResponse: HTTPResponseData
         do {
-            firstResponse = try await sendHandling429(try buildRequest(relaxed: false))
+            firstResponse = try await sendHandling429(try buildRequest(relaxed: false), maxRetries: 1)
         } catch NetworkAdapterError.httpStatus(let code, _) where code == 400 {
-            firstResponse = try await sendHandling429(try buildRequest(relaxed: true))
+            firstResponse = try await sendHandling429(try buildRequest(relaxed: true), maxRetries: 0)
         }
 
         if let text = Self.extractOpenAIContent(from: firstResponse.data),
@@ -426,7 +436,7 @@ public actor OpenAICompatibleJudgeClient: AIJudgeClient {
         }
 
         // Verified DeepSeek edge case: JSON mode can occasionally return blank/whitespace-only content -> retry once
-        let retryResponse = try await sendHandling429(try buildRequest(relaxed: true))
+        let retryResponse = try await sendHandling429(try buildRequest(relaxed: true), maxRetries: 0)
         if let retryText = Self.extractOpenAIContent(from: retryResponse.data),
            !retryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return retryText
@@ -434,9 +444,9 @@ public actor OpenAICompatibleJudgeClient: AIJudgeClient {
         throw AIProviderError.blankResponse(provider: provider.displayName)
     }
 
-    private func sendHandling429(_ req: URLRequest) async throws -> HTTPResponseData {
+    private func sendHandling429(_ req: URLRequest, maxRetries: Int = 1) async throws -> HTTPResponseData {
         do {
-            return try await http.send(req, maxRetries: 1)
+            return try await http.send(req, maxRetries: maxRetries)
         } catch NetworkAdapterError.rateLimited {
             throw AIProviderError.rateLimited(provider: provider.displayName)
         } catch NetworkAdapterError.httpStatus(let code, _) where code == 429 {

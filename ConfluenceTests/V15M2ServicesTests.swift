@@ -1,5 +1,6 @@
 import Foundation
 import SwiftData
+import SwiftUI
 import XCTest
 @testable import Confluence
 import SignalEngine
@@ -813,6 +814,40 @@ final class V15M2ServicesTests: XCTestCase {
         XCTAssertFalse(linkWeak.shouldDisableActiveOnly)
         XCTAssertEqual(linkWeak.selectedSymbol, "ETH/USDT")
         XCTAssertEqual(linkWeak.selectedTimeframe, .m30)
+    }
+
+    @MainActor
+    func testPhase6ThemeWCAGAMOLEDAndWebViewMemoryWarningSafety() {
+        let dark = ConfluencePalette.resolve(
+            colorScheme: .dark,
+            usePureBlackAMOLED: true,
+            useColorBlindSafe: false,
+            themePreset: .champagneObsidian
+        )
+        XCTAssertTrue(dark.isPureBlackAMOLED)
+        XCTAssertEqual(dark.chart.background.hexString, "#000000")
+        XCTAssertEqual(dark.onDestructiveInk, Color(hex: 0x06080D))
+
+        let darkCB = ConfluencePalette.resolve(
+            colorScheme: .dark,
+            usePureBlackAMOLED: false,
+            useColorBlindSafe: true,
+            themePreset: .champagneObsidian
+        )
+        XCTAssertEqual(darkCB.onDestructiveInk, Color(hex: 0x06080D))
+
+        let light = ConfluencePalette.resolve(
+            colorScheme: .light,
+            usePureBlackAMOLED: false,
+            useColorBlindSafe: true,
+            themePreset: .opalLiquidGlass
+        )
+        XCTAssertEqual(light.onDestructiveInk, .white)
+        XCTAssertEqual(light.chart.background.hexString, "#F4F7FC")
+
+        // Verify memory-warning teardown on TradingViewWebSessionManager is safe when unallocated
+        TradingViewWebSessionManager.shared.handleMemoryWarning()
+        XCTAssertFalse(TradingViewWebSessionManager.shared.hasRetainedWebView)
     }
 }
 

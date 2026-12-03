@@ -217,6 +217,7 @@ public struct MarketsFeedsSettingsView: View {
         }
         .scrollContentBackground(.hidden)
         .background(palette.canvas)
+        .contentMargins(.bottom, 108, for: .scrollContent)
         .navigationTitle("Markets & Data")
         .navigationBarTitleDisplayMode(.inline)
         .alert("Sign Out & Clear TradingView Cache?", isPresented: $showClearTradingViewAlert) {
@@ -347,6 +348,9 @@ private struct BrokerPriceOffsetsCalibrationView: View {
                 }
             }
         }
+        .scrollContentBackground(.hidden)
+        .background(palette.canvas)
+        .contentMargins(.bottom, 108, for: .scrollContent)
         .navigationTitle("Broker Price Offsets")
         .navigationBarTitleDisplayMode(.inline)
     }
