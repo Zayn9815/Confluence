@@ -18,7 +18,35 @@ public enum SignalFeedFilter: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-// MARK: - Pure, Deterministic Feed Organizer (Validity Ranking, Active Only, Group by Pair, Macro Ticker & Deep-Link)
+public enum SignalFeedSortOrder: String, CaseIterable, Identifiable, Sendable {
+    case latest = "latest"
+    case validity = "validity"
+
+    public var id: String { rawValue }
+
+    public var displayLabel: String {
+        switch self {
+        case .latest: return "Latest First"
+        case .validity: return "Valid First"
+        }
+    }
+
+    public var shortChipLabel: String {
+        switch self {
+        case .latest: return "Latest"
+        case .validity: return "Valid First"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .latest: return "clock.arrow.circlepath"
+        case .validity: return "checkmark.shield"
+        }
+    }
+}
+
+// MARK: - Pure, Deterministic Feed Organizer (Latest/Validity Sorting, Search, Active Only, Group by Pair, Macro Ticker & Deep-Link)
 
 public struct SignalFeedEntry: Identifiable, Sendable {
     public let id: String
@@ -60,9 +88,36 @@ public struct MacroCatalystTickerItem: Identifiable, Sendable, Equatable {
 }
 
 public enum SignalFeedOrganizer {
-    /// Sorts signals by live trade validity (`Valid · Take Now` -> `Wait · Pullback` -> `Caution · Risk` -> `Price Stale`
-    /// -> `Invalid · Do Not Trade`), optionally hides invalid setups (`activeOnly`), and optionally collapses
-    /// multi-timeframe duplicates for the same symbol into a single grouped card (`groupByPair`).
+    /// Matches pair symbol, display name, or market class with slash/hyphen-insensitive matching (`eurusd` -> `EUR/USD`).
+    public static func matchesPairQuery(_ query: String, signal: TradeSignal) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let qRaw = trimmed.lowercased()
+        if signal.symbol.lowercased().contains(qRaw)
+            || signal.displayName.lowercased().contains(qRaw)
+            || signal.marketClass.displayName.lowercased().contains(qRaw) {
+            return true
+        }
+        let qNorm = normalizeSearchToken(qRaw)
+        guard !qNorm.isEmpty else { return false }
+        return normalizeSearchToken(signal.symbol).contains(qNorm)
+            || normalizeSearchToken(signal.displayName).contains(qNorm)
+    }
+
+    private static func normalizeSearchToken(_ text: String) -> String {
+        var out = ""
+        out.reserveCapacity(text.count)
+        for ch in text.lowercased() {
+            if ch != "/" && ch != "-" && ch != "_" && !ch.isWhitespace {
+                out.append(ch)
+            }
+        }
+        return out
+    }
+
+    /// Organizes signals by user-selected order (`latest` generated timestamp first vs. live `validity` ranking),
+    /// optionally hides invalid setups (`activeOnly`), and optionally collapses multi-timeframe duplicates
+    /// for the same symbol into a single grouped card (`groupByPair`).
     /// Strictly read-only & non-mutating: reads non-observed quote snapshots so live ticks never trigger full-feed redraws.
     public static func organize(
         signals: [TradeSignal],
@@ -77,23 +132,32 @@ public enum SignalFeedOrganizer {
         activeOnly: Bool,
         groupByPair: Bool,
         selectedTimeframeBySymbol: [String: Timeframe],
-        nowEpochSeconds: TimeInterval
+        nowEpochSeconds: TimeInterval,
+        sortOrder: SignalFeedSortOrder = .validity
     ) -> SignalFeedOrganizedResult {
         var assessed: [(signal: TradeSignal, status: TradeValidityStatus)] = []
         assessed.reserveCapacity(signals.count)
 
+        var sessionStatusBySymbol: [String: MarketSessionStatus] = [:]
         var activeCount = 0
         var invalidCount = 0
 
         for sig in signals {
             let quote = quotesBySymbol[sig.symbol]
             let isTracked = trackedSymbols.contains(sig.symbol)
-            let sessionStatus: MarketSessionStatus = {
+            let sessionStatus: MarketSessionStatus
+            if let cached = sessionStatusBySymbol[sig.symbol] {
+                sessionStatus = cached
+            } else {
+                let computed: MarketSessionStatus
                 if let desc = WatchlistDefaults.descriptor(for: sig.symbol) {
-                    return SessionCalendar.sessionStatus(asset: desc, at: nowEpochSeconds)
+                    computed = SessionCalendar.sessionStatus(asset: desc, at: nowEpochSeconds)
+                } else {
+                    computed = SessionCalendar.sessionStatus(marketClass: sig.marketClass, at: nowEpochSeconds)
                 }
-                return SessionCalendar.sessionStatus(marketClass: sig.marketClass, at: nowEpochSeconds)
-            }()
+                sessionStatusBySymbol[sig.symbol] = computed
+                sessionStatus = computed
+            }
 
             let context = TradeValidityContext(
                 nowEpochSeconds: nowEpochSeconds,
@@ -119,21 +183,41 @@ public enum SignalFeedOrganizer {
             assessed.append((sig, verdict))
         }
 
-        // Valid setups stay on top; Invalid · Do Not Trade sinks cleanly to the bottom.
         assessed.sort { lhs, rhs in
-            if lhs.status.sortRank != rhs.status.sortRank {
-                return lhs.status.sortRank < rhs.status.sortRank
+            switch sortOrder {
+            case .latest:
+                if abs(lhs.signal.generatedAtEpochSeconds - rhs.signal.generatedAtEpochSeconds) > 1e-6 {
+                    return lhs.signal.generatedAtEpochSeconds > rhs.signal.generatedAtEpochSeconds
+                }
+                if abs(lhs.signal.barCloseEpochSeconds - rhs.signal.barCloseEpochSeconds) > 1e-6 {
+                    return lhs.signal.barCloseEpochSeconds > rhs.signal.barCloseEpochSeconds
+                }
+                if lhs.status.sortRank != rhs.status.sortRank {
+                    return lhs.status.sortRank < rhs.status.sortRank
+                }
+                if abs(lhs.signal.confidencePercent - rhs.signal.confidencePercent) > 1e-6 {
+                    return lhs.signal.confidencePercent > rhs.signal.confidencePercent
+                }
+                if lhs.signal.timeframe.seconds != rhs.signal.timeframe.seconds {
+                    return lhs.signal.timeframe.seconds < rhs.signal.timeframe.seconds
+                }
+                return lhs.signal.fingerprint < rhs.signal.fingerprint
+
+            case .validity:
+                if lhs.status.sortRank != rhs.status.sortRank {
+                    return lhs.status.sortRank < rhs.status.sortRank
+                }
+                if abs(lhs.signal.confidencePercent - rhs.signal.confidencePercent) > 1e-6 {
+                    return lhs.signal.confidencePercent > rhs.signal.confidencePercent
+                }
+                if abs(lhs.signal.barCloseEpochSeconds - rhs.signal.barCloseEpochSeconds) > 1e-6 {
+                    return lhs.signal.barCloseEpochSeconds > rhs.signal.barCloseEpochSeconds
+                }
+                if lhs.signal.timeframe.seconds != rhs.signal.timeframe.seconds {
+                    return lhs.signal.timeframe.seconds < rhs.signal.timeframe.seconds
+                }
+                return lhs.signal.fingerprint < rhs.signal.fingerprint
             }
-            if abs(lhs.signal.confidencePercent - rhs.signal.confidencePercent) > 1e-6 {
-                return lhs.signal.confidencePercent > rhs.signal.confidencePercent
-            }
-            if abs(lhs.signal.barCloseEpochSeconds - rhs.signal.barCloseEpochSeconds) > 1e-6 {
-                return lhs.signal.barCloseEpochSeconds > rhs.signal.barCloseEpochSeconds
-            }
-            if lhs.signal.timeframe.seconds != rhs.signal.timeframe.seconds {
-                return lhs.signal.timeframe.seconds < rhs.signal.timeframe.seconds
-            }
-            return lhs.signal.fingerprint < rhs.signal.fingerprint
         }
 
         let visible: [(signal: TradeSignal, status: TradeValidityStatus)]
@@ -163,7 +247,7 @@ public enum SignalFeedOrganizer {
             )
         }
 
-        // Collapse multi-timeframe duplicates by symbol while preserving validity-ranked pair ordering.
+        // Collapse multi-timeframe duplicates by symbol while preserving user-selected ordering.
         var pairOrder: [String] = []
         var itemsBySymbol: [String: [(signal: TradeSignal, status: TradeValidityStatus)]] = [:]
         for item in visible {
@@ -402,12 +486,17 @@ public struct SignalsTabView: View {
 
     @State private var selectedMarket: MarketClass? = nil // nil == All
     @State private var feedFilter: SignalFeedFilter = .strong
-    /// Keeps `Invalid · Do Not Trade` cards visible & sunk to bottom by default (`false`).
+    /// Keeps `Invalid · Do Not Trade` cards visible & sunk by default (`false`).
     @State private var activeOnly: Bool = false
+    /// Default `.latest` puts the newest generated signals first; switchable anytime to `.validity`.
+    @AppStorage("confluence.signals.sortOrder") private var sortOrderRawValue: String = SignalFeedSortOrder.latest.rawValue
     /// Optional multi-timeframe pair grouping collapsing duplicate timeframes into one card.
     @AppStorage("confluence.signals.groupByPair") private var groupByPair: Bool = false
     @State private var selectedGroupedTimeframeByPair: [String: Timeframe] = [:]
     @State private var isMacroTickerExpanded: Bool = false
+    @State private var isSearchPresented: Bool = false
+    @State private var searchQuery: String = ""
+    @FocusState private var isSearchFieldFocused: Bool
 
     @State private var expandedSignalIDs: Set<String> = []
     @State private var chartSignal: TradeSignal?
@@ -437,6 +526,14 @@ public struct SignalsTabView: View {
         self.onSelectTab = onSelectTab
     }
 
+    private var sortOrder: SignalFeedSortOrder {
+        SignalFeedSortOrder(rawValue: sortOrderRawValue) ?? .latest
+    }
+
+    private var trimmedSearchQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private var currentSignalCategory: SignalCategory {
         switch feedFilter {
         case .strong: return .strongSignal
@@ -448,6 +545,10 @@ public struct SignalsTabView: View {
     private func categoryMatches(_ sig: TradeSignal, filter: SignalFeedFilter) -> Bool {
         guard sig.confidencePercent >= 50.0 else { return false }
         if let market = selectedMarket, sig.marketClass != market {
+            return false
+        }
+        let query = trimmedSearchQuery
+        if !query.isEmpty && !SignalFeedOrganizer.matchesPairQuery(query, signal: sig) {
             return false
         }
         switch filter {
@@ -521,13 +622,35 @@ public struct SignalsTabView: View {
 
     public var body: some View {
         let now = feedValidityTick.timeIntervalSince1970
-        let baseFiltered = filteredSignals
-        let journalStatusByCanonical: [String: JournalTradeStatus] = Dictionary(
-            coordinator.journalCoordinator.allEntries
-                .filter { !$0.isLookaheadQuarantined }
-                .map { ($0.effectiveCanonicalKey, $0.status) },
-            uniquingKeysWith: { first, _ in first }
-        )
+        let allDisplaySignals = coordinator.displaySignals
+        let activeSearchQuery = trimmedSearchQuery
+        var strongCount = 0
+        var trapCount = 0
+        var weakCount = 0
+        var baseFiltered: [TradeSignal] = []
+        baseFiltered.reserveCapacity(allDisplaySignals.count)
+
+        for sig in allDisplaySignals {
+            guard sig.confidencePercent >= 50.0 else { continue }
+            if let market = selectedMarket, sig.marketClass != market { continue }
+            if !activeSearchQuery.isEmpty && !SignalFeedOrganizer.matchesPairQuery(activeSearchQuery, signal: sig) {
+                continue
+            }
+            switch sig.category {
+            case .strongSignal:
+                guard sig.confidencePercent >= 70.0 else { continue }
+                strongCount += 1
+                if feedFilter == .strong { baseFiltered.append(sig) }
+            case .trapAlert:
+                trapCount += 1
+                if feedFilter == .traps { baseFiltered.append(sig) }
+            case .weakSignal:
+                weakCount += 1
+                if feedFilter == .weak { baseFiltered.append(sig) }
+            }
+        }
+
+        let journalStatusByCanonical = coordinator.journalCoordinator.statusByCanonicalKey
         let organized = SignalFeedOrganizer.organize(
             signals: baseFiltered,
             quotesBySymbol: coordinator.livePriceService.quotes,
@@ -541,7 +664,8 @@ public struct SignalsTabView: View {
             activeOnly: activeOnly,
             groupByPair: groupByPair,
             selectedTimeframeBySymbol: selectedGroupedTimeframeByPair,
-            nowEpochSeconds: now
+            nowEpochSeconds: now,
+            sortOrder: sortOrder
         )
         let macroItems = SignalFeedOrganizer.buildMacroCatalystItems(
             signals: baseFiltered,
@@ -559,18 +683,28 @@ public struct SignalsTabView: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(spacing: 12) {
-                            // 1. Zero-Clip 390pt Header (Confluence + Scan pill + Bell + Menu)
+                            // 1. Zero-Clip 390pt Header (Confluence + Scan pill + Search + Bell + Menu)
                             if isSelecting {
                                 selectionHeaderBar
                             } else {
                                 editorialHeader(visibleCount: visibleEntries.count)
                             }
 
+                            if !isSelecting && (isSearchPresented || !activeSearchQuery.isEmpty) {
+                                inlinePairSearchBar
+                                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+                            }
+
                             // 2. Horizontal Scrolling Watchlist Ticker Chips (Isolated per-symbol live leaves)
                             liquidWatchlistTickerStrip
 
-                            // 3. Timeframe Capsule Bar + Zero-Clip Category Tabs + Active Only / Group by Pair Strip
-                            timeframeAndFilterRibbon(hiddenInvalidCount: organized.hiddenInvalidCount)
+                            // 3. Timeframe Capsule Bar + Category Tabs + Sort / Active Only / Group by Pair Strip
+                            timeframeAndFilterRibbon(
+                                strongCount: strongCount,
+                                trapCount: trapCount,
+                                weakCount: weakCount,
+                                hiddenInvalidCount: organized.hiddenInvalidCount
+                            )
 
                             // 4. Consolidated Collapsible Macro Catalysts Ticker (zero repeating card banners)
                             if !macroItems.isEmpty {
@@ -605,7 +739,7 @@ public struct SignalsTabView: View {
                                 .sovereignGlassCard(palette: palette, accent: palette.trapAmber, cornerRadius: 14, glowIntensity: 0.12)
                             }
 
-                            // 5. Signals Feed (LazyVStack, valid setups on top, invalid sunk below)
+                            // 5. Signals Feed (LazyVStack, Latest First or Valid First)
                             LazyVStack(spacing: 14) {
                                 if coordinator.isScanning && baseFiltered.isEmpty {
                                     ForEach(0..<2, id: \.self) { _ in
@@ -613,6 +747,13 @@ public struct SignalsTabView: View {
                                     }
                                 } else if visibleEntries.isEmpty && organized.hiddenInvalidCount > 0 {
                                     allHiddenByActiveOnlyView(hiddenCount: organized.hiddenInvalidCount)
+                                } else if visibleEntries.isEmpty && !activeSearchQuery.isEmpty {
+                                    noSearchMatchesView(
+                                        query: activeSearchQuery,
+                                        strongCount: strongCount,
+                                        trapCount: trapCount,
+                                        weakCount: weakCount
+                                    )
                                 } else if visibleEntries.isEmpty {
                                     emptyStateView
                                 } else {
@@ -709,7 +850,9 @@ public struct SignalsTabView: View {
                                             configuredMinimumRiskReward: coordinator.settings.payload.minimumRiskReward,
                                             preNewsBlackoutMinutes: 15,
                                             postNewsWhipsawMinutes: 5,
-                                            groupedTimeframeOptions: tfOptions
+                                            groupedTimeframeOptions: tfOptions,
+                                            referenceNowEpochSeconds: now,
+                                            initialIsInvalid: entry.validityStatus.isInvalid
                                         )
                                         .id(sig.fingerprint)
                                         .overlay(
@@ -776,7 +919,7 @@ public struct SignalsTabView: View {
             ) {
                 Button("Delete \(feedFilter.rawValue)", role: .destructive) {
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                        if selectedMarket != nil {
+                        if selectedMarket != nil || !trimmedSearchQuery.isEmpty {
                             let fps = Set(baseFiltered.map(\.fingerprint))
                             coordinator.deleteSignals(fingerprints: fps)
                             expandedSignalIDs.subtract(fps)
@@ -865,17 +1008,18 @@ public struct SignalsTabView: View {
     private func editorialHeader(visibleCount: Int) -> some View {
         let isDarkActive = (coordinator.settings.payload.appearanceMode == .dark)
             || (coordinator.settings.payload.appearanceMode == .system && colorScheme == .dark)
+        let isSearchActive = isSearchPresented || !trimmedSearchQuery.isEmpty
 
         return HStack(spacing: 8) {
             Text("Confluence")
-                .font(.system(size: 26, weight: .bold))
+                .font(.system(size: 24, weight: .bold))
                 .foregroundStyle(palette.primaryInk)
                 .lineLimit(1)
-                .minimumScaleFactor(0.76)
+                .minimumScaleFactor(0.74)
 
             Spacer(minLength: 4)
 
-            HStack(spacing: 7) {
+            HStack(spacing: 6) {
                 // Zero-clip Scan Pill Button (fixedSize prevents "S..." truncation on 390pt)
                 Button {
                     Task { await coordinator.scanAllMarkets() }
@@ -896,7 +1040,7 @@ public struct SignalsTabView: View {
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 10)
                     .frame(height: 36)
                     .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 18, glowIntensity: 0.10)
                     .fixedSize(horizontal: true, vertical: false)
@@ -904,6 +1048,35 @@ public struct SignalsTabView: View {
                 .buttonStyle(.plain)
                 .disabled(coordinator.isScanning)
                 .accessibilityLabel("Scan live markets")
+
+                // Pair Search Button
+                Button {
+                    if isSearchPresented && trimmedSearchQuery.isEmpty {
+                        dismissPairSearch()
+                    } else {
+                        if reduceMotion {
+                            isSearchPresented = true
+                        } else {
+                            withAnimation(.snappy(duration: 0.2)) {
+                                isSearchPresented = true
+                            }
+                        }
+                        isSearchFieldFocused = true
+                    }
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(isSearchActive ? palette.champagneGold : palette.primaryInk)
+                        .frame(width: 36, height: 36)
+                        .sovereignGlassCard(
+                            palette: palette,
+                            accent: isSearchActive ? palette.champagneGold : nil,
+                            cornerRadius: 18,
+                            glowIntensity: 0.10
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Search signals by pair")
 
                 // Notification Bell
                 Button {
@@ -930,12 +1103,28 @@ public struct SignalsTabView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("Notifications, \(coordinator.unreadNotificationCount) unread")
 
-                // Overflow Menu (Light/Dark + Feed Toggles + Select + Delete)
+                // Overflow Menu (Light/Dark + Sort Order + Feed Toggles + Select + Delete)
                 Menu {
                     Button {
                         coordinator.settings.toggleDarkLightMode(currentlyDark: isDarkActive)
                     } label: {
                         Label(isDarkActive ? "Switch to Opal Light" : "Switch to Prism Dark", systemImage: isDarkActive ? "sun.max.fill" : "moon.stars.fill")
+                    }
+
+                    Divider()
+
+                    Section("Sort Signals") {
+                        ForEach(SignalFeedSortOrder.allCases) { option in
+                            Button {
+                                sortOrderRawValue = option.rawValue
+                            } label: {
+                                if sortOrder == option {
+                                    Label(option.displayLabel, systemImage: "checkmark")
+                                } else {
+                                    Label(option.displayLabel, systemImage: option.iconName)
+                                }
+                            }
+                        }
                     }
 
                     Divider()
@@ -990,6 +1179,62 @@ public struct SignalsTabView: View {
         .padding(.top, 4)
     }
 
+    private var inlinePairSearchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(trimmedSearchQuery.isEmpty ? palette.secondaryInk : palette.champagneGold)
+
+            TextField("Search pair (BTC, XAU, EUR/USD…)", text: $searchQuery)
+                .font(.subheadline)
+                .foregroundStyle(palette.primaryInk)
+                .textInputAutocapitalization(.characters)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+                .focused($isSearchFieldFocused)
+
+            if !searchQuery.isEmpty {
+                Button {
+                    searchQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(palette.tertiaryInk)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search query")
+            }
+
+            Button("Cancel") {
+                dismissPairSearch()
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(palette.champagneGold)
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .sovereignGlassCard(
+            palette: palette,
+            accent: !trimmedSearchQuery.isEmpty ? palette.champagneGold : nil,
+            cornerRadius: 16,
+            glowIntensity: 0.12
+        )
+    }
+
+    private func dismissPairSearch() {
+        isSearchFieldFocused = false
+        if reduceMotion {
+            searchQuery = ""
+            isSearchPresented = false
+        } else {
+            withAnimation(.snappy(duration: 0.2)) {
+                searchQuery = ""
+                isSearchPresented = false
+            }
+        }
+    }
+
     private var selectionHeaderBar: some View {
         HStack {
             Text("Select (\(selectedFingerprints.count))")
@@ -1027,16 +1272,17 @@ public struct SignalsTabView: View {
 
     // MARK: - 3. Timeframe Capsule Bar, Zero-Clip Category Tabs & Feed Toggles
 
-    private func timeframeAndFilterRibbon(hiddenInvalidCount: Int) -> some View {
-        let countStrong = coordinator.displaySignals.filter { categoryMatches($0, filter: .strong) }.count
-        let countTraps = coordinator.displaySignals.filter { categoryMatches($0, filter: .traps) }.count
-        let countWeak = coordinator.displaySignals.filter { categoryMatches($0, filter: .weak) }.count
-
+    private func timeframeAndFilterRibbon(
+        strongCount: Int,
+        trapCount: Int,
+        weakCount: Int,
+        hiddenInvalidCount: Int
+    ) -> some View {
         func countFor(_ filter: SignalFeedFilter) -> Int {
             switch filter {
-            case .strong: return countStrong
-            case .traps: return countTraps
-            case .weak: return countWeak
+            case .strong: return strongCount
+            case .traps: return trapCount
+            case .weak: return weakCount
             }
         }
 
@@ -1120,9 +1366,57 @@ public struct SignalsTabView: View {
                 }
             }
 
-            // Row C: Compact Feed Controls (Active Only + Group by Pair + Market/Density Filter)
+            // Row C: Compact Feed Controls (Sort Order + Active Only + Group by Pair + Market/Density Filter)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 7) {
+                    // Sort Order Menu Pill (Latest First default vs. Valid First)
+                    Menu {
+                        ForEach(SignalFeedSortOrder.allCases) { option in
+                            Button {
+                                if reduceMotion {
+                                    sortOrderRawValue = option.rawValue
+                                } else {
+                                    withAnimation(.snappy(duration: 0.2)) {
+                                        sortOrderRawValue = option.rawValue
+                                    }
+                                }
+                            } label: {
+                                if sortOrder == option {
+                                    Label(option.displayLabel, systemImage: "checkmark")
+                                } else {
+                                    Label(option.displayLabel, systemImage: option.iconName)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: sortOrder.iconName)
+                                .font(.system(size: 10.5, weight: .bold))
+                            Text(sortOrder.shortChipLabel)
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .bold))
+                        }
+                        .foregroundStyle(sortOrder == .validity ? palette.onAccentInk : palette.champagneGold)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            sortOrder == .validity
+                                ? palette.champagneGold
+                                : palette.champagneGold.opacity(palette.isLight ? 0.12 : 0.14),
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(
+                                sortOrder == .validity ? palette.champagneGold : palette.champagneGold.opacity(0.45),
+                                lineWidth: 0.75
+                            )
+                        )
+                    }
+                    .accessibilityLabel("Sort signals: \(sortOrder.displayLabel)")
+
                     // Active Only Toggle (default OFF so Invalid cards remain visible & sunk)
                     Button {
                         if reduceMotion {
@@ -1614,6 +1908,9 @@ public struct SignalsTabView: View {
             currentActiveOnly: activeOnly
         )
         selectedMarket = nil
+        searchQuery = ""
+        isSearchPresented = false
+        isSearchFieldFocused = false
         feedFilter = resolution.feedFilter
         if resolution.shouldDisableActiveOnly {
             activeOnly = false
@@ -1665,6 +1962,88 @@ public struct SignalsTabView: View {
                     .background(palette.champagneGold, in: Capsule())
             }
             .buttonStyle(.plain)
+        }
+        .padding(22)
+        .frame(maxWidth: .infinity)
+        .sovereignGlassCard(palette: palette, accent: palette.champagneGold, cornerRadius: 18, glowIntensity: 0.14)
+    }
+
+    private func noSearchMatchesView(
+        query: String,
+        strongCount: Int,
+        trapCount: Int,
+        weakCount: Int
+    ) -> some View {
+        func matchCount(for filter: SignalFeedFilter) -> Int {
+            switch filter {
+            case .strong: return strongCount
+            case .traps: return trapCount
+            case .weak: return weakCount
+            }
+        }
+        let otherMatches: [SignalFeedFilter] = SignalFeedFilter.allCases.filter { filter in
+            filter != feedFilter && matchCount(for: filter) > 0
+        }
+
+        return VStack(spacing: 11) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 26, weight: .semibold))
+                .foregroundStyle(palette.champagneGold)
+            Text("No \(feedFilter.rawValue) Matches for \"\(query)\"")
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(palette.primaryInk)
+                .multilineTextAlignment(.center)
+
+            if !otherMatches.isEmpty {
+                let summary = otherMatches
+                    .map { "\(matchCount(for: $0)) in \($0.chipLabel)" }
+                    .joined(separator: " · ")
+                Text("Found matches in other tabs: \(summary).")
+                    .font(.caption)
+                    .foregroundStyle(palette.secondaryInk)
+                    .multilineTextAlignment(.center)
+
+                HStack(spacing: 8) {
+                    ForEach(otherMatches) { otherFilter in
+                        Button {
+                            if reduceMotion {
+                                feedFilter = otherFilter
+                            } else {
+                                withAnimation(.snappy(duration: 0.2)) {
+                                    feedFilter = otherFilter
+                                }
+                            }
+                        } label: {
+                            Text("\(otherFilter.chipLabel) (\(matchCount(for: otherFilter)))")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(palette.champagneGold)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(palette.champagneGold.opacity(palette.isLight ? 0.12 : 0.16), in: Capsule())
+                                .overlay(Capsule().strokeBorder(palette.champagneGold.opacity(0.45), lineWidth: 0.75))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            } else {
+                Text("Try searching by ticker (e.g. BTC, XAU, EURUSD) or clear the filter.")
+                    .font(.caption)
+                    .foregroundStyle(palette.secondaryInk)
+                    .multilineTextAlignment(.center)
+            }
+
+            Button {
+                dismissPairSearch()
+            } label: {
+                Text("Clear Search")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(palette.onAccentInk)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(palette.champagneGold, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 2)
         }
         .padding(22)
         .frame(maxWidth: .infinity)

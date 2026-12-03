@@ -55,6 +55,7 @@ public final class SignalJournalCoordinator {
         .weakAndFiltered: [],
         .trapAlerts: []
     ]
+    public private(set) var statusByCanonicalKey: [String: JournalTradeStatus] = [:]
     public private(set) var sectionStats: [JournalSectionStat] = WinRateBreakdown.byJournalSection(entries: [])
     public private(set) var suppressedSignals: [SuppressedSignalEvent] = []
     public private(set) var timestampInvariantViolations: Int = 0
@@ -64,6 +65,7 @@ public final class SignalJournalCoordinator {
 
     @ObservationIgnored private var tickSlotsByEntryID: [String: JournalLiveTickSlot] = [:]
     @ObservationIgnored private var latestTicksCache: [String: JournalLiveTickMetrics] = [:]
+    @ObservationIgnored private var lastPersistedPriceByEntryID: [String: Double] = [:]
     @ObservationIgnored private var pendingQuotesBySymbol: [String: LivePriceQuote] = [:]
     @ObservationIgnored private var tickCoalesceTask: Task<Void, Never>?
     @ObservationIgnored private var lastDiskSyncAt: TimeInterval = 0
@@ -534,14 +536,13 @@ public final class SignalJournalCoordinator {
         var statusChanged = false
         var entriesNeedingPersist: [TrackedJournalTrade] = []
         var invalidatedTrapKeys: [(String, TimeInterval)] = []
-        var mutatedAll = allEntries
-        let indexById = Dictionary(uniqueKeysWithValues: mutatedAll.enumerated().map { ($1.id, $0) })
+        let indexById = Dictionary(uniqueKeysWithValues: allEntries.enumerated().map { ($1.id, $0) })
         let now = Date().timeIntervalSince1970
         let shouldPeriodicDiskSync = (now - lastDiskSyncAt) >= 15.0
 
         for (orig, next) in updatedBatch {
             guard let idx = indexById[next.id] else { continue }
-            let latestInMemory = mutatedAll[idx]
+            let latestInMemory = allEntries[idx]
             guard Self.canApplyUpdate(current: latestInMemory, candidate: next) else { continue }
 
             let metrics = JournalLiveTickMetrics(
@@ -553,13 +554,13 @@ public final class SignalJournalCoordinator {
             if orig.status != next.status || latestInMemory.status != next.status {
                 statusChanged = true
                 entriesNeedingPersist.append(next)
-                mutatedAll[idx] = next
+                lastPersistedPriceByEntryID[next.id] = next.currentPrice
                 if next.section == .trapAlerts && next.status == .loss, let tk = next.trapKey {
                     invalidatedTrapKeys.append((tk, next.closedAt ?? now))
                 }
-            } else if shouldPeriodicDiskSync && orig.currentPrice != next.currentPrice {
+            } else if shouldPeriodicDiskSync && lastPersistedPriceByEntryID[next.id] != next.currentPrice {
                 entriesNeedingPersist.append(next)
-                mutatedAll[idx] = next
+                lastPersistedPriceByEntryID[next.id] = next.currentPrice
             }
         }
 
@@ -578,8 +579,6 @@ public final class SignalJournalCoordinator {
         if statusChanged {
             applyEntries(store.loadTrackedJournalEntries())
             onStatsChanged?()
-        } else if !entriesNeedingPersist.isEmpty {
-            allEntries = mutatedAll
         }
     }
 
@@ -686,11 +685,20 @@ public final class SignalJournalCoordinator {
             .weakAndFiltered: [],
             .trapAlerts: []
         ]
+        var canonicalStatusMap: [String: JournalTradeStatus] = [:]
+        canonicalStatusMap.reserveCapacity(sorted.count)
         var activeIDs: Set<String> = []
         activeIDs.reserveCapacity(sorted.count)
         for item in sorted {
             grouped[item.section, default: []].append(item)
             activeIDs.insert(item.id)
+            lastPersistedPriceByEntryID[item.id] = item.currentPrice
+            if !item.isLookaheadQuarantined {
+                let canonicalKey = item.effectiveCanonicalKey
+                if canonicalStatusMap[canonicalKey] == nil {
+                    canonicalStatusMap[canonicalKey] = item.status
+                }
+            }
             updateTickSlot(
                 entryID: item.id,
                 metrics: JournalLiveTickMetrics(
@@ -705,6 +713,12 @@ public final class SignalJournalCoordinator {
         }
         if tickSlotsByEntryID.count > activeIDs.count {
             tickSlotsByEntryID = tickSlotsByEntryID.filter { activeIDs.contains($0.key) }
+        }
+        if lastPersistedPriceByEntryID.count > activeIDs.count {
+            lastPersistedPriceByEntryID = lastPersistedPriceByEntryID.filter { activeIDs.contains($0.key) }
+        }
+        if self.statusByCanonicalKey != canonicalStatusMap {
+            self.statusByCanonicalKey = canonicalStatusMap
         }
         self.entriesBySection = grouped
         self.sectionStats = WinRateBreakdown.byJournalSection(entries: sorted)

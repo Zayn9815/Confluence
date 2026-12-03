@@ -254,72 +254,70 @@ public struct ObsidianSovereignBackdropView: View {
     }
 
     private var liquidGlassAuroraBackdrop: some View {
-        GeometryReader { geo in
-            let w = max(geo.size.width, 1)
-            let h = max(geo.size.height, 1)
-            ZStack {
-                palette.canvas
+        ZStack {
+            palette.canvas
+            LiquidGlassAuroraMeshCanvas(isLight: palette.isLight)
+                .equatable()
+        }
+    }
+}
 
-                if palette.isLight {
-                    // Opal Daylight pastel liquid-color mesh aura (sky-cyan, lavender, mint, warm peach)
-                    Circle()
-                        .fill(Color(hex: 0x6CE4FF, opacity: 0.34))
-                        .frame(width: w * 0.92, height: w * 0.92)
-                        .blur(radius: 75)
-                        .position(x: w * 0.22, y: h * 0.16)
+private struct LiquidGlassAuroraMeshCanvas: View, Equatable {
+    let isLight: Bool
 
-                    Circle()
-                        .fill(Color(hex: 0xC6B2FF, opacity: 0.30))
-                        .frame(width: w * 0.86, height: w * 0.86)
-                        .blur(radius: 80)
-                        .position(x: w * 0.82, y: h * 0.18)
+    nonisolated static func == (lhs: LiquidGlassAuroraMeshCanvas, rhs: LiquidGlassAuroraMeshCanvas) -> Bool {
+        lhs.isLight == rhs.isLight
+    }
 
-                    Circle()
-                        .fill(Color(hex: 0x7CF2D0, opacity: 0.28))
-                        .frame(width: w * 0.85, height: w * 0.85)
-                        .blur(radius: 80)
-                        .position(x: w * 0.18, y: h * 0.56)
-
-                    Circle()
-                        .fill(Color(hex: 0xFFCFB3, opacity: 0.30))
-                        .frame(width: w * 0.80, height: w * 0.80)
-                        .blur(radius: 80)
-                        .position(x: w * 0.88, y: h * 0.62)
-
-                    Circle()
-                        .fill(Color(hex: 0x7CE3FF, opacity: 0.24))
-                        .frame(width: w * 0.90, height: w * 0.90)
-                        .blur(radius: 85)
-                        .position(x: w * 0.50, y: h * 0.92)
-                } else {
-                    // Prism Aurora cosmic dark liquid-color mesh aura (electric cyan, royal violet, emerald, magenta)
-                    Circle()
-                        .fill(Color(hex: 0x06B6D4, opacity: 0.26))
-                        .frame(width: w * 0.90, height: w * 0.90)
-                        .blur(radius: 85)
-                        .position(x: w * 0.20, y: h * 0.24)
-
-                    Circle()
-                        .fill(Color(hex: 0x8B5CF6, opacity: 0.24))
-                        .frame(width: w * 0.88, height: w * 0.88)
-                        .blur(radius: 90)
-                        .position(x: w * 0.84, y: h * 0.28)
-
-                    Circle()
-                        .fill(Color(hex: 0x10B981, opacity: 0.18))
-                        .frame(width: w * 0.82, height: w * 0.82)
-                        .blur(radius: 90)
-                        .position(x: w * 0.16, y: h * 0.68)
-
-                    Circle()
-                        .fill(Color(hex: 0xEC4899, opacity: 0.18))
-                        .frame(width: w * 0.78, height: w * 0.78)
-                        .blur(radius: 90)
-                        .position(x: w * 0.86, y: h * 0.72)
-                }
+    var body: some View {
+        Canvas { context, size in
+            if isLight {
+                // Opal Daylight pastel liquid-color mesh aura (sky-cyan, lavender, mint, warm peach)
+                Self.drawBloom(in: context, size: size, hex: 0x6CE4FF, opacity: 0.34, cxFrac: 0.22, cyFrac: 0.16, radiusFrac: 0.56)
+                Self.drawBloom(in: context, size: size, hex: 0xC6B2FF, opacity: 0.30, cxFrac: 0.82, cyFrac: 0.18, radiusFrac: 0.54)
+                Self.drawBloom(in: context, size: size, hex: 0x7CF2D0, opacity: 0.28, cxFrac: 0.18, cyFrac: 0.56, radiusFrac: 0.53)
+                Self.drawBloom(in: context, size: size, hex: 0xFFCFB3, opacity: 0.30, cxFrac: 0.88, cyFrac: 0.62, radiusFrac: 0.50)
+                Self.drawBloom(in: context, size: size, hex: 0x7CE3FF, opacity: 0.24, cxFrac: 0.50, cyFrac: 0.92, radiusFrac: 0.55)
+            } else {
+                // Prism Aurora cosmic dark liquid-color mesh aura (electric cyan, royal violet, emerald, magenta)
+                Self.drawBloom(in: context, size: size, hex: 0x06B6D4, opacity: 0.26, cxFrac: 0.20, cyFrac: 0.24, radiusFrac: 0.56)
+                Self.drawBloom(in: context, size: size, hex: 0x8B5CF6, opacity: 0.24, cxFrac: 0.84, cyFrac: 0.28, radiusFrac: 0.55)
+                Self.drawBloom(in: context, size: size, hex: 0x10B981, opacity: 0.18, cxFrac: 0.16, cyFrac: 0.68, radiusFrac: 0.52)
+                Self.drawBloom(in: context, size: size, hex: 0xEC4899, opacity: 0.18, cxFrac: 0.86, cyFrac: 0.72, radiusFrac: 0.50)
             }
         }
         .drawingGroup()
+    }
+
+    nonisolated private static func drawBloom(
+        in context: GraphicsContext,
+        size: CGSize,
+        hex: UInt32,
+        opacity: Double,
+        cxFrac: CGFloat,
+        cyFrac: CGFloat,
+        radiusFrac: CGFloat
+    ) {
+        let w = max(size.width, 1)
+        let h = max(size.height, 1)
+        let color = Color(hex: hex, opacity: opacity)
+        let center = CGPoint(x: w * cxFrac, y: h * cyFrac)
+        let radius = w * radiusFrac
+        let rect = CGRect(
+            x: center.x - radius,
+            y: center.y - radius,
+            width: radius * 2,
+            height: radius * 2
+        )
+        context.fill(
+            Path(ellipseIn: rect),
+            with: .radialGradient(
+                Gradient(colors: [color, Color(hex: hex, opacity: 0.0)]),
+                center: center,
+                startRadius: 0,
+                endRadius: radius
+            )
+        )
     }
 }
 
@@ -350,18 +348,28 @@ public struct SovereignGlassCardModifier: ViewModifier {
     public func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let rimAccent = accent ?? palette.champagneGold
+        let useLiveBlur = !reduceTransparency && palette.glassIntensity == .immersive && !palette.isPureBlackAMOLED
 
         if palette.themePreset.isLiquidGlassModern {
             if palette.isLight {
-                // Approved Opal Daylight Liquid Glass (IMG_0919): luminous frosted white + specular rim + airy lift
-                let fillOpacity: Double = (reduceTransparency || palette.glassIntensity == .off) ? 0.96 : 0.74
+                // Approved Opal Daylight Liquid Glass: luminous frosted white + specular rim + analytic lift
+                let fillOpacity: Double = {
+                    if reduceTransparency || palette.glassIntensity == .off { return 0.97 }
+                    switch palette.glassIntensity {
+                    case .off: return 0.97
+                    case .subtle: return 0.92
+                    case .standard: return 0.86
+                    case .immersive: return 0.74
+                    }
+                }()
                 content
                     .background {
                         ZStack {
-                            if !reduceTransparency && palette.glassIntensity != .off {
+                            if useLiveBlur {
                                 shape.fill(.ultraThinMaterial)
                             }
                             shape.fill(Color.white.opacity(fillOpacity))
+                                .shadow(color: Color(hex: 0x3B4B75, opacity: 0.08), radius: 10, x: 0, y: 4)
                             if let accent {
                                 LinearGradient(
                                     colors: [accent.opacity(0.06), .clear],
@@ -371,8 +379,6 @@ public struct SovereignGlassCardModifier: ViewModifier {
                                 .clipShape(shape)
                             }
                         }
-                        .shadow(color: Color(hex: 0x3B4B75, opacity: 0.08), radius: 14, x: 0, y: 6)
-                        .shadow(color: Color.white.opacity(0.65), radius: 2, x: 0, y: -1)
                     }
                     .overlay(
                         shape.strokeBorder(
@@ -390,16 +396,24 @@ public struct SovereignGlassCardModifier: ViewModifier {
                     )
             } else {
                 // Prism Aurora Dark Liquid Glass: translucent refractive card with crisp iridescent edge
-                let fillOpacity: Double = (reduceTransparency || palette.glassIntensity == .off)
-                    ? 0.96
-                    : (palette.isPureBlackAMOLED ? 0.94 : 0.56)
+                let fillOpacity: Double = {
+                    if reduceTransparency || palette.glassIntensity == .off { return 0.96 }
+                    if palette.isPureBlackAMOLED { return 0.94 }
+                    switch palette.glassIntensity {
+                    case .off: return 0.96
+                    case .subtle: return 0.90
+                    case .standard: return 0.82
+                    case .immersive: return 0.56
+                    }
+                }()
                 content
                     .background {
                         ZStack {
-                            if !reduceTransparency && palette.glassIntensity != .off && !palette.isPureBlackAMOLED {
+                            if useLiveBlur {
                                 shape.fill(.ultraThinMaterial)
                             }
                             shape.fill(palette.surface.opacity(fillOpacity))
+                                .shadow(color: rimAccent.opacity(min(0.24, max(0.06, glowIntensity))), radius: 10, x: 0, y: 4)
                             LinearGradient(
                                 colors: [
                                     Color.white.opacity(0.10),
@@ -411,7 +425,6 @@ public struct SovereignGlassCardModifier: ViewModifier {
                             )
                             .clipShape(shape)
                         }
-                        .shadow(color: rimAccent.opacity(min(0.30, max(0.08, glowIntensity))), radius: 14, x: 0, y: 6)
                     }
                     .overlay(
                         shape.strokeBorder(
@@ -451,9 +464,16 @@ public struct SovereignGlassCardModifier: ViewModifier {
                     )
                 )
         } else {
-            let fillOpacity: Double = (reduceTransparency || palette.glassIntensity == .off)
-                ? 1.0
-                : (palette.isPureBlackAMOLED ? 0.94 : 0.78)
+            let fillOpacity: Double = {
+                if reduceTransparency || palette.glassIntensity == .off { return 1.0 }
+                if palette.isPureBlackAMOLED { return 0.94 }
+                switch palette.glassIntensity {
+                case .off: return 1.0
+                case .subtle: return 0.92
+                case .standard: return 0.88
+                case .immersive: return 0.78
+                }
+            }()
             let rimGradient = LinearGradient(
                 stops: [
                     .init(color: Color(hex: 0xFFF2C6, opacity: accent != nil ? 0.72 : 0.42), location: 0.0),
@@ -469,10 +489,16 @@ public struct SovereignGlassCardModifier: ViewModifier {
             content
                 .background {
                     ZStack {
-                        if !reduceTransparency && palette.glassIntensity != .off && !palette.isPureBlackAMOLED {
+                        if useLiveBlur {
                             shape.fill(.ultraThinMaterial)
                         }
                         shape.fill(palette.surface.opacity(fillOpacity))
+                            .shadow(
+                                color: rimAccent.opacity(min(0.45, max(0.0, glowIntensity))),
+                                radius: accent != nil ? 10 : 6,
+                                x: 0,
+                                y: 3
+                            )
                         LinearGradient(
                             colors: [
                                 Color.white.opacity(0.07),
@@ -484,12 +510,6 @@ public struct SovereignGlassCardModifier: ViewModifier {
                         )
                         .clipShape(shape)
                     }
-                    .shadow(
-                        color: rimAccent.opacity(min(0.45, max(0.0, glowIntensity))),
-                        radius: accent != nil ? 14 : 8,
-                        x: 0,
-                        y: 4
-                    )
                 }
                 .overlay(
                     shape.strokeBorder(rimGradient, lineWidth: accent != nil ? 1.1 : 0.85)

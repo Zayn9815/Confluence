@@ -849,6 +849,197 @@ final class V15M2ServicesTests: XCTestCase {
         TradingViewWebSessionManager.shared.handleMemoryWarning()
         XCTAssertFalse(TradingViewWebSessionManager.shared.hasRetainedWebView)
     }
+
+    func testSignalFeedOrganizerLatestSortOrderAndPairSearch() {
+        let now: TimeInterval = 1_760_000_000
+        let psych = PsychologyReport(
+            signalCategory: .strongSignal,
+            proDirection: .long,
+            retailCrowdDirection: .short,
+            provenanceBadge: "Price-Action Proxies",
+            whatHappened: "Sweep and displacement.",
+            beginnerPsychology: "Chasing breakouts.",
+            proPsychology: "Absorbed liquidity.",
+            behavioralBadges: ["Sweep"],
+            evidence: []
+        )
+        let levels = TradeLevels(
+            entryLow: 99.90,
+            entryHigh: 100.10,
+            entryMid: 100.00,
+            stopLoss: 99.00,
+            tp1: 102.00,
+            tp2: 103.50,
+            riskPercent: 1.0,
+            reward1Percent: 2.0,
+            reward2Percent: 3.5,
+            riskRewardRatio: 2.0,
+            tp2RiskRewardRatio: 3.5
+        )
+
+        func makeSig(
+            fp: String,
+            symbol: String,
+            displayName: String? = nil,
+            marketClass: MarketClass,
+            timeframe: Timeframe,
+            score: Double,
+            generatedAt: TimeInterval,
+            barClose: TimeInterval
+        ) -> TradeSignal {
+            TradeSignal(
+                id: fp,
+                fingerprint: fp,
+                symbol: symbol,
+                displayName: displayName ?? symbol,
+                marketClass: marketClass,
+                timeframe: timeframe,
+                htfTimeframe: .h4,
+                category: .strongSignal,
+                direction: .long,
+                tier: .highConviction,
+                confidencePercent: score,
+                regime: .trending,
+                riskState: .safe,
+                killzone: .newYork,
+                htfBias: .long,
+                generatedAtEpochSeconds: generatedAt,
+                barCloseEpochSeconds: barClose,
+                levels: levels,
+                alignedStrategies: [],
+                rejectionReasons: [],
+                psychologyReport: psych,
+                dataProvider: "TestFeed"
+            )
+        }
+
+        let validOldHighScore = makeSig(
+            fp: "fp-valid-old",
+            symbol: "EUR/USD",
+            marketClass: .forex,
+            timeframe: .h1,
+            score: 92.0,
+            generatedAt: now - 600,
+            barClose: now - 600
+        )
+        let validMidGold = makeSig(
+            fp: "fp-valid-mid",
+            symbol: "XAU/USD",
+            displayName: "Gold Spot",
+            marketClass: .metals,
+            timeframe: .h1,
+            score: 78.0,
+            generatedAt: now - 200,
+            barClose: now - 300
+        )
+        let validEur15m = makeSig(
+            fp: "fp-eur-15m",
+            symbol: "EUR/USD",
+            marketClass: .forex,
+            timeframe: .m15,
+            score: 75.0,
+            generatedAt: now - 100,
+            barClose: now - 100
+        )
+        let invalidNewest = makeSig(
+            fp: "fp-invalid-latest",
+            symbol: "BTC/USDT",
+            displayName: "Bitcoin",
+            marketClass: .crypto,
+            timeframe: .h1,
+            score: 74.0,
+            generatedAt: now - 30,
+            barClose: now - 15_000
+        )
+
+        let quotes: [String: LivePriceQuote] = [
+            "EUR/USD": LivePriceQuote(symbol: "EUR/USD", price: 100.00, asOfEpochSeconds: now - 5, sourceLabel: "Test", isStreaming: true),
+            "XAU/USD": LivePriceQuote(symbol: "XAU/USD", price: 100.00, asOfEpochSeconds: now - 5, sourceLabel: "Test", isStreaming: true),
+            "BTC/USDT": LivePriceQuote(symbol: "BTC/USDT", price: 100.00, asOfEpochSeconds: now - 5, sourceLabel: "Test", isStreaming: true)
+        ]
+        let tracked: Set<String> = ["EUR/USD", "XAU/USD", "BTC/USDT"]
+        let pool = [validOldHighScore, validMidGold, validEur15m, invalidNewest]
+
+        // 1. Latest First sorts strictly by generatedAtEpochSeconds descending regardless of validity or score
+        let latestAll = SignalFeedOrganizer.organize(
+            signals: pool,
+            quotesBySymbol: quotes,
+            trackedSymbols: tracked,
+            calendarEvents: [],
+            journalStatusByCanonical: [:],
+            outcomeByFingerprint: [:],
+            configuredMinimumRiskReward: 2.0,
+            activeOnly: false,
+            groupByPair: false,
+            selectedTimeframeBySymbol: [:],
+            nowEpochSeconds: now,
+            sortOrder: .latest
+        )
+        XCTAssertEqual(latestAll.entries.map(\.id), ["fp-invalid-latest", "fp-eur-15m", "fp-valid-mid", "fp-valid-old"])
+
+        // 2. Latest First + Active Only hides invalid while keeping latest remaining order
+        let latestActiveOnly = SignalFeedOrganizer.organize(
+            signals: pool,
+            quotesBySymbol: quotes,
+            trackedSymbols: tracked,
+            calendarEvents: [],
+            journalStatusByCanonical: [:],
+            outcomeByFingerprint: [:],
+            configuredMinimumRiskReward: 2.0,
+            activeOnly: true,
+            groupByPair: false,
+            selectedTimeframeBySymbol: [:],
+            nowEpochSeconds: now,
+            sortOrder: .latest
+        )
+        XCTAssertEqual(latestActiveOnly.entries.map(\.id), ["fp-eur-15m", "fp-valid-mid", "fp-valid-old"])
+        XCTAssertEqual(latestActiveOnly.hiddenInvalidCount, 1)
+
+        // 3. Latest First + Group by Pair preserves latest pair order and picks latest TF per pair
+        let latestGrouped = SignalFeedOrganizer.organize(
+            signals: pool,
+            quotesBySymbol: quotes,
+            trackedSymbols: tracked,
+            calendarEvents: [],
+            journalStatusByCanonical: [:],
+            outcomeByFingerprint: [:],
+            configuredMinimumRiskReward: 2.0,
+            activeOnly: false,
+            groupByPair: true,
+            selectedTimeframeBySymbol: [:],
+            nowEpochSeconds: now,
+            sortOrder: .latest
+        )
+        XCTAssertEqual(latestGrouped.entries.map(\.id), ["fp-invalid-latest", "fp-eur-15m", "fp-valid-mid"])
+
+        // 4. Valid First preserves validity ranking with valid highest-score on top & invalid sunk
+        let validFirst = SignalFeedOrganizer.organize(
+            signals: pool,
+            quotesBySymbol: quotes,
+            trackedSymbols: tracked,
+            calendarEvents: [],
+            journalStatusByCanonical: [:],
+            outcomeByFingerprint: [:],
+            configuredMinimumRiskReward: 2.0,
+            activeOnly: false,
+            groupByPair: false,
+            selectedTimeframeBySymbol: [:],
+            nowEpochSeconds: now,
+            sortOrder: .validity
+        )
+        XCTAssertEqual(validFirst.entries.map(\.id), ["fp-valid-old", "fp-valid-mid", "fp-eur-15m", "fp-invalid-latest"])
+
+        // 5. Pair search matching (blank, ticker, slashless, display name, market class, non-match)
+        XCTAssertTrue(SignalFeedOrganizer.matchesPairQuery("", signal: validOldHighScore))
+        XCTAssertTrue(SignalFeedOrganizer.matchesPairQuery("   ", signal: validOldHighScore))
+        XCTAssertTrue(SignalFeedOrganizer.matchesPairQuery("eurusd", signal: validOldHighScore))
+        XCTAssertTrue(SignalFeedOrganizer.matchesPairQuery("EUR/USD", signal: validOldHighScore))
+        XCTAssertTrue(SignalFeedOrganizer.matchesPairQuery("gold", signal: validMidGold))
+        XCTAssertTrue(SignalFeedOrganizer.matchesPairQuery("btc", signal: invalidNewest))
+        XCTAssertTrue(SignalFeedOrganizer.matchesPairQuery(MarketClass.metals.displayName, signal: validMidGold))
+        XCTAssertFalse(SignalFeedOrganizer.matchesPairQuery("btc", signal: validOldHighScore))
+        XCTAssertFalse(SignalFeedOrganizer.matchesPairQuery("NVDA", signal: invalidNewest))
+    }
 }
 
 

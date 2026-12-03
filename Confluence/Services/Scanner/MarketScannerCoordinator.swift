@@ -87,11 +87,11 @@ public final class MarketScannerCoordinator {
     private let geminiClient: GeminiJudgeClient
     private let deepseekClient: OpenAICompatibleJudgeClient
     private let openRouterClient: OpenAICompatibleJudgeClient
-    private var dismissedSignalFingerprints: Set<String> = []
-    private var feedHealthMap: [String: FeedHealthEntry] = [:]
-    private var lastManualScanStartedAt: Date?
-    private var lastMacroNewsRefreshAt: Date?
-    private var macroNewsRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var dismissedSignalFingerprints: Set<String> = []
+    @ObservationIgnored private var feedHealthMap: [String: FeedHealthEntry] = [:]
+    @ObservationIgnored private var lastManualScanStartedAt: Date?
+    @ObservationIgnored private var lastMacroNewsRefreshAt: Date?
+    @ObservationIgnored private var macroNewsRefreshTask: Task<Void, Never>?
 
     // Live terminal state (strictly real fetched / computed data — zero mock signals or prints)
     public var signals: [TradeSignal] = []
@@ -119,10 +119,10 @@ public final class MarketScannerCoordinator {
     public var cryptoOrderFlowEdgeDelta: CryptoOrderFlowEdgeDelta = WinRateBreakdown.cryptoOrderFlowEdgeDelta(records: [])
     public var traderPsychologyReport: TraderPsychologyCoachReport = PsychologyReportBuilder.buildBehavioralAudit(outcomes: [], activeProfile: ActiveStrategyProfile())
     private var cachedClosedCandlesBySymbol: [String: [Candle]] = [:]
-    private var cachedHTFCandlesBySymbol: [String: [Candle]] = [:]
-    private var cachedProviderBySymbol: [String: String] = [:]
-    private var cachedOrderFlowBySymbol: [String: OrderFlowSnapshot] = [:]
-    private var reevaluationTask: Task<Void, Never>?
+    @ObservationIgnored private var cachedHTFCandlesBySymbol: [String: [Candle]] = [:]
+    @ObservationIgnored private var cachedProviderBySymbol: [String: String] = [:]
+    @ObservationIgnored private var cachedOrderFlowBySymbol: [String: OrderFlowSnapshot] = [:]
+    @ObservationIgnored private var reevaluationTask: Task<Void, Never>?
 
     // Notification Bell Inbox & Deep-Link Routing
     public var notifications: [NotificationItemSnapshot] = []
@@ -158,9 +158,9 @@ public final class MarketScannerCoordinator {
     public var originWinRates: [OriginWinRateStat] = WinRateBreakdown.byOrigin(records: [])
     public var strengthBuckets: [StrengthBucketStat] = WinRateBreakdown.byStrengthBucket(records: [])
     public var nextScheduledScanEpochSeconds: TimeInterval? = nil
-    private var autoScanTask: Task<Void, Never>?
-    private var activeScanTask: Task<Void, Never>?
-    private var scanGeneration: UInt64 = 0
+    @ObservationIgnored private var autoScanTask: Task<Void, Never>?
+    @ObservationIgnored private var activeScanTask: Task<Void, Never>?
+    @ObservationIgnored private var scanGeneration: UInt64 = 0
 
     public static let maxCachedBarsPerSymbol = 300
 

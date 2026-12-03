@@ -767,7 +767,7 @@ public final class LivePriceService {
     @ObservationIgnored private var latestQuotesCache: [String: LivePriceQuote] = [:]
     @ObservationIgnored private var engine: LivePriceEngine?
     @ObservationIgnored private var lastPublishTimeBySymbol: [String: TimeInterval] = [:]
-    @ObservationIgnored private let minimumUIQuoteIntervalSeconds: TimeInterval = 0.25
+    @ObservationIgnored private let minimumUIQuoteIntervalSeconds: TimeInterval = 0.50
     @ObservationIgnored private var commandQueueTail: Task<Void, Never>?
     @ObservationIgnored private var currentTradFiMode: TradFiLiveFeedMode = .autoStreamWithBackup
     @ObservationIgnored private var currentCryptoMode: CryptoLiveFeedMode = .liveStream
