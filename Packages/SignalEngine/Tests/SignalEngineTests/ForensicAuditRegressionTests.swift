@@ -108,6 +108,7 @@ final class ForensicAuditRegressionTests: XCTestCase {
             )
         }
         let trap = BehavioralTrap(
+            id: "test-trap-eurusd-m15-19",
             symbol: "EUR/USD",
             direction: .bearTrap,
             triggerKind: .oslerRoundNumberSweep,
