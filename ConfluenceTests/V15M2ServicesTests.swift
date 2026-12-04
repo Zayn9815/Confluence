@@ -129,6 +129,7 @@ final class V15M2ServicesTests: XCTestCase {
             func estimatedClockSkewSeconds() async -> TimeInterval { 0.0 }
         }
         let service = LivePriceService(http: OfflineStubTransport())
+        service.setForegroundActive(true)
         service.updateModes(tradFi: .poll10s, crypto: .poll3s)
 
         let btcSlot = service.slot(for: "BTC/USDT")

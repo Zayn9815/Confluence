@@ -132,6 +132,9 @@ public actor URLSessionHTTPClient: HTTPTransport {
                 throw lastError
             } catch {
                 lastError = error
+                if NetworkReachabilityMonitor.isOfflineError(error) {
+                    throw error
+                }
                 if attempt < maxRetries {
                     let backoff = min(pow(2.0, Double(attempt)) * 0.6, 5.0)
                     try await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000))

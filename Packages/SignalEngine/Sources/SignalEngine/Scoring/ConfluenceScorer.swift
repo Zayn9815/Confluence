@@ -458,8 +458,8 @@ public enum ConfluenceScorer {
         }
 
         // Determine final SignalCategory & Tier
-        let category: SignalCategory
-        let tier: SignalTier
+        var category: SignalCategory
+        var tier: SignalTier
         let trapDir: TrapDirection?
 
         if rejectionReasons.isEmpty {
@@ -530,6 +530,16 @@ public enum ConfluenceScorer {
                 if !isLiveEvaluation || finalOrderFlowEval.alignment == .unavailable { return "unavailable" }
                 return finalOrderFlowEval.alignment.rawValue
             }()
+            let isPostFlipOrderFlowHardVeto = config.isOrderFlowEnabled
+                && asset.marketClass == .crypto
+                && isLiveEvaluation
+                && finalOrderFlowEval.isStrongConflict
+            if isPostFlipOrderFlowHardVeto {
+                let note = finalOrderFlowEval.warningNote ?? "Strong opposing institutional order flow"
+                rejectionReasons.append("Order Flow conflict veto: \(note)")
+                category = .weakSignal
+                tier = .weakFiltered
+            }
             finalBreakdown = computeStrengthBreakdown(
                 aligned: opposing,
                 opposing: aligned,

@@ -1124,7 +1124,11 @@ public final class ConfluenceDataStore {
               let rawStr = String(data: raw, encoding: .utf8) else { return nil }
         let safe = SecretRedactor.redact(rawStr)
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("Confluence_Calibration_Export.json")
-        try? Data(safe.utf8).write(to: tmp, options: .atomic)
-        return tmp
+        do {
+            try Data(safe.utf8).write(to: tmp, options: .atomic)
+            return tmp
+        } catch {
+            return nil
+        }
     }
 }

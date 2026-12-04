@@ -105,9 +105,16 @@ jobs:
             exit 1
           fi
           while IFS= read -r -d '' cfg; do
-            if grep -Eq "(AIza[0-9A-Za-z_-]{20,}|sk-(or-)?[0-9A-Za-z_-]{16,}|ConfluenceDefaultTwelveDataKey)" "$cfg"; then
-              echo "FAIL: Bundled config file contains secret-like token: $cfg"
-              exit 1
+            if [[ "$cfg" == *.plist ]]; then
+              if plutil -convert xml1 -o - "$cfg" 2>/dev/null | grep -Eq "(AIza[0-9A-Za-z_-]{20,}|sk-(or-)?[0-9A-Za-z_-]{16,}|gsk_[0-9A-Za-z_-]{16,}|ConfluenceDefaultTwelveDataKey)"; then
+                echo "FAIL: Bundled plist contains secret-like token: $cfg"
+                exit 1
+              fi
+            else
+              if grep -Eq "(AIza[0-9A-Za-z_-]{20,}|sk-(or-)?[0-9A-Za-z_-]{16,}|gsk_[0-9A-Za-z_-]{16,}|ConfluenceDefaultTwelveDataKey)" "$cfg"; then
+                echo "FAIL: Bundled config file contains secret-like token: $cfg"
+                exit 1
+              fi
             fi
           done < <(find "$APP_PATH" -maxdepth 4 \( -name "*.plist" -o -name "*.json" \) -print0)
           echo "Verified built bundle contains zero embedded API keys."

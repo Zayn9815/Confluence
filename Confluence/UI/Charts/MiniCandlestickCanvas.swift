@@ -76,14 +76,16 @@ public struct MiniCandlestickCanvas: View, Equatable {
                 }
             }
 
-            let span = max(maxPrice - minPrice, 1e-9)
+            let span = max(maxPrice - minPrice, max(abs(refClose) * 1e-6, 1e-9))
             let pad = span * 0.08
             let lowBound = minPrice - pad
             let highBound = maxPrice + pad
             let totalRange = highBound - lowBound
+            guard totalRange.isFinite, totalRange > 0 else { return }
 
             func yFor(_ price: Double) -> CGFloat {
                 let norm = (price - lowBound) / totalRange
+                guard norm.isFinite else { return size.height * 0.5 }
                 return size.height * (1.0 - CGFloat(norm))
             }
 

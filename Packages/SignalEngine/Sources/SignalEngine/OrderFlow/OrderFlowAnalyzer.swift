@@ -590,17 +590,33 @@ public enum OrderFlowAnalyzer {
         rawComposite += liqScore
         let compositeScore = clamp(rawComposite.isFinite ? rawComposite : 0.0, -1.0, 1.0)
 
-        // 7. Confirmed Wall Blocking Entry -> TP1 Check
+        // 7. Confirmed Wall Blocking Entry -> TP1 Check (scan confirmed walls so unconfirmed flash walls never shadow deeper confirmed walls)
+        let nearestConfirmedAskWall = detectNearestWall(
+            levels: validAsks,
+            referencePrice: bestAsk,
+            isBidSide: false,
+            isLiveWebSocket: snap.isLiveWebSocket,
+            confirmedPrices: snap.confirmedWallPrices,
+            requireConfirmedOnly: true
+        )
+        let nearestConfirmedBidWall = detectNearestWall(
+            levels: validBids,
+            referencePrice: bestBid,
+            isBidSide: true,
+            isLiveWebSocket: snap.isLiveWebSocket,
+            confirmedPrices: snap.confirmedWallPrices,
+            requireConfirmedOnly: true
+        )
         var wallBlocksTP1 = false
         if let entry = entryPrice, let tp1 = takeProfit1, entry.isFinite, tp1.isFinite {
             if candidateDirection == .long,
-               let aw = nearestAskWall,
+               let aw = nearestConfirmedAskWall,
                aw.isConfirmed,
                aw.price > entry,
                aw.price < tp1 {
                 wallBlocksTP1 = true
             } else if candidateDirection == .short,
-                      let bw = nearestBidWall,
+                      let bw = nearestConfirmedBidWall,
                       bw.isConfirmed,
                       bw.price < entry,
                       bw.price > tp1 {
@@ -736,7 +752,8 @@ public enum OrderFlowAnalyzer {
         referencePrice: Double,
         isBidSide: Bool,
         isLiveWebSocket: Bool,
-        confirmedPrices: [Double]
+        confirmedPrices: [Double],
+        requireConfirmedOnly: Bool = false
     ) -> OrderFlowWallInfo? {
         guard levels.count >= 3, referencePrice > 0 else { return nil }
         let sortedSizes = levels.map(\.quantity).sorted()
@@ -760,6 +777,7 @@ public enum OrderFlowAnalyzer {
             }
             let tol = max(level.price * 0.0005, 1e-8)
             let isConfirmed = isLiveWebSocket && confirmedPrices.contains { abs($0 - level.price) <= tol }
+            if requireConfirmedOnly && !isConfirmed { continue }
             return OrderFlowWallInfo(
                 price: level.price,
                 distanceBps: distBps,

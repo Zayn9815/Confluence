@@ -563,8 +563,9 @@ public struct SignalsTabView: View {
         if !query.isEmpty && !SignalFeedOrganizer.matchesPairQuery(query, signal: sig) {
             return false
         }
+        let strongFloor = max(70.0, coordinator.settings.payload.minimumConfidencePercent)
         switch filter {
-        case .strong: return sig.category == .strongSignal && sig.confidencePercent >= 70.0
+        case .strong: return sig.category == .strongSignal && sig.confidencePercent >= strongFloor
         case .traps: return sig.category == .trapAlert && sig.confidencePercent >= 50.0
         case .weak: return sig.category == .weakSignal && sig.confidencePercent >= 50.0
         }
@@ -642,6 +643,7 @@ public struct SignalsTabView: View {
         var baseFiltered: [TradeSignal] = []
         baseFiltered.reserveCapacity(allDisplaySignals.count)
 
+        let strongFloor = max(70.0, coordinator.settings.payload.minimumConfidencePercent)
         for sig in allDisplaySignals {
             guard sig.confidencePercent >= 50.0 else { continue }
             if let market = selectedMarket, sig.marketClass != market { continue }
@@ -650,7 +652,7 @@ public struct SignalsTabView: View {
             }
             switch sig.category {
             case .strongSignal:
-                guard sig.confidencePercent >= 70.0 else { continue }
+                guard sig.confidencePercent >= strongFloor else { continue }
                 strongCount += 1
                 if feedFilter == .strong { baseFiltered.append(sig) }
             case .trapAlert:
@@ -943,13 +945,9 @@ public struct SignalsTabView: View {
             ) {
                 Button("Delete \(feedFilter.rawValue)", role: .destructive) {
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                        if selectedMarket != nil || !trimmedSearchQuery.isEmpty {
-                            let fps = Set(baseFiltered.map(\.fingerprint))
-                            coordinator.deleteSignals(fingerprints: fps)
-                            expandedSignalIDs.subtract(fps)
-                        } else {
-                            coordinator.deleteSignals(in: currentSignalCategory)
-                        }
+                        let fps = Set(baseFiltered.map(\.fingerprint))
+                        coordinator.deleteSignals(fingerprints: fps)
+                        expandedSignalIDs.subtract(fps)
                         exitSelectionMode()
                     }
                 }
@@ -1340,7 +1338,7 @@ public struct SignalsTabView: View {
 
             // Row B: Zero-Clip Category Tabs (Strong | Traps | Filtered)
             HStack(spacing: 6) {
-                ForEach(SignalFeedFilter.allCases) { f in
+                ForEach(SignalFeedFilter.allCases.filter { $0 != .weak || coordinator.settings.payload.showWeakFilteredSignals }) { f in
                     let isSelected = (feedFilter == f)
                     let count = countFor(f)
                     Button {
@@ -1788,8 +1786,13 @@ public struct SignalsTabView: View {
     private var liveActiveAlerts: [ActiveAlertRow] {
         var out: [ActiveAlertRow] = []
 
-        if coordinator.signals.contains(where: { $0.regime == .crisis || $0.regime == .highVol }) {
-            let isCrisis = coordinator.signals.contains(where: { $0.regime == .crisis })
+        let now = feedValidityTick.timeIntervalSince1970
+        let activeTF = coordinator.settings.payload.entryTimeframe
+        let recentActiveSignals = coordinator.signals.filter { sig in
+            sig.timeframe == activeTF && (now - sig.barCloseEpochSeconds) <= max(activeTF.seconds * 3.0, 7_200.0)
+        }
+        if recentActiveSignals.contains(where: { $0.regime == .crisis || $0.regime == .highVol }) {
+            let isCrisis = recentActiveSignals.contains(where: { $0.regime == .crisis })
             out.append(ActiveAlertRow(
                 id: "vol-regime",
                 title: isCrisis ? "Crisis Volatility Alert" : "High Volatility Alert",

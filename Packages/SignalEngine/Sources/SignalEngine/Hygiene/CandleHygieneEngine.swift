@@ -203,7 +203,8 @@ public enum CandleHygieneEngine {
             }
             return SessionCalendar.isMarketOpen(marketClass: marketClass, at: probeEpoch)
         }()
-        let isStale = isOpenNow && wasOpenAtThresholdStart && age > staleThreshold
+        let hardStaleCap = max(staleThreshold, 5.0 * 86_400.0)
+        let isStale = isOpenNow && ((wasOpenAtThresholdStart && age > staleThreshold) || age > hardStaleCap)
 
         var rejection: HygieneRejectionReason? = nil
         if abs(clockSkewSeconds) > maxAllowedClockSkewSeconds {
@@ -248,9 +249,12 @@ public enum CandleHygieneEngine {
         let bucketSeconds: TimeInterval = Timeframe.h4.seconds
         var dedupedByOpen: [TimeInterval: Candle] = [:]
         for bar in hourlyCandles where bar.isClosed
+            && bar.openTimeEpochSeconds.isFinite && bar.closeTimeEpochSeconds.isFinite
+            && bar.closeTimeEpochSeconds > bar.openTimeEpochSeconds
             && bar.closeTimeEpochSeconds <= serverNowEpochSeconds
             && bar.open.isFinite && bar.high.isFinite && bar.low.isFinite && bar.close.isFinite
-            && bar.open > 0 && bar.high >= max(bar.open, bar.close) && bar.low <= min(bar.open, bar.close) {
+            && bar.open > 0 && bar.high > 0 && bar.low > 0 && bar.close > 0
+            && bar.high >= max(bar.open, bar.close) && bar.low <= min(bar.open, bar.close) {
             dedupedByOpen[bar.openTimeEpochSeconds] = bar
         }
         var buckets: [TimeInterval: [Candle]] = [:]
@@ -270,7 +274,10 @@ public enum CandleHygieneEngine {
 
             let high = group.map(\.high).max() ?? first.high
             let low = group.map(\.low).min() ?? first.low
-            let volumes = group.compactMap(\.volume)
+            let volumes = group.compactMap { v -> Double? in
+                guard let vol = v.volume, vol.isFinite, vol >= 0 else { return nil }
+                return vol
+            }
             let totalVolume: Double? = (volumes.count == group.count && !volumes.isEmpty) ? volumes.reduce(0, +) : nil
 
             result.append(
@@ -299,9 +306,12 @@ public enum CandleHygieneEngine {
         let bucketSeconds: TimeInterval = Timeframe.m30.seconds // 1_800
         var dedupedByOpen: [TimeInterval: Candle] = [:]
         for bar in m15Candles where bar.isClosed
+            && bar.openTimeEpochSeconds.isFinite && bar.closeTimeEpochSeconds.isFinite
+            && bar.closeTimeEpochSeconds > bar.openTimeEpochSeconds
             && bar.closeTimeEpochSeconds <= serverNowEpochSeconds
             && bar.open.isFinite && bar.high.isFinite && bar.low.isFinite && bar.close.isFinite
-            && bar.open > 0 && bar.high >= max(bar.open, bar.close) && bar.low <= min(bar.open, bar.close) {
+            && bar.open > 0 && bar.high > 0 && bar.low > 0 && bar.close > 0
+            && bar.high >= max(bar.open, bar.close) && bar.low <= min(bar.open, bar.close) {
             dedupedByOpen[bar.openTimeEpochSeconds] = bar
         }
 
@@ -325,7 +335,10 @@ public enum CandleHygieneEngine {
 
             let high = group.map(\.high).max() ?? first.high
             let low = group.map(\.low).min() ?? first.low
-            let volumes = group.compactMap(\.volume)
+            let volumes = group.compactMap { v -> Double? in
+                guard let vol = v.volume, vol.isFinite, vol >= 0 else { return nil }
+                return vol
+            }
             let totalVolume: Double? = (volumes.count == group.count && !volumes.isEmpty) ? volumes.reduce(0, +) : nil
 
             result.append(

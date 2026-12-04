@@ -195,6 +195,8 @@ public struct TradingViewWidgetView: UIViewRepresentable {
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
         webView.isOpaque = true
         webView.scrollView.isScrollEnabled = false
         webView.scrollView.bounces = false
@@ -211,6 +213,7 @@ public struct TradingViewWidgetView: UIViewRepresentable {
     public static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
         uiView.stopLoading()
         uiView.navigationDelegate = nil
+        uiView.uiDelegate = nil
         uiView.loadHTMLString("", baseURL: nil)
         coordinator.lastLoadedKey = nil
     }
@@ -240,7 +243,39 @@ public struct TradingViewWidgetView: UIViewRepresentable {
     }
 
     @MainActor
-    public final class Coordinator {
+    @MainActor
+    public final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         var lastLoadedKey: String?
+
+        public func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
+        ) {
+            guard let url = navigationAction.request.url else {
+                decisionHandler(.allow)
+                return
+            }
+            let scheme = url.scheme?.lowercased() ?? ""
+            if scheme == "about" || scheme == "data" {
+                decisionHandler(.allow)
+                return
+            }
+            if let host = url.host?.lowercased(),
+               host == "tradingview.com" || host.hasSuffix(".tradingview.com") || host.hasSuffix(".tradingview-widget.com") {
+                decisionHandler(.allow)
+            } else {
+                decisionHandler(.cancel)
+            }
+        }
+
+        public func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            nil
+        }
     }
 }

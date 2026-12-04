@@ -174,42 +174,48 @@ public enum PositioningAnalyzer {
         let instPct = percentileRank(value: latest.institutionalNetPercentOI, history: instValues)
         let retailPct = percentileRank(value: latest.nonReportableNetPercentOI, history: retailValues)
 
+        // CME Japanese Yen futures (097741) are quoted in JPY/USD — inverse of USD/JPY.
+        let isInvertedContract = (latest.contractCode == "097741")
         let hasEnoughHistory = window.count >= 4
-        let proDir: TradeDirection
+        let rawProDir: TradeDirection
         if hasEnoughHistory {
             if instPct >= 62.0 || (latest.institutionalNet > 0 && instPct >= 52.0) {
-                proDir = .long
+                rawProDir = .long
             } else if instPct <= 38.0 || (latest.institutionalNet < 0 && instPct <= 48.0) {
-                proDir = .short
+                rawProDir = .short
             } else {
-                proDir = .neutral
+                rawProDir = .neutral
             }
         } else {
             if latest.institutionalNet > 0 {
-                proDir = .long
+                rawProDir = .long
             } else if latest.institutionalNet < 0 {
-                proDir = .short
+                rawProDir = .short
             } else {
-                proDir = .neutral
+                rawProDir = .neutral
             }
         }
 
-        let retailDir: TradeDirection
+        let rawRetailDir: TradeDirection
         if retailPct >= 62.0 {
-            retailDir = .long
+            rawRetailDir = .long
         } else if retailPct <= 38.0 {
-            retailDir = .short
+            rawRetailDir = .short
         } else {
-            retailDir = .neutral
+            rawRetailDir = .neutral
         }
+
+        let proDir: TradeDirection = isInvertedContract ? rawProDir.opposite : rawProDir
+        let retailDir: TradeDirection = isInvertedContract ? rawRetailDir.opposite : rawRetailDir
+        let effectiveInstPct = isInvertedContract ? (100.0 - instPct) : instPct
 
         var badges: [String] = []
         if proDir != .neutral && retailDir != .neutral && proDir != retailDir {
             badges.append("COT Institutional Divergence")
         }
-        if instPct >= 80.0 {
+        if effectiveInstPct >= 80.0 {
             badges.append("Managed Money Net Long Extreme")
-        } else if instPct <= 20.0 {
+        } else if effectiveInstPct <= 20.0 {
             badges.append("Managed Money Net Short Extreme")
         }
 

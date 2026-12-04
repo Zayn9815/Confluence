@@ -933,13 +933,12 @@ public struct FullScreenChartSheet: View {
             session.finishInitialLoad(candles: res.candles)
             lastLoadedNativeTimeframe = targetTimeframe
         } catch is CancellationError {
-            session.failInitialLoad()
+            return
         } catch let urlErr as URLError where urlErr.code == .cancelled {
-            session.failInitialLoad()
+            return
         } catch {
-            if !Task.isCancelled {
-                loadError = error.localizedDescription
-            }
+            guard !Task.isCancelled else { return }
+            loadError = error.localizedDescription
             session.failInitialLoad()
         }
     }

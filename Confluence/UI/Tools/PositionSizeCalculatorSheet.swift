@@ -47,11 +47,30 @@ public struct PositionSizeCalculatorSheet: View {
     }
 
     private func parseDecimal(_ raw: String) -> Double? {
-        let cleaned = raw
+        var s = raw
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: " ", with: "")
-            .replacingOccurrences(of: ",", with: ".")
-        guard let value = Double(cleaned), value.isFinite else { return nil }
+            .replacingOccurrences(of: "\u{00A0}", with: "")
+        guard !s.isEmpty else { return nil }
+        let hasComma = s.contains(",")
+        let hasDot = s.contains(".")
+        if hasComma && hasDot {
+            if let lastComma = s.lastIndex(of: ","), let lastDot = s.lastIndex(of: ".") {
+                if lastComma > lastDot {
+                    s = s.replacingOccurrences(of: ".", with: "").replacingOccurrences(of: ",", with: ".")
+                } else {
+                    s = s.replacingOccurrences(of: ",", with: "")
+                }
+            }
+        } else if hasComma {
+            let parts = s.split(separator: ",", omittingEmptySubsequences: false)
+            if parts.count > 2 || (parts.count == 2 && parts[1].count == 3 && parts[0].count <= 3) {
+                s = s.replacingOccurrences(of: ",", with: "")
+            } else {
+                s = s.replacingOccurrences(of: ",", with: ".")
+            }
+        }
+        guard let value = Double(s), value.isFinite else { return nil }
         return value
     }
 
@@ -109,7 +128,9 @@ public struct PositionSizeCalculatorSheet: View {
     }
 
     private var showContractSpecEditor: Bool {
-        signal.marketClass == .indices || signal.marketClass == .metals
+        let sym = signal.symbol.uppercased()
+        if sym == "SPY" || sym == "QQQ" { return false }
+        return signal.marketClass == .indices || signal.marketClass == .metals
     }
 
     public var body: some View {

@@ -171,6 +171,34 @@ public enum HeadlineSentimentClassifier {
         )
     }
 
+    private static func currencyAwarePolarity(for item: BreakingNewsItem, asset: AssetDescriptor) -> Double {
+        let norm = normalizedTokenString("\(item.title) \(item.summary ?? "")")
+        let isHawkish = norm.contains(" rate hike ") || norm.contains(" rate hikes ") || norm.contains(" hawkish ") || norm.contains(" hotter inflation ")
+        let isDovish = norm.contains(" rate cut ") || norm.contains(" rate cuts ") || norm.contains(" dovish ") || norm.contains(" cooler inflation ")
+        guard isHawkish != isDovish else { return item.polarityScore }
+        let stance: MacroStance = isHawkish ? .hawkish : .dovish
+        let cbCurrency: String?
+        if norm.contains(" boj ") || norm.contains(" bank of japan ") || norm.contains(" yen ") {
+            cbCurrency = "JPY"
+        } else if norm.contains(" ecb ") || norm.contains(" eurozone ") || norm.contains(" lagarde ") {
+            cbCurrency = "EUR"
+        } else if norm.contains(" boe ") || norm.contains(" bank of england ") || norm.contains(" sterling ") || norm.contains(" pound ") {
+            cbCurrency = "GBP"
+        } else if norm.contains(" fed ") || norm.contains(" fomc ") || norm.contains(" powell ") || norm.contains(" usd ") || norm.contains(" us ") {
+            cbCurrency = "USD"
+        } else {
+            cbCurrency = nil
+        }
+        guard let ccy = cbCurrency else { return item.polarityScore }
+        let dir = MacroPolarityTable.impactDirection(for: asset, currency: ccy, stance: stance)
+        let magnitude = max(abs(item.polarityScore), 1.0)
+        switch dir {
+        case .long: return magnitude
+        case .short: return -magnitude
+        case .neutral: return item.polarityScore
+        }
+    }
+
     /// Aggregates recent breaking news (`<= 6h` old matching the asset) + optional crypto Fear & Greed
     /// into a disciplined, bounded `NewsCatalystAssessment` for direct SignalEngine fusion.
     public static func analyzeNewsCatalyst(
@@ -191,7 +219,8 @@ public enum HeadlineSentimentClassifier {
         for item in relevant {
             let ageHours = max(0.0, (nowEpochSeconds - item.publishedEpochSeconds) / 3_600.0)
             let recencyWeight = max(0.35, 1.0 - (ageHours / 6.0) * 0.65)
-            weightedScore += item.polarityScore * recencyWeight
+            let effectivePolarity = currencyAwarePolarity(for: item, asset: asset)
+            weightedScore += effectivePolarity * recencyWeight
             if item.sentiment == .volatileNeutral && !item.matchedKeywords.isEmpty {
                 hasVolatileOnly = true
             }

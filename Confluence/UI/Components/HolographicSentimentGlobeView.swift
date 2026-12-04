@@ -225,6 +225,14 @@ private struct HolographicGlobeSCNView: UIViewRepresentable {
         return view
     }
 
+    static func dismantleUIView(_ uiView: SCNView, coordinator: Coordinator) {
+        uiView.isPlaying = false
+        uiView.scene?.isPaused = true
+        uiView.scene = nil
+        coordinator.globeNode = nil
+        coordinator.atmosphereMaterial = nil
+    }
+
     func updateUIView(_ uiView: SCNView, context: Context) {
         if context.coordinator.lastDirection != sentimentDirection {
             context.coordinator.lastDirection = sentimentDirection
@@ -334,7 +342,7 @@ public struct HolographicSentimentGlobeView: View {
             sentimentHUD
         }
         .frame(width: diameter * 1.12, height: diameter * 1.12)
-        .onReceive(NotificationCenter.default.publisher(for: Notification.Name.NSProcessInfoPowerStateDidChange)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name.NSProcessInfoPowerStateDidChange).receive(on: DispatchQueue.main)) { _ in
             isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
         }
         .accessibilityElement(children: .ignore)

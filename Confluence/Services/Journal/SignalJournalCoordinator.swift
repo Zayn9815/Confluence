@@ -392,6 +392,17 @@ public final class SignalJournalCoordinator {
                 continue
             }
 
+            // Prevent double-logging a trap already captured in Step 1 (.trapAlerts or .weakAndFiltered) on the same bar
+            let alreadyCapturedSameBar = working.contains { existing in
+                existing.symbol == trap.symbol &&
+                existing.timeframe == timeframe &&
+                abs(existing.signalBarTimestamp - signalBarTs) < 1.0 &&
+                (existing.section == .trapAlerts || existing.section == .weakAndFiltered)
+            }
+            if alreadyCapturedSameBar {
+                continue
+            }
+
             let matchingSig = signalBySymbol[trap.symbol]
             let regime = regimeBySymbol[trap.symbol] ?? matchingSig?.regime ?? .meanReverting
             let trapScore = trap.computedScore ?? matchingSig?.confidencePercent ?? 45.0
@@ -501,12 +512,26 @@ public final class SignalJournalCoordinator {
         }
     }
 
-    /// Monotonic non-regressing merge guard: never overwrite an already-closed entry and never regress `isWinLocked == true` to `false`.
+    @ObservationIgnored private var liveEntryShadowById: [String: TrackedJournalTrade] = [:]
+
+    private static func lifecycleRank(_ status: JournalTradeStatus) -> Int {
+        switch status {
+        case .pending: return 0
+        case .live: return 1
+        case .winTrackingTP2: return 2
+        case .winTP1, .winTP2, .loss, .expired: return 3
+        }
+    }
+
+    /// Monotonic non-regressing merge guard: never overwrite an already-closed entry, never regress lifecycle stage,
+    /// never drop `filledAt`, and never regress `isWinLocked == true` to `false`.
     private static func canApplyUpdate(current: TrackedJournalTrade, candidate: TrackedJournalTrade) -> Bool {
         if current.isLookaheadQuarantined { return false }
         if !current.status.isOpen { return false }
         if current.isWinLocked && !candidate.isWinLocked { return false }
         if current.isWinLocked && candidate.status == .loss { return false }
+        if lifecycleRank(candidate.status) < lifecycleRank(current.status) { return false }
+        if current.filledAt != nil && candidate.filledAt == nil { return false }
         return true
     }
 
@@ -515,7 +540,10 @@ public final class SignalJournalCoordinator {
         pendingQuotesBySymbol.removeAll(keepingCapacity: true)
         guard !quotes.isEmpty else { return }
 
-        let openToEval = allEntries.filter { !$0.isLookaheadQuarantined && $0.status.isOpen && quotes[$0.symbol] != nil }
+        let openToEval: [TrackedJournalTrade] = allEntries.compactMap { entry in
+            guard !entry.isLookaheadQuarantined, entry.status.isOpen, quotes[entry.symbol] != nil else { return nil }
+            return liveEntryShadowById[entry.id] ?? entry
+        }
         guard !openToEval.isEmpty else { return }
 
         let updatedBatch: [(original: TrackedJournalTrade, updated: TrackedJournalTrade)] = await Task.detached(priority: .utility) {
@@ -542,8 +570,15 @@ public final class SignalJournalCoordinator {
 
         for (orig, next) in updatedBatch {
             guard let idx = indexById[next.id] else { continue }
-            let latestInMemory = allEntries[idx]
+            let latestInMemory = liveEntryShadowById[next.id] ?? allEntries[idx]
             guard Self.canApplyUpdate(current: latestInMemory, candidate: next) else { continue }
+
+            // Preserve MFE/MAE excursions & previousPrice across ticks without triggering SwiftUI list redraws
+            if next.status.isOpen {
+                liveEntryShadowById[next.id] = next
+            } else {
+                liveEntryShadowById.removeValue(forKey: next.id)
+            }
 
             let metrics = JournalLiveTickMetrics(
                 price: next.currentPrice,
@@ -616,7 +651,7 @@ public final class SignalJournalCoordinator {
         guard !reconciled.isEmpty else { return }
         let currentById = Dictionary(uniqueKeysWithValues: allEntries.map { ($0.id, $0) })
         let safeUpdates = reconciled.filter { candidate in
-            guard let current = currentById[candidate.id] else { return true }
+            guard let current = currentById[candidate.id] else { return false }
             return Self.canApplyUpdate(current: current, candidate: candidate)
         }
         guard !safeUpdates.isEmpty else { return }
@@ -679,6 +714,11 @@ public final class SignalJournalCoordinator {
     private func applyEntries(_ entries: [TrackedJournalTrade]) {
         let sorted = entries.sorted { $0.createdAt > $1.createdAt }
         self.allEntries = sorted
+        let openIDs = Set(sorted.filter(\.status.isOpen).map(\.id))
+        liveEntryShadowById = liveEntryShadowById.filter { openIDs.contains($0.key) }
+        for entry in sorted where entry.status.isOpen {
+            liveEntryShadowById[entry.id] = entry
+        }
 
         var grouped: [JournalSection: [TrackedJournalTrade]] = [
             .strongSignals: [],

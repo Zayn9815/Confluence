@@ -672,7 +672,8 @@ public enum TradeValidityEvaluator {
             cautions.append((.highVolatilityRegime, "High-volatility regime — size down"))
         }
 
-        if signal.killzone == .offSession && signal.marketClass != .crypto {
+        let liveKillzone = SessionCalendar.killzone(for: signal.marketClass, at: now)
+        if liveKillzone == .offSession && signal.marketClass != .crypto {
             cautions.append((.offSessionLiquidity, "Off-session liquidity — wider spreads"))
         }
 

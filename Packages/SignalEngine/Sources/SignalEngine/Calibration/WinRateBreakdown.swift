@@ -263,7 +263,7 @@ public enum WinRateBreakdown {
     public static func byJournalSection(
         entries: [TrackedJournalTrade]
     ) -> [JournalSectionStat] {
-        let validEntries = entries.filter { !$0.isLookaheadQuarantined }
+        let validEntries = entries.filter { !$0.isLookaheadQuarantined && !$0.isLiveTickDrivenResolution }
         return JournalSection.allCases.map { section in
             let sectionItems = validEntries.filter { $0.section == section }
             let winsList = sectionItems.filter { $0.status.isCountedWin }
@@ -390,6 +390,7 @@ public enum WinRateBreakdown {
     ) -> CryptoOrderFlowEdgeDelta {
         let cryptoCounted = entries.filter {
             !$0.isLookaheadQuarantined &&
+            !$0.isLiveTickDrivenResolution &&
             $0.assetClass == .crypto &&
             ($0.status.isCountedWin || $0.status.isCountedLoss)
         }

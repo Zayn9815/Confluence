@@ -169,8 +169,12 @@ public enum BackupArchiveService {
         let archive = buildArchive(settings: settings, store: store, appVersion: appVersion)
         guard let data = try? encodeRedactedArchiveData(archive) else { return nil }
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("Confluence_Backup_v\(archive.schemaVersion).json")
-        try? data.write(to: tmp, options: .atomic)
-        return tmp
+        do {
+            try data.write(to: tmp, options: .atomic)
+            return tmp
+        } catch {
+            return nil
+        }
     }
 
     public static func decodeAndValidateArchive(from data: Data) throws -> ConfluenceBackupArchive {
@@ -221,7 +225,13 @@ public enum BackupArchiveService {
         for sig in archive.signals {
             dataStore.upsertSignal(sig)
         }
+        let existingLedgerById: [String: TradeLedgerSnapshot] = (mode == .merge)
+            ? Dictionary(uniqueKeysWithValues: dataStore.fetchTradeLedger(limit: 500).map { ($0.fingerprint, $0) })
+            : [:]
         for ledger in archive.tradeLedger {
+            if mode == .merge, let local = existingLedgerById[ledger.fingerprint], !local.status.isActive, ledger.status.isActive {
+                continue
+            }
             dataStore.upsertTradeLedgerSnapshot(ledger)
         }
         for outcome in archive.outcomes {
@@ -230,14 +240,25 @@ public enum BackupArchiveService {
         for entry in archive.journalEntries {
             dataStore.upsertJournalEntry(entry)
         }
+        var acceptedTrackedCount = 0
         if !archive.trackedJournalEntries.isEmpty {
-            dataStore.upsertTrackedJournalEntries(archive.trackedJournalEntries)
+            let existingTrackedById: [String: TrackedJournalTrade] = (mode == .merge)
+                ? Dictionary(uniqueKeysWithValues: dataStore.loadTrackedJournalEntries().map { ($0.id, $0) })
+                : [:]
+            let toImport = archive.trackedJournalEntries.filter { candidate in
+                guard mode == .merge, let local = existingTrackedById[candidate.id] else { return true }
+                if !local.status.isOpen && candidate.status.isOpen { return false }
+                if local.isWinLocked && !candidate.isWinLocked { return false }
+                return true
+            }
+            let violations = dataStore.upsertTrackedJournalEntries(toImport)
+            acceptedTrackedCount = max(0, toImport.count - violations.count)
         }
 
         return BackupImportSummary(
             signalsImported: archive.signals.count,
             outcomesImported: archive.outcomes.count,
-            journalImported: archive.trackedJournalEntries.count + archive.journalEntries.count,
+            journalImported: acceptedTrackedCount + archive.journalEntries.count,
             settingsRestored: true,
             schemaVersion: archive.schemaVersion
         )

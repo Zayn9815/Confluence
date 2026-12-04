@@ -513,8 +513,8 @@ public enum NewsTradeAnalyzer {
         baseBias: NewsDirectionBias
     ) -> NewsDirectionBias {
         let norm = HeadlineSentimentClassifier.normalizedTokenString("\(newsItem.title) \(newsItem.summary ?? "")")
-        let isHawkish = norm.contains(" rate hike ") || norm.contains(" hawkish ")
-        let isDovish = norm.contains(" rate cut ") || norm.contains(" dovish ")
+        let isHawkish = norm.contains(" rate hike ") || norm.contains(" rate hikes ") || norm.contains(" hawkish ") || norm.contains(" hotter inflation ")
+        let isDovish = norm.contains(" rate cut ") || norm.contains(" rate cuts ") || norm.contains(" dovish ") || norm.contains(" cooler inflation ")
         guard isHawkish != isDovish else { return baseBias }
         let stance: MacroStance = isHawkish ? .hawkish : .dovish
         let cbCurrency: String?

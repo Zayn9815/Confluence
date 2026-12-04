@@ -116,6 +116,8 @@ public final class MarketScannerCoordinator {
     public var netExposureSummary: NetExposureSummary = NetExposureSummary(exposures: [], concentratedClusters: [], totalStrongSignals: 0)
     private var cachedDisplaySignals: [TradeSignal] = []
     private var cachedDisplaySignalsUsedClusterCap: Bool = false
+    private var cachedDisplaySignalsVersion: Int = -1
+    private var signalsMutationVersion: Int = 0
     public var profileWinRateComparison: ProfileWinRateComparison = WinRateBreakdown.byActiveProfile(records: [], activeProfileKey: "")
     public var cryptoOrderFlowEdgeDelta: CryptoOrderFlowEdgeDelta = WinRateBreakdown.cryptoOrderFlowEdgeDelta(records: [])
     public var traderPsychologyReport: TraderPsychologyCoachReport = PsychologyReportBuilder.buildBehavioralAudit(outcomes: [], activeProfile: ActiveStrategyProfile())
@@ -463,13 +465,28 @@ public final class MarketScannerCoordinator {
                 let sleepSec = max(15.0, (nextEpoch ?? (Date().timeIntervalSince1970 + Double(minutes * 60))) - Date().timeIntervalSince1970)
                 try? await Task.sleep(for: .seconds(sleepSec))
                 if Task.isCancelled { return }
+                // Re-check schedule after waking in case a manual scan ran during sleep
+                let recheckEpoch = ScanSchedulePolicy.nextScanEpochSeconds(
+                    lastScanEpochSeconds: self.lastScanDate?.timeIntervalSince1970,
+                    configuredMinutes: self.settings.payload.autoScanIntervalMinutes,
+                    isLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+                    nowEpochSeconds: Date().timeIntervalSince1970
+                )
+                if let recheckEpoch, recheckEpoch > Date().timeIntervalSince1970 + 5.0 {
+                    self.nextScheduledScanEpochSeconds = recheckEpoch
+                    continue
+                }
                 if !self.isScanning {
                     let scanTask: Task<Void, Never> = Task { @MainActor [weak self] in
                         guard let self else { return }
                         await self.scanAllMarkets(isBackground: false)
                     }
                     self.activeScanTask = scanTask
-                    await scanTask.value
+                    await withTaskCancellationHandler {
+                        await scanTask.value
+                    } onCancel: {
+                        scanTask.cancel()
+                    }
                 }
             }
         }
@@ -568,6 +585,8 @@ public final class MarketScannerCoordinator {
         }
         self.cachedDisplaySignals = activeList
         self.cachedDisplaySignalsUsedClusterCap = useClusterCap
+        self.signalsMutationVersion &+= 1
+        self.cachedDisplaySignalsVersion = self.signalsMutationVersion
         self.correlationWarningsByFingerprint = CorrelationAnalyzer.analyzeActiveSignals(
             signals: activeList,
             candlesBySymbol: cachedClosedCandlesBySymbol
@@ -578,7 +597,9 @@ public final class MarketScannerCoordinator {
     /// Signals displayed in the feed (O(1) cached result honoring `oneSignalPerCorrelatedCluster` without recomputing Pearson matrices in `View.body`).
     public var displaySignals: [TradeSignal] {
         let useClusterCap = settings.payload.oneSignalPerCorrelatedCluster
-        if useClusterCap == cachedDisplaySignalsUsedClusterCap {
+        if useClusterCap == cachedDisplaySignalsUsedClusterCap
+            && cachedDisplaySignalsVersion == signalsMutationVersion
+            && (useClusterCap || cachedDisplaySignals.count == signals.count) {
             return cachedDisplaySignals
         }
         if useClusterCap {
@@ -857,14 +878,18 @@ public final class MarketScannerCoordinator {
             let provSnap = providerBySym
             let ofSnap = ofBySym
 
-            let reevaluated: [TradeSignal] = await Task.detached(priority: .userInitiated) {
+            let evalTask = Task.detached(priority: .userInitiated) { () -> (signals: [TradeSignal], evaluatedSymbols: Set<String>) in
                 var out: [TradeSignal] = []
+                var evalSyms: Set<String> = []
                 for asset in activeAssets {
                     if Task.isCancelled { break }
                     guard let entryBars = entrySnap[asset.symbol], entryBars.count >= CandleHygieneEngine.minimumRequiredBars else {
                         continue
                     }
-                    let htfBars = htfSnap[asset.symbol] ?? []
+                    evalSyms.insert(asset.symbol)
+                    let htfBars = (htfSnap[asset.symbol] ?? []).filter {
+                        $0.isClosed && $0.closeTimeEpochSeconds <= nowEpoch
+                    }
                     let provider = provSnap[asset.symbol] ?? "Cached Feed"
                     let cryptoOF = (orderFlowOn && asset.marketClass == .crypto) ? ofSnap[asset.symbol] : nil
                     let fg = (asset.marketClass == .crypto) ? fgSnap : nil
@@ -888,11 +913,18 @@ public final class MarketScannerCoordinator {
                         out.append(sig)
                     }
                 }
-                return out
-            }.value
+                return (out, evalSyms)
+            }
+            let evalResult = await withTaskCancellationHandler {
+                await evalTask.value
+            } onCancel: {
+                evalTask.cancel()
+            }
+            let reevaluated = evalResult.signals
+            let evaluatedSymbols = evalResult.evaluatedSymbols
 
             guard !Task.isCancelled else { return }
-            if !reevaluated.isEmpty {
+            if !evaluatedSymbols.isEmpty {
                 var bySymbol: [String: TradeSignal] = [:]
                 for sig in reevaluated {
                     let calibratedSig: TradeSignal
@@ -905,15 +937,15 @@ public final class MarketScannerCoordinator {
                     bySymbol[sig.symbol] = calibratedSig
                     self.store.upsertSignal(calibratedSig)
                 }
-                // Replace only matching-timeframe signals for re-evaluated symbols, preserving other timeframes
-                var merged = self.signals.filter { !($0.timeframe == entryTF && bySymbol[$0.symbol] != nil) }
+                // Replace matching-timeframe signals for ALL evaluated symbols (removing stale signals that now evaluate to nil)
+                var merged = self.signals.filter { !($0.timeframe == entryTF && evaluatedSymbols.contains($0.symbol)) }
                 merged.insert(contentsOf: bySymbol.values, at: 0)
                 self.signals = merged.sorted { $0.generatedAtEpochSeconds > $1.generatedAtEpochSeconds }
                 self.recomputeCorrelations()
                 self.diagnosticLog.log(
                     .info,
                     category: .engine,
-                    message: "Re-evaluated \(bySymbol.count) cached pair(s) for strategy profile \(self.settings.activeStrategyProfile.profileKey)."
+                    message: "Re-evaluated \(evaluatedSymbols.count) cached pair(s) (\(bySymbol.count) active) for strategy profile \(self.settings.activeStrategyProfile.profileKey)."
                 )
             }
         }
@@ -1356,11 +1388,22 @@ public final class MarketScannerCoordinator {
         // 1. Refresh Economic Calendar & Breaking News (await up to 2.5s on initial empty scan so Pre-News Shield works on Scan #1)
         refreshMacroAndNewsIfStale(isBackground: isBackground)
         if settings.payload.economicCalendarEnabled && calendarEvents.isEmpty, let macroTask = macroNewsRefreshTask {
-            await withTaskGroup(of: Void.self) { waitGroup in
-                waitGroup.addTask { await macroTask.value }
-                waitGroup.addTask { try? await Task.sleep(for: .seconds(2.5)) }
-                _ = await waitGroup.next()
-                waitGroup.cancelAll()
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                var resumed = false
+                let resumeOnce: @MainActor () -> Void = {
+                    guard !resumed else { return }
+                    resumed = true
+                    continuation.resume()
+                }
+                let waitTask = Task { @MainActor in
+                    await macroTask.value
+                    resumeOnce()
+                }
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(2.5))
+                    waitTask.cancel()
+                    resumeOnce()
+                }
             }
         }
         guard !Task.isCancelled, generation == scanGeneration else { return }
@@ -1515,7 +1558,18 @@ public final class MarketScannerCoordinator {
                         cachedOrderFlowBySymbol[asset.symbol] = snap
                     }
                     sanitizedClosedBySymbol[asset.symbol] = Array(res.sanitizedEntry.candles.suffix(Self.maxCachedBarsPerSymbol))
-                    cachedHTFCandlesBySymbol[asset.symbol] = Array(res.htfCandles.suffix(Self.maxCachedBarsPerSymbol))
+                    let sanitizedHTF = CandleHygieneEngine.sanitize(
+                        rawCandles: res.htfCandles,
+                        timeframe: htfTF,
+                        marketClass: asset.marketClass,
+                        asset: asset,
+                        serverNowEpochSeconds: Date().timeIntervalSince1970,
+                        clockSkewSeconds: 0,
+                        enforceMinimumBars: false
+                    )
+                    cachedHTFCandlesBySymbol[asset.symbol] = sanitizedHTF.report.isUsable
+                        ? Array(sanitizedHTF.candles.suffix(Self.maxCachedBarsPerSymbol))
+                        : []
                     cachedProviderBySymbol[asset.symbol] = res.entryResult.providerName
                     providerBySymbol[asset.symbol] = res.entryResult.providerName
                     regimeBySymbol[asset.symbol] = res.output.regimeAssessment.regime
@@ -1644,9 +1698,13 @@ public final class MarketScannerCoordinator {
                 ? freshBars
                 : ConfluenceDataStore.deduplicateAndSortCandles(cachedBars + freshBars)
             // Continuity guard: skip stateless re-evaluation if earliest available post-signal bar skipped past the fill window
+            // (allow up to 4 days of wall-clock gap for non-crypto markets across overnight/weekend closures)
             let fillWindowSec = Double(PassiveOutcomeEvaluator.defaultFillWindowBars(for: prior.timeframe)) * prior.timeframe.seconds
+            let maxContinuityGapSec: TimeInterval = (prior.marketClass == .crypto)
+                ? fillWindowSec
+                : max(fillWindowSec, 4.0 * 86_400.0)
             if let firstPost = combinedBars.first(where: { $0.openTimeEpochSeconds >= prior.barCloseEpochSeconds }),
-               (firstPost.openTimeEpochSeconds - prior.barCloseEpochSeconds) > fillWindowSec {
+               (firstPost.openTimeEpochSeconds - prior.barCloseEpochSeconds) > maxContinuityGapSec {
                 continue
             }
             let outcome = PassiveOutcomeEvaluator.evaluate(signal: prior, subsequentClosedCandles: combinedBars)
@@ -2450,6 +2508,8 @@ public final class MarketScannerCoordinator {
                 }
                 self.scheduleNextBackgroundRefresh()
                 self.activeScanTask?.cancel()
+                self.scanGeneration &+= 1
+                self.isScanning = false
                 let bgScanTask: Task<Void, Never> = Task { @MainActor [weak self] in
                     guard let self else { return }
                     await self.scanAllMarkets(isBackground: true)

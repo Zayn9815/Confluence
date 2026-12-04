@@ -206,7 +206,7 @@ public enum TradeLevelCalculator {
 
         if direction == .long {
             let opposingHighs = ict.swings
-                .filter { $0.isHigh && $0.price.isFinite && $0.price >= entryMid + riskDistance * 1.25 }
+                .filter { $0.isHigh && $0.price.isFinite && $0.price >= entryMid + riskDistance * 0.50 }
                 .map(\.price)
                 .sorted()
             let htfHighs = (htfICT?.swings ?? [])
@@ -216,7 +216,7 @@ public enum TradeLevelCalculator {
 
             // Respect real opposing liquidity: if an actual swing sits right in front of minTargetDist, anchor honestly to it
             // so the R:R gate filters obstructed trades rather than projecting straight through major resistance.
-            let blockingSwing = opposingHighs.first(where: { $0 >= entryMid + riskDistance * 1.25 && $0 < entryMid + minTargetDist })
+            let blockingSwing = opposingHighs.first(where: { $0 >= entryMid + riskDistance * 0.50 && $0 < entryMid + minTargetDist })
             let tp1Candidate = opposingHighs.first(where: { $0 >= entryMid + minTargetDist && $0 <= entryMid + maxTP1Dist })
             tp1 = blockingSwing ?? tp1Candidate ?? (entryMid + minTargetDist)
 
@@ -232,7 +232,7 @@ public enum TradeLevelCalculator {
             }
         } else {
             let opposingLows = ict.swings
-                .filter { !$0.isHigh && $0.price.isFinite && $0.price <= entryMid - riskDistance * 1.25 }
+                .filter { !$0.isHigh && $0.price.isFinite && $0.price <= entryMid - riskDistance * 0.50 }
                 .map(\.price)
                 .sorted(by: >)
             let htfLows = (htfICT?.swings ?? [])
@@ -240,7 +240,7 @@ public enum TradeLevelCalculator {
                 .map(\.price)
                 .sorted(by: >)
 
-            let blockingSwing = opposingLows.first(where: { $0 <= entryMid - riskDistance * 1.25 && $0 > entryMid - minTargetDist })
+            let blockingSwing = opposingLows.first(where: { $0 <= entryMid - riskDistance * 0.50 && $0 > entryMid - minTargetDist })
             let tp1Candidate = opposingLows.first(where: { $0 <= entryMid - minTargetDist && $0 >= entryMid - maxTP1Dist })
             let shortFloor = entryMid * 0.05
             tp1 = max(blockingSwing ?? tp1Candidate ?? (entryMid - minTargetDist), shortFloor)
@@ -369,8 +369,8 @@ public enum TradeLevelCalculator {
 
         let maxTP1RR: Double = (timeframe == .m15 || timeframe == .m30) ? 2.25 : 3.5
         let maxTP2RR: Double = (timeframe == .m15 || timeframe == .m30) ? 3.25 : 4.5
-        let tp1Dist = min(max(riskDistance * 2.0, safeATR * 1.2), min(riskDistance * maxTP1RR, safeATR * (atrTP2Multiplier * 0.7)))
-        let tp2Dist = min(max(tp1Dist + riskDistance * 0.5, riskDistance * min(3.2, maxTP2RR)), min(riskDistance * maxTP2RR, safeATR * atrTP2Multiplier))
+        let tp1Dist = max(riskDistance * 1.5, min(max(riskDistance * 2.0, safeATR * 1.2), min(riskDistance * maxTP1RR, safeATR * (atrTP2Multiplier * 0.7))))
+        let tp2Dist = max(tp1Dist + riskDistance * 0.5, min(max(tp1Dist + riskDistance * 0.5, riskDistance * min(3.2, maxTP2RR)), min(riskDistance * maxTP2RR, safeATR * atrTP2Multiplier)))
 
         let tp1: Double
         let tp2: Double

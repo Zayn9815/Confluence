@@ -430,6 +430,9 @@ public actor OpenAICompatibleJudgeClient: AIJudgeClient {
             firstResponse = try await sendHandling429(try buildRequest(relaxed: true), maxRetries: 0)
         }
 
+        if let errMsg = Self.extractOpenAIErrorMessage(from: firstResponse.data) {
+            throw NetworkAdapterError.decodingFailed("\(provider.displayName): \(errMsg)")
+        }
         if let text = Self.extractOpenAIContent(from: firstResponse.data),
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return text
@@ -452,6 +455,18 @@ public actor OpenAICompatibleJudgeClient: AIJudgeClient {
         } catch NetworkAdapterError.httpStatus(let code, _) where code == 429 {
             throw AIProviderError.rateLimited(provider: provider.displayName)
         }
+    }
+
+    public static func extractOpenAIErrorMessage(from data: Data) -> String? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let errObj = root["error"] else { return nil }
+        if let dict = errObj as? [String: Any], let msg = dict["message"] as? String, !msg.isEmpty {
+            return msg
+        }
+        if let str = errObj as? String, !str.isEmpty {
+            return str
+        }
+        return "Provider returned JSON error envelope"
     }
 
     public static func extractOpenAIContent(from data: Data) -> String? {
@@ -482,7 +497,12 @@ public actor OpenAICompatibleJudgeClient: AIJudgeClient {
 
     /// Balanced-brace JSON object extractor that respects quoted string literals and escape sequences.
     public static func extractJSONObjectString(from raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var cleaned = raw
+        if let thinkRegex = try? NSRegularExpression(pattern: "(?is)<think>.*?</think>", options: []) {
+            let fullRange = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+            cleaned = thinkRegex.stringByReplacingMatches(in: cleaned, options: [], range: fullRange, withTemplate: "")
+        }
+        let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
         var depth = 0
         var inString = false
         var isEscaped = false
@@ -500,7 +520,7 @@ public actor OpenAICompatibleJudgeClient: AIJudgeClient {
                     inString = false
                 }
             } else {
-                if ch == "\"" {
+                if ch == "\"" && depth > 0 {
                     inString = true
                 } else if ch == "{" {
                     if depth == 0 {

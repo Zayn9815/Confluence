@@ -532,7 +532,12 @@ public struct TradeSignal: Codable, Sendable, Equatable, Hashable, Identifiable 
     }
 
     public func withAIJudgment(_ judgment: ReflexJudgment, threshold: Double) -> TradeSignal {
-        let codeAllowsConfirmation = (category == .strongSignal) && (riskState == .safe) && (regime != .crisis)
+        let codeAllowsConfirmation = (category == .strongSignal)
+            && (riskState == .safe)
+            && (regime != .crisis)
+            && (direction != .neutral)
+            && (judgment.direction == direction)
+            && (judgment.regime.lowercased() != "crisis")
         let confirmed = codeAllowsConfirmation && judgment.isConfirmedByCodeRule(minimumConfidence: threshold)
         return TradeSignal(
             id: id,
@@ -917,6 +922,39 @@ public struct EngineConfig: Codable, Sendable, Equatable {
         self.historicalReliabilityWeights = historicalReliabilityWeights
         self.enabledStrategies = enabledStrategies
         self.isOrderFlowEnabled = isOrderFlowEnabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = EngineConfig()
+        htfTimeframe = (try? c.decodeIfPresent(Timeframe.self, forKey: .htfTimeframe)) ?? defaults.htfTimeframe
+        entryTimeframe = (try? c.decodeIfPresent(Timeframe.self, forKey: .entryTimeframe)) ?? defaults.entryTimeframe
+        minimumConfidencePercent = (try? c.decodeIfPresent(Double.self, forKey: .minimumConfidencePercent)) ?? defaults.minimumConfidencePercent
+        minimumRiskReward = (try? c.decodeIfPresent(Double.self, forKey: .minimumRiskReward)) ?? defaults.minimumRiskReward
+        maxStopLossPercentCryptoStocks = (try? c.decodeIfPresent(Double.self, forKey: .maxStopLossPercentCryptoStocks)) ?? defaults.maxStopLossPercentCryptoStocks
+        maxStopLossPercentFXMetalsIndices = (try? c.decodeIfPresent(Double.self, forKey: .maxStopLossPercentFXMetalsIndices)) ?? defaults.maxStopLossPercentFXMetalsIndices
+        levelCalculationMode = (try? c.decodeIfPresent(TradeLevelMode.self, forKey: .levelCalculationMode)) ?? defaults.levelCalculationMode
+        fixedStopLossPercent = (try? c.decodeIfPresent(Double.self, forKey: .fixedStopLossPercent)) ?? defaults.fixedStopLossPercent
+        fixedTP1Percent = (try? c.decodeIfPresent(Double.self, forKey: .fixedTP1Percent)) ?? defaults.fixedTP1Percent
+        fixedTP2Percent = (try? c.decodeIfPresent(Double.self, forKey: .fixedTP2Percent)) ?? defaults.fixedTP2Percent
+        enableTP2Target = (try? c.decodeIfPresent(Bool.self, forKey: .enableTP2Target)) ?? defaults.enableTP2Target
+        minimumAlignedStrategies = (try? c.decodeIfPresent(Int.self, forKey: .minimumAlignedStrategies)) ?? defaults.minimumAlignedStrategies
+        pauseSignalsDuringPreNewsWindow = (try? c.decodeIfPresent(Bool.self, forKey: .pauseSignalsDuringPreNewsWindow)) ?? defaults.pauseSignalsDuringPreNewsWindow
+        preNewsBlackoutMinutesBefore = (try? c.decodeIfPresent(Int.self, forKey: .preNewsBlackoutMinutesBefore)) ?? defaults.preNewsBlackoutMinutesBefore
+        postNewsWhipsawMinutesAfter = (try? c.decodeIfPresent(Int.self, forKey: .postNewsWhipsawMinutesAfter)) ?? defaults.postNewsWhipsawMinutesAfter
+        suppressAlertsInCrisisRegime = (try? c.decodeIfPresent(Bool.self, forKey: .suppressAlertsInCrisisRegime)) ?? defaults.suppressAlertsInCrisisRegime
+        aiConfirmationThreshold = (try? c.decodeIfPresent(Double.self, forKey: .aiConfirmationThreshold)) ?? defaults.aiConfirmationThreshold
+        signalCooldownSeconds = (try? c.decodeIfPresent(TimeInterval.self, forKey: .signalCooldownSeconds)) ?? defaults.signalCooldownSeconds
+        historicalReliabilityWeights = (try? c.decodeIfPresent([String: Double].self, forKey: .historicalReliabilityWeights)) ?? defaults.historicalReliabilityWeights
+        if let rawIDs = try? c.decodeIfPresent([String].self, forKey: .enabledStrategies) {
+            let parsed = Set(rawIDs.compactMap(StrategyID.init(rawValue:)))
+            enabledStrategies = parsed.isEmpty ? defaults.enabledStrategies : parsed
+        } else if let directSet = try? c.decodeIfPresent(Set<StrategyID>.self, forKey: .enabledStrategies) {
+            enabledStrategies = directSet.isEmpty ? defaults.enabledStrategies : directSet
+        } else {
+            enabledStrategies = defaults.enabledStrategies
+        }
+        isOrderFlowEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .isOrderFlowEnabled)) ?? defaults.isOrderFlowEnabled
     }
 
     /// Canonical active strategy profile threaded across scoring, AI Judge, calibration & psychology.
