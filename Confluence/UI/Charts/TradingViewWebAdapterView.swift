@@ -220,6 +220,7 @@ private final class TradingViewWebDelegateProxy: NSObject, WKNavigationDelegate,
     @MainActor
     private final class ResumeOnce {
         var didResume = false
+        var timeoutTask: Task<Void, Never>?
     }
 
     private func presentAlert(message: String) async {
@@ -229,6 +230,8 @@ private final class TradingViewWebDelegateProxy: NSObject, WKNavigationDelegate,
             let resumeOnce: @MainActor () -> Void = {
                 guard !state.didResume else { return }
                 state.didResume = true
+                state.timeoutTask?.cancel()
+                state.timeoutTask = nil
                 continuation.resume()
             }
             let alert = UIAlertController(title: "TradingView", message: message, preferredStyle: .alert)
@@ -240,9 +243,13 @@ private final class TradingViewWebDelegateProxy: NSObject, WKNavigationDelegate,
                     resumeOnce()
                 }
             }
-            Task { @MainActor in
-                try? await Task.sleep(for: .seconds(30))
-                resumeOnce()
+            if !state.didResume {
+                state.timeoutTask = Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(30))
+                    guard !Task.isCancelled, !state.didResume else { return }
+                    alert.dismiss(animated: false)
+                    resumeOnce()
+                }
             }
         }
     }
@@ -254,6 +261,8 @@ private final class TradingViewWebDelegateProxy: NSObject, WKNavigationDelegate,
             let resumeOnce: @MainActor (Bool) -> Void = { result in
                 guard !state.didResume else { return }
                 state.didResume = true
+                state.timeoutTask?.cancel()
+                state.timeoutTask = nil
                 continuation.resume(returning: result)
             }
             let alert = UIAlertController(title: "TradingView", message: message, preferredStyle: .alert)
@@ -268,9 +277,13 @@ private final class TradingViewWebDelegateProxy: NSObject, WKNavigationDelegate,
                     resumeOnce(false)
                 }
             }
-            Task { @MainActor in
-                try? await Task.sleep(for: .seconds(30))
-                resumeOnce(false)
+            if !state.didResume {
+                state.timeoutTask = Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(30))
+                    guard !Task.isCancelled, !state.didResume else { return }
+                    alert.dismiss(animated: false)
+                    resumeOnce(false)
+                }
             }
         }
     }
@@ -462,6 +475,7 @@ public final class TradingViewWebSessionManager {
         lastSyncedKey = nil
         isLoading = false
         estimatedProgress = 0
+        consecutiveCrashReloadCount = 0
     }
 
     public func updateAppearance(isDark: Bool, chartPalette: ConfluenceChartPalette? = nil) {
@@ -499,6 +513,7 @@ public final class TradingViewWebSessionManager {
 
     public func reload() {
         loadErrorMessage = nil
+        consecutiveCrashReloadCount = 0
         if let wv = webView {
             if wv.url == nil {
                 let target = savedChartURL() ?? URL(string: Self.defaultChartURLString)!
@@ -551,7 +566,7 @@ public final class TradingViewWebSessionManager {
         var basePath = "/chart/"
         if let url = existingURL,
            let host = url.host?.lowercased(),
-           host.contains("tradingview.com"),
+           Self.isStrictTradingViewHost(host),
            url.path.hasPrefix("/chart") {
             basePath = url.path.isEmpty ? "/chart/" : url.path
         }
@@ -610,7 +625,10 @@ public final class TradingViewWebSessionManager {
     private func persistCookiesNow() async {
         let cookieStore = WKWebsiteDataStore.default().httpCookieStore
         let allCookies = await cookieStore.allCookies()
-        let tvCookies = allCookies.filter { $0.domain.lowercased().contains("tradingview.com") }
+        let tvCookies = allCookies.filter {
+            let d = $0.domain.lowercased()
+            return d == "tradingview.com" || d == ".tradingview.com" || d.hasSuffix(".tradingview.com")
+        }
         guard !tvCookies.isEmpty else { return }
 
         let records = tvCookies.map(PersistedWebCookieRecord.init(cookie:))
@@ -679,6 +697,7 @@ public final class TradingViewWebSessionManager {
         isLoading = false
         currentURL = nil
         loadErrorMessage = nil
+        consecutiveCrashReloadCount = 0
 
         // Delete persisted Cookie Vault file off-main-actor
         await cookieVault.clear()
@@ -794,6 +813,7 @@ public final class TradingViewWebSessionManager {
         hasCompletedFirstPaint = true
         estimatedProgress = 1.0
         loadErrorMessage = nil
+        consecutiveCrashReloadCount = 0
         handleObservedURL(url)
         applyCleanModeJS()
         Task { @MainActor [weak self] in

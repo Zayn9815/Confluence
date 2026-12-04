@@ -440,6 +440,9 @@ public actor OpenAICompatibleJudgeClient: AIJudgeClient {
 
         // Verified DeepSeek edge case: JSON mode can occasionally return blank/whitespace-only content -> retry once
         let retryResponse = try await sendHandling429(try buildRequest(relaxed: true), maxRetries: 0)
+        if let retryErr = Self.extractOpenAIErrorMessage(from: retryResponse.data) {
+            throw NetworkAdapterError.decodingFailed("\(provider.displayName): \(retryErr)")
+        }
         if let retryText = Self.extractOpenAIContent(from: retryResponse.data),
            !retryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return retryText
@@ -459,7 +462,8 @@ public actor OpenAICompatibleJudgeClient: AIJudgeClient {
 
     public static func extractOpenAIErrorMessage(from data: Data) -> String? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let errObj = root["error"] else { return nil }
+              let errObj = root["error"],
+              !(errObj is NSNull) else { return nil }
         if let dict = errObj as? [String: Any], let msg = dict["message"] as? String, !msg.isEmpty {
             return msg
         }
@@ -474,7 +478,7 @@ public actor OpenAICompatibleJudgeClient: AIJudgeClient {
             return nil
         }
         // Reject HTTP-200 error envelopes (e.g. OpenRouter / proxy JSON error payloads)
-        if root["error"] != nil {
+        if let errObj = root["error"], !(errObj is NSNull) {
             return nil
         }
         guard let choices = root["choices"] as? [[String: Any]],
@@ -498,9 +502,11 @@ public actor OpenAICompatibleJudgeClient: AIJudgeClient {
     /// Balanced-brace JSON object extractor that respects quoted string literals and escape sequences.
     public static func extractJSONObjectString(from raw: String) -> String {
         var cleaned = raw
-        if let thinkRegex = try? NSRegularExpression(pattern: "(?is)<think>.*?</think>", options: []) {
-            let fullRange = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
-            cleaned = thinkRegex.stringByReplacingMatches(in: cleaned, options: [], range: fullRange, withTemplate: "")
+        for pattern in ["(?is)<think>.*?</think>", "(?is)^.*?</think>", "(?is)<think>.*$"] {
+            if let thinkRegex = try? NSRegularExpression(pattern: pattern, options: []) {
+                let fullRange = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+                cleaned = thinkRegex.stringByReplacingMatches(in: cleaned, options: [], range: fullRange, withTemplate: "")
+            }
         }
         let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
         var depth = 0

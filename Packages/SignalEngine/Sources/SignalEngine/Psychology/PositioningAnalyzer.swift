@@ -208,6 +208,9 @@ public enum PositioningAnalyzer {
         let proDir: TradeDirection = isInvertedContract ? rawProDir.opposite : rawProDir
         let retailDir: TradeDirection = isInvertedContract ? rawRetailDir.opposite : rawRetailDir
         let effectiveInstPct = isInvertedContract ? (100.0 - instPct) : instPct
+        let effectiveRetailPct = isInvertedContract ? (100.0 - retailPct) : retailPct
+        let effectiveInstNet = isInvertedContract ? -latest.institutionalNetPercentOI : latest.institutionalNetPercentOI
+        let effectiveRetailNet = isInvertedContract ? -latest.nonReportableNetPercentOI : latest.nonReportableNetPercentOI
 
         var badges: [String] = []
         if proDir != .neutral && retailDir != .neutral && proDir != retailDir {
@@ -219,15 +222,15 @@ public enum PositioningAnalyzer {
             badges.append("Managed Money Net Short Extreme")
         }
 
-        let summary = "CFTC COT (\(latest.contractCode)): Institutional Net \(String(format: "%+.1f%%", latest.institutionalNetPercentOI)) OI (52w P\(Int(instPct.rounded()))) vs Non-Reportables \(String(format: "%+.1f%%", latest.nonReportableNetPercentOI)) OI (P\(Int(retailPct.rounded())))."
+        let summary = "CFTC COT (\(latest.contractCode)): Institutional Net \(String(format: "%+.1f%%", effectiveInstNet)) OI (52w P\(Int(effectiveInstPct.rounded()))) vs Non-Reportables \(String(format: "%+.1f%%", effectiveRetailNet)) OI (P\(Int(effectiveRetailPct.rounded())))."
 
         return PositioningAssessment(
             provenance: .cftcCOT,
             proDirection: proDir,
             retailCrowdDirection: retailDir,
             priceOIDivergence: .neutral,
-            cotInstitutionalPercentile: instPct,
-            cotRetailPercentile: retailPct,
+            cotInstitutionalPercentile: effectiveInstPct,
+            cotRetailPercentile: effectiveRetailPct,
             summary: summary,
             badges: badges
         )

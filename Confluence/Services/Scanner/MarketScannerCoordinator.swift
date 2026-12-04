@@ -94,7 +94,9 @@ public final class MarketScannerCoordinator {
     @ObservationIgnored private var macroNewsRefreshTask: Task<Void, Never>?
 
     // Live terminal state (strictly real fetched / computed data — zero mock signals or prints)
-    public var signals: [TradeSignal] = []
+    public var signals: [TradeSignal] = [] {
+        didSet { signalsMutationVersion &+= 1 }
+    }
     public var activeTraps: [BehavioralTrap] = []
     public var calendarEvents: [EconomicEvent] = []
     public var calendarClusters: [MacroClusterImpulse] = []
@@ -121,7 +123,9 @@ public final class MarketScannerCoordinator {
     public var profileWinRateComparison: ProfileWinRateComparison = WinRateBreakdown.byActiveProfile(records: [], activeProfileKey: "")
     public var cryptoOrderFlowEdgeDelta: CryptoOrderFlowEdgeDelta = WinRateBreakdown.cryptoOrderFlowEdgeDelta(records: [])
     public var traderPsychologyReport: TraderPsychologyCoachReport = PsychologyReportBuilder.buildBehavioralAudit(outcomes: [], activeProfile: ActiveStrategyProfile())
-    private var cachedClosedCandlesBySymbol: [String: [Candle]] = [:]
+    private var cachedClosedCandlesBySymbol: [String: [Candle]] = [:] {
+        didSet { signalsMutationVersion &+= 1 }
+    }
     @ObservationIgnored private var cachedHTFCandlesBySymbol: [String: [Candle]] = [:]
     @ObservationIgnored private var cachedProviderBySymbol: [String: String] = [:]
     @ObservationIgnored private var cachedOrderFlowBySymbol: [String: OrderFlowSnapshot] = [:]
@@ -585,7 +589,6 @@ public final class MarketScannerCoordinator {
         }
         self.cachedDisplaySignals = activeList
         self.cachedDisplaySignalsUsedClusterCap = useClusterCap
-        self.signalsMutationVersion &+= 1
         self.cachedDisplaySignalsVersion = self.signalsMutationVersion
         self.correlationWarningsByFingerprint = CorrelationAnalyzer.analyzeActiveSignals(
             signals: activeList,
@@ -1388,22 +1391,73 @@ public final class MarketScannerCoordinator {
         // 1. Refresh Economic Calendar & Breaking News (await up to 2.5s on initial empty scan so Pre-News Shield works on Scan #1)
         refreshMacroAndNewsIfStale(isBackground: isBackground)
         if settings.payload.economicCalendarEnabled && calendarEvents.isEmpty, let macroTask = macroNewsRefreshTask {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                var resumed = false
-                let resumeOnce: @MainActor () -> Void = {
-                    guard !resumed else { return }
-                    resumed = true
-                    continuation.resume()
+            let state = OSAllocatedUnfairLock<(
+                continuation: CheckedContinuation<Void, Never>?,
+                finished: Bool,
+                waitTask: Task<Void, Never>?,
+                timeoutTask: Task<Void, Never>?
+            )>(initialState: (nil, false, nil, nil))
+
+            let finishOnce: @Sendable () -> Void = {
+                let (continuation, waitTask, timeoutTask) = state.withLock { box -> (
+                    CheckedContinuation<Void, Never>?,
+                    Task<Void, Never>?,
+                    Task<Void, Never>?
+                ) in
+                    guard !box.finished else { return (nil, nil, nil) }
+                    box.finished = true
+                    let cont = box.continuation
+                    box.continuation = nil
+                    let wt = box.waitTask
+                    box.waitTask = nil
+                    let tt = box.timeoutTask
+                    box.timeoutTask = nil
+                    return (cont, wt, tt)
                 }
-                let waitTask = Task { @MainActor in
-                    await macroTask.value
-                    resumeOnce()
+                waitTask?.cancel()
+                timeoutTask?.cancel()
+                continuation?.resume()
+            }
+
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    let shouldResumeImmediately = state.withLock { box -> Bool in
+                        if box.finished || Task.isCancelled {
+                            box.finished = true
+                            return true
+                        }
+                        box.continuation = continuation
+                        return false
+                    }
+                    if shouldResumeImmediately {
+                        continuation.resume()
+                        return
+                    }
+
+                    let waitTask = Task {
+                        await macroTask.value
+                        finishOnce()
+                    }
+                    let timeoutTask = Task {
+                        try? await Task.sleep(for: .seconds(2.5))
+                        finishOnce()
+                    }
+
+                    let cancelNow = state.withLock { box -> Bool in
+                        if box.finished {
+                            return true
+                        }
+                        box.waitTask = waitTask
+                        box.timeoutTask = timeoutTask
+                        return false
+                    }
+                    if cancelNow {
+                        waitTask.cancel()
+                        timeoutTask.cancel()
+                    }
                 }
-                Task { @MainActor in
-                    try? await Task.sleep(for: .seconds(2.5))
-                    waitTask.cancel()
-                    resumeOnce()
-                }
+            } onCancel: {
+                finishOnce()
             }
         }
         guard !Task.isCancelled, generation == scanGeneration else { return }
@@ -1560,12 +1614,14 @@ public final class MarketScannerCoordinator {
                     sanitizedClosedBySymbol[asset.symbol] = Array(res.sanitizedEntry.candles.suffix(Self.maxCachedBarsPerSymbol))
                     let sanitizedHTF = CandleHygieneEngine.sanitize(
                         rawCandles: res.htfCandles,
-                        timeframe: htfTF,
+                        symbol: asset.symbol,
                         marketClass: asset.marketClass,
-                        asset: asset,
-                        serverNowEpochSeconds: Date().timeIntervalSince1970,
+                        timeframe: htfTF,
+                        providerName: res.entryResult.providerName,
+                        serverNowEpochSeconds: res.serverNow,
                         clockSkewSeconds: 0,
-                        enforceMinimumBars: false
+                        enforceMinimumBars: false,
+                        asset: asset
                     )
                     cachedHTFCandlesBySymbol[asset.symbol] = sanitizedHTF.report.isUsable
                         ? Array(sanitizedHTF.candles.suffix(Self.maxCachedBarsPerSymbol))
@@ -1995,6 +2051,9 @@ public final class MarketScannerCoordinator {
         for (fp, sig) in signalsByFP where sig.alignedStrategies.contains(where: { $0.id == strategyId }) && sig.levels != nil {
             fingerprints.insert(fp)
         }
+        for entry in journalCoordinator.allEntries where entry.matchedStrategyIDs.contains(strategyId) {
+            fingerprints.insert(entry.id)
+        }
 
         var items: [StrategyTradeItem] = []
         for fp in fingerprints {
@@ -2066,6 +2125,15 @@ public final class MarketScannerCoordinator {
                 }
             } else if let l = ledger {
                 status = l.status
+            } else if let j = journal {
+                switch j.status {
+                case .winTP2: status = .tp2Win
+                case .winTP1, .winTrackingTP2: status = .tp1Win
+                case .loss: status = .slLoss
+                case .expired: status = .expired
+                case .live: status = .open
+                case .pending: status = .pending
+                }
             } else {
                 status = .pending
             }

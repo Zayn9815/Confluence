@@ -513,18 +513,26 @@ public enum NewsTradeAnalyzer {
         baseBias: NewsDirectionBias
     ) -> NewsDirectionBias {
         let norm = HeadlineSentimentClassifier.normalizedTokenString("\(newsItem.title) \(newsItem.summary ?? "")")
-        let isHawkish = norm.contains(" rate hike ") || norm.contains(" rate hikes ") || norm.contains(" hawkish ") || norm.contains(" hotter inflation ")
-        let isDovish = norm.contains(" rate cut ") || norm.contains(" rate cuts ") || norm.contains(" dovish ") || norm.contains(" cooler inflation ")
+        let isHawkish = norm.contains(" rate hike ") || norm.contains(" rate hikes ") || norm.contains(" hawkish ") || norm.contains(" hotter inflation ") || norm.contains(" cpi surges ")
+        let isDovish = norm.contains(" rate cut ") || norm.contains(" rate cuts ") || norm.contains(" dovish ") || norm.contains(" cooler inflation ") || norm.contains(" cpi cools ")
         guard isHawkish != isDovish else { return baseBias }
         let stance: MacroStance = isHawkish ? .hawkish : .dovish
         let cbCurrency: String?
-        if norm.contains(" boj ") || norm.contains(" bank of japan ") || norm.contains(" yen ") {
+        if norm.contains(" boj ") || norm.contains(" bank of japan ") {
             cbCurrency = "JPY"
-        } else if norm.contains(" ecb ") || norm.contains(" eurozone ") || norm.contains(" lagarde ") {
+        } else if norm.contains(" ecb ") || norm.contains(" lagarde ") {
             cbCurrency = "EUR"
-        } else if norm.contains(" boe ") || norm.contains(" bank of england ") || norm.contains(" sterling ") || norm.contains(" pound ") {
+        } else if norm.contains(" boe ") || norm.contains(" bank of england ") {
             cbCurrency = "GBP"
-        } else if norm.contains(" fed ") || norm.contains(" fomc ") || norm.contains(" powell ") || norm.contains(" usd ") || norm.contains(" us ") {
+        } else if norm.contains(" fed ") || norm.contains(" fomc ") || norm.contains(" powell ") || norm.contains(" federal reserve ") {
+            cbCurrency = "USD"
+        } else if norm.contains(" yen ") {
+            cbCurrency = "JPY"
+        } else if norm.contains(" eurozone ") || norm.contains(" euro ") {
+            cbCurrency = "EUR"
+        } else if norm.contains(" sterling ") || norm.contains(" pound ") {
+            cbCurrency = "GBP"
+        } else if norm.contains(" usd ") || norm.contains(" dollar ") || norm.contains(" us ") {
             cbCurrency = "USD"
         } else {
             cbCurrency = nil

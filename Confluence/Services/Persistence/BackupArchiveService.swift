@@ -226,7 +226,7 @@ public enum BackupArchiveService {
             dataStore.upsertSignal(sig)
         }
         let existingLedgerById: [String: TradeLedgerSnapshot] = (mode == .merge)
-            ? Dictionary(uniqueKeysWithValues: dataStore.fetchTradeLedger(limit: 500).map { ($0.fingerprint, $0) })
+            ? Dictionary(dataStore.fetchTradeLedger(limit: 500).map { ($0.fingerprint, $0) }, uniquingKeysWith: { first, _ in first })
             : [:]
         for ledger in archive.tradeLedger {
             if mode == .merge, let local = existingLedgerById[ledger.fingerprint], !local.status.isActive, ledger.status.isActive {
@@ -234,8 +234,16 @@ public enum BackupArchiveService {
             }
             dataStore.upsertTradeLedgerSnapshot(ledger)
         }
+        var acceptedOutcomeCount = 0
         for outcome in archive.outcomes {
+            if mode == .merge,
+               (outcome.status == .open || outcome.status == .pending),
+               let local = existingLedgerById[outcome.signalId],
+               !local.status.isActive {
+                continue
+            }
             dataStore.updateOutcome(outcome)
+            acceptedOutcomeCount += 1
         }
         for entry in archive.journalEntries {
             dataStore.upsertJournalEntry(entry)
@@ -243,12 +251,14 @@ public enum BackupArchiveService {
         var acceptedTrackedCount = 0
         if !archive.trackedJournalEntries.isEmpty {
             let existingTrackedById: [String: TrackedJournalTrade] = (mode == .merge)
-                ? Dictionary(uniqueKeysWithValues: dataStore.loadTrackedJournalEntries().map { ($0.id, $0) })
+                ? Dictionary(dataStore.loadTrackedJournalEntries().map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 : [:]
             let toImport = archive.trackedJournalEntries.filter { candidate in
                 guard mode == .merge, let local = existingTrackedById[candidate.id] else { return true }
                 if !local.status.isOpen && candidate.status.isOpen { return false }
                 if local.isWinLocked && !candidate.isWinLocked { return false }
+                if local.filledAt != nil && candidate.filledAt == nil { return false }
+                if local.status == .winTP2 && candidate.status == .winTP1 { return false }
                 return true
             }
             let violations = dataStore.upsertTrackedJournalEntries(toImport)
@@ -257,7 +267,7 @@ public enum BackupArchiveService {
 
         return BackupImportSummary(
             signalsImported: archive.signals.count,
-            outcomesImported: archive.outcomes.count,
+            outcomesImported: acceptedOutcomeCount,
             journalImported: acceptedTrackedCount + archive.journalEntries.count,
             settingsRestored: true,
             schemaVersion: archive.schemaVersion

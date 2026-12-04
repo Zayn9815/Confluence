@@ -227,7 +227,7 @@ public struct ReflexJudgment: Codable, Sendable, Equatable, Hashable {
     /// Hard confirmation rule enforced purely in deterministic Swift code.
     public func isConfirmedByCodeRule(minimumConfidence: Double = 0.80) -> Bool {
         guard isSchemaValid(), minimumConfidence.isFinite else { return false }
-        return agree && setupQuality >= 2 && confidence >= minimumConfidence && riskState == .safe
+        return agree && setupQuality >= 2 && confidence >= minimumConfidence && riskState == .safe && direction != .neutral && regime.lowercased() != "crisis"
     }
 }
 
@@ -924,6 +924,30 @@ public struct EngineConfig: Codable, Sendable, Equatable {
         self.isOrderFlowEnabled = isOrderFlowEnabled
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case htfTimeframe
+        case entryTimeframe
+        case minimumConfidencePercent
+        case minimumRiskReward
+        case maxStopLossPercentCryptoStocks
+        case maxStopLossPercentFXMetalsIndices
+        case levelCalculationMode
+        case fixedStopLossPercent
+        case fixedTP1Percent
+        case fixedTP2Percent
+        case enableTP2Target
+        case minimumAlignedStrategies
+        case pauseSignalsDuringPreNewsWindow
+        case preNewsBlackoutMinutesBefore
+        case postNewsWhipsawMinutesAfter
+        case suppressAlertsInCrisisRegime
+        case aiConfirmationThreshold
+        case signalCooldownSeconds
+        case historicalReliabilityWeights
+        case enabledStrategies
+        case isOrderFlowEnabled
+    }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let defaults = EngineConfig()
@@ -949,8 +973,6 @@ public struct EngineConfig: Codable, Sendable, Equatable {
         if let rawIDs = try? c.decodeIfPresent([String].self, forKey: .enabledStrategies) {
             let parsed = Set(rawIDs.compactMap(StrategyID.init(rawValue:)))
             enabledStrategies = parsed.isEmpty ? defaults.enabledStrategies : parsed
-        } else if let directSet = try? c.decodeIfPresent(Set<StrategyID>.self, forKey: .enabledStrategies) {
-            enabledStrategies = directSet.isEmpty ? defaults.enabledStrategies : directSet
         } else {
             enabledStrategies = defaults.enabledStrategies
         }

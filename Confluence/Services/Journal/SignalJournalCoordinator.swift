@@ -392,14 +392,21 @@ public final class SignalJournalCoordinator {
                 continue
             }
 
-            // Prevent double-logging a trap already captured in Step 1 (.trapAlerts or .weakAndFiltered) on the same bar
+            // Prevent double-logging a trap already captured in Step 1 (.trapAlerts or trap-origin .weakAndFiltered) on the same bar
             let alreadyCapturedSameBar = working.contains { existing in
                 existing.symbol == trap.symbol &&
                 existing.timeframe == timeframe &&
                 abs(existing.signalBarTimestamp - signalBarTs) < 1.0 &&
-                (existing.section == .trapAlerts || existing.section == .weakAndFiltered)
+                (existing.section == .trapAlerts || (existing.section == .weakAndFiltered && existing.trapKey != nil))
             }
             if alreadyCapturedSameBar {
+                recordSuppressed(
+                    symbol: trap.symbol,
+                    timeframe: timeframe,
+                    direction: dir,
+                    section: .trapAlerts,
+                    reason: "Duplicate trap already captured on signal bar (\(Int(signalBarTs)))"
+                )
                 continue
             }
 
@@ -593,7 +600,11 @@ public final class SignalJournalCoordinator {
                 if next.section == .trapAlerts && next.status == .loss, let tk = next.trapKey {
                     invalidatedTrapKeys.append((tk, next.closedAt ?? now))
                 }
-            } else if shouldPeriodicDiskSync && lastPersistedPriceByEntryID[next.id] != next.currentPrice {
+            } else if shouldPeriodicDiskSync && (
+                lastPersistedPriceByEntryID[next.id] != next.currentPrice ||
+                next.forensics?.mfeR != orig.forensics?.mfeR ||
+                next.forensics?.maeR != orig.forensics?.maeR
+            ) {
                 entriesNeedingPersist.append(next)
                 lastPersistedPriceByEntryID[next.id] = next.currentPrice
             }
@@ -625,9 +636,9 @@ public final class SignalJournalCoordinator {
         livePrices: [String: Double],
         now: TimeInterval = Date().timeIntervalSince1970
     ) async {
-        let openEntries = allEntries.filter {
-            !$0.isLookaheadQuarantined && $0.status.isOpen && $0.timeframe == candlesTimeframe
-        }
+        let openEntries = allEntries
+            .map { liveEntryShadowById[$0.id] ?? $0 }
+            .filter { !$0.isLookaheadQuarantined && $0.status.isOpen && $0.timeframe == candlesTimeframe }
         guard !openEntries.isEmpty else { return }
 
         let reconciled: [TrackedJournalTrade] = await Task.detached(priority: .utility) {
@@ -649,7 +660,7 @@ public final class SignalJournalCoordinator {
         }.value
 
         guard !reconciled.isEmpty else { return }
-        let currentById = Dictionary(uniqueKeysWithValues: allEntries.map { ($0.id, $0) })
+        let currentById = Dictionary(allEntries.map { ($0.id, liveEntryShadowById[$0.id] ?? $0) }, uniquingKeysWith: { first, _ in first })
         let safeUpdates = reconciled.filter { candidate in
             guard let current = currentById[candidate.id] else { return false }
             return Self.canApplyUpdate(current: current, candidate: candidate)
@@ -717,7 +728,38 @@ public final class SignalJournalCoordinator {
         let openIDs = Set(sorted.filter(\.status.isOpen).map(\.id))
         liveEntryShadowById = liveEntryShadowById.filter { openIDs.contains($0.key) }
         for entry in sorted where entry.status.isOpen {
-            liveEntryShadowById[entry.id] = entry
+            if let shadow = liveEntryShadowById[entry.id],
+               shadow.status == entry.status,
+               shadow.lastEvaluatedAt >= entry.lastEvaluatedAt {
+                var merged = entry
+                let mergedMfeR: Double? = switch (entry.forensics?.mfeR, shadow.forensics?.mfeR) {
+                case let (a?, b?): max(a, b)
+                case let (a?, nil): a
+                case let (nil, b?): b
+                case (nil, nil): nil
+                }
+                let mergedMaeR: Double? = switch (entry.forensics?.maeR, shadow.forensics?.maeR) {
+                case let (a?, b?): min(a, b)
+                case let (a?, nil): a
+                case let (nil, b?): b
+                case (nil, nil): nil
+                }
+                if mergedMfeR != nil || mergedMaeR != nil {
+                    var forensics = merged.resolvedForensicsPayload()
+                    forensics.mfeR = mergedMfeR
+                    forensics.maeR = mergedMaeR
+                    merged.forensics = forensics
+                }
+                if entry.currentPrice == lastPersistedPriceByEntryID[entry.id] {
+                    merged.currentPrice = shadow.currentPrice
+                    merged.livePnLPercent = shadow.livePnLPercent
+                    merged.liveRMultiple = shadow.liveRMultiple
+                    merged.lastEvaluatedAt = max(entry.lastEvaluatedAt, shadow.lastEvaluatedAt)
+                }
+                liveEntryShadowById[entry.id] = merged
+            } else {
+                liveEntryShadowById[entry.id] = entry
+            }
         }
 
         var grouped: [JournalSection: [TrackedJournalTrade]] = [
@@ -739,12 +781,13 @@ public final class SignalJournalCoordinator {
                     canonicalStatusMap[canonicalKey] = item.status
                 }
             }
+            let displayItem = (item.status.isOpen ? liveEntryShadowById[item.id] : nil) ?? item
             updateTickSlot(
                 entryID: item.id,
                 metrics: JournalLiveTickMetrics(
-                    price: item.currentPrice,
-                    pnlPercent: item.livePnLPercent,
-                    rMultiple: item.liveRMultiple
+                    price: displayItem.currentPrice,
+                    pnlPercent: displayItem.livePnLPercent,
+                    rMultiple: displayItem.liveRMultiple
                 )
             )
         }

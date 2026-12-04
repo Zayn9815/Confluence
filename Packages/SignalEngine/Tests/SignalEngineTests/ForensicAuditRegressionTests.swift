@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 @testable import SignalEngine
 
@@ -108,7 +109,7 @@ final class ForensicAuditRegressionTests: XCTestCase {
             )
         }
         let trap = BehavioralTrap(
-            id: "test-trap-eurusd-m15-19",
+            id: "trap_p0_3_eurusd",
             symbol: "EUR/USD",
             direction: .bearTrap,
             triggerKind: .oslerRoundNumberSweep,

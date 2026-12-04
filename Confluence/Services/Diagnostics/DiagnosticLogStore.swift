@@ -12,7 +12,7 @@ public enum SecretRedactor {
     private static let compiledRules: [CompiledRule] = {
         let rawPatterns: [(String, String)] = [
             (#"(?i)(apikey|api_key|token|key|sessionid|sessionid_sign)\s*=\s*[^&\s"'`\\;]+"#, "$1=[REDACTED]"),
-            (#"(?i)("(?:x-goog-api-key|x-finnhub-token|x-api-key|x-mbx-apikey|api_key|apikey|authorization|token|cookie|set-cookie|secret)"\s*:\s*")[^"]+(")"#, "$1[REDACTED]$2"),
+            (#"(?i)("(?:x-goog-api-key|x-finnhub-token|x-api-key|x-mbx-apikey|api_key|apikey|authorization|token|cookie|set-cookie|secret)"\s*:\s*")(?:[^"\\]|\\.)+(")"#, "$1[REDACTED]$2"),
             (#"(?i)(x-goog-api-key|x-finnhub-token|x-api-key|x-mbx-apikey|authorization|cookie|set-cookie)\s*:\s*[^\r\n,;"{}\[\]\\]+"#, "$1: [REDACTED]"),
             (#"(?i)\bapikey\s+[A-Za-z0-9\-_\.=]{8,}"#, "apikey [REDACTED]"),
             (#"(?i)bearer\s+[A-Za-z0-9\-_\.=+/]+"#, "Bearer [REDACTED]"),

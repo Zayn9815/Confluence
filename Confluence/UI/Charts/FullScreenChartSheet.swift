@@ -175,6 +175,7 @@ public struct FullScreenChartSheet: View {
     @State private var surfaceMode: SurfaceMode
     @State private var lastLoadedNativeTimeframe: Timeframe? = nil
     @State private var loadTask: Task<Void, Never>? = nil
+    @State private var loadGeneration: Int = 0
 
     private var activeLayers: ChartOverlayLayerSet {
         ChartOverlayLayerSet(rawValue: overlayLayersRaw)
@@ -903,13 +904,15 @@ public struct FullScreenChartSheet: View {
 
     private func scheduleReloadChartData() {
         loadTask?.cancel()
+        loadGeneration &+= 1
         guard activeChartEngine == .nativeLevels else { return }
+        let generation = loadGeneration
         loadTask = Task { @MainActor in
-            await reloadChartData()
+            await reloadChartData(generation: generation)
         }
     }
 
-    private func reloadChartData() async {
+    private func reloadChartData(generation: Int) async {
         guard activeChartEngine == .nativeLevels else { return }
         guard let coordinator else { return }
         let targetTimeframe = session.timeframe
@@ -922,7 +925,7 @@ public struct FullScreenChartSheet: View {
                 timeframe: targetTimeframe,
                 limit: 500
             )
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, generation == loadGeneration else { return }
             guard !res.candles.isEmpty else {
                 loadError = "Provider returned 0 closed candles for \(symbol)."
                 session.failInitialLoad()
@@ -935,9 +938,12 @@ public struct FullScreenChartSheet: View {
         } catch is CancellationError {
             return
         } catch let urlErr as URLError where urlErr.code == .cancelled {
+            if !Task.isCancelled && generation == loadGeneration {
+                session.failInitialLoad()
+            }
             return
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, generation == loadGeneration else { return }
             loadError = error.localizedDescription
             session.failInitialLoad()
         }

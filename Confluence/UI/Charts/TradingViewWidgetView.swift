@@ -243,7 +243,6 @@ public struct TradingViewWidgetView: UIViewRepresentable {
     }
 
     @MainActor
-    @MainActor
     public final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         var lastLoadedKey: String?
 
@@ -262,7 +261,7 @@ public struct TradingViewWidgetView: UIViewRepresentable {
                 return
             }
             if let host = url.host?.lowercased(),
-               host == "tradingview.com" || host.hasSuffix(".tradingview.com") || host.hasSuffix(".tradingview-widget.com") {
+               host == "tradingview.com" || host.hasSuffix(".tradingview.com") || host == "tradingview-widget.com" || host.hasSuffix(".tradingview-widget.com") {
                 decisionHandler(.allow)
             } else {
                 decisionHandler(.cancel)

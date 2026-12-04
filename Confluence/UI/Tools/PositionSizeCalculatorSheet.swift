@@ -64,7 +64,7 @@ public struct PositionSizeCalculatorSheet: View {
             }
         } else if hasComma {
             let parts = s.split(separator: ",", omittingEmptySubsequences: false)
-            if parts.count > 2 || (parts.count == 2 && parts[1].count == 3 && parts[0].count <= 3) {
+            if parts.count > 2 || (parts.count == 2 && parts[1].count == 3 && parts[0].count <= 3 && parts[0] != "0" && parts[0] != "-0") {
                 s = s.replacingOccurrences(of: ",", with: "")
             } else {
                 s = s.replacingOccurrences(of: ",", with: ".")

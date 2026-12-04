@@ -917,7 +917,7 @@ public enum SignalJournalEngine {
 
         switch updated.status {
         case .pending:
-            if (now - updated.createdAt) >= pendingExpirySeconds(for: updated.timeframe) {
+            if updated.assetClass == .crypto && (now - updated.createdAt) >= pendingExpirySeconds(for: updated.timeframe) {
                 expirePending(&updated, closedAt: now, reason: "Fill window expired")
                 return updated
             }
@@ -1005,7 +1005,7 @@ public enum SignalJournalEngine {
 
             // Conservative Fill-Bar SL-Only invariant: never award TP1/TP2 on the same candle bucket where the trade filled
             let isFillBarBucket: Bool = {
-                guard let fillAnchor = updated.filledAt ?? updated.forensics?.fillCandleTimestamp,
+                guard let fillAnchor = updated.forensics?.fillCandleTimestamp ?? updated.filledAt,
                       fillAnchor.isFinite,
                       updated.timeframe.seconds > 0 else { return false }
                 let fillBucket = LiveCandleAggregator.bucketOpenEpoch(for: fillAnchor, timeframe: updated.timeframe)
@@ -1268,7 +1268,7 @@ public enum SignalJournalEngine {
         }
 
         // Check elapsed-time expiries as of `now` even if no new closed bar arrived yet
-        if current.status == .pending && (now - current.createdAt) >= pendingExpirySeconds(for: current.timeframe) {
+        if current.status == .pending && current.assetClass == .crypto && (now - current.createdAt) >= pendingExpirySeconds(for: current.timeframe) {
             expirePending(&current, closedAt: now, reason: "Fill window expired")
             current.lastEvaluatedAt = max(current.lastEvaluatedAt, now)
             return current

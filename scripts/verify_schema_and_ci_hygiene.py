@@ -36,7 +36,7 @@ def check_signal_engine_imports() -> list[str]:
     for swift_file in sorted(sources_dir.rglob("*.swift")):
         text = swift_file.read_text(encoding="utf-8")
         for line_no, line in enumerate(text.splitlines(), start=1):
-            m = re.match(r"^\s*(?:@(?:_exported|preconcurrency|testable|implementationOnly)\s+)*(?:(?:public|internal|package|fileprivate|private)\s+)?import\s+(?:(?:typealias|struct|class|enum|protocol|let|var|func)\s+)?([A-Za-z0-9_]+)", line)
+            m = re.match(r"^\s*(?:@(?:_exported|preconcurrency|testable|_implementationOnly|_weakLinked|_spi\([^)]*\))\s+)*(?:(?:public|internal|package|fileprivate|private)\s+)?import\s+(?:(?:typealias|struct|class|enum|protocol|let|var|func)\s+)?([A-Za-z0-9_]+)", line)
             if m and m.group(1) in FORBIDDEN_SIGNAL_ENGINE_IMPORTS:
                 errors.append(
                     f"{swift_file.relative_to(ROOT)}:{line_no}: forbidden UI/framework import '{m.group(1)}' in SignalEngine"

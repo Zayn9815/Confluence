@@ -246,7 +246,7 @@ public actor EconomicCalendarService {
             let forecast: String?
             let previous: String?
         }
-        let rows = try JSONDecoder().decode([FFRow].self, from: data)
+        let rows = try JSONDecoder().decode([FFRow].self, from: Data(data[idx...]))
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime]
 

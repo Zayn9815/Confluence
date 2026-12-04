@@ -100,15 +100,23 @@ jobs:
             echo "FAIL: Built Info.plist contains forbidden ConfluenceDefaultTwelveDataKey!"
             exit 1
           fi
-          if echo "$PLIST_XML" | grep -Eq "<string>(AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{16,}|[0-9a-fA-F]{32,})</string>"; then
+          if echo "$PLIST_XML" | grep -Eq "<string>(AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{16,}|gsk_[0-9A-Za-z_-]{16,}|[0-9a-fA-F]{32,})</string>"; then
             echo "FAIL: Built Info.plist contains a secret/API-key-like string!"
             exit 1
           fi
           while IFS= read -r -d '' cfg; do
             if [[ "$cfg" == *.plist ]]; then
-              if plutil -convert xml1 -o - "$cfg" 2>/dev/null | grep -Eq "(AIza[0-9A-Za-z_-]{20,}|sk-(or-)?[0-9A-Za-z_-]{16,}|gsk_[0-9A-Za-z_-]{16,}|ConfluenceDefaultTwelveDataKey)"; then
-                echo "FAIL: Bundled plist contains secret-like token: $cfg"
-                exit 1
+              PLIST_TEXT=$(plutil -convert xml1 -o - "$cfg" 2>/dev/null) || PLIST_TEXT=""
+              if [ -n "$PLIST_TEXT" ]; then
+                if printf '%s\n' "$PLIST_TEXT" | grep -E "(AIza[0-9A-Za-z_-]{20,}|sk-(or-)?[0-9A-Za-z_-]{16,}|gsk_[0-9A-Za-z_-]{16,}|ConfluenceDefaultTwelveDataKey)" >/dev/null; then
+                  echo "FAIL: Bundled plist contains secret-like token: $cfg"
+                  exit 1
+                fi
+              else
+                if grep -Eq "(AIza[0-9A-Za-z_-]{20,}|sk-(or-)?[0-9A-Za-z_-]{16,}|gsk_[0-9A-Za-z_-]{16,}|ConfluenceDefaultTwelveDataKey)" "$cfg"; then
+                  echo "FAIL: Bundled plist contains secret-like token: $cfg"
+                  exit 1
+                fi
               fi
             else
               if grep -Eq "(AIza[0-9A-Za-z_-]{20,}|sk-(or-)?[0-9A-Za-z_-]{16,}|gsk_[0-9A-Za-z_-]{16,}|ConfluenceDefaultTwelveDataKey)" "$cfg"; then

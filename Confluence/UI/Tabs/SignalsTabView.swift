@@ -546,14 +546,6 @@ public struct SignalsTabView: View {
         searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var currentSignalCategory: SignalCategory {
-        switch feedFilter {
-        case .strong: return .strongSignal
-        case .traps: return .trapAlert
-        case .weak: return .weakSignal
-        }
-    }
-
     private func categoryMatches(_ sig: TradeSignal, filter: SignalFeedFilter) -> Bool {
         guard sig.confidencePercent >= 50.0 else { return false }
         if let market = selectedMarket, sig.marketClass != market {
@@ -676,6 +668,10 @@ public struct SignalsTabView: View {
         let weakCount = snapshot.weakCount
         let baseFiltered = snapshot.baseFiltered
 
+        let engineCfg = coordinator.settings.buildEngineConfig()
+        let preNewsMins = engineCfg.pauseSignalsDuringPreNewsWindow ? engineCfg.preNewsBlackoutMinutesBefore : 0
+        let postNewsMins = engineCfg.postNewsWhipsawMinutesAfter
+
         let journalStatusByCanonical = coordinator.journalCoordinator.statusByCanonicalKey
         let organized = SignalFeedOrganizer.organize(
             signals: baseFiltered,
@@ -685,8 +681,8 @@ public struct SignalsTabView: View {
             journalStatusByCanonical: journalStatusByCanonical,
             outcomeByFingerprint: coordinator.outcomeBySignalId,
             configuredMinimumRiskReward: coordinator.settings.payload.minimumRiskReward,
-            preNewsBlackoutMinutes: 15,
-            postNewsWhipsawMinutes: 5,
+            preNewsBlackoutMinutes: preNewsMins,
+            postNewsWhipsawMinutes: postNewsMins,
             activeOnly: activeOnly,
             groupByPair: groupByPair,
             selectedTimeframeBySymbol: selectedGroupedTimeframeByPair,
@@ -698,7 +694,7 @@ public struct SignalsTabView: View {
             imminentPreNews: coordinator.imminentPreNewsEvent,
             calendarEvents: coordinator.calendarEvents,
             nowEpochSeconds: now,
-            postNewsWhipsawMinutes: 5
+            postNewsWhipsawMinutes: postNewsMins
         )
         let visibleEntries = organized.entries
 
@@ -874,8 +870,8 @@ public struct SignalsTabView: View {
                                             calendarEvents: coordinator.calendarEvents,
                                             linkedJournalStatus: linkedJournalStatus,
                                             configuredMinimumRiskReward: coordinator.settings.payload.minimumRiskReward,
-                                            preNewsBlackoutMinutes: 15,
-                                            postNewsWhipsawMinutes: 5,
+                                            preNewsBlackoutMinutes: preNewsMins,
+                                            postNewsWhipsawMinutes: postNewsMins,
                                             groupedTimeframeOptions: tfOptions,
                                             referenceNowEpochSeconds: now,
                                             initialIsInvalid: entry.validityStatus.isInvalid
@@ -2008,8 +2004,10 @@ public struct SignalsTabView: View {
             case .weak: return weakCount
             }
         }
+        let showWeak = coordinator.settings.payload.showWeakFilteredSignals
         let otherMatches: [SignalFeedFilter] = SignalFeedFilter.allCases.filter { filter in
-            filter != feedFilter && matchCount(for: filter) > 0
+            if filter == .weak && !showWeak { return false }
+            return filter != feedFilter && matchCount(for: filter) > 0
         }
 
         return VStack(spacing: 11) {

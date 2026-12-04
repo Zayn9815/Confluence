@@ -31,9 +31,8 @@ public struct StrategyTradesView: View {
     @State private var filter: StrategyTradeFilter = .all
     @State private var replayContext: TradeReplayContext? = nil
     @State private var loadingTradeId: String? = nil
-    @State private var cachedTrades: [TradeLedgerSnapshot] = []
-    @State private var cachedBreakdown: StrategyReliabilityStat? = nil
-    @State private var didLoadTrades: Bool = false
+    @State private var cachedTrades: [StrategyTradeItem] = []
+    @State private var cachedBreakdown: StrategyDiagnosticBreakdown? = nil
 
     public init(
         strategyId: String,
@@ -92,14 +91,13 @@ public struct StrategyTradesView: View {
         let scopeFilter = activeScopeFilter
         cachedTrades = coordinator.trades(forStrategyId: strategyId, filter: scopeFilter)
         cachedBreakdown = coordinator.strategyBreakdown(forStrategyId: strategyId, filter: scopeFilter)
-        didLoadTrades = true
     }
 
     public var body: some View {
         let scopeFilter = activeScopeFilter
-        let allTrades = didLoadTrades ? cachedTrades : coordinator.trades(forStrategyId: strategyId, filter: scopeFilter)
+        let allTrades = cachedTrades
         let filteredTrades = allTrades.filter { matchesChip($0, tab: filter, under: scopeFilter) }
-        let breakdown = didLoadTrades ? cachedBreakdown : coordinator.strategyBreakdown(forStrategyId: strategyId, filter: scopeFilter)
+        let breakdown = cachedBreakdown
         let winCount = allTrades.filter { matchesChip($0, tab: .wins, under: scopeFilter) }.count
         let lossCount = allTrades.filter { matchesChip($0, tab: .losses, under: scopeFilter) }.count
         let openCount = allTrades.filter { matchesChip($0, tab: .open, under: scopeFilter) }.count
@@ -119,6 +117,9 @@ public struct StrategyTradesView: View {
             .onAppear { reloadCachedTrades() }
             .onChange(of: scope) { _, _ in reloadCachedTrades() }
             .onChange(of: coordinator.calibrationSummary.totalResolved) { _, _ in reloadCachedTrades() }
+            .onChange(of: coordinator.tradeLedger.count) { _, _ in reloadCachedTrades() }
+            .onChange(of: coordinator.journalCoordinator.allEntries.count) { _, _ in reloadCachedTrades() }
+            .onChange(of: configuredFilter) { _, _ in reloadCachedTrades() }
 
             if let stats = breakdown {
                 strategySummaryHeader(stats, scopeSubtitle: scopeFilter.summarySubtitle)
