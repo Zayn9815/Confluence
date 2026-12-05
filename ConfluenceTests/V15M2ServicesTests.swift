@@ -1338,7 +1338,7 @@ final class V15M2ServicesTests: XCTestCase {
             matchedStrategyIDs: [StrategyID.ictBos.rawValue],
             canonicalKey: canonicalKey
         )
-        // Also add an expired journal-only row that must be excluded under Counted filter
+        // Also add a genuine journal-only (live-tick expired) row that must be excluded under Counted filter
         let expiredCanonical = CanonicalSignalKey.make(
             symbol: "ETH/USDT",
             timeframe: .h1,
@@ -1368,7 +1368,8 @@ final class V15M2ServicesTests: XCTestCase {
             closedAt: barClose + 7_200,
             lastEvaluatedAt: barClose + 7_200,
             matchedStrategyIDs: [StrategyID.ictBos.rawValue],
-            canonicalKey: expiredCanonical
+            canonicalKey: expiredCanonical,
+            forensics: JournalForensicsPayload(exitTriggerType: "live_tick_expired")
         )
         _ = store.upsertTrackedJournalEntries([matchingJournal, expiredJournalOnly])
 
