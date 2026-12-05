@@ -286,8 +286,12 @@ public final class CrashLogStore {
         }
 
         let iso = ISO8601DateFormatter()
+        let metricFmt = DateFormatter()
+        metricFmt.locale = Locale(identifier: "en_US_POSIX")
+        metricFmt.timeZone = TimeZone(secondsFromGMT: 0)
+        metricFmt.dateFormat = "yyyy-MM-dd HH:mm:ss Z"
         let timeStampStr = (root["timeStampEnd"] ?? root["timeStampBegin"]) as? String
-        let payloadDate = timeStampStr.flatMap { iso.date(from: $0) } ?? Date()
+        let payloadDate = timeStampStr.flatMap { iso.date(from: $0) ?? metricFmt.date(from: $0) } ?? Date()
 
         var results: [CrashLogSnapshot] = []
 

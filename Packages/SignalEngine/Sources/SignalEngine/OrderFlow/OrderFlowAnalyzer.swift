@@ -590,23 +590,34 @@ public enum OrderFlowAnalyzer {
         rawComposite += liqScore
         let compositeScore = clamp(rawComposite.isFinite ? rawComposite : 0.0, -1.0, 1.0)
 
-        // 7. Confirmed Wall Blocking Entry -> TP1 Check
-        var wallBlocksTP1 = false
+        // 7. Confirmed Wall Blocking Entry -> TP1 Check (scan confirmed walls strictly between entry and TP1 so walls at/before entry or unconfirmed flash walls never shadow blocking confirmed walls)
+        var blockingConfirmedWall: OrderFlowWallInfo? = nil
         if let entry = entryPrice, let tp1 = takeProfit1, entry.isFinite, tp1.isFinite {
-            if candidateDirection == .long,
-               let aw = nearestAskWall,
-               aw.isConfirmed,
-               aw.price > entry,
-               aw.price < tp1 {
-                wallBlocksTP1 = true
-            } else if candidateDirection == .short,
-                      let bw = nearestBidWall,
-                      bw.isConfirmed,
-                      bw.price < entry,
-                      bw.price > tp1 {
-                wallBlocksTP1 = true
+            if candidateDirection == .long, entry < tp1 {
+                blockingConfirmedWall = detectNearestWall(
+                    levels: validAsks,
+                    referencePrice: bestAsk,
+                    isBidSide: false,
+                    isLiveWebSocket: snap.isLiveWebSocket,
+                    confirmedPrices: snap.confirmedWallPrices,
+                    requireConfirmedOnly: true,
+                    minPriceExclusive: entry,
+                    maxPriceExclusive: tp1
+                )
+            } else if candidateDirection == .short, entry > tp1 {
+                blockingConfirmedWall = detectNearestWall(
+                    levels: validBids,
+                    referencePrice: bestBid,
+                    isBidSide: true,
+                    isLiveWebSocket: snap.isLiveWebSocket,
+                    confirmedPrices: snap.confirmedWallPrices,
+                    requireConfirmedOnly: true,
+                    minPriceExclusive: tp1,
+                    maxPriceExclusive: entry
+                )
             }
         }
+        let wallBlocksTP1 = (blockingConfirmedWall != nil)
 
         // 8. Candidate Alignment & Warning Note
         let alignment: OrderFlowAlignment
@@ -621,7 +632,7 @@ public enum OrderFlowAnalyzer {
             let opposingEvent = (opposingDivergence || opposingAbsorption || wallBlocksTP1)
             if opposingEvent || compositeScore <= -0.22 {
                 alignment = .conflicting
-                if wallBlocksTP1, let aw = nearestAskWall {
+                if wallBlocksTP1, let aw = blockingConfirmedWall {
                     warningNote = "Confirmed Ask Wall blocks TP1 near \(ChartPricePrecision.resolve(symbol: "", referencePrice: aw.price).format(aw.price))"
                 } else if absorptionState == .bearishAbsorption {
                     warningNote = "Bearish institutional absorption detected against Long setup"
@@ -641,7 +652,7 @@ public enum OrderFlowAnalyzer {
             let opposingEvent = (opposingDivergence || opposingAbsorption || wallBlocksTP1)
             if opposingEvent || compositeScore >= 0.22 {
                 alignment = .conflicting
-                if wallBlocksTP1, let bw = nearestBidWall {
+                if wallBlocksTP1, let bw = blockingConfirmedWall {
                     warningNote = "Confirmed Bid Wall blocks TP1 near \(ChartPricePrecision.resolve(symbol: "", referencePrice: bw.price).format(bw.price))"
                 } else if absorptionState == .bullishAbsorption {
                     warningNote = "Bullish institutional absorption detected against Short setup"
@@ -736,7 +747,10 @@ public enum OrderFlowAnalyzer {
         referencePrice: Double,
         isBidSide: Bool,
         isLiveWebSocket: Bool,
-        confirmedPrices: [Double]
+        confirmedPrices: [Double],
+        requireConfirmedOnly: Bool = false,
+        minPriceExclusive: Double? = nil,
+        maxPriceExclusive: Double? = nil
     ) -> OrderFlowWallInfo? {
         guard levels.count >= 3, referencePrice > 0 else { return nil }
         let sortedSizes = levels.map(\.quantity).sorted()
@@ -751,6 +765,8 @@ public enum OrderFlowAnalyzer {
 
         let threshold = median * wallMedianMultipleThreshold
         for level in levels {
+            if let minPriceExclusive, level.price <= minPriceExclusive { continue }
+            if let maxPriceExclusive, level.price >= maxPriceExclusive { continue }
             guard level.quantity >= threshold else { continue }
             let distBps: Double
             if isBidSide {
@@ -760,6 +776,7 @@ public enum OrderFlowAnalyzer {
             }
             let tol = max(level.price * 0.0005, 1e-8)
             let isConfirmed = isLiveWebSocket && confirmedPrices.contains { abs($0 - level.price) <= tol }
+            if requireConfirmedOnly && !isConfirmed { continue }
             return OrderFlowWallInfo(
                 price: level.price,
                 distanceBps: distBps,

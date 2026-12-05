@@ -466,7 +466,7 @@ public final class TrapLogEntry {
     public var returnedAt: Date?
     public var invalidatedAt: Date?
     public var currentStateRaw: String
-    public var postTrapOutcomeRaw: String
+    public var postTrapOutcomeRaw: String = TrapRespectOutcome.pending.rawValue
     public var isBackfilled: Bool = false
 
     public init(

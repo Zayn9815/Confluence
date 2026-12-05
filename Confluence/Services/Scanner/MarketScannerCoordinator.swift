@@ -94,7 +94,9 @@ public final class MarketScannerCoordinator {
     @ObservationIgnored private var macroNewsRefreshTask: Task<Void, Never>?
 
     // Live terminal state (strictly real fetched / computed data — zero mock signals or prints)
-    public var signals: [TradeSignal] = []
+    public var signals: [TradeSignal] = [] {
+        didSet { signalsMutationVersion &+= 1 }
+    }
     public var activeTraps: [BehavioralTrap] = []
     public var calendarEvents: [EconomicEvent] = []
     public var calendarClusters: [MacroClusterImpulse] = []
@@ -104,11 +106,16 @@ public final class MarketScannerCoordinator {
     public var headlineCalibrationSummary: CalibrationSummary = PassiveOutcomeEvaluator.summarize(records: [], filter: .headlineFixed)
     public var calibrationSummary: CalibrationSummary = PassiveOutcomeEvaluator.summarize(records: [])
     public var confidenceCalibrator: ConfidenceCalibrator = .inactive
-    public var outcomeRecords: [SignalOutcomeRecord] = []
+    public var outcomeRecords: [SignalOutcomeRecord] = [] {
+        didSet { tradeLedgerVersion &+= 1 }
+    }
     public var outcomeBySignalId: [String: SignalOutcomeRecord] = [:]
     @ObservationIgnored private var reconciledOutcomes: [SignalOutcomeRecord] = []
     public var strategyBreakdowns: [StrategyDiagnosticBreakdown] = []
-    public var tradeLedger: [TradeLedgerSnapshot] = []
+    public var tradeLedger: [TradeLedgerSnapshot] = [] {
+        didSet { tradeLedgerVersion &+= 1 }
+    }
+    public private(set) var tradeLedgerVersion: Int = 0
     public var trapLogs: [TrapLogSnapshot] = []
     public var journalEntries: [JournalEntrySnapshot] = []
     public var journalSummary: JournalSummaryStats = JournalSummaryStats.compute(entries: [], totalSystemStrongSignals: 0)
@@ -116,10 +123,14 @@ public final class MarketScannerCoordinator {
     public var netExposureSummary: NetExposureSummary = NetExposureSummary(exposures: [], concentratedClusters: [], totalStrongSignals: 0)
     private var cachedDisplaySignals: [TradeSignal] = []
     private var cachedDisplaySignalsUsedClusterCap: Bool = false
+    private var cachedDisplaySignalsVersion: Int = -1
+    private var signalsMutationVersion: Int = 0
     public var profileWinRateComparison: ProfileWinRateComparison = WinRateBreakdown.byActiveProfile(records: [], activeProfileKey: "")
     public var cryptoOrderFlowEdgeDelta: CryptoOrderFlowEdgeDelta = WinRateBreakdown.cryptoOrderFlowEdgeDelta(records: [])
     public var traderPsychologyReport: TraderPsychologyCoachReport = PsychologyReportBuilder.buildBehavioralAudit(outcomes: [], activeProfile: ActiveStrategyProfile())
-    private var cachedClosedCandlesBySymbol: [String: [Candle]] = [:]
+    private var cachedClosedCandlesBySymbol: [String: [Candle]] = [:] {
+        didSet { signalsMutationVersion &+= 1 }
+    }
     @ObservationIgnored private var cachedHTFCandlesBySymbol: [String: [Candle]] = [:]
     @ObservationIgnored private var cachedProviderBySymbol: [String: String] = [:]
     @ObservationIgnored private var cachedOrderFlowBySymbol: [String: OrderFlowSnapshot] = [:]
@@ -463,13 +474,28 @@ public final class MarketScannerCoordinator {
                 let sleepSec = max(15.0, (nextEpoch ?? (Date().timeIntervalSince1970 + Double(minutes * 60))) - Date().timeIntervalSince1970)
                 try? await Task.sleep(for: .seconds(sleepSec))
                 if Task.isCancelled { return }
+                // Re-check schedule after waking in case a manual scan ran during sleep
+                let recheckEpoch = ScanSchedulePolicy.nextScanEpochSeconds(
+                    lastScanEpochSeconds: self.lastScanDate?.timeIntervalSince1970,
+                    configuredMinutes: self.settings.payload.autoScanIntervalMinutes,
+                    isLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+                    nowEpochSeconds: Date().timeIntervalSince1970
+                )
+                if let recheckEpoch, recheckEpoch > Date().timeIntervalSince1970 + 5.0 {
+                    self.nextScheduledScanEpochSeconds = recheckEpoch
+                    continue
+                }
                 if !self.isScanning {
                     let scanTask: Task<Void, Never> = Task { @MainActor [weak self] in
                         guard let self else { return }
                         await self.scanAllMarkets(isBackground: false)
                     }
                     self.activeScanTask = scanTask
-                    await scanTask.value
+                    await withTaskCancellationHandler {
+                        await scanTask.value
+                    } onCancel: {
+                        scanTask.cancel()
+                    }
                 }
             }
         }
@@ -568,6 +594,7 @@ public final class MarketScannerCoordinator {
         }
         self.cachedDisplaySignals = activeList
         self.cachedDisplaySignalsUsedClusterCap = useClusterCap
+        self.cachedDisplaySignalsVersion = self.signalsMutationVersion
         self.correlationWarningsByFingerprint = CorrelationAnalyzer.analyzeActiveSignals(
             signals: activeList,
             candlesBySymbol: cachedClosedCandlesBySymbol
@@ -578,7 +605,9 @@ public final class MarketScannerCoordinator {
     /// Signals displayed in the feed (O(1) cached result honoring `oneSignalPerCorrelatedCluster` without recomputing Pearson matrices in `View.body`).
     public var displaySignals: [TradeSignal] {
         let useClusterCap = settings.payload.oneSignalPerCorrelatedCluster
-        if useClusterCap == cachedDisplaySignalsUsedClusterCap {
+        if useClusterCap == cachedDisplaySignalsUsedClusterCap
+            && cachedDisplaySignalsVersion == signalsMutationVersion
+            && (useClusterCap || cachedDisplaySignals.count == signals.count) {
             return cachedDisplaySignals
         }
         if useClusterCap {
@@ -857,14 +886,18 @@ public final class MarketScannerCoordinator {
             let provSnap = providerBySym
             let ofSnap = ofBySym
 
-            let reevaluated: [TradeSignal] = await Task.detached(priority: .userInitiated) {
+            let evalTask = Task.detached(priority: .userInitiated) { () -> (signals: [TradeSignal], evaluatedSymbols: Set<String>) in
                 var out: [TradeSignal] = []
+                var evalSyms: Set<String> = []
                 for asset in activeAssets {
                     if Task.isCancelled { break }
                     guard let entryBars = entrySnap[asset.symbol], entryBars.count >= CandleHygieneEngine.minimumRequiredBars else {
                         continue
                     }
-                    let htfBars = htfSnap[asset.symbol] ?? []
+                    evalSyms.insert(asset.symbol)
+                    let htfBars = (htfSnap[asset.symbol] ?? []).filter {
+                        $0.isClosed && $0.closeTimeEpochSeconds <= nowEpoch
+                    }
                     let provider = provSnap[asset.symbol] ?? "Cached Feed"
                     let cryptoOF = (orderFlowOn && asset.marketClass == .crypto) ? ofSnap[asset.symbol] : nil
                     let fg = (asset.marketClass == .crypto) ? fgSnap : nil
@@ -888,32 +921,49 @@ public final class MarketScannerCoordinator {
                         out.append(sig)
                     }
                 }
-                return out
-            }.value
+                return (out, evalSyms)
+            }
+            let evalResult = await withTaskCancellationHandler {
+                await evalTask.value
+            } onCancel: {
+                evalTask.cancel()
+            }
+            let reevaluated = evalResult.signals
+            let evaluatedSymbols = evalResult.evaluatedSymbols
 
             guard !Task.isCancelled else { return }
-            if !reevaluated.isEmpty {
+            if !evaluatedSymbols.isEmpty {
+                let existingGeneratedAtByFP: [String: TimeInterval] = Dictionary(
+                    self.signals.compactMap { existing -> (String, TimeInterval)? in
+                        guard existing.generatedAtEpochSeconds.isFinite, existing.generatedAtEpochSeconds > 0 else { return nil }
+                        return (existing.fingerprint, existing.generatedAtEpochSeconds)
+                    },
+                    uniquingKeysWith: { first, _ in first }
+                )
                 var bySymbol: [String: TradeSignal] = [:]
                 for sig in reevaluated {
-                    let calibratedSig: TradeSignal
+                    var calibratedSig: TradeSignal
                     if self.confidenceCalibrator.isActive,
                        let p = self.confidenceCalibrator.calibratedProbability(forRawScore: sig.confidencePercent) {
                         calibratedSig = sig.withCalibratedProbability(p, sampleCount: self.confidenceCalibrator.sampleCount)
                     } else {
                         calibratedSig = sig
                     }
-                    bySymbol[sig.symbol] = calibratedSig
-                    self.store.upsertSignal(calibratedSig)
+                    if let originalGenAt = existingGeneratedAtByFP[calibratedSig.fingerprint] {
+                        calibratedSig = calibratedSig.withGeneratedAt(originalGenAt)
+                    }
+                    let persistedSig = self.store.upsertSignal(calibratedSig)
+                    bySymbol[persistedSig.symbol] = persistedSig
                 }
-                // Replace only matching-timeframe signals for re-evaluated symbols, preserving other timeframes
-                var merged = self.signals.filter { !($0.timeframe == entryTF && bySymbol[$0.symbol] != nil) }
+                // Replace matching-timeframe signals for ALL evaluated symbols (removing stale signals that now evaluate to nil)
+                var merged = self.signals.filter { !($0.timeframe == entryTF && evaluatedSymbols.contains($0.symbol)) }
                 merged.insert(contentsOf: bySymbol.values, at: 0)
                 self.signals = merged.sorted { $0.generatedAtEpochSeconds > $1.generatedAtEpochSeconds }
                 self.recomputeCorrelations()
                 self.diagnosticLog.log(
                     .info,
                     category: .engine,
-                    message: "Re-evaluated \(bySymbol.count) cached pair(s) for strategy profile \(self.settings.activeStrategyProfile.profileKey)."
+                    message: "Re-evaluated \(evaluatedSymbols.count) cached pair(s) (\(bySymbol.count) active) for strategy profile \(self.settings.activeStrategyProfile.profileKey)."
                 )
             }
         }
@@ -1356,11 +1406,73 @@ public final class MarketScannerCoordinator {
         // 1. Refresh Economic Calendar & Breaking News (await up to 2.5s on initial empty scan so Pre-News Shield works on Scan #1)
         refreshMacroAndNewsIfStale(isBackground: isBackground)
         if settings.payload.economicCalendarEnabled && calendarEvents.isEmpty, let macroTask = macroNewsRefreshTask {
-            await withTaskGroup(of: Void.self) { waitGroup in
-                waitGroup.addTask { await macroTask.value }
-                waitGroup.addTask { try? await Task.sleep(for: .seconds(2.5)) }
-                _ = await waitGroup.next()
-                waitGroup.cancelAll()
+            let state = OSAllocatedUnfairLock<(
+                continuation: CheckedContinuation<Void, Never>?,
+                finished: Bool,
+                waitTask: Task<Void, Never>?,
+                timeoutTask: Task<Void, Never>?
+            )>(initialState: (nil, false, nil, nil))
+
+            let finishOnce: @Sendable () -> Void = {
+                let (continuation, waitTask, timeoutTask) = state.withLock { box -> (
+                    CheckedContinuation<Void, Never>?,
+                    Task<Void, Never>?,
+                    Task<Void, Never>?
+                ) in
+                    guard !box.finished else { return (nil, nil, nil) }
+                    box.finished = true
+                    let cont = box.continuation
+                    box.continuation = nil
+                    let wt = box.waitTask
+                    box.waitTask = nil
+                    let tt = box.timeoutTask
+                    box.timeoutTask = nil
+                    return (cont, wt, tt)
+                }
+                waitTask?.cancel()
+                timeoutTask?.cancel()
+                continuation?.resume()
+            }
+
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    let shouldResumeImmediately = state.withLock { box -> Bool in
+                        if box.finished || Task.isCancelled {
+                            box.finished = true
+                            return true
+                        }
+                        box.continuation = continuation
+                        return false
+                    }
+                    if shouldResumeImmediately {
+                        continuation.resume()
+                        return
+                    }
+
+                    let waitTask = Task {
+                        await macroTask.value
+                        finishOnce()
+                    }
+                    let timeoutTask = Task {
+                        try? await Task.sleep(for: .seconds(2.5))
+                        finishOnce()
+                    }
+
+                    let cancelNow = state.withLock { box -> Bool in
+                        if box.finished {
+                            return true
+                        }
+                        box.waitTask = waitTask
+                        box.timeoutTask = timeoutTask
+                        return false
+                    }
+                    if cancelNow {
+                        waitTask.cancel()
+                        timeoutTask.cancel()
+                    }
+                }
+            } onCancel: {
+                finishOnce()
             }
         }
         guard !Task.isCancelled, generation == scanGeneration else { return }
@@ -1515,7 +1627,20 @@ public final class MarketScannerCoordinator {
                         cachedOrderFlowBySymbol[asset.symbol] = snap
                     }
                     sanitizedClosedBySymbol[asset.symbol] = Array(res.sanitizedEntry.candles.suffix(Self.maxCachedBarsPerSymbol))
-                    cachedHTFCandlesBySymbol[asset.symbol] = Array(res.htfCandles.suffix(Self.maxCachedBarsPerSymbol))
+                    let sanitizedHTF = CandleHygieneEngine.sanitize(
+                        rawCandles: res.htfCandles,
+                        symbol: asset.symbol,
+                        marketClass: asset.marketClass,
+                        timeframe: htfTF,
+                        providerName: res.entryResult.providerName,
+                        serverNowEpochSeconds: res.serverNow,
+                        clockSkewSeconds: 0,
+                        enforceMinimumBars: false,
+                        asset: asset
+                    )
+                    cachedHTFCandlesBySymbol[asset.symbol] = sanitizedHTF.report.isUsable
+                        ? Array(sanitizedHTF.candles.suffix(Self.maxCachedBarsPerSymbol))
+                        : []
                     cachedProviderBySymbol[asset.symbol] = res.entryResult.providerName
                     providerBySymbol[asset.symbol] = res.entryResult.providerName
                     regimeBySymbol[asset.symbol] = res.output.regimeAssessment.regime
@@ -1601,7 +1726,11 @@ public final class MarketScannerCoordinator {
                             }
                         }
 
-                        store.upsertSignal(signal)
+                        if let existingGenAt = self.signals.first(where: { $0.fingerprint == signal.fingerprint })?.generatedAtEpochSeconds,
+                           existingGenAt.isFinite, existingGenAt > 0 {
+                            signal = signal.withGeneratedAt(existingGenAt)
+                        }
+                        signal = store.upsertSignal(signal)
                         scannedSignals.append(signal)
 
                         if isNew && (signal.category == .strongSignal || signal.category == .trapAlert) {
@@ -1644,9 +1773,13 @@ public final class MarketScannerCoordinator {
                 ? freshBars
                 : ConfluenceDataStore.deduplicateAndSortCandles(cachedBars + freshBars)
             // Continuity guard: skip stateless re-evaluation if earliest available post-signal bar skipped past the fill window
+            // (allow up to 4 days of wall-clock gap for non-crypto markets across overnight/weekend closures)
             let fillWindowSec = Double(PassiveOutcomeEvaluator.defaultFillWindowBars(for: prior.timeframe)) * prior.timeframe.seconds
+            let maxContinuityGapSec: TimeInterval = (prior.marketClass == .crypto)
+                ? fillWindowSec
+                : max(fillWindowSec, 4.0 * 86_400.0)
             if let firstPost = combinedBars.first(where: { $0.openTimeEpochSeconds >= prior.barCloseEpochSeconds }),
-               (firstPost.openTimeEpochSeconds - prior.barCloseEpochSeconds) > fillWindowSec {
+               (firstPost.openTimeEpochSeconds - prior.barCloseEpochSeconds) > maxContinuityGapSec {
                 continue
             }
             let outcome = PassiveOutcomeEvaluator.evaluate(signal: prior, subsequentClosedCandles: combinedBars)
@@ -1861,8 +1994,7 @@ public final class MarketScannerCoordinator {
         )
 
         if eval.verdict == .actionableSetup, let sig = eval.signal, sig.levels != nil {
-            let newsSignal = sig.withOrigin(.news)
-            store.upsertSignal(newsSignal)
+            let newsSignal = store.upsertSignal(sig.withOrigin(.news))
             return NewsTradeEvaluation(
                 symbol: eval.symbol,
                 newsBias: eval.newsBias,
@@ -1926,6 +2058,10 @@ public final class MarketScannerCoordinator {
             journalCoordinator.allEntries.map { ($0.id, $0) },
             uniquingKeysWith: { first, _ in first }
         )
+        let journalByCanonical = Dictionary(
+            journalCoordinator.allEntries.map { (CanonicalSignalKey.make(for: $0), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
 
         var fingerprints = Set<String>()
         for rec in outcomesByFP.values where rec.strategyIds.contains(strategyId) {
@@ -1938,12 +2074,46 @@ public final class MarketScannerCoordinator {
             fingerprints.insert(fp)
         }
 
+        let canonicalKeyForLedger: (TradeLedgerSnapshot) -> String? = { ledger in
+            let parts = ledger.fingerprint.split(separator: "|", omittingEmptySubsequences: false)
+            guard parts.count == 5,
+                  let cat = SignalCategory(rawValue: String(parts[2])),
+                  let bucket = Int(parts[4])
+            else { return nil }
+            let closedBar = TimeInterval(bucket) * ledger.timeframe.seconds
+            return CanonicalSignalKey.make(
+                symbol: ledger.symbol,
+                timeframe: ledger.timeframe,
+                category: cat,
+                direction: ledger.direction,
+                closedBarEpochSeconds: closedBar
+            )
+        }
+
+        var matchedCanonicalKeys = Set<String>()
+        var matchedJournalIDs = Set<String>()
         var items: [StrategyTradeItem] = []
+
         for fp in fingerprints {
             let sig = signalsByFP[fp]
             let outcome = outcomesByFP[fp]
             let ledger = ledgerByFP[fp]
-            let journal = journalById[fp]
+            let canonicalKey: String? = sig.map { CanonicalSignalKey.make(for: $0) }
+                ?? outcome.flatMap { CanonicalSignalKey.make(for: $0) }
+                ?? ledger.flatMap(canonicalKeyForLedger)
+            let journal: TrackedJournalTrade? = journalById[fp]
+                ?? canonicalKey.flatMap { journalByCanonical[$0] }
+                ?? outcome.flatMap { out in
+                    journalCoordinator.allEntries.first { CanonicalSignalKey.legacyMatches(outcome: out, trade: $0) }
+                }
+
+            if let cKey = canonicalKey {
+                matchedCanonicalKeys.insert(cKey)
+            }
+            if let j = journal {
+                matchedCanonicalKeys.insert(CanonicalSignalKey.make(for: j))
+                matchedJournalIDs.insert(j.id)
+            }
 
             let resolvedLevels: TradeLevels?
             if let sLevels = sig?.levels {
@@ -2008,6 +2178,15 @@ public final class MarketScannerCoordinator {
                 }
             } else if let l = ledger {
                 status = l.status
+            } else if let j = journal {
+                switch j.status {
+                case .winTP2: status = .tp2Win
+                case .winTP1, .winTrackingTP2: status = .tp1Win
+                case .loss: status = .slLoss
+                case .expired: status = .expired
+                case .live: status = .open
+                case .pending: status = .pending
+                }
             } else {
                 status = .pending
             }
@@ -2071,6 +2250,85 @@ public final class MarketScannerCoordinator {
                 exitEpochSeconds: exitEpoch,
                 alignedStrategyIDs: stratIDs,
                 sourceSignal: sig
+            ))
+        }
+
+        // Append genuine journal-only fallback rows (never duplicating entries already matched above)
+        for entry in journalCoordinator.allEntries where !entry.isLookaheadQuarantined && entry.matchedStrategyIDs.contains(strategyId) {
+            let cKey = CanonicalSignalKey.make(for: entry)
+            if matchedJournalIDs.contains(entry.id) || matchedCanonicalKeys.contains(cKey) || fingerprints.contains(entry.id) {
+                continue
+            }
+            matchedJournalIDs.insert(entry.id)
+            matchedCanonicalKeys.insert(cKey)
+
+            guard !entry.symbol.isEmpty else { continue }
+            let riskDist = abs(entry.entryPrice - entry.stopLoss)
+            let r1Dist = abs(entry.target1 - entry.entryPrice)
+            let r2Dist = abs(entry.target2 - entry.entryPrice)
+            let safeMid = max(entry.entryPrice, 1e-9)
+            let safeRisk = max(riskDist, 1e-9)
+            let levels = TradeLevels(
+                entryLow: entry.entryZoneLow,
+                entryHigh: entry.entryZoneHigh,
+                entryMid: entry.entryPrice,
+                stopLoss: entry.stopLoss,
+                tp1: entry.target1,
+                tp2: entry.target2,
+                riskPercent: (riskDist / safeMid) * 100.0,
+                reward1Percent: (r1Dist / safeMid) * 100.0,
+                reward2Percent: (r2Dist / safeMid) * 100.0,
+                riskRewardRatio: r1Dist / safeRisk,
+                tp2RiskRewardRatio: r2Dist / safeRisk,
+                isTP2Enabled: entry.isTP2Enabled
+            )
+
+            let status: TradeLedgerStatus
+            switch entry.status {
+            case .winTP2: status = .tp2Win
+            case .winTP1, .winTrackingTP2: status = .tp1Win
+            case .loss: status = .slLoss
+            case .expired: status = .expired
+            case .live: status = .open
+            case .pending: status = .pending
+            }
+
+            let category = CanonicalSignalKey.category(for: entry.section)
+            if let activeFilter = filter {
+                guard activeFilter.matchesCategory(category) else { continue }
+                if activeFilter.minimumConfidencePercent > 0 && entry.score + 1e-6 < activeFilter.minimumConfidencePercent {
+                    continue
+                }
+                if activeFilter.minimumRiskReward > 0 && levels.riskRewardRatio + 1e-6 < activeFilter.minimumRiskReward {
+                    continue
+                }
+                let isLegacyImmediateFill = entry.forensics?.fillTriggerType == "legacy_immediate_fill"
+                    || ((entry.status.isCountedWin || entry.status.isCountedLoss) && entry.filledAt == nil)
+                if activeFilter.excludeLegacyImmediateFill && isLegacyImmediateFill {
+                    continue
+                }
+                if status == .notFilled || status == .expired || status == .invalidated {
+                    continue
+                }
+            }
+
+            items.append(StrategyTradeItem(
+                fingerprint: entry.id,
+                symbol: entry.symbol,
+                displayName: WatchlistDefaults.descriptor(for: entry.symbol)?.displayName ?? entry.symbol,
+                marketClass: entry.assetClass,
+                timeframe: entry.timeframe,
+                direction: entry.direction,
+                category: category,
+                confidencePercent: entry.score,
+                levels: levels,
+                status: status,
+                netRMultiple: entry.realizedR ?? 0.0,
+                dataProvider: entry.forensics?.dataProvider ?? "Live Feed",
+                entryEpochSeconds: entry.signalBarTimestamp + entry.timeframe.seconds,
+                exitEpochSeconds: entry.closedAt,
+                alignedStrategyIDs: entry.matchedStrategyIDs.isEmpty ? [strategyId] : entry.matchedStrategyIDs,
+                sourceSignal: nil
             ))
         }
 
@@ -2450,6 +2708,8 @@ public final class MarketScannerCoordinator {
                 }
                 self.scheduleNextBackgroundRefresh()
                 self.activeScanTask?.cancel()
+                self.scanGeneration &+= 1
+                self.isScanning = false
                 let bgScanTask: Task<Void, Never> = Task { @MainActor [weak self] in
                     guard let self else { return }
                     await self.scanAllMarkets(isBackground: true)

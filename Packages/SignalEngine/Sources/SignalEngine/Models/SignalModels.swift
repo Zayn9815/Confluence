@@ -227,7 +227,7 @@ public struct ReflexJudgment: Codable, Sendable, Equatable, Hashable {
     /// Hard confirmation rule enforced purely in deterministic Swift code.
     public func isConfirmedByCodeRule(minimumConfidence: Double = 0.80) -> Bool {
         guard isSchemaValid(), minimumConfidence.isFinite else { return false }
-        return agree && setupQuality >= 2 && confidence >= minimumConfidence && riskState == .safe
+        return agree && setupQuality >= 2 && confidence >= minimumConfidence && riskState == .safe && direction != .neutral && regime.lowercased() != "crisis"
     }
 }
 
@@ -532,7 +532,12 @@ public struct TradeSignal: Codable, Sendable, Equatable, Hashable, Identifiable 
     }
 
     public func withAIJudgment(_ judgment: ReflexJudgment, threshold: Double) -> TradeSignal {
-        let codeAllowsConfirmation = (category == .strongSignal) && (riskState == .safe) && (regime != .crisis)
+        let codeAllowsConfirmation = (category == .strongSignal)
+            && (riskState == .safe)
+            && (regime != .crisis)
+            && (direction != .neutral)
+            && (judgment.direction == direction)
+            && (judgment.regime.lowercased() != "crisis")
         let confirmed = codeAllowsConfirmation && judgment.isConfirmedByCodeRule(minimumConfidence: threshold)
         return TradeSignal(
             id: id,
@@ -615,6 +620,53 @@ public struct TradeSignal: Codable, Sendable, Equatable, Hashable, Identifiable 
             strengthBreakdown: strengthBreakdown,
             calibratedProbability: probability,
             calibrationSampleCount: sampleCount,
+            origin: origin,
+            matchedStrategyIDs: matchedStrategyIDs,
+            activeStrategyProfileKey: activeStrategyProfileKey,
+            orderFlowStatus: orderFlowStatus,
+            orderFlowSummary: orderFlowSummary,
+            narrative: narrative
+        )
+    }
+
+    /// Returns a copy with an explicit `generatedAtEpochSeconds` so rescans/re-evaluations of an
+    /// existing fingerprint never overwrite its original first-seen generation timestamp.
+    public func withGeneratedAt(_ epochSeconds: TimeInterval) -> TradeSignal {
+        TradeSignal(
+            id: id,
+            fingerprint: fingerprint,
+            symbol: symbol,
+            displayName: displayName,
+            marketClass: marketClass,
+            timeframe: timeframe,
+            htfTimeframe: htfTimeframe,
+            category: category,
+            direction: direction,
+            trapDirection: trapDirection,
+            tier: tier,
+            confidencePercent: confidencePercent,
+            regime: regime,
+            riskState: riskState,
+            killzone: killzone,
+            htfBias: htfBias,
+            generatedAtEpochSeconds: epochSeconds,
+            barCloseEpochSeconds: barCloseEpochSeconds,
+            levels: levels,
+            alignedStrategies: alignedStrategies,
+            rejectionReasons: rejectionReasons,
+            psychologyReport: psychologyReport,
+            preNewsBadge: preNewsBadge,
+            postNewsCatalystBadge: postNewsCatalystBadge,
+            overlays: overlays,
+            recentCandles: recentCandles,
+            aiJudgment: aiJudgment,
+            aiConfirmed: aiConfirmed,
+            dataProvider: dataProvider,
+            isMarketClosedSnapshot: isMarketClosedSnapshot,
+            marketClosedReason: marketClosedReason,
+            strengthBreakdown: strengthBreakdown,
+            calibratedProbability: calibratedProbability,
+            calibrationSampleCount: calibrationSampleCount,
             origin: origin,
             matchedStrategyIDs: matchedStrategyIDs,
             activeStrategyProfileKey: activeStrategyProfileKey,
@@ -917,6 +969,61 @@ public struct EngineConfig: Codable, Sendable, Equatable {
         self.historicalReliabilityWeights = historicalReliabilityWeights
         self.enabledStrategies = enabledStrategies
         self.isOrderFlowEnabled = isOrderFlowEnabled
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case htfTimeframe
+        case entryTimeframe
+        case minimumConfidencePercent
+        case minimumRiskReward
+        case maxStopLossPercentCryptoStocks
+        case maxStopLossPercentFXMetalsIndices
+        case levelCalculationMode
+        case fixedStopLossPercent
+        case fixedTP1Percent
+        case fixedTP2Percent
+        case enableTP2Target
+        case minimumAlignedStrategies
+        case pauseSignalsDuringPreNewsWindow
+        case preNewsBlackoutMinutesBefore
+        case postNewsWhipsawMinutesAfter
+        case suppressAlertsInCrisisRegime
+        case aiConfirmationThreshold
+        case signalCooldownSeconds
+        case historicalReliabilityWeights
+        case enabledStrategies
+        case isOrderFlowEnabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = EngineConfig()
+        htfTimeframe = (try? c.decodeIfPresent(Timeframe.self, forKey: .htfTimeframe)) ?? defaults.htfTimeframe
+        entryTimeframe = (try? c.decodeIfPresent(Timeframe.self, forKey: .entryTimeframe)) ?? defaults.entryTimeframe
+        minimumConfidencePercent = (try? c.decodeIfPresent(Double.self, forKey: .minimumConfidencePercent)) ?? defaults.minimumConfidencePercent
+        minimumRiskReward = (try? c.decodeIfPresent(Double.self, forKey: .minimumRiskReward)) ?? defaults.minimumRiskReward
+        maxStopLossPercentCryptoStocks = (try? c.decodeIfPresent(Double.self, forKey: .maxStopLossPercentCryptoStocks)) ?? defaults.maxStopLossPercentCryptoStocks
+        maxStopLossPercentFXMetalsIndices = (try? c.decodeIfPresent(Double.self, forKey: .maxStopLossPercentFXMetalsIndices)) ?? defaults.maxStopLossPercentFXMetalsIndices
+        levelCalculationMode = (try? c.decodeIfPresent(TradeLevelMode.self, forKey: .levelCalculationMode)) ?? defaults.levelCalculationMode
+        fixedStopLossPercent = (try? c.decodeIfPresent(Double.self, forKey: .fixedStopLossPercent)) ?? defaults.fixedStopLossPercent
+        fixedTP1Percent = (try? c.decodeIfPresent(Double.self, forKey: .fixedTP1Percent)) ?? defaults.fixedTP1Percent
+        fixedTP2Percent = (try? c.decodeIfPresent(Double.self, forKey: .fixedTP2Percent)) ?? defaults.fixedTP2Percent
+        enableTP2Target = (try? c.decodeIfPresent(Bool.self, forKey: .enableTP2Target)) ?? defaults.enableTP2Target
+        minimumAlignedStrategies = (try? c.decodeIfPresent(Int.self, forKey: .minimumAlignedStrategies)) ?? defaults.minimumAlignedStrategies
+        pauseSignalsDuringPreNewsWindow = (try? c.decodeIfPresent(Bool.self, forKey: .pauseSignalsDuringPreNewsWindow)) ?? defaults.pauseSignalsDuringPreNewsWindow
+        preNewsBlackoutMinutesBefore = (try? c.decodeIfPresent(Int.self, forKey: .preNewsBlackoutMinutesBefore)) ?? defaults.preNewsBlackoutMinutesBefore
+        postNewsWhipsawMinutesAfter = (try? c.decodeIfPresent(Int.self, forKey: .postNewsWhipsawMinutesAfter)) ?? defaults.postNewsWhipsawMinutesAfter
+        suppressAlertsInCrisisRegime = (try? c.decodeIfPresent(Bool.self, forKey: .suppressAlertsInCrisisRegime)) ?? defaults.suppressAlertsInCrisisRegime
+        aiConfirmationThreshold = (try? c.decodeIfPresent(Double.self, forKey: .aiConfirmationThreshold)) ?? defaults.aiConfirmationThreshold
+        signalCooldownSeconds = (try? c.decodeIfPresent(TimeInterval.self, forKey: .signalCooldownSeconds)) ?? defaults.signalCooldownSeconds
+        historicalReliabilityWeights = (try? c.decodeIfPresent([String: Double].self, forKey: .historicalReliabilityWeights)) ?? defaults.historicalReliabilityWeights
+        if let rawIDs = try? c.decodeIfPresent([String].self, forKey: .enabledStrategies) {
+            let parsed = Set(rawIDs.compactMap(StrategyID.init(rawValue:)))
+            enabledStrategies = parsed.isEmpty ? defaults.enabledStrategies : parsed
+        } else {
+            enabledStrategies = defaults.enabledStrategies
+        }
+        isOrderFlowEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .isOrderFlowEnabled)) ?? defaults.isOrderFlowEnabled
     }
 
     /// Canonical active strategy profile threaded across scoring, AI Judge, calibration & psychology.

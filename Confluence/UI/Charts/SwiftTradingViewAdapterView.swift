@@ -14,7 +14,11 @@ private final class WeakDisplayLinkProxy: NSObject {
     }
 
     @objc func handleTick(_ link: CADisplayLink) {
-        owner?.tick(link)
+        guard let owner else {
+            link.invalidate()
+            return
+        }
+        owner.tick(link)
     }
 }
 

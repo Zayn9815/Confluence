@@ -115,12 +115,13 @@ public enum SignalFeedOrganizer {
         return out
     }
 
-    /// Canonical chronological anchor matching `TradeValidityEvaluator` and the card's `Given ...` timestamp.
+    /// Canonical chronological anchor matching the card's `Given ...` generation timestamp,
+    /// falling back to `barCloseEpochSeconds` ONLY when `generatedAtEpochSeconds` is non-finite or `<= 0`.
     private static func effectiveSignalTimestamp(for signal: TradeSignal) -> TimeInterval {
-        if signal.barCloseEpochSeconds.isFinite && signal.barCloseEpochSeconds > 0 {
-            return signal.barCloseEpochSeconds
+        if signal.generatedAtEpochSeconds.isFinite && signal.generatedAtEpochSeconds > 0 {
+            return signal.generatedAtEpochSeconds
         }
-        return signal.generatedAtEpochSeconds
+        return signal.barCloseEpochSeconds
     }
 
     /// Organizes signals by user-selected order (`latest` generated timestamp first vs. live `validity` ranking),
@@ -199,8 +200,8 @@ public enum SignalFeedOrganizer {
                 if abs(lhsAnchor - rhsAnchor) > 1e-6 {
                     return lhsAnchor > rhsAnchor
                 }
-                if abs(lhs.signal.generatedAtEpochSeconds - rhs.signal.generatedAtEpochSeconds) > 1e-6 {
-                    return lhs.signal.generatedAtEpochSeconds > rhs.signal.generatedAtEpochSeconds
+                if abs(lhs.signal.barCloseEpochSeconds - rhs.signal.barCloseEpochSeconds) > 1e-6 {
+                    return lhs.signal.barCloseEpochSeconds > rhs.signal.barCloseEpochSeconds
                 }
                 if lhs.status.sortRank != rhs.status.sortRank {
                     return lhs.status.sortRank < rhs.status.sortRank
@@ -546,14 +547,6 @@ public struct SignalsTabView: View {
         searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var currentSignalCategory: SignalCategory {
-        switch feedFilter {
-        case .strong: return .strongSignal
-        case .traps: return .trapAlert
-        case .weak: return .weakSignal
-        }
-    }
-
     private func categoryMatches(_ sig: TradeSignal, filter: SignalFeedFilter) -> Bool {
         guard sig.confidencePercent >= 50.0 else { return false }
         if let market = selectedMarket, sig.marketClass != market {
@@ -563,8 +556,9 @@ public struct SignalsTabView: View {
         if !query.isEmpty && !SignalFeedOrganizer.matchesPairQuery(query, signal: sig) {
             return false
         }
+        let strongFloor = max(70.0, coordinator.settings.payload.minimumConfidencePercent)
         switch filter {
-        case .strong: return sig.category == .strongSignal && sig.confidencePercent >= 70.0
+        case .strong: return sig.category == .strongSignal && sig.confidencePercent >= strongFloor
         case .traps: return sig.category == .trapAlert && sig.confidencePercent >= 50.0
         case .weak: return sig.category == .weakSignal && sig.confidencePercent >= 50.0
         }
@@ -642,6 +636,7 @@ public struct SignalsTabView: View {
         var baseFiltered: [TradeSignal] = []
         baseFiltered.reserveCapacity(allDisplaySignals.count)
 
+        let strongFloor = max(70.0, coordinator.settings.payload.minimumConfidencePercent)
         for sig in allDisplaySignals {
             guard sig.confidencePercent >= 50.0 else { continue }
             if let market = selectedMarket, sig.marketClass != market { continue }
@@ -650,7 +645,7 @@ public struct SignalsTabView: View {
             }
             switch sig.category {
             case .strongSignal:
-                guard sig.confidencePercent >= 70.0 else { continue }
+                guard sig.confidencePercent >= strongFloor else { continue }
                 strongCount += 1
                 if feedFilter == .strong { baseFiltered.append(sig) }
             case .trapAlert:
@@ -674,6 +669,10 @@ public struct SignalsTabView: View {
         let weakCount = snapshot.weakCount
         let baseFiltered = snapshot.baseFiltered
 
+        let engineCfg = coordinator.settings.buildEngineConfig()
+        let preNewsMins = engineCfg.pauseSignalsDuringPreNewsWindow ? engineCfg.preNewsBlackoutMinutesBefore : 0
+        let postNewsMins = engineCfg.postNewsWhipsawMinutesAfter
+
         let journalStatusByCanonical = coordinator.journalCoordinator.statusByCanonicalKey
         let organized = SignalFeedOrganizer.organize(
             signals: baseFiltered,
@@ -683,8 +682,8 @@ public struct SignalsTabView: View {
             journalStatusByCanonical: journalStatusByCanonical,
             outcomeByFingerprint: coordinator.outcomeBySignalId,
             configuredMinimumRiskReward: coordinator.settings.payload.minimumRiskReward,
-            preNewsBlackoutMinutes: 15,
-            postNewsWhipsawMinutes: 5,
+            preNewsBlackoutMinutes: preNewsMins,
+            postNewsWhipsawMinutes: postNewsMins,
             activeOnly: activeOnly,
             groupByPair: groupByPair,
             selectedTimeframeBySymbol: selectedGroupedTimeframeByPair,
@@ -696,7 +695,7 @@ public struct SignalsTabView: View {
             imminentPreNews: coordinator.imminentPreNewsEvent,
             calendarEvents: coordinator.calendarEvents,
             nowEpochSeconds: now,
-            postNewsWhipsawMinutes: 5
+            postNewsWhipsawMinutes: postNewsMins
         )
         let visibleEntries = organized.entries
 
@@ -872,8 +871,8 @@ public struct SignalsTabView: View {
                                             calendarEvents: coordinator.calendarEvents,
                                             linkedJournalStatus: linkedJournalStatus,
                                             configuredMinimumRiskReward: coordinator.settings.payload.minimumRiskReward,
-                                            preNewsBlackoutMinutes: 15,
-                                            postNewsWhipsawMinutes: 5,
+                                            preNewsBlackoutMinutes: preNewsMins,
+                                            postNewsWhipsawMinutes: postNewsMins,
                                             groupedTimeframeOptions: tfOptions,
                                             referenceNowEpochSeconds: now,
                                             initialIsInvalid: entry.validityStatus.isInvalid
@@ -943,13 +942,9 @@ public struct SignalsTabView: View {
             ) {
                 Button("Delete \(feedFilter.rawValue)", role: .destructive) {
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                        if selectedMarket != nil || !trimmedSearchQuery.isEmpty {
-                            let fps = Set(baseFiltered.map(\.fingerprint))
-                            coordinator.deleteSignals(fingerprints: fps)
-                            expandedSignalIDs.subtract(fps)
-                        } else {
-                            coordinator.deleteSignals(in: currentSignalCategory)
-                        }
+                        let fps = Set(baseFiltered.map(\.fingerprint))
+                        coordinator.deleteSignals(fingerprints: fps)
+                        expandedSignalIDs.subtract(fps)
                         exitSelectionMode()
                     }
                 }
@@ -1340,7 +1335,7 @@ public struct SignalsTabView: View {
 
             // Row B: Zero-Clip Category Tabs (Strong | Traps | Filtered)
             HStack(spacing: 6) {
-                ForEach(SignalFeedFilter.allCases) { f in
+                ForEach(SignalFeedFilter.allCases.filter { $0 != .weak || coordinator.settings.payload.showWeakFilteredSignals }) { f in
                     let isSelected = (feedFilter == f)
                     let count = countFor(f)
                     Button {
@@ -1788,8 +1783,13 @@ public struct SignalsTabView: View {
     private var liveActiveAlerts: [ActiveAlertRow] {
         var out: [ActiveAlertRow] = []
 
-        if coordinator.signals.contains(where: { $0.regime == .crisis || $0.regime == .highVol }) {
-            let isCrisis = coordinator.signals.contains(where: { $0.regime == .crisis })
+        let now = feedValidityTick.timeIntervalSince1970
+        let activeTF = coordinator.settings.payload.entryTimeframe
+        let recentActiveSignals = coordinator.signals.filter { sig in
+            sig.timeframe == activeTF && (now - sig.barCloseEpochSeconds) <= max(activeTF.seconds * 3.0, 7_200.0)
+        }
+        if recentActiveSignals.contains(where: { $0.regime == .crisis || $0.regime == .highVol }) {
+            let isCrisis = recentActiveSignals.contains(where: { $0.regime == .crisis })
             out.append(ActiveAlertRow(
                 id: "vol-regime",
                 title: isCrisis ? "Crisis Volatility Alert" : "High Volatility Alert",
@@ -2005,8 +2005,10 @@ public struct SignalsTabView: View {
             case .weak: return weakCount
             }
         }
+        let showWeak = coordinator.settings.payload.showWeakFilteredSignals
         let otherMatches: [SignalFeedFilter] = SignalFeedFilter.allCases.filter { filter in
-            filter != feedFilter && matchCount(for: filter) > 0
+            if filter == .weak && !showWeak { return false }
+            return filter != feedFilter && matchCount(for: filter) > 0
         }
 
         return VStack(spacing: 11) {

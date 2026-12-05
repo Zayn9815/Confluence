@@ -131,7 +131,7 @@ public actor GeminiJudgeClient: AIJudgeClient {
         let prompt = """
         You are an institutional risk reviewer evaluating a deterministic trade setup snapshot.
         Never invent prices. Never penalize a setup for strategies the user disabled in strategy_profile or for absent Order Flow on Forex/Metals/Indices/Stocks markets.
-        Return ONLY strict JSON matching the schema with a concise 1-sentence bear/invalidation check.
+        Return ONLY strict JSON matching the schema: setup_quality is integer 0..3, confidence is number 0.0..1.0, and invalidation_check is a concise 1-sentence bear/invalidation check (<= 220 chars).
         Snapshot: \(compactSnapshot)
         """
 
@@ -141,12 +141,12 @@ public actor GeminiJudgeClient: AIJudgeClient {
             "properties": [
                 "regime": ["type": "string", "enum": ["trending", "mean_reverting", "high_vol", "crisis"]],
                 "direction": ["type": "string", "enum": ["long", "short", "neutral"]],
-                "setup_quality": ["type": "integer"],
-                "confidence": ["type": "number"],
+                "setup_quality": ["type": "integer", "minimum": 0, "maximum": 3],
+                "confidence": ["type": "number", "minimum": 0.0, "maximum": 1.0],
                 "risk_state": ["type": "string", "enum": ["safe", "near_limit", "reduce"]],
                 "agree": ["type": "boolean"],
                 "catalyst_bias": ["type": "string", "enum": ["bullish", "bearish", "neutral", "none"]],
-                "invalidation_check": ["type": "string"]
+                "invalidation_check": ["type": "string", "minLength": 1, "maxLength": 220]
             ]
         ]
 

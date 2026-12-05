@@ -319,3 +319,45 @@ public enum PositionSizeCalculator {
         }
     }
 }
+
+/// Locale-aware numeric input parser (Foundation-only) shared across Position Size Calculator
+/// and Broker Price Offsets so comma-decimal keyboards never strip 3-decimal fractional values by 1,000x.
+public enum LocaleDecimalParser {
+    public static func parse(_ raw: String, locale: Locale = .current) -> Double? {
+        var s = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "\u{00A0}", with: "")
+            .replacingOccurrences(of: "\u{202F}", with: "")
+        guard !s.isEmpty else { return nil }
+
+        let hasComma = s.contains(",")
+        let hasDot = s.contains(".")
+
+        if hasComma && hasDot {
+            if let lastComma = s.lastIndex(of: ","), let lastDot = s.lastIndex(of: ".") {
+                if lastComma > lastDot {
+                    s = s.replacingOccurrences(of: ".", with: "").replacingOccurrences(of: ",", with: ".")
+                } else {
+                    s = s.replacingOccurrences(of: ",", with: "")
+                }
+            }
+        } else if hasComma {
+            let parts = s.split(separator: ",", omittingEmptySubsequences: false)
+            if parts.count > 2 || locale.decimalSeparator == "." {
+                s = s.replacingOccurrences(of: ",", with: "")
+            } else {
+                s = s.replacingOccurrences(of: ",", with: ".")
+            }
+        } else if hasDot {
+            let parts = s.split(separator: ".", omittingEmptySubsequences: false)
+            if parts.count > 2 {
+                s = s.replacingOccurrences(of: ".", with: "")
+            }
+        }
+
+        guard let value = Double(s), value.isFinite else { return nil }
+        return value
+    }
+}
+

@@ -169,7 +169,7 @@ public actor LivePriceEngine {
 
     private var tradFiMode: TradFiLiveFeedMode = .autoStreamWithBackup
     private var cryptoMode: CryptoLiveFeedMode = .liveStream
-    private var isForegroundActive: Bool = true
+    private var isForegroundActive: Bool = false
     private var streamsRunning: Bool = false
 
     private var binanceWS: URLSessionWebSocketTask?
@@ -302,7 +302,7 @@ public actor LivePriceEngine {
         if !cryptoAssets.isEmpty {
             switch cryptoMode {
             case .liveStream:
-                startBinanceWebSocket(assets: cryptoAssets)
+                startBinanceWebSocket(assets: cryptoAssets, generation: myGen)
             case .poll3s:
                 startCryptoPolling(assets: cryptoAssets, intervalSeconds: 3.0)
             case .off:
@@ -314,17 +314,19 @@ public actor LivePriceEngine {
             switch tradFiMode {
             case .autoStreamWithBackup:
                 await startYahooStream(assets: tradFiAssets, allowPollBackup: true, generation: myGen)
-                if myGen != streamGeneration || !isForegroundActive {
+                if !isForegroundActive || !streamsRunning {
                     await yahooStream.disconnect()
                     return
                 }
+                if myGen != streamGeneration { return }
                 startTradFiPolling(assets: tradFiAssets, backupOnly: true)
             case .liveStreamOnly:
                 await startYahooStream(assets: tradFiAssets, allowPollBackup: false, generation: myGen)
-                if myGen != streamGeneration || !isForegroundActive {
+                if !isForegroundActive || !streamsRunning {
                     await yahooStream.disconnect()
                     return
                 }
+                if myGen != streamGeneration { return }
             case .poll10s:
                 startTradFiPolling(assets: tradFiAssets, backupOnly: false)
             case .off:
@@ -335,7 +337,7 @@ public actor LivePriceEngine {
 
     // MARK: - Crypto Binance Vision WebSocket & 3s REST Fallback
 
-    private func startBinanceWebSocket(assets: [AssetDescriptor]) {
+    private func startBinanceWebSocket(assets: [AssetDescriptor], generation myGen: UInt64) {
         let streams = assets.compactMap { $0.binanceSymbol?.lowercased() }.map { "\($0)@kline_1m" }
         guard !streams.isEmpty,
               let url = URL(string: "wss://data-stream.binance.vision/stream?streams=\(streams.joined(separator: "/"))")
@@ -354,8 +356,8 @@ public actor LivePriceEngine {
             while !Task.isCancelled {
                 guard let self else { return }
                 let connectedAt = Date().timeIntervalSince1970
-                let ws = await self.openBinanceSocket(url: url)
-                await self.startBinancePingLoop(ws: ws)
+                guard let ws = await self.openBinanceSocket(url: url, generation: myGen) else { return }
+                await self.startBinancePingLoop(ws: ws, generation: myGen)
 
                 var failed = false
                 while !Task.isCancelled {
@@ -383,6 +385,7 @@ public actor LivePriceEngine {
                     }
                 }
 
+                await self.stopBinancePingLoop(generation: myGen)
                 ws.cancel(with: .goingAway, reason: nil)
                 if Task.isCancelled { return }
                 if failed {
@@ -395,7 +398,8 @@ public actor LivePriceEngine {
         }
     }
 
-    private func openBinanceSocket(url: URL) -> URLSessionWebSocketTask {
+    private func openBinanceSocket(url: URL, generation myGen: UInt64) -> URLSessionWebSocketTask? {
+        guard isForegroundActive, streamsRunning, streamGeneration == myGen else { return nil }
         binanceWS?.cancel(with: .normalClosure, reason: nil)
         let ws = session.webSocketTask(with: url)
         binanceWS = ws
@@ -403,7 +407,8 @@ public actor LivePriceEngine {
         return ws
     }
 
-    private func startBinancePingLoop(ws: URLSessionWebSocketTask) {
+    private func startBinancePingLoop(ws: URLSessionWebSocketTask, generation myGen: UInt64) {
+        guard isForegroundActive, streamsRunning, streamGeneration == myGen else { return }
         binancePingTask?.cancel()
         binancePingTask = Task {
             while !Task.isCancelled {
@@ -412,6 +417,12 @@ public actor LivePriceEngine {
                 ws.sendPing { _ in }
             }
         }
+    }
+
+    private func stopBinancePingLoop(generation myGen: UInt64) {
+        guard streamGeneration == myGen else { return }
+        binancePingTask?.cancel()
+        binancePingTask = nil
     }
 
     private func startCryptoPolling(assets: [AssetDescriptor], intervalSeconds: TimeInterval) {
@@ -758,7 +769,7 @@ public final class LiveQuoteSlot {
 @Observable
 public final class LivePriceService {
     public private(set) var activeSymbols: [String] = []
-    public private(set) var isForegroundActive: Bool = true
+    public private(set) var isForegroundActive: Bool = false
     public var onQuoteReceived: ((LivePriceQuote) -> Void)?
 
     /// Non-observed slot registry so reading/creating a per-symbol `LiveQuoteSlot` inside SwiftUI `View.body`
@@ -772,7 +783,7 @@ public final class LivePriceService {
     @ObservationIgnored private var currentTradFiMode: TradFiLiveFeedMode = .autoStreamWithBackup
     @ObservationIgnored private var currentCryptoMode: CryptoLiveFeedMode = .liveStream
     @ObservationIgnored private var currentActiveSymbolsSet: Set<String> = []
-    @ObservationIgnored private var currentForegroundActive: Bool = true
+    @ObservationIgnored private var currentForegroundActive: Bool = false
 
     public init(http: any HTTPTransport = URLSessionHTTPClient()) {
         for asset in WatchlistDefaults.assets {

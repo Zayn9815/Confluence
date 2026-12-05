@@ -282,12 +282,13 @@ private struct BrokerPriceOffsetsCalibrationView: View {
                         .monospacedDigit()
                 }
 
+                let parsedBrokerPrice = Self.parseLocaleSafeDouble(brokerPriceText)
                 Button("Match to broker price") {
-                    guard let bp = Double(brokerPriceText), let feed = lastFeedPrice else { return }
+                    guard let bp = parsedBrokerPrice, bp > 0, let feed = lastFeedPrice else { return }
                     coordinator.settings.setBrokerOffset(bp - feed, for: selectedSymbol)
                     brokerPriceText = ""
                 }
-                .disabled(Double(brokerPriceText) == nil || lastFeedPrice == nil)
+                .disabled((parsedBrokerPrice ?? 0) <= 0 || lastFeedPrice == nil)
 
                 HStack {
                     Text("Or Direct Delta (+/-)")
@@ -298,12 +299,13 @@ private struct BrokerPriceOffsetsCalibrationView: View {
                         .monospacedDigit()
                 }
 
+                let parsedDirectDelta = Self.parseLocaleSafeDouble(manualOffsetText)
                 Button("Save Direct Offset") {
-                    guard let delta = Double(manualOffsetText) else { return }
+                    guard let delta = parsedDirectDelta else { return }
                     coordinator.settings.setBrokerOffset(delta, for: selectedSymbol)
                     manualOffsetText = ""
                 }
-                .disabled(Double(manualOffsetText) == nil)
+                .disabled(parsedDirectDelta == nil)
             } header: {
                 Text("Calibrate Symbol")
             } footer: {
@@ -353,5 +355,9 @@ private struct BrokerPriceOffsetsCalibrationView: View {
         .contentMargins(.bottom, 108, for: .scrollContent)
         .navigationTitle("Broker Price Offsets")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private static func parseLocaleSafeDouble(_ raw: String, locale: Locale = .current) -> Double? {
+        LocaleDecimalParser.parse(raw, locale: locale)
     }
 }

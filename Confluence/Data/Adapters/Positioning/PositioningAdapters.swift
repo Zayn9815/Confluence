@@ -314,11 +314,16 @@ public actor CFTCCOTAdapter {
             }
 
             let reportEpoch = date.timeIntervalSince1970
-            // Official CFTC publication is Friday 15:30 ET (~20:30 UTC), at least +2 days after report date (holiday-safe)
+            // Official CFTC publication is Friday 15:30 ET (~20:30 UTC), or next Monday 20:30 UTC on US federal holiday Fridays
             let utcCal = MarketHolidayCalendar.utcCalendar
             var candidate = utcCal.date(byAdding: .day, value: 2, to: date) ?? date.addingTimeInterval(2 * 86_400)
             while utcCal.component(.weekday, from: candidate) != 6 { // 6 == Friday
                 candidate = utcCal.date(byAdding: .day, value: 1, to: candidate) ?? candidate.addingTimeInterval(86_400)
+            }
+            let comps = utcCal.dateComponents([.year, .month, .day], from: candidate)
+            if let y = comps.year, let m = comps.month, let d = comps.day,
+               MarketHolidayCalendar.nyseHoliday(year: y, month: m, day: d)?.kind == .fullClose {
+                candidate = utcCal.date(byAdding: .day, value: 3, to: candidate) ?? candidate.addingTimeInterval(3 * 86_400)
             }
             let fridayReleaseEpoch = candidate.timeIntervalSince1970 + (20.5 * 3_600)
 

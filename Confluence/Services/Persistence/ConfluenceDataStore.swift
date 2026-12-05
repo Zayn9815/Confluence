@@ -169,40 +169,56 @@ public final class ConfluenceDataStore {
 
     // MARK: - Signals, Permanent Signal Deletion & Decoupled Outcomes
 
-    public func upsertSignal(_ signal: TradeSignal) {
-        guard let encoded = try? JSONEncoder().encode(signal) else { return }
+    @discardableResult
+    public func upsertSignal(_ signal: TradeSignal) -> TradeSignal {
         let fp = signal.fingerprint
         let descriptor = FetchDescriptor<PersistedSignalRecord>(
             predicate: #Predicate { $0.fingerprint == fp }
         )
         let stratCSV = signal.matchedStrategyIDs.map(\.rawValue).sorted().joined(separator: ",")
+        let signalToPersist: TradeSignal
         if let existing = try? context.fetch(descriptor).first {
+            let existingSignal = try? JSONDecoder().decode(TradeSignal.self, from: existing.signalJSON)
+            let existingGeneratedAt: TimeInterval = {
+                if let gen = existingSignal?.generatedAtEpochSeconds, gen.isFinite, gen > 0 {
+                    return gen
+                }
+                let createdTs = existing.createdAt.timeIntervalSince1970
+                return (createdTs.isFinite && createdTs > 0) ? createdTs : signal.generatedAtEpochSeconds
+            }()
+            signalToPersist = (existingGeneratedAt.isFinite && existingGeneratedAt > 0)
+                ? signal.withGeneratedAt(existingGeneratedAt)
+                : signal
+            guard let encoded = try? JSONEncoder().encode(signalToPersist) else { return signalToPersist }
             existing.signalJSON = encoded
-            existing.activeStrategyProfileKey = signal.activeStrategyProfileKey
+            existing.activeStrategyProfileKey = signalToPersist.activeStrategyProfileKey
             existing.enabledStrategyIDsCSV = stratCSV
-            existing.orderFlowStatus = signal.orderFlowStatus
+            existing.orderFlowStatus = signalToPersist.orderFlowStatus
         } else {
+            signalToPersist = signal
+            guard let encoded = try? JSONEncoder().encode(signalToPersist) else { return signalToPersist }
             let record = PersistedSignalRecord(
                 fingerprint: fp,
-                symbol: signal.symbol,
-                directionRaw: signal.direction.rawValue,
-                categoryRaw: signal.category.rawValue,
-                createdAt: Date(timeIntervalSince1970: signal.generatedAtEpochSeconds),
+                symbol: signalToPersist.symbol,
+                directionRaw: signalToPersist.direction.rawValue,
+                categoryRaw: signalToPersist.category.rawValue,
+                createdAt: Date(timeIntervalSince1970: signalToPersist.generatedAtEpochSeconds),
                 signalJSON: encoded,
-                activeStrategyProfileKey: signal.activeStrategyProfileKey,
+                activeStrategyProfileKey: signalToPersist.activeStrategyProfileKey,
                 enabledStrategyIDsCSV: stratCSV,
-                orderFlowStatus: signal.orderFlowStatus
+                orderFlowStatus: signalToPersist.orderFlowStatus
             )
             context.insert(record)
         }
 
         // Also record Strong & Trap setups into the structured Trade Ledger (hard crisis circuit-breaker)
-        if let lv = signal.levels,
-           signal.regime != .crisis,
-           (signal.category == .strongSignal || signal.category == .trapAlert) {
-            upsertTradeLedgerEntry(from: signal, levels: lv)
+        if let lv = signalToPersist.levels,
+           signalToPersist.regime != .crisis,
+           (signalToPersist.category == .strongSignal || signalToPersist.category == .trapAlert) {
+            upsertTradeLedgerEntry(from: signalToPersist, levels: lv)
         }
         try? context.save()
+        return signalToPersist
     }
 
     public func updateOutcome(_ outcome: SignalOutcomeRecord) {
@@ -1124,7 +1140,11 @@ public final class ConfluenceDataStore {
               let rawStr = String(data: raw, encoding: .utf8) else { return nil }
         let safe = SecretRedactor.redact(rawStr)
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("Confluence_Calibration_Export.json")
-        try? Data(safe.utf8).write(to: tmp, options: .atomic)
-        return tmp
+        do {
+            try Data(safe.utf8).write(to: tmp, options: .atomic)
+            return tmp
+        } catch {
+            return nil
+        }
     }
 }

@@ -466,7 +466,7 @@ public enum TrapEvaluationHelper {
         let safeATR = max(atrReference, trap.level * 0.002)
         let invalidationLevel = trap.extremePrice
         let future = subsequentClosedCandles
-            .filter { $0.isClosed && $0.openTimeEpochSeconds > trap.triggerEpochSeconds }
+            .filter { $0.isClosed && $0.openTimeEpochSeconds >= trap.triggerEpochSeconds }
             .sorted { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }
             .prefix(24)
 

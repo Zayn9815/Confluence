@@ -346,11 +346,14 @@ public enum TrendMomentumDetector {
     }
 
     public static func computeRVOL(candles: [Candle], lastIdx: Int, lookback: Int = 20) -> Double? {
-        guard lookback > 0, lastIdx >= 5, lastIdx < candles.count, let currentVol = candles[lastIdx].volume, currentVol > 0 else { return nil }
+        guard lookback > 0, lastIdx >= 5, lastIdx < candles.count,
+              let currentVol = candles[lastIdx].volume, currentVol.isFinite, currentVol > 0 else { return nil }
         let start = max(0, lastIdx - lookback)
-        let prior = candles[start..<lastIdx].compactMap(\.volume).filter { $0 > 0 }
+        let prior = candles[start..<lastIdx].compactMap(\.volume).filter { $0.isFinite && $0 > 0 }
         guard prior.count >= 5 else { return nil }
         let avg = prior.reduce(0, +) / Double(prior.count)
-        return avg > 0 ? currentVol / avg : nil
+        guard avg.isFinite, avg > 0 else { return nil }
+        let rvol = currentVol / avg
+        return rvol.isFinite ? rvol : nil
     }
 }
