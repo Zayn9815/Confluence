@@ -1441,8 +1441,9 @@ final class V15M2ServicesTests: XCTestCase {
             journalEntries: []
         )
 
+        let archiveData = try BackupArchiveService.encodeRedactedArchiveData(archive)
         let summary = try BackupArchiveService.restoreArchive(
-            archive,
+            from: archiveData,
             mode: .merge,
             settingsStore: settings,
             dataStore: store
