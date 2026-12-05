@@ -629,6 +629,53 @@ public struct TradeSignal: Codable, Sendable, Equatable, Hashable, Identifiable 
         )
     }
 
+    /// Returns a copy with an explicit `generatedAtEpochSeconds` so rescans/re-evaluations of an
+    /// existing fingerprint never overwrite its original first-seen generation timestamp.
+    public func withGeneratedAt(_ epochSeconds: TimeInterval) -> TradeSignal {
+        TradeSignal(
+            id: id,
+            fingerprint: fingerprint,
+            symbol: symbol,
+            displayName: displayName,
+            marketClass: marketClass,
+            timeframe: timeframe,
+            htfTimeframe: htfTimeframe,
+            category: category,
+            direction: direction,
+            trapDirection: trapDirection,
+            tier: tier,
+            confidencePercent: confidencePercent,
+            regime: regime,
+            riskState: riskState,
+            killzone: killzone,
+            htfBias: htfBias,
+            generatedAtEpochSeconds: epochSeconds,
+            barCloseEpochSeconds: barCloseEpochSeconds,
+            levels: levels,
+            alignedStrategies: alignedStrategies,
+            rejectionReasons: rejectionReasons,
+            psychologyReport: psychologyReport,
+            preNewsBadge: preNewsBadge,
+            postNewsCatalystBadge: postNewsCatalystBadge,
+            overlays: overlays,
+            recentCandles: recentCandles,
+            aiJudgment: aiJudgment,
+            aiConfirmed: aiConfirmed,
+            dataProvider: dataProvider,
+            isMarketClosedSnapshot: isMarketClosedSnapshot,
+            marketClosedReason: marketClosedReason,
+            strengthBreakdown: strengthBreakdown,
+            calibratedProbability: calibratedProbability,
+            calibrationSampleCount: calibrationSampleCount,
+            origin: origin,
+            matchedStrategyIDs: matchedStrategyIDs,
+            activeStrategyProfileKey: activeStrategyProfileKey,
+            orderFlowStatus: orderFlowStatus,
+            orderFlowSummary: orderFlowSummary,
+            narrative: narrative
+        )
+    }
+
     public func withOrigin(_ newOrigin: SignalOrigin) -> TradeSignal {
         TradeSignal(
             id: id,

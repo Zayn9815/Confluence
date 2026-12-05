@@ -317,7 +317,8 @@ private struct SignalValidityHeaderLeafView: View {
         let style = statusVisuals(for: assessment.status)
         let countdownText = TimeDisplayFormatter.formatValidityCountdown(remainingSeconds: assessment.remainingSeconds)
         let givenText = TimeDisplayFormatter.formatSignalGivenTime(
-            barCloseEpochSeconds: assessment.signalAnchorEpochSeconds,
+            generatedAtEpochSeconds: signal.generatedAtEpochSeconds,
+            barCloseEpochSeconds: signal.barCloseEpochSeconds,
             nowEpochSeconds: now,
             use24Hour: use24HourTime,
             useUTC: useUTCTimeZone

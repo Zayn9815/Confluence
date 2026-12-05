@@ -330,20 +330,20 @@ final class MasterUpgrade30mAndJournalTests: XCTestCase {
         XCTAssertEqual(trackingReconcile.status, .winTP1)
         XCTAssertTrue(trackingReconcile.isWinLocked)
 
-        // 7. 3-Section WinRateBreakdown & Crypto Order Flow Edge Delta (closed-candle resolved only; live_tick_tp2 excluded)
+        // 7. 3-Section WinRateBreakdown & Crypto Order Flow Edge Delta (includes live-tick Journal wins/losses)
         let stats = WinRateBreakdown.byJournalSection(entries: [t1, reconciledLoss, missedTP1, trackingReconcile])
         XCTAssertEqual(stats.count, 3)
         let strongStat = stats.first { $0.section == .strongSignals }
-        XCTAssertEqual(strongStat?.wins, 1) // trackingReconcile (.winTP1); t1 excluded as live_tick_tp2
+        XCTAssertEqual(strongStat?.wins, 2) // t1 (.winTP2) + trackingReconcile (.winTP1)
         XCTAssertEqual(strongStat?.losses, 1) // reconciledLoss (.loss)
-        XCTAssertEqual(strongStat?.totalResolved, 2)
+        XCTAssertEqual(strongStat?.totalResolved, 3)
 
         let weakStat = stats.first { $0.section == .weakAndFiltered }
         XCTAssertEqual(weakStat?.totalResolved, 0, "Expired entries must be excluded from Win Rate denominator")
         XCTAssertEqual(weakStat?.expiredCount, 1)
 
         let ofDelta = WinRateBreakdown.cryptoOrderFlowEdgeDelta(entries: [t1, reconciledLoss, trackingReconcile])
-        XCTAssertEqual(ofDelta.aligned.totalResolved, 2)
+        XCTAssertEqual(ofDelta.aligned.totalResolved, 3)
         XCTAssertTrue(ofDelta.isLowConfidence)
     }
 

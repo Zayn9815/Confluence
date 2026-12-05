@@ -106,11 +106,16 @@ public final class MarketScannerCoordinator {
     public var headlineCalibrationSummary: CalibrationSummary = PassiveOutcomeEvaluator.summarize(records: [], filter: .headlineFixed)
     public var calibrationSummary: CalibrationSummary = PassiveOutcomeEvaluator.summarize(records: [])
     public var confidenceCalibrator: ConfidenceCalibrator = .inactive
-    public var outcomeRecords: [SignalOutcomeRecord] = []
+    public var outcomeRecords: [SignalOutcomeRecord] = [] {
+        didSet { tradeLedgerVersion &+= 1 }
+    }
     public var outcomeBySignalId: [String: SignalOutcomeRecord] = [:]
     @ObservationIgnored private var reconciledOutcomes: [SignalOutcomeRecord] = []
     public var strategyBreakdowns: [StrategyDiagnosticBreakdown] = []
-    public var tradeLedger: [TradeLedgerSnapshot] = []
+    public var tradeLedger: [TradeLedgerSnapshot] = [] {
+        didSet { tradeLedgerVersion &+= 1 }
+    }
+    public private(set) var tradeLedgerVersion: Int = 0
     public var trapLogs: [TrapLogSnapshot] = []
     public var journalEntries: [JournalEntrySnapshot] = []
     public var journalSummary: JournalSummaryStats = JournalSummaryStats.compute(entries: [], totalSystemStrongSignals: 0)
@@ -928,17 +933,27 @@ public final class MarketScannerCoordinator {
 
             guard !Task.isCancelled else { return }
             if !evaluatedSymbols.isEmpty {
+                let existingGeneratedAtByFP: [String: TimeInterval] = Dictionary(
+                    self.signals.compactMap { existing -> (String, TimeInterval)? in
+                        guard existing.generatedAtEpochSeconds.isFinite, existing.generatedAtEpochSeconds > 0 else { return nil }
+                        return (existing.fingerprint, existing.generatedAtEpochSeconds)
+                    },
+                    uniquingKeysWith: { first, _ in first }
+                )
                 var bySymbol: [String: TradeSignal] = [:]
                 for sig in reevaluated {
-                    let calibratedSig: TradeSignal
+                    var calibratedSig: TradeSignal
                     if self.confidenceCalibrator.isActive,
                        let p = self.confidenceCalibrator.calibratedProbability(forRawScore: sig.confidencePercent) {
                         calibratedSig = sig.withCalibratedProbability(p, sampleCount: self.confidenceCalibrator.sampleCount)
                     } else {
                         calibratedSig = sig
                     }
-                    bySymbol[sig.symbol] = calibratedSig
-                    self.store.upsertSignal(calibratedSig)
+                    if let originalGenAt = existingGeneratedAtByFP[calibratedSig.fingerprint] {
+                        calibratedSig = calibratedSig.withGeneratedAt(originalGenAt)
+                    }
+                    let persistedSig = self.store.upsertSignal(calibratedSig)
+                    bySymbol[persistedSig.symbol] = persistedSig
                 }
                 // Replace matching-timeframe signals for ALL evaluated symbols (removing stale signals that now evaluate to nil)
                 var merged = self.signals.filter { !($0.timeframe == entryTF && evaluatedSymbols.contains($0.symbol)) }
@@ -1711,7 +1726,11 @@ public final class MarketScannerCoordinator {
                             }
                         }
 
-                        store.upsertSignal(signal)
+                        if let existingGenAt = self.signals.first(where: { $0.fingerprint == signal.fingerprint })?.generatedAtEpochSeconds,
+                           existingGenAt.isFinite, existingGenAt > 0 {
+                            signal = signal.withGeneratedAt(existingGenAt)
+                        }
+                        signal = store.upsertSignal(signal)
                         scannedSignals.append(signal)
 
                         if isNew && (signal.category == .strongSignal || signal.category == .trapAlert) {
@@ -1975,8 +1994,7 @@ public final class MarketScannerCoordinator {
         )
 
         if eval.verdict == .actionableSetup, let sig = eval.signal, sig.levels != nil {
-            let newsSignal = sig.withOrigin(.news)
-            store.upsertSignal(newsSignal)
+            let newsSignal = store.upsertSignal(sig.withOrigin(.news))
             return NewsTradeEvaluation(
                 symbol: eval.symbol,
                 newsBias: eval.newsBias,
@@ -2040,6 +2058,10 @@ public final class MarketScannerCoordinator {
             journalCoordinator.allEntries.map { ($0.id, $0) },
             uniquingKeysWith: { first, _ in first }
         )
+        let journalByCanonical = Dictionary(
+            journalCoordinator.allEntries.map { (CanonicalSignalKey.make(for: $0), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
 
         var fingerprints = Set<String>()
         for rec in outcomesByFP.values where rec.strategyIds.contains(strategyId) {
@@ -2051,16 +2073,47 @@ public final class MarketScannerCoordinator {
         for (fp, sig) in signalsByFP where sig.alignedStrategies.contains(where: { $0.id == strategyId }) && sig.levels != nil {
             fingerprints.insert(fp)
         }
-        for entry in journalCoordinator.allEntries where entry.matchedStrategyIDs.contains(strategyId) {
-            fingerprints.insert(entry.id)
+
+        let canonicalKeyForLedger: (TradeLedgerSnapshot) -> String? = { ledger in
+            let parts = ledger.fingerprint.split(separator: "|", omittingEmptySubsequences: false)
+            guard parts.count == 5,
+                  let cat = SignalCategory(rawValue: String(parts[2])),
+                  let bucket = Int(parts[4])
+            else { return nil }
+            let closedBar = TimeInterval(bucket) * ledger.timeframe.seconds
+            return CanonicalSignalKey.make(
+                symbol: ledger.symbol,
+                timeframe: ledger.timeframe,
+                category: cat,
+                direction: ledger.direction,
+                closedBarEpochSeconds: closedBar
+            )
         }
 
+        var matchedCanonicalKeys = Set<String>()
+        var matchedJournalIDs = Set<String>()
         var items: [StrategyTradeItem] = []
+
         for fp in fingerprints {
             let sig = signalsByFP[fp]
             let outcome = outcomesByFP[fp]
             let ledger = ledgerByFP[fp]
-            let journal = journalById[fp]
+            let canonicalKey: String? = sig.map { CanonicalSignalKey.make(for: $0) }
+                ?? outcome.flatMap { CanonicalSignalKey.make(for: $0) }
+                ?? ledger.flatMap(canonicalKeyForLedger)
+            let journal: TrackedJournalTrade? = journalById[fp]
+                ?? canonicalKey.flatMap { journalByCanonical[$0] }
+                ?? outcome.flatMap { out in
+                    journalCoordinator.allEntries.first { CanonicalSignalKey.legacyMatches(outcome: out, trade: $0) }
+                }
+
+            if let cKey = canonicalKey {
+                matchedCanonicalKeys.insert(cKey)
+            }
+            if let j = journal {
+                matchedCanonicalKeys.insert(CanonicalSignalKey.make(for: j))
+                matchedJournalIDs.insert(j.id)
+            }
 
             let resolvedLevels: TradeLevels?
             if let sLevels = sig?.levels {
@@ -2197,6 +2250,85 @@ public final class MarketScannerCoordinator {
                 exitEpochSeconds: exitEpoch,
                 alignedStrategyIDs: stratIDs,
                 sourceSignal: sig
+            ))
+        }
+
+        // Append genuine journal-only fallback rows (never duplicating entries already matched above)
+        for entry in journalCoordinator.allEntries where !entry.isLookaheadQuarantined && entry.matchedStrategyIDs.contains(strategyId) {
+            let cKey = CanonicalSignalKey.make(for: entry)
+            if matchedJournalIDs.contains(entry.id) || matchedCanonicalKeys.contains(cKey) || fingerprints.contains(entry.id) {
+                continue
+            }
+            matchedJournalIDs.insert(entry.id)
+            matchedCanonicalKeys.insert(cKey)
+
+            guard !entry.symbol.isEmpty else { continue }
+            let riskDist = abs(entry.entryPrice - entry.stopLoss)
+            let r1Dist = abs(entry.target1 - entry.entryPrice)
+            let r2Dist = abs(entry.target2 - entry.entryPrice)
+            let safeMid = max(entry.entryPrice, 1e-9)
+            let safeRisk = max(riskDist, 1e-9)
+            let levels = TradeLevels(
+                entryLow: entry.entryZoneLow,
+                entryHigh: entry.entryZoneHigh,
+                entryMid: entry.entryPrice,
+                stopLoss: entry.stopLoss,
+                tp1: entry.target1,
+                tp2: entry.target2,
+                riskPercent: (riskDist / safeMid) * 100.0,
+                reward1Percent: (r1Dist / safeMid) * 100.0,
+                reward2Percent: (r2Dist / safeMid) * 100.0,
+                riskRewardRatio: r1Dist / safeRisk,
+                tp2RiskRewardRatio: r2Dist / safeRisk,
+                isTP2Enabled: entry.isTP2Enabled
+            )
+
+            let status: TradeLedgerStatus
+            switch entry.status {
+            case .winTP2: status = .tp2Win
+            case .winTP1, .winTrackingTP2: status = .tp1Win
+            case .loss: status = .slLoss
+            case .expired: status = .expired
+            case .live: status = .open
+            case .pending: status = .pending
+            }
+
+            let category = CanonicalSignalKey.category(for: entry.section)
+            if let activeFilter = filter {
+                guard activeFilter.matchesCategory(category) else { continue }
+                if activeFilter.minimumConfidencePercent > 0 && entry.score + 1e-6 < activeFilter.minimumConfidencePercent {
+                    continue
+                }
+                if activeFilter.minimumRiskReward > 0 && levels.riskRewardRatio + 1e-6 < activeFilter.minimumRiskReward {
+                    continue
+                }
+                let isLegacyImmediateFill = entry.forensics?.fillTriggerType == "legacy_immediate_fill"
+                    || ((entry.status.isCountedWin || entry.status.isCountedLoss) && entry.filledAt == nil)
+                if activeFilter.excludeLegacyImmediateFill && isLegacyImmediateFill {
+                    continue
+                }
+                if status == .notFilled || status == .expired || status == .invalidated {
+                    continue
+                }
+            }
+
+            items.append(StrategyTradeItem(
+                fingerprint: entry.id,
+                symbol: entry.symbol,
+                displayName: WatchlistDefaults.descriptor(for: entry.symbol)?.displayName ?? entry.symbol,
+                marketClass: entry.assetClass,
+                timeframe: entry.timeframe,
+                direction: entry.direction,
+                category: category,
+                confidencePercent: entry.score,
+                levels: levels,
+                status: status,
+                netRMultiple: entry.realizedR ?? 0.0,
+                dataProvider: entry.forensics?.dataProvider ?? "Live Feed",
+                entryEpochSeconds: entry.signalBarTimestamp + entry.timeframe.seconds,
+                exitEpochSeconds: entry.closedAt,
+                alignedStrategyIDs: entry.matchedStrategyIDs.isEmpty ? [strategyId] : entry.matchedStrategyIDs,
+                sourceSignal: nil
             ))
         }
 

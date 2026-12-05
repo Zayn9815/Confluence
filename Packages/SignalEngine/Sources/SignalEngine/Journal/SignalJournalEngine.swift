@@ -1003,19 +1003,6 @@ public enum SignalJournalEngine {
                 return updated
             }
 
-            // Conservative Fill-Bar SL-Only invariant: never award TP1/TP2 on the same candle bucket where the trade filled
-            let isFillBarBucket: Bool = {
-                guard let fillAnchor = updated.forensics?.fillCandleTimestamp ?? updated.filledAt,
-                      fillAnchor.isFinite,
-                      updated.timeframe.seconds > 0 else { return false }
-                let fillBucket = LiveCandleAggregator.bucketOpenEpoch(for: fillAnchor, timeframe: updated.timeframe)
-                let nowBucket = LiveCandleAggregator.bucketOpenEpoch(for: now, timeframe: updated.timeframe)
-                return nowBucket <= fillBucket
-            }()
-            if isFillBarBucket {
-                return updated
-            }
-
             // TP1 reached -> lock WIN!
             if isTargetHit(price: livePrice, target: updated.target1, direction: updated.direction) {
                 updated.isWinLocked = true

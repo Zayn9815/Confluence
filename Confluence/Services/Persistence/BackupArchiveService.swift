@@ -228,19 +228,31 @@ public enum BackupArchiveService {
         let existingLedgerById: [String: TradeLedgerSnapshot] = (mode == .merge)
             ? Dictionary(dataStore.fetchTradeLedger(limit: 500).map { ($0.fingerprint, $0) }, uniquingKeysWith: { first, _ in first })
             : [:]
+        let existingOutcomesById: [String: SignalOutcomeRecord] = (mode == .merge)
+            ? Dictionary(dataStore.fetchOutcomeRecords().map { ($0.signalId, $0) }, uniquingKeysWith: { _, latest in latest })
+            : [:]
         for ledger in archive.tradeLedger {
-            if mode == .merge, let local = existingLedgerById[ledger.fingerprint], !local.status.isActive, ledger.status.isActive {
-                continue
+            if mode == .merge, ledger.status.isActive {
+                if let local = existingLedgerById[ledger.fingerprint], !local.status.isActive {
+                    continue
+                }
+                if let localOutcome = existingOutcomesById[ledger.fingerprint],
+                   localOutcome.status != .open && localOutcome.status != .pending {
+                    continue
+                }
             }
             dataStore.upsertTradeLedgerSnapshot(ledger)
         }
         var acceptedOutcomeCount = 0
         for outcome in archive.outcomes {
-            if mode == .merge,
-               (outcome.status == .open || outcome.status == .pending),
-               let local = existingLedgerById[outcome.signalId],
-               !local.status.isActive {
-                continue
+            if mode == .merge, (outcome.status == .open || outcome.status == .pending) {
+                if let local = existingLedgerById[outcome.signalId], !local.status.isActive {
+                    continue
+                }
+                if let localOutcome = existingOutcomesById[outcome.signalId],
+                   localOutcome.status != .open && localOutcome.status != .pending {
+                    continue
+                }
             }
             dataStore.updateOutcome(outcome)
             acceptedOutcomeCount += 1

@@ -357,31 +357,7 @@ private struct BrokerPriceOffsetsCalibrationView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    private static func parseLocaleSafeDouble(_ raw: String) -> Double? {
-        var s = raw
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: " ", with: "")
-            .replacingOccurrences(of: "\u{00A0}", with: "")
-        guard !s.isEmpty else { return nil }
-        let hasComma = s.contains(",")
-        let hasDot = s.contains(".")
-        if hasComma && hasDot {
-            if let lastComma = s.lastIndex(of: ","), let lastDot = s.lastIndex(of: ".") {
-                if lastComma > lastDot {
-                    s = s.replacingOccurrences(of: ".", with: "").replacingOccurrences(of: ",", with: ".")
-                } else {
-                    s = s.replacingOccurrences(of: ",", with: "")
-                }
-            }
-        } else if hasComma {
-            let parts = s.split(separator: ",", omittingEmptySubsequences: false)
-            if parts.count > 2 || (parts.count == 2 && parts[1].count == 3 && parts[0].count <= 3 && parts[0] != "0" && parts[0] != "-0") {
-                s = s.replacingOccurrences(of: ",", with: "")
-            } else {
-                s = s.replacingOccurrences(of: ",", with: ".")
-            }
-        }
-        guard let value = Double(s), value.isFinite else { return nil }
-        return value
+    private static func parseLocaleSafeDouble(_ raw: String, locale: Locale = .current) -> Double? {
+        LocaleDecimalParser.parse(raw, locale: locale)
     }
 }

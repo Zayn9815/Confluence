@@ -961,8 +961,8 @@ final class V15M2ServicesTests: XCTestCase {
         let tracked: Set<String> = ["EUR/USD", "XAU/USD", "BTC/USDT"]
         let pool = [validOldHighScore, validMidGold, validEur15m, invalidNewest]
 
-        // 1. Latest First sorts strictly by signal barCloseEpochSeconds (matching Given time) descending,
-        //    so a freshly scanned older bar (e.g. 1D/weekend barClose 15,000s ago) NEVER jumps above fresher signals.
+        // 1. Latest First sorts strictly by signal generatedAtEpochSeconds descending (matching Given time),
+        //    with barCloseEpochSeconds as secondary tiebreaker so latest-scan signals appear at the top.
         let latestAll = SignalFeedOrganizer.organize(
             signals: pool,
             quotesBySymbol: quotes,
@@ -977,7 +977,7 @@ final class V15M2ServicesTests: XCTestCase {
             nowEpochSeconds: now,
             sortOrder: .latest
         )
-        XCTAssertEqual(latestAll.entries.map(\.id), ["fp-eur-15m", "fp-valid-mid", "fp-valid-old", "fp-invalid-latest"])
+        XCTAssertEqual(latestAll.entries.map(\.id), ["fp-invalid-latest", "fp-eur-15m", "fp-valid-mid", "fp-valid-old"])
 
         // 2. Latest First + Active Only hides invalid while keeping latest remaining order
         let latestActiveOnly = SignalFeedOrganizer.organize(
@@ -1012,7 +1012,7 @@ final class V15M2ServicesTests: XCTestCase {
             nowEpochSeconds: now,
             sortOrder: .latest
         )
-        XCTAssertEqual(latestGrouped.entries.map(\.id), ["fp-eur-15m", "fp-valid-mid", "fp-invalid-latest"])
+        XCTAssertEqual(latestGrouped.entries.map(\.id), ["fp-invalid-latest", "fp-eur-15m", "fp-valid-mid"])
 
         // 4. Valid First preserves validity ranking with valid highest-score on top & invalid sunk
         let validFirst = SignalFeedOrganizer.organize(
@@ -1207,6 +1207,412 @@ final class V15M2ServicesTests: XCTestCase {
         XCTAssertEqual(allBreakdown?.wins, 1)
         XCTAssertEqual(allBreakdown?.losses, 1)
         XCTAssertEqual(allBreakdown?.winRate ?? -1, 0.5, accuracy: 1e-6)
+    }
+
+    @MainActor
+    func testStrategyTradesDeduplicatesFingerprintAndCanonicalJournalEntries() {
+        let store = ConfluenceDataStore(inMemory: true)
+        let settings = AppSettingsStore()
+        let barClose: TimeInterval = 1_781_100_000
+        let barOpen: TimeInterval = barClose - 3_600
+
+        let levels = TradeLevels(
+            entryLow: 99.8,
+            entryHigh: 100.2,
+            entryMid: 100.0,
+            stopLoss: 99.0,
+            tp1: 102.0,
+            tp2: 103.5,
+            riskPercent: 1.0,
+            reward1Percent: 2.0,
+            reward2Percent: 3.5,
+            riskRewardRatio: 2.0,
+            tp2RiskRewardRatio: 3.5,
+            isTP2Enabled: true
+        )
+        let psych = PsychologyReport(
+            signalCategory: .strongSignal,
+            proDirection: .long,
+            retailCrowdDirection: .short,
+            provenanceBadge: "Test",
+            whatHappened: "Dedup test",
+            beginnerPsychology: "B",
+            proPsychology: "P",
+            behavioralBadges: [],
+            evidence: []
+        )
+        let bosContrib = StrategyContribution(
+            id: StrategyID.ictBos.rawValue,
+            name: "ICT BOS",
+            group: .ictSmc,
+            direction: .long,
+            weight: 1.0,
+            historicalWinRate: 0.6,
+            detail: "BOS"
+        )
+
+        let fp = ConfluenceScorer.makeFingerprint(
+            symbol: "BTC/USDT",
+            timeframe: .h1,
+            category: .strongSignal,
+            direction: .long,
+            barCloseEpochSeconds: barClose
+        )
+        let sig = TradeSignal(
+            id: fp,
+            fingerprint: fp,
+            symbol: "BTC/USDT",
+            displayName: "Bitcoin",
+            marketClass: .crypto,
+            timeframe: .h1,
+            htfTimeframe: .h4,
+            category: .strongSignal,
+            direction: .long,
+            tier: .highConviction,
+            confidencePercent: 84.0,
+            regime: .trending,
+            riskState: .safe,
+            killzone: .newYork,
+            htfBias: .long,
+            generatedAtEpochSeconds: barClose + 45,
+            barCloseEpochSeconds: barClose,
+            levels: levels,
+            alignedStrategies: [bosContrib],
+            rejectionReasons: [],
+            psychologyReport: psych,
+            dataProvider: "Binance",
+            matchedStrategyIDs: [.ictBos]
+        )
+        store.upsertSignal(sig)
+
+        let outcome = SignalOutcomeRecord(
+            signalId: fp,
+            symbol: sig.symbol,
+            marketClass: .crypto,
+            category: .strongSignal,
+            direction: .long,
+            predictedProbability: 0.84,
+            status: .hitTP1,
+            netReturnPercent: 2.0,
+            rMultiple: 1.9,
+            strategyIds: [StrategyID.ictBos.rawValue],
+            hadMacroCatalyst: false,
+            resolvedAtEpochSeconds: barClose + 7_200,
+            timeframe: .h1,
+            riskRewardRatio: 2.0,
+            entryBarCloseEpochSeconds: barClose,
+            lifecycleStatus: .resolved,
+            filledAtEpochSeconds: barClose + 3_600,
+            fillWindowBars: 12,
+            isLegacyImmediateFill: false
+        )
+        store.updateOutcome(outcome)
+
+        let canonicalKey = CanonicalSignalKey.make(for: sig)
+        let matchingJournal = TrackedJournalTrade(
+            id: canonicalKey,
+            symbol: sig.symbol,
+            assetClass: .crypto,
+            timeframe: .h1,
+            direction: .long,
+            section: .strongSignals,
+            status: .winTP1,
+            score: 84.0,
+            signalBarTimestamp: barOpen,
+            entryZoneLow: levels.entryLow,
+            entryZoneHigh: levels.entryHigh,
+            entryPrice: levels.entryMid,
+            fillPrice: levels.entryMid,
+            stopLoss: levels.stopLoss,
+            target1: levels.tp1,
+            target2: levels.tp2,
+            isTP2Enabled: true,
+            currentPrice: levels.tp1,
+            realizedR: 1.9,
+            isWinLocked: true,
+            createdAt: barClose + 45,
+            filledAt: barClose + 3_600,
+            tp1HitAt: barClose + 7_200,
+            closedAt: barClose + 7_200,
+            lastEvaluatedAt: barClose + 7_200,
+            matchedStrategyIDs: [StrategyID.ictBos.rawValue],
+            canonicalKey: canonicalKey
+        )
+        // Also add an expired journal-only row that must be excluded under Counted filter
+        let expiredCanonical = CanonicalSignalKey.make(
+            symbol: "ETH/USDT",
+            timeframe: .h1,
+            section: .strongSignals,
+            direction: .long,
+            closedBarEpochSeconds: barClose + 3_600
+        )
+        let expiredJournalOnly = TrackedJournalTrade(
+            id: expiredCanonical,
+            symbol: "ETH/USDT",
+            assetClass: .crypto,
+            timeframe: .h1,
+            direction: .long,
+            section: .strongSignals,
+            status: .expired,
+            score: 81.0,
+            signalBarTimestamp: barClose,
+            entryZoneLow: levels.entryLow,
+            entryZoneHigh: levels.entryHigh,
+            entryPrice: levels.entryMid,
+            stopLoss: levels.stopLoss,
+            target1: levels.tp1,
+            target2: levels.tp2,
+            isTP2Enabled: true,
+            currentPrice: levels.entryMid,
+            createdAt: barClose + 3_620,
+            closedAt: barClose + 7_200,
+            lastEvaluatedAt: barClose + 7_200,
+            matchedStrategyIDs: [StrategyID.ictBos.rawValue],
+            canonicalKey: expiredCanonical
+        )
+        _ = store.upsertTrackedJournalEntries([matchingJournal, expiredJournalOnly])
+
+        let coordinator = MarketScannerCoordinator(settings: settings, store: store)
+        let countedFilter = settings.buildCalibrationFilterConfig()
+        let trades = coordinator.trades(forStrategyId: StrategyID.ictBos.rawValue, filter: countedFilter)
+        XCTAssertEqual(trades.count, 1, "Matching makeFingerprint signal/outcome and CanonicalSignalKey journal entry must deduplicate to 1 row")
+        XCTAssertEqual(trades.first?.fingerprint, fp)
+    }
+
+    @MainActor
+    func testBackupMergeDoesNotRegressResolvedOutcomeWhenSignalAndLedgerDeleted() throws {
+        let store = ConfluenceDataStore(inMemory: true)
+        let settings = AppSettingsStore()
+        let base: TimeInterval = 1_781_100_000
+        let fp = "BTC/USDT|1H|Strong Signal|Long|494750"
+
+        // Only a decoupled PersistedOutcomeRecord (.hitTP1) exists locally (signal card & ledger row deleted)
+        let resolvedLocal = SignalOutcomeRecord(
+            signalId: fp,
+            symbol: "BTC/USDT",
+            marketClass: .crypto,
+            category: .strongSignal,
+            direction: .long,
+            predictedProbability: 0.82,
+            status: .hitTP1,
+            netReturnPercent: 2.0,
+            rMultiple: 1.9,
+            strategyIds: [StrategyID.ictBos.rawValue],
+            hadMacroCatalyst: false,
+            resolvedAtEpochSeconds: base + 7_200,
+            timeframe: .h1,
+            riskRewardRatio: 2.0,
+            entryBarCloseEpochSeconds: base,
+            lifecycleStatus: .resolved,
+            filledAtEpochSeconds: base + 3_600,
+            fillWindowBars: 12,
+            isLegacyImmediateFill: false
+        )
+        store.updateOutcome(resolvedLocal)
+
+        // Older backup contains the same signalId as .open (stale state)
+        let staleBackupOutcome = SignalOutcomeRecord(
+            signalId: fp,
+            symbol: "BTC/USDT",
+            marketClass: .crypto,
+            category: .strongSignal,
+            direction: .long,
+            predictedProbability: 0.82,
+            status: .open,
+            netReturnPercent: 0.0,
+            rMultiple: 0.0,
+            strategyIds: [StrategyID.ictBos.rawValue],
+            hadMacroCatalyst: false,
+            resolvedAtEpochSeconds: nil,
+            timeframe: .h1,
+            riskRewardRatio: 2.0,
+            entryBarCloseEpochSeconds: base,
+            lifecycleStatus: .filled,
+            filledAtEpochSeconds: base + 3_600,
+            fillWindowBars: 12,
+            isLegacyImmediateFill: false
+        )
+        let archive = ConfluenceBackupArchive(
+            appVersion: "2.0.0",
+            settings: settings.payload,
+            signals: [],
+            outcomes: [staleBackupOutcome],
+            tradeLedger: [],
+            journalEntries: []
+        )
+
+        let summary = try BackupArchiveService.restoreArchive(
+            archive,
+            mode: .merge,
+            settingsStore: settings,
+            dataStore: store
+        )
+        XCTAssertEqual(summary.outcomesImported, 0)
+        let persisted = store.fetchOutcomeRecords().first { $0.signalId == fp }
+        XCTAssertEqual(persisted?.status, .hitTP1, ".merge must never regress a resolved PersistedOutcomeRecord back to .open")
+    }
+
+    @MainActor
+    func testSignalGivenTimeUpsertPreservationAndLatestFirstGenerationOrder() {
+        // (a) formatSignalGivenTime uses generatedAtEpochSeconds when valid and falls back to barCloseEpochSeconds when <= 0
+        let barClose: TimeInterval = 1_781_100_000   // 2026-06-10 14:00:00 UTC
+        let generatedAt: TimeInterval = 1_781_100_600 // 2026-06-10 14:10:00 UTC
+        let now: TimeInterval = generatedAt + 720     // 14:22:00 UTC (12m after generation, 22m after bar close)
+
+        let fromGenerated = TimeDisplayFormatter.formatSignalGivenTime(
+            generatedAtEpochSeconds: generatedAt,
+            barCloseEpochSeconds: barClose,
+            nowEpochSeconds: now,
+            use24Hour: true,
+            useUTC: true
+        )
+        XCTAssertEqual(fromGenerated, "Given 14:10 UTC (12m ago)")
+
+        let fallbackZero = TimeDisplayFormatter.formatSignalGivenTime(
+            generatedAtEpochSeconds: 0,
+            barCloseEpochSeconds: barClose,
+            nowEpochSeconds: now,
+            use24Hour: true,
+            useUTC: true
+        )
+        XCTAssertEqual(fallbackZero, "Given 14:00 UTC (22m ago)")
+
+        let fallbackNaN = TimeDisplayFormatter.formatSignalGivenTime(
+            generatedAtEpochSeconds: .nan,
+            barCloseEpochSeconds: barClose,
+            nowEpochSeconds: now,
+            use24Hour: true,
+            useUTC: true
+        )
+        XCTAssertEqual(fallbackNaN, "Given 14:00 UTC (22m ago)")
+
+        // (b) Re-upserting an existing fingerprint preserves original generatedAtEpochSeconds
+        let store = ConfluenceDataStore(inMemory: true)
+        let levels = TradeLevels(
+            entryLow: 99.8,
+            entryHigh: 100.2,
+            entryMid: 100.0,
+            stopLoss: 99.0,
+            tp1: 102.0,
+            tp2: 103.5,
+            riskPercent: 1.0,
+            reward1Percent: 2.0,
+            reward2Percent: 3.5,
+            riskRewardRatio: 2.0,
+            tp2RiskRewardRatio: 3.5,
+            isTP2Enabled: true
+        )
+        let psych = PsychologyReport(
+            signalCategory: .strongSignal,
+            proDirection: .long,
+            retailCrowdDirection: .short,
+            provenanceBadge: "Test",
+            whatHappened: "Timestamp preservation",
+            beginnerPsychology: "B",
+            proPsychology: "P",
+            behavioralBadges: [],
+            evidence: []
+        )
+        let firstScanSig = TradeSignal(
+            id: "fp-preserve-gen",
+            fingerprint: "fp-preserve-gen",
+            symbol: "EUR/USD",
+            displayName: "EUR/USD",
+            marketClass: .forex,
+            timeframe: .h1,
+            htfTimeframe: .h4,
+            category: .strongSignal,
+            direction: .long,
+            tier: .highConviction,
+            confidencePercent: 80.0,
+            regime: .trending,
+            riskState: .safe,
+            killzone: .newYork,
+            htfBias: .long,
+            generatedAtEpochSeconds: generatedAt,
+            barCloseEpochSeconds: barClose,
+            levels: levels,
+            alignedStrategies: [],
+            rejectionReasons: [],
+            psychologyReport: psych,
+            dataProvider: "TestFeed"
+        )
+        store.upsertSignal(firstScanSig)
+
+        let rescanSig = firstScanSig.withGeneratedAt(generatedAt + 1_800)
+        let returned = store.upsertSignal(rescanSig)
+        XCTAssertEqual(returned.generatedAtEpochSeconds, generatedAt, accuracy: 1e-6)
+        let fetched = store.fetchSignals(limit: 10).first { $0.fingerprint == "fp-preserve-gen" }
+        XCTAssertEqual(fetched?.generatedAtEpochSeconds ?? 0, generatedAt, accuracy: 1e-6)
+
+        // (c) Latest First places a newer generatedAtEpochSeconds above an older one with identical barCloseEpochSeconds
+        let olderSameBar = TradeSignal(
+            id: "fp-same-bar-older",
+            fingerprint: "fp-same-bar-older",
+            symbol: "EUR/USD",
+            displayName: "EUR/USD",
+            marketClass: .forex,
+            timeframe: .h4,
+            htfTimeframe: .d1,
+            category: .strongSignal,
+            direction: .long,
+            tier: .highConviction,
+            confidencePercent: 85.0,
+            regime: .trending,
+            riskState: .safe,
+            killzone: .newYork,
+            htfBias: .long,
+            generatedAtEpochSeconds: barClose + 60,
+            barCloseEpochSeconds: barClose,
+            levels: levels,
+            alignedStrategies: [],
+            rejectionReasons: [],
+            psychologyReport: psych,
+            dataProvider: "TestFeed"
+        )
+        let newerSameBar = TradeSignal(
+            id: "fp-same-bar-newer",
+            fingerprint: "fp-same-bar-newer",
+            symbol: "GBP/USD",
+            displayName: "GBP/USD",
+            marketClass: .forex,
+            timeframe: .h4,
+            htfTimeframe: .d1,
+            category: .strongSignal,
+            direction: .long,
+            tier: .highConviction,
+            confidencePercent: 78.0,
+            regime: .trending,
+            riskState: .safe,
+            killzone: .newYork,
+            htfBias: .long,
+            generatedAtEpochSeconds: barClose + 600,
+            barCloseEpochSeconds: barClose,
+            levels: levels,
+            alignedStrategies: [],
+            rejectionReasons: [],
+            psychologyReport: psych,
+            dataProvider: "TestFeed"
+        )
+        let quotes: [String: LivePriceQuote] = [
+            "EUR/USD": LivePriceQuote(symbol: "EUR/USD", price: 100.0, asOfEpochSeconds: now - 5, sourceLabel: "Test", isStreaming: true),
+            "GBP/USD": LivePriceQuote(symbol: "GBP/USD", price: 100.0, asOfEpochSeconds: now - 5, sourceLabel: "Test", isStreaming: true)
+        ]
+        let organized = SignalFeedOrganizer.organize(
+            signals: [olderSameBar, newerSameBar],
+            quotesBySymbol: quotes,
+            trackedSymbols: ["EUR/USD", "GBP/USD"],
+            calendarEvents: [],
+            journalStatusByCanonical: [:],
+            outcomeByFingerprint: [:],
+            configuredMinimumRiskReward: 2.0,
+            activeOnly: false,
+            groupByPair: false,
+            selectedTimeframeBySymbol: [:],
+            nowEpochSeconds: now,
+            sortOrder: .latest
+        )
+        XCTAssertEqual(organized.entries.map(\.id), ["fp-same-bar-newer", "fp-same-bar-older"])
     }
 }
 

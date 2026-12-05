@@ -59,6 +59,7 @@ public final class SignalJournalCoordinator {
     public private(set) var sectionStats: [JournalSectionStat] = WinRateBreakdown.byJournalSection(entries: [])
     public private(set) var suppressedSignals: [SuppressedSignalEvent] = []
     public private(set) var timestampInvariantViolations: Int = 0
+    public private(set) var journalMutationVersion: Int = 0
 
     public var onStatsChanged: (() -> Void)?
     public var onDiagnosticWarning: ((String) -> Void)?
@@ -725,6 +726,7 @@ public final class SignalJournalCoordinator {
     private func applyEntries(_ entries: [TrackedJournalTrade]) {
         let sorted = entries.sorted { $0.createdAt > $1.createdAt }
         self.allEntries = sorted
+        self.journalMutationVersion &+= 1
         let openIDs = Set(sorted.filter(\.status.isOpen).map(\.id))
         liveEntryShadowById = liveEntryShadowById.filter { openIDs.contains($0.key) }
         for entry in sorted where entry.status.isOpen {

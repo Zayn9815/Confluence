@@ -4,7 +4,7 @@ import XCTest
 
 final class ForensicAuditRegressionTests: XCTestCase {
 
-    func testA1_01_EvaluateLiveTickEnforcesFillBarSLOnlyGuard() {
+    func testA1_01_LiveTickLocksTP1ImmediatelyWhileClosedBarReconcileEnforcesFillBarSLOnly() {
         let barOpen: TimeInterval = 1_760_000_000
         let created: TimeInterval = barOpen + 3_600
         let levels = TradeLevels(
@@ -72,7 +72,9 @@ final class ForensicAuditRegressionTests: XCTestCase {
             orderFlowSummary: nil
         )
 
-        guard var trade = SignalJournalEngine.createEntry(
+        // 1. Causal post-fill live tick hitting TP1 locks WIN immediately (even within fill candle bucket),
+        //    and a subsequent drop below SL locks .winTP1 (never .loss).
+        guard var liveTrade = SignalJournalEngine.createEntry(
             from: sig,
             section: .strongSignals,
             currentPrice: 100.0,
@@ -80,17 +82,43 @@ final class ForensicAuditRegressionTests: XCTestCase {
         ) else {
             return XCTFail("Expected immediate live entry")
         }
-        XCTAssertEqual(trade.status, .live)
+        XCTAssertEqual(liveTrade.status, .live)
 
-        // Same-bar TP1 spike MUST NOT lock a win on the fill candle
-        trade = SignalJournalEngine.evaluateLiveTick(entry: trade, livePrice: 105.0, now: created + 300)
-        XCTAssertEqual(trade.status, .live)
-        XCTAssertFalse(trade.isWinLocked)
+        liveTrade = SignalJournalEngine.evaluateLiveTick(entry: liveTrade, livePrice: 105.0, now: created + 300)
+        XCTAssertEqual(liveTrade.status, .winTrackingTP2)
+        XCTAssertTrue(liveTrade.isWinLocked)
 
-        // Same-bar reversal to SL MUST record a loss
-        trade = SignalJournalEngine.evaluateLiveTick(entry: trade, livePrice: 97.5, now: created + 600)
-        XCTAssertEqual(trade.status, .loss)
-        XCTAssertFalse(trade.isWinLocked)
+        liveTrade = SignalJournalEngine.evaluateLiveTick(entry: liveTrade, livePrice: 97.5, now: created + 600)
+        XCTAssertEqual(liveTrade.status, .winTP1)
+        XCTAssertTrue(liveTrade.isWinLocked)
+
+        // 2. Closed-bar reconcile MUST still enforce the fill-bar SL-only rule (never award TP1 on fill candle)
+        guard let pending = SignalJournalEngine.createEntry(
+            from: sig,
+            section: .strongSignals,
+            currentPrice: 101.0,
+            now: created + 60
+        ) else {
+            return XCTFail("Expected pending entry")
+        }
+        let fillAndTP1Bar = Candle(
+            openTimeEpochSeconds: created,
+            closeTimeEpochSeconds: created + 3_600,
+            open: 101.0,
+            high: 105.0,
+            low: 99.9,
+            close: 104.5,
+            volume: 200,
+            isClosed: true
+        )
+        let reconciled = SignalJournalEngine.reconcile(
+            entry: pending,
+            againstClosedCandles: [fillAndTP1Bar],
+            livePrice: nil,
+            now: created + 3_600
+        )
+        XCTAssertEqual(reconciled.status, .live)
+        XCTAssertFalse(reconciled.isWinLocked)
     }
 
     func testP0_3_SynthesizeTrapLevelsPreservesMinimumRiskReward() {
@@ -257,5 +285,30 @@ final class ForensicAuditRegressionTests: XCTestCase {
         } else {
             XCTFail("Single bad spike after delayed closed-bucket ticks must still be rejected")
         }
+    }
+
+    func testLocaleDecimalParserCommaAndDotLocales() {
+        let de = Locale(identifier: "de_DE")
+        let us = Locale(identifier: "en_US")
+
+        // Single comma in comma-decimal locale -> decimal separator (never 1,000x stripped)
+        XCTAssertEqual(LocaleDecimalParser.parse("154,325", locale: de) ?? -1, 154.325, accuracy: 1e-6)
+        XCTAssertEqual(LocaleDecimalParser.parse("1,385", locale: de) ?? -1, 1.385, accuracy: 1e-6)
+        XCTAssertEqual(LocaleDecimalParser.parse("-1,250", locale: de) ?? 0, -1.25, accuracy: 1e-6)
+        XCTAssertEqual(LocaleDecimalParser.parse("10,000", locale: de) ?? -1, 10.0, accuracy: 1e-6)
+        XCTAssertEqual(LocaleDecimalParser.parse("1,000,000", locale: de) ?? -1, 1_000_000.0, accuracy: 1e-6)
+
+        // Dot-decimal locale -> comma treated as thousands grouping
+        XCTAssertEqual(LocaleDecimalParser.parse("154,325", locale: us) ?? -1, 154_325.0, accuracy: 1e-6)
+        XCTAssertEqual(LocaleDecimalParser.parse("1,385", locale: us) ?? -1, 1_385.0, accuracy: 1e-6)
+        XCTAssertEqual(LocaleDecimalParser.parse("-1,250", locale: us) ?? 0, -1_250.0, accuracy: 1e-6)
+        XCTAssertEqual(LocaleDecimalParser.parse("10,000", locale: us) ?? -1, 10_000.0, accuracy: 1e-6)
+        XCTAssertEqual(LocaleDecimalParser.parse("1,000,000", locale: us) ?? -1, 1_000_000.0, accuracy: 1e-6)
+
+        // Mixed dot & comma parsed unambiguously by last separator in both locales
+        XCTAssertEqual(LocaleDecimalParser.parse("1,234.56", locale: de) ?? -1, 1_234.56, accuracy: 1e-6)
+        XCTAssertEqual(LocaleDecimalParser.parse("1,234.56", locale: us) ?? -1, 1_234.56, accuracy: 1e-6)
+        XCTAssertEqual(LocaleDecimalParser.parse("1.234,56", locale: de) ?? -1, 1_234.56, accuracy: 1e-6)
+        XCTAssertEqual(LocaleDecimalParser.parse("1.234,56", locale: us) ?? -1, 1_234.56, accuracy: 1e-6)
     }
 }

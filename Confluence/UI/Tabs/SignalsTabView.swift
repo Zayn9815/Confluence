@@ -115,12 +115,13 @@ public enum SignalFeedOrganizer {
         return out
     }
 
-    /// Canonical chronological anchor matching `TradeValidityEvaluator` and the card's `Given ...` timestamp.
+    /// Canonical chronological anchor matching the card's `Given ...` generation timestamp,
+    /// falling back to `barCloseEpochSeconds` ONLY when `generatedAtEpochSeconds` is non-finite or `<= 0`.
     private static func effectiveSignalTimestamp(for signal: TradeSignal) -> TimeInterval {
-        if signal.barCloseEpochSeconds.isFinite && signal.barCloseEpochSeconds > 0 {
-            return signal.barCloseEpochSeconds
+        if signal.generatedAtEpochSeconds.isFinite && signal.generatedAtEpochSeconds > 0 {
+            return signal.generatedAtEpochSeconds
         }
-        return signal.generatedAtEpochSeconds
+        return signal.barCloseEpochSeconds
     }
 
     /// Organizes signals by user-selected order (`latest` generated timestamp first vs. live `validity` ranking),
@@ -199,8 +200,8 @@ public enum SignalFeedOrganizer {
                 if abs(lhsAnchor - rhsAnchor) > 1e-6 {
                     return lhsAnchor > rhsAnchor
                 }
-                if abs(lhs.signal.generatedAtEpochSeconds - rhs.signal.generatedAtEpochSeconds) > 1e-6 {
-                    return lhs.signal.generatedAtEpochSeconds > rhs.signal.generatedAtEpochSeconds
+                if abs(lhs.signal.barCloseEpochSeconds - rhs.signal.barCloseEpochSeconds) > 1e-6 {
+                    return lhs.signal.barCloseEpochSeconds > rhs.signal.barCloseEpochSeconds
                 }
                 if lhs.status.sortRank != rhs.status.sortRank {
                     return lhs.status.sortRank < rhs.status.sortRank

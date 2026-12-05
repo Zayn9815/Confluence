@@ -801,8 +801,7 @@ final class TradeValidityEvaluatorTests: XCTestCase {
 
         // 1. Live-tick fill & TP1 hit MUST NOT leak into PassiveOutcomeEvaluator or ConfidenceCalibrator
         let tickFilled = SignalJournalEngine.evaluateLiveTick(entry: pending, livePrice: 100.0, now: base + 4_000)
-        // base + 4_000 = 1_760_004_000 (exact 1H bucket boundary); next 1H bucket starts at base + 7_600 (1_760_007_600)
-        let tickTP1 = SignalJournalEngine.evaluateLiveTick(entry: tickFilled, livePrice: 102.5, now: base + 7_800)
+        let tickTP1 = SignalJournalEngine.evaluateLiveTick(entry: tickFilled, livePrice: 102.5, now: base + 4_500)
         XCTAssertEqual(tickTP1.status, .winTrackingTP2)
         XCTAssertTrue(tickTP1.isLiveTickDrivenResolution)
 

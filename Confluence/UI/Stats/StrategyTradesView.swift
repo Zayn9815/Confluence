@@ -117,8 +117,8 @@ public struct StrategyTradesView: View {
             .onAppear { reloadCachedTrades() }
             .onChange(of: scope) { _, _ in reloadCachedTrades() }
             .onChange(of: coordinator.calibrationSummary.resolvedSignals) { _, _ in reloadCachedTrades() }
-            .onChange(of: coordinator.tradeLedger.count) { _, _ in reloadCachedTrades() }
-            .onChange(of: coordinator.journalCoordinator.allEntries.count) { _, _ in reloadCachedTrades() }
+            .onChange(of: coordinator.tradeLedgerVersion) { _, _ in reloadCachedTrades() }
+            .onChange(of: coordinator.journalCoordinator.journalMutationVersion) { _, _ in reloadCachedTrades() }
             .onChange(of: configuredFilter) { _, _ in reloadCachedTrades() }
 
             if let stats = breakdown {
