@@ -369,8 +369,8 @@ public enum TradeLevelCalculator {
 
         let maxTP1RR: Double = (timeframe == .m15 || timeframe == .m30) ? 2.25 : 3.5
         let maxTP2RR: Double = (timeframe == .m15 || timeframe == .m30) ? 3.25 : 4.5
-        let tp1Dist = min(max(riskDistance * 2.0, safeATR * 1.2), min(riskDistance * maxTP1RR, safeATR * (atrTP2Multiplier * 0.7)))
-        let tp2Dist = min(max(tp1Dist + riskDistance * 0.5, riskDistance * min(3.2, maxTP2RR)), min(riskDistance * maxTP2RR, safeATR * atrTP2Multiplier))
+        let tp1Dist = max(riskDistance * 1.5, min(max(riskDistance * 2.0, safeATR * 1.2), min(riskDistance * maxTP1RR, safeATR * (atrTP2Multiplier * 0.7))))
+        let tp2Dist = max(tp1Dist + riskDistance * 0.5, min(max(tp1Dist + riskDistance * 0.5, riskDistance * min(3.2, maxTP2RR)), min(riskDistance * maxTP2RR, safeATR * atrTP2Multiplier)))
 
         let tp1: Double
         let tp2: Double

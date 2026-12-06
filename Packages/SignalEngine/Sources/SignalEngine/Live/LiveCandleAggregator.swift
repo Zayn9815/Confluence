@@ -84,6 +84,11 @@ public struct LiveCandleAggregator: Sendable, Equatable {
             return .rejected(reason: "Out-of-order tick timestamp")
         }
 
+        let bucketOpen = Self.bucketOpenEpoch(for: tick.epochSeconds, timeframe: timeframe)
+        if let minOpen = minAllowedOpenEpochSeconds, bucketOpen < minOpen {
+            return .rejected(reason: "Delayed tick falls inside an already-closed candle bucket")
+        }
+
         if let ref = lastValidPrice, ref > 0 {
             let deviation = abs(tick.price - ref) / ref
             if deviation > maxTickDeviationFraction {
@@ -109,11 +114,6 @@ public struct LiveCandleAggregator: Sendable, Equatable {
                 pendingGapReferencePrice = nil
                 pendingGapConfirmCount = 0
             }
-        }
-
-        let bucketOpen = Self.bucketOpenEpoch(for: tick.epochSeconds, timeframe: timeframe)
-        if let minOpen = minAllowedOpenEpochSeconds, bucketOpen < minOpen {
-            return .rejected(reason: "Delayed tick falls inside an already-closed candle bucket")
         }
         let bucketClose = bucketOpen + timeframe.seconds
         let sanitizedVol: Double? = {

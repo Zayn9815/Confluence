@@ -192,7 +192,7 @@ final class ScoringAndCalibrationTests: XCTestCase {
             level: 70_000.0,
             extremePrice: 70_250.0,
             triggerBarIndex: 10,
-            triggerEpochSeconds: base,
+            triggerEpochSeconds: base + 3600,
             state: .active,
             expiresAtEpochSeconds: base + 86_400,
             pierceATRMultiple: 0.65,

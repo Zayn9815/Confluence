@@ -11,13 +11,14 @@ public enum SecretRedactor {
 
     private static let compiledRules: [CompiledRule] = {
         let rawPatterns: [(String, String)] = [
-            (#"(?i)(apikey|api_key|token|key)\s*=\s*[^&\s"'`]+"#, "$1=[REDACTED]"),
-            (#"(?i)("(?:x-goog-api-key|x-finnhub-token|x-api-key|api_key|apikey|authorization)"\s*:\s*")[^"]+(")"#, "$1[REDACTED]$2"),
-            (#"(?i)(x-goog-api-key|x-finnhub-token|x-api-key|authorization)\s*:\s*[^\r\n,;"{}\[\]]+"#, "$1: [REDACTED]"),
+            (#"(?i)(apikey|api_key|token|key|sessionid|sessionid_sign)\s*=\s*[^&\s"'`\\;]+"#, "$1=[REDACTED]"),
+            (#"(?i)("(?:x-goog-api-key|x-finnhub-token|x-api-key|x-mbx-apikey|api_key|apikey|authorization|token|cookie|set-cookie|secret)"\s*:\s*")(?:[^"\\]|\\.)+(")"#, "$1[REDACTED]$2"),
+            (#"(?i)(x-goog-api-key|x-finnhub-token|x-api-key|x-mbx-apikey|authorization|cookie|set-cookie)\s*:\s*[^\r\n,;"{}\[\]\\]+"#, "$1: [REDACTED]"),
             (#"(?i)\bapikey\s+[A-Za-z0-9\-_\.=]{8,}"#, "apikey [REDACTED]"),
-            (#"(?i)bearer\s+[A-Za-z0-9\-_\.=]+"#, "Bearer [REDACTED]"),
+            (#"(?i)bearer\s+[A-Za-z0-9\-_\.=+/]+"#, "Bearer [REDACTED]"),
             (#"AIza[0-9A-Za-z\-_]{20,}"#, "[REDACTED_GEMINI_KEY]"),
             (#"sk-or-[A-Za-z0-9\-_]{16,}"#, "[REDACTED_OPENROUTER_KEY]"),
+            (#"gsk_[A-Za-z0-9\-_]{16,}"#, "[REDACTED_GROQ_KEY]"),
             (#"sk-[A-Za-z0-9\-_]{16,}"#, "[REDACTED_API_KEY]")
         ]
         return rawPatterns.compactMap { pattern, replacement in
@@ -387,7 +388,11 @@ public final class DiagnosticLogStore {
 
         let scrubbed = SecretRedactor.redact(rawString)
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("Confluence_Antigravity_Diagnostics.json")
-        try? Data(scrubbed.utf8).write(to: url, options: .atomic)
-        return url
+        do {
+            try Data(scrubbed.utf8).write(to: url, options: .atomic)
+            return url
+        } catch {
+            return nil
+        }
     }
 }

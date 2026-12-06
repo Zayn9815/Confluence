@@ -91,6 +91,7 @@ public struct ChartCrosshairReadout: Sendable, Equatable {
     public let high: Double
     public let low: Double
     public let close: Double
+    public let previousClose: Double?
     public let isForming: Bool
 
     public init(
@@ -99,6 +100,7 @@ public struct ChartCrosshairReadout: Sendable, Equatable {
         high: Double,
         low: Double,
         close: Double,
+        previousClose: Double? = nil,
         isForming: Bool = false
     ) {
         self.epochSeconds = epochSeconds
@@ -106,15 +108,31 @@ public struct ChartCrosshairReadout: Sendable, Equatable {
         self.high = high
         self.low = low
         self.close = close
+        self.previousClose = previousClose
         self.isForming = isForming
     }
 
     public var isBullish: Bool {
-        close >= open
+        if abs(close - open) > 1e-12 {
+            return close >= open
+        }
+        if let prev = previousClose, prev.isFinite, prev > 0 {
+            return close >= prev
+        }
+        return close >= open
     }
 
     public var changePercent: Double? {
-        guard open.isFinite, open > 0, close.isFinite else { return nil }
+        guard close.isFinite else { return nil }
+        if open.isFinite, open > 0, abs(close - open) > 1e-12 {
+            let pct = ((close - open) / open) * 100.0
+            return pct.isFinite ? pct : nil
+        }
+        if let prev = previousClose, prev.isFinite, prev > 0 {
+            let pct = ((close - prev) / prev) * 100.0
+            return pct.isFinite ? pct : nil
+        }
+        guard open.isFinite, open > 0 else { return nil }
         let pct = ((close - open) / open) * 100.0
         return pct.isFinite ? pct : nil
     }

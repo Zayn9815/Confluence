@@ -20,6 +20,8 @@ public struct ConfluenceApp: App {
         _coordinator = State(initialValue: coord)
     }
 
+    @State private var inactiveDisconnectTask: Task<Void, Never>?
+
     public var body: some Scene {
         WindowGroup {
             ConfluenceRootView(coordinator: coordinator)
@@ -27,14 +29,25 @@ public struct ConfluenceApp: App {
                     guard !isRunningTests else { return }
                     switch newPhase {
                     case .active:
+                        inactiveDisconnectTask?.cancel()
+                        inactiveDisconnectTask = nil
                         SignalSoundEngine.shared.prepareHaptics()
                         coordinator.handleScenePhaseActive(true)
                     case .background:
+                        inactiveDisconnectTask?.cancel()
+                        inactiveDisconnectTask = nil
                         coordinator.handleScenePhaseActive(false)
                         coordinator.scheduleNextBackgroundRefresh()
                     case .inactive:
-                        // Avoid tearing down live WebSockets during transient Control Center / Notification Center pull-downs
-                        break
+                        // Grace debounce (5s) avoids socket flicker during brief Control Center / FaceID pulls
+                        // while still disconnecting if the user remains in App Switcher or on a phone call.
+                        inactiveDisconnectTask?.cancel()
+                        let coord = coordinator
+                        inactiveDisconnectTask = Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(5))
+                            guard !Task.isCancelled else { return }
+                            coord.handleScenePhaseActive(false)
+                        }
                     @unknown default:
                         break
                     }

@@ -67,27 +67,65 @@ public enum TimeDisplayFormatter {
         )
     }
 
-    /// Formats the exact closed-bar signal timestamp plus relative age
+    /// Formats the signal generation timestamp (falling back to `barCloseEpochSeconds` ONLY when
+    /// `generatedAtEpochSeconds` is non-finite or `<= 0`) plus relative age from that same timestamp
     /// (e.g., `Given 2:10 PM (12m ago)` or `Given Dec 2, 11:00 PM (5h ago)`).
-    /// Strictly anchored to `barCloseEpochSeconds`, never bar open time or scan wall-clock time.
+    public static func formatSignalGivenTime(
+        generatedAtEpochSeconds: TimeInterval,
+        barCloseEpochSeconds: TimeInterval,
+        nowEpochSeconds: TimeInterval,
+        use24Hour: Bool,
+        useUTC: Bool
+    ) -> String {
+        let anchor: TimeInterval
+        if generatedAtEpochSeconds.isFinite && generatedAtEpochSeconds > 0 {
+            anchor = generatedAtEpochSeconds
+        } else if barCloseEpochSeconds.isFinite && barCloseEpochSeconds > 0 {
+            anchor = barCloseEpochSeconds
+        } else {
+            return "Given —"
+        }
+        return formatSignalGivenTime(
+            epochSeconds: anchor,
+            nowEpochSeconds: nowEpochSeconds,
+            use24Hour: use24Hour,
+            useUTC: useUTC
+        )
+    }
+
+    /// Formats a single signal timestamp plus relative age (e.g., `Given 2:10 PM (12m ago)`).
     public static func formatSignalGivenTime(
         barCloseEpochSeconds: TimeInterval,
         nowEpochSeconds: TimeInterval,
         use24Hour: Bool,
         useUTC: Bool
     ) -> String {
-        guard barCloseEpochSeconds.isFinite else { return "Given —" }
+        formatSignalGivenTime(
+            epochSeconds: barCloseEpochSeconds,
+            nowEpochSeconds: nowEpochSeconds,
+            use24Hour: use24Hour,
+            useUTC: useUTC
+        )
+    }
+
+    private static func formatSignalGivenTime(
+        epochSeconds: TimeInterval,
+        nowEpochSeconds: TimeInterval,
+        use24Hour: Bool,
+        useUTC: Bool
+    ) -> String {
+        guard epochSeconds.isFinite, epochSeconds > 0 else { return "Given —" }
         var cal = gregorianCalendar
         cal.timeZone = useUTC ? utcTimeZone : TimeZone.current
-        let signalDate = Date(timeIntervalSince1970: barCloseEpochSeconds)
-        let nowDate = Date(timeIntervalSince1970: nowEpochSeconds.isFinite ? nowEpochSeconds : barCloseEpochSeconds)
+        let signalDate = Date(timeIntervalSince1970: epochSeconds)
+        let nowDate = Date(timeIntervalSince1970: nowEpochSeconds.isFinite ? nowEpochSeconds : epochSeconds)
         let sameDay = cal.isDate(signalDate, inSameDayAs: nowDate)
 
         let stamp = sameDay
-            ? formatShortTime(epochSeconds: barCloseEpochSeconds, use24Hour: use24Hour, useUTC: useUTC)
-            : formatDateTime(epochSeconds: barCloseEpochSeconds, use24Hour: use24Hour, useUTC: useUTC)
+            ? formatShortTime(epochSeconds: epochSeconds, use24Hour: use24Hour, useUTC: useUTC)
+            : formatDateTime(epochSeconds: epochSeconds, use24Hour: use24Hour, useUTC: useUTC)
 
-        let age = max(0.0, nowEpochSeconds - barCloseEpochSeconds)
+        let age = max(0.0, nowEpochSeconds - epochSeconds)
         let relative = age < 60.0
             ? "just now"
             : "\(TradeValidityEvaluator.formatCompactDuration(age)) ago"

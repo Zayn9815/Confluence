@@ -36,7 +36,24 @@ public actor EconomicCalendarService {
             if !primary.isEmpty {
                 return (primary, "biquote.io")
             }
+        } catch is CancellationError {
+            return ([], "Cancelled")
+        } catch let urlErr as URLError where urlErr.code == .cancelled {
+            return ([], "Cancelled")
         } catch {
+            if NetworkReachabilityMonitor.isOfflineError(error) {
+                ensureFFCacheLoaded()
+                let now = Date()
+                if let last = lastFFFetchDate, now.timeIntervalSince(last) <= 86_400.0 {
+                    let countrySet = Set(countries.map { $0.uppercased() })
+                    let filtered = cachedFFEvents.filter { ev in
+                        ev.importance >= minimumImportance &&
+                        (countrySet.isEmpty || countrySet.contains(ev.countryCode.uppercased()))
+                    }
+                    return (filtered, "Forex Factory (Offline Cache)")
+                }
+                return ([], "Offline")
+            }
             // Fall through cleanly to disk-cached Forex Factory schedule
         }
 
@@ -180,10 +197,16 @@ public actor EconomicCalendarService {
             return parsed
         } catch is CancellationError {
             self.lastFFAttemptDate = previousAttempt
-            return cachedFFEvents
+            if let last = lastFFFetchDate, now.timeIntervalSince(last) <= 86_400.0 {
+                return cachedFFEvents
+            }
+            return []
         } catch let urlErr as URLError where urlErr.code == .cancelled {
             self.lastFFAttemptDate = previousAttempt
-            return cachedFFEvents
+            if let last = lastFFFetchDate, now.timeIntervalSince(last) <= 86_400.0 {
+                return cachedFFEvents
+            }
+            return []
         } catch {
             // Persist attempt timestamp so relaunch does not hammer Forex Factory inside 60m cooldown
             Self.saveFFCache(
@@ -204,10 +227,14 @@ public actor EconomicCalendarService {
         if let ct = contentType?.lowercased(), ct.contains("text/html") {
             throw NetworkAdapterError.htmlRateLimitPage("nfs.faireconomy.media")
         }
-        let prefixText = String(data: data.prefix(64), encoding: .utf8)?
-            .replacingOccurrences(of: "\u{FEFF}", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let trimmedFirst = prefixText, trimmedFirst.hasPrefix("[") else {
+        var idx = data.startIndex
+        if data.count >= 3, data[idx] == 0xEF, data[data.index(idx, offsetBy: 1)] == 0xBB, data[data.index(idx, offsetBy: 2)] == 0xBF {
+            idx = data.index(idx, offsetBy: 3)
+        }
+        while idx < data.endIndex, [0x20, 0x09, 0x0A, 0x0D].contains(data[idx]) {
+            idx = data.index(after: idx)
+        }
+        guard idx < data.endIndex, data[idx] == UInt8(ascii: "[") else {
             throw NetworkAdapterError.htmlRateLimitPage("nfs.faireconomy.media")
         }
 
@@ -219,7 +246,7 @@ public actor EconomicCalendarService {
             let forecast: String?
             let previous: String?
         }
-        let rows = try JSONDecoder().decode([FFRow].self, from: data)
+        let rows = try JSONDecoder().decode([FFRow].self, from: Data(data[idx...]))
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime]
 
@@ -511,7 +538,13 @@ public actor BreakingNewsService {
            let current = root["current"] as? [String: Any],
            let val = current["value"] as? Int {
             let label = (current["valueClassification"] as? String) ?? classifyFG(val)
-            let ts = (current["timestamp"] as? Double) ?? Date().timeIntervalSince1970
+            let rawTs: Double = {
+                if let d = current["timestamp"] as? Double, d.isFinite { return d }
+                if let i = current["timestamp"] as? Int { return Double(i) }
+                if let s = current["timestamp"] as? String, let d = Double(s), d.isFinite { return d }
+                return Date().timeIntervalSince1970
+            }()
+            let ts = (rawTs > 10_000_000_000.0) ? (rawTs / 1_000.0) : rawTs
             return FearGreedSnapshot(value: val, classification: label, updatedEpochSeconds: ts, source: "cryptocurrency.cv")
         }
 

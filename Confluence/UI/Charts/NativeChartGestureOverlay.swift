@@ -1,0 +1,275 @@
+import SwiftUI
+import UIKit
+
+/// Native UIKit multi-touch gesture surface for the Levels chart.
+/// - Handles smooth 2D plot panning, right-axis vertical stretch/compress, anchored two-finger pinch zoom,
+///   long-press crosshair scrubbing, single-tap candle/indicator inspection, and price-axis double-tap Auto-Fit.
+/// - Explicitly requires ancestor sheet `UIPanGestureRecognizer`s to fail so dragging down moves candles
+///   smoothly instead of triggering or rubber-banding iOS sheet swipe-to-dismiss.
+@MainActor
+struct NativeChartGestureOverlay: UIViewRepresentable {
+    let axisWidth: CGFloat
+
+    let onPlotPanBegan: () -> Void
+    let onPlotPanChanged: (CGSize) -> Void
+    let onPlotPanEnded: (CGPoint) -> Void
+
+    let onAxisPanBegan: () -> Void
+    let onAxisPanChanged: (CGFloat) -> Void
+    let onAxisPanEnded: () -> Void
+
+    let onPinchBegan: (CGFloat) -> Void
+    let onPinchChanged: (CGFloat, CGFloat) -> Void
+    let onPinchEnded: () -> Void
+
+    let onCrosshairBegan: (CGFloat) -> Void
+    let onCrosshairChanged: (CGFloat) -> Void
+    let onCrosshairEnded: () -> Void
+
+    let onPlotTap: (CGPoint) -> Void
+    let onAxisDoubleTap: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.backgroundColor = .clear
+        view.isMultipleTouchEnabled = true
+
+        let coord = context.coordinator
+
+        let pan = UIPanGestureRecognizer(target: coord, action: #selector(Coordinator.handlePan(_:)))
+        pan.minimumNumberOfTouches = 1
+        pan.maximumNumberOfTouches = 1
+        pan.cancelsTouchesInView = false
+        pan.delegate = coord
+
+        let pinch = UIPinchGestureRecognizer(target: coord, action: #selector(Coordinator.handlePinch(_:)))
+        pinch.cancelsTouchesInView = false
+        pinch.delegate = coord
+
+        let longPress = UILongPressGestureRecognizer(target: coord, action: #selector(Coordinator.handleLongPress(_:)))
+        longPress.minimumPressDuration = 0.25
+        longPress.allowableMovement = 14
+        longPress.cancelsTouchesInView = false
+        longPress.delegate = coord
+
+        let singleTap = UITapGestureRecognizer(target: coord, action: #selector(Coordinator.handleSingleTap(_:)))
+        singleTap.numberOfTapsRequired = 1
+        singleTap.cancelsTouchesInView = false
+        singleTap.delegate = coord
+
+        let axisDoubleTap = UITapGestureRecognizer(target: coord, action: #selector(Coordinator.handleAxisDoubleTap(_:)))
+        axisDoubleTap.numberOfTapsRequired = 2
+        axisDoubleTap.cancelsTouchesInView = false
+        axisDoubleTap.delegate = coord
+
+        coord.panRecognizer = pan
+        coord.pinchRecognizer = pinch
+        coord.longPressRecognizer = longPress
+        coord.singleTapRecognizer = singleTap
+        coord.axisDoubleTapRecognizer = axisDoubleTap
+
+        view.addGestureRecognizer(pan)
+        view.addGestureRecognizer(pinch)
+        view.addGestureRecognizer(longPress)
+        view.addGestureRecognizer(singleTap)
+        view.addGestureRecognizer(axisDoubleTap)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.parent = self
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        private enum PanTarget {
+            case none
+            case plot
+            case axis
+        }
+
+        var parent: NativeChartGestureOverlay
+        weak var panRecognizer: UIPanGestureRecognizer?
+        weak var pinchRecognizer: UIPinchGestureRecognizer?
+        weak var longPressRecognizer: UILongPressGestureRecognizer?
+        weak var singleTapRecognizer: UITapGestureRecognizer?
+        weak var axisDoubleTapRecognizer: UITapGestureRecognizer?
+
+        private var activePanTarget: PanTarget = .none
+        private var isPinching: Bool = false
+        private var suppressCurrentPanAfterPinch: Bool = false
+        private var isCrosshairLongPress: Bool = false
+
+        init(parent: NativeChartGestureOverlay) {
+            self.parent = parent
+            super.init()
+        }
+
+        private func isInAxis(_ location: CGPoint, in view: UIView) -> Bool {
+            guard view.bounds.width > 0 else { return false }
+            return location.x >= (view.bounds.width - parent.axisWidth)
+        }
+
+        // MARK: - UIGestureRecognizerDelegate
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let view = gestureRecognizer.view else { return true }
+            if gestureRecognizer === axisDoubleTapRecognizer {
+                return isInAxis(gestureRecognizer.location(in: view), in: view)
+            }
+            if gestureRecognizer === singleTapRecognizer {
+                return !isInAxis(gestureRecognizer.location(in: view), in: view)
+            }
+            if gestureRecognizer === longPressRecognizer {
+                return !isInAxis(gestureRecognizer.location(in: view), in: view)
+            }
+            return true
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            // Allow pinch to engage seamlessly if a second finger lands while a 1-finger pan is active.
+            if (gestureRecognizer === panRecognizer && otherGestureRecognizer === pinchRecognizer) ||
+               (gestureRecognizer === pinchRecognizer && otherGestureRecognizer === panRecognizer) {
+                return true
+            }
+            return false
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            // Prevent ancestor iOS sheet presentation pan recognizers from hijacking downward chart drags.
+            if gestureRecognizer === panRecognizer,
+               otherGestureRecognizer is UIPanGestureRecognizer,
+               !(otherGestureRecognizer is UIScreenEdgePanGestureRecognizer),
+               otherGestureRecognizer.view !== gestureRecognizer.view {
+                return true
+            }
+            return false
+        }
+
+        // MARK: - Gesture Handlers
+
+        @objc func handlePan(_ recognizer: UIPanGestureRecognizer) {
+            guard let view = recognizer.view else { return }
+
+            if isPinching || isCrosshairLongPress {
+                if recognizer.state == .ended || recognizer.state == .cancelled || recognizer.state == .failed {
+                    activePanTarget = .none
+                    suppressCurrentPanAfterPinch = false
+                }
+                return
+            }
+
+            switch recognizer.state {
+            case .began:
+                suppressCurrentPanAfterPinch = false
+                let loc = recognizer.location(in: view)
+                if isInAxis(loc, in: view) {
+                    activePanTarget = .axis
+                    parent.onAxisPanBegan()
+                } else {
+                    activePanTarget = .plot
+                    parent.onPlotPanBegan()
+                }
+
+            case .changed:
+                guard !suppressCurrentPanAfterPinch else { return }
+                let translation = recognizer.translation(in: view)
+                switch activePanTarget {
+                case .plot:
+                    parent.onPlotPanChanged(CGSize(width: translation.x, height: translation.y))
+                case .axis:
+                    parent.onAxisPanChanged(translation.y)
+                case .none:
+                    break
+                }
+
+            case .ended, .cancelled, .failed:
+                defer {
+                    activePanTarget = .none
+                    suppressCurrentPanAfterPinch = false
+                }
+                guard !suppressCurrentPanAfterPinch else { return }
+                let velocity = recognizer.velocity(in: view)
+                switch activePanTarget {
+                case .plot:
+                    parent.onPlotPanEnded(recognizer.state == .ended ? velocity : .zero)
+                case .axis:
+                    parent.onAxisPanEnded()
+                case .none:
+                    break
+                }
+
+            default:
+                break
+            }
+        }
+
+        @objc func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
+            guard let view = recognizer.view else { return }
+            let plotWidth = max(1.0, view.bounds.width - parent.axisWidth)
+            let anchorX = min(plotWidth, max(0.0, recognizer.location(in: view).x))
+
+            switch recognizer.state {
+            case .began:
+                isPinching = true
+                suppressCurrentPanAfterPinch = true
+                activePanTarget = .none
+                parent.onPinchBegan(anchorX)
+
+            case .changed:
+                let scale = recognizer.scale
+                guard scale.isFinite, scale > 0.05 else { return }
+                parent.onPinchChanged(scale, anchorX)
+
+            case .ended, .cancelled, .failed:
+                isPinching = false
+                parent.onPinchEnded()
+
+            default:
+                break
+            }
+        }
+
+        @objc func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
+            guard let view = recognizer.view else { return }
+            let plotWidth = max(1.0, view.bounds.width - parent.axisWidth)
+            let x = min(plotWidth, max(0.0, recognizer.location(in: view).x))
+
+            switch recognizer.state {
+            case .began:
+                isCrosshairLongPress = true
+                activePanTarget = .none
+                parent.onCrosshairBegan(x)
+            case .changed:
+                parent.onCrosshairChanged(x)
+            case .ended, .cancelled, .failed:
+                isCrosshairLongPress = false
+                parent.onCrosshairEnded()
+            default:
+                break
+            }
+        }
+
+        @objc func handleSingleTap(_ recognizer: UITapGestureRecognizer) {
+            guard recognizer.state == .ended, let view = recognizer.view else { return }
+            let loc = recognizer.location(in: view)
+            guard !isInAxis(loc, in: view) else { return }
+            parent.onPlotTap(loc)
+        }
+
+        @objc func handleAxisDoubleTap(_ recognizer: UITapGestureRecognizer) {
+            guard recognizer.state == .ended else { return }
+            parent.onAxisDoubleTap()
+        }
+    }
+}

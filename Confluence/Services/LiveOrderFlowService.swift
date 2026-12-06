@@ -79,7 +79,7 @@ private actor OrderFlowStreamProcessor {
 
     func start(symbol: String, config newConfig: OrderFlowFocusConfig, generation myGen: UInt64) {
         guard myGen >= self.generation else { return }
-        stop(generation: myGen, clearBuffers: false)
+        stop(generation: myGen, clearBuffers: true)
         self.config = newConfig
         let syms = CryptoOrderFlowVenueSymbols.resolve(symbol: symbol)
 
@@ -758,7 +758,7 @@ public final class LiveOrderFlowService {
     public private(set) var isStreaming: Bool = false
 
     @ObservationIgnored private var processor: OrderFlowStreamProcessor?
-    @ObservationIgnored private var isForegroundActive: Bool = true
+    @ObservationIgnored private var isForegroundActive: Bool = false
     @ObservationIgnored private var isEnabled: Bool = false
     @ObservationIgnored private var focusedSymbol: String?
     @ObservationIgnored private var focusedAssetClass: MarketClass?

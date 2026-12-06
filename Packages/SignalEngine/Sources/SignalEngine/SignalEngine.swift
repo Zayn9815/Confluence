@@ -113,7 +113,7 @@ public enum SignalEngine {
         let eval = evaluateSanitizedDetailed(
             asset: asset,
             entryCandles: entrySeries.candles,
-            htfCandles: htfSeries.candles,
+            htfCandles: htfSeries.report.isUsable ? htfSeries.candles : [],
             timeframe: timeframe,
             htfTimeframe: htfTimeframe,
             positioning: positioning,

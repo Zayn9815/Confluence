@@ -37,16 +37,17 @@ public struct CryptoOrderFlowVenueSymbols: Sendable, Equatable {
 
         let normalizedBase = base.hasPrefix("1000") ? String(base.dropFirst(4)) : base
         let uses1000Perp = thousandMultiplierBases.contains(normalizedBase)
-        let perpBase = uses1000Perp ? "1000\(normalizedBase)" : normalizedBase
+        let binancePerpBase = uses1000Perp ? "1000\(normalizedBase)" : normalizedBase
+        let bybitLinearBase = (normalizedBase == "SHIB") ? "SHIB1000" : binancePerpBase
 
         return CryptoOrderFlowVenueSymbols(
             base: normalizedBase,
             okxSwapInstId: "\(normalizedBase)-USDT-SWAP",
             okxSpotInstId: "\(normalizedBase)-USDT",
             okxUnderlying: "\(normalizedBase)-USDT",
-            bybitLinearSymbol: "\(perpBase)USDT",
+            bybitLinearSymbol: "\(bybitLinearBase)USDT",
             bybitSpotSymbol: "\(normalizedBase)USDT",
-            binanceFuturesSymbol: "\(perpBase)USDT"
+            binanceFuturesSymbol: "\(binancePerpBase)USDT"
         )
     }
 }
@@ -367,6 +368,8 @@ public actor CryptoOrderFlowAdapter {
     }
 
     public static func parsePositiveDouble(_ any: Any?) -> Double? {
+        guard let any else { return nil }
+        if CFGetTypeID(any as AnyObject) == CFBooleanGetTypeID() { return nil }
         let val: Double?
         if let d = any as? Double {
             val = d

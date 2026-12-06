@@ -427,8 +427,7 @@ public struct TrackedJournalTrade: Codable, Sendable, Equatable, Hashable, Ident
     /// `ConfidenceCalibrator` statistics so live ticks never contaminate Win Rate or Brier calibration.
     public var isLiveTickDrivenResolution: Bool {
         let exitTrigger = forensics?.exitTriggerType ?? ""
-        let fillTrigger = forensics?.fillTriggerType ?? ""
-        return exitTrigger.hasPrefix("live_tick_") || fillTrigger.hasPrefix("live_tick_")
+        return exitTrigger.hasPrefix("live_tick_")
     }
 
     /// Consolidated `JournalForensicsPayload` reflecting current trade metadata for SwiftData persistence.
@@ -747,7 +746,8 @@ public enum SignalJournalEngine {
         }()
 
         // Dual-layer recency gate: kill lookahead traps from historical bars before creating journal rows
-        if let latestClosedBar = candles.last(where: \.isClosed) ?? candles.last {
+        let latestClosedBar = candles.last(where: \.isClosed) ?? candles.last
+        if let latestClosedBar {
             if (latestClosedBar.openTimeEpochSeconds - signalBarTs) > timeframe.seconds {
                 return nil
             }
@@ -885,7 +885,7 @@ public enum SignalJournalEngine {
             filledAt: filledAt,
             tp1HitAt: nil,
             closedAt: nil,
-            lastEvaluatedAt: closedBarEpoch,
+            lastEvaluatedAt: max(closedBarEpoch, latestClosedBar?.closeTimeEpochSeconds ?? closedBarEpoch),
             filterReason: resolvedReason,
             matchedStrategyIDs: strategyTag.map { [$0] } ?? [],
             isLookaheadQuarantined: false,
@@ -917,7 +917,7 @@ public enum SignalJournalEngine {
 
         switch updated.status {
         case .pending:
-            if (now - updated.createdAt) >= pendingExpirySeconds(for: updated.timeframe) {
+            if updated.assetClass == .crypto && (now - updated.createdAt) >= pendingExpirySeconds(for: updated.timeframe) {
                 expirePending(&updated, closedAt: now, reason: "Fill window expired")
                 return updated
             }
@@ -1080,17 +1080,30 @@ public enum SignalJournalEngine {
             }
             .sorted { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }
 
+        let maxFillBars = PassiveOutcomeEvaluator.defaultFillWindowBars(for: current.timeframe)
+        let priorPostSignalClosedBars = candles.filter {
+            $0.isClosed &&
+            $0.openTimeEpochSeconds >= firstPostSignalBarOpen &&
+            $0.closeTimeEpochSeconds <= current.lastEvaluatedAt
+        }.count
+        var postSignalClosedBarsProcessed = priorPostSignalClosedBars
+
         for bar in eligible {
             guard current.status.isOpen else { break }
             let barClose = bar.closeTimeEpochSeconds
             current.currentPrice = bar.close
             current.lastEvaluatedAt = max(current.lastEvaluatedAt, barClose)
+            postSignalClosedBarsProcessed += 1
 
             switch current.status {
             case .pending:
                 let expiryCutoff = firstPostSignalBarOpen + pendingExpirySeconds(for: current.timeframe)
-                if bar.openTimeEpochSeconds >= expiryCutoff {
-                    expirePending(&current, closedAt: max(expiryCutoff, current.createdAt), reason: "Fill window expired", candle: bar)
+                let isBarExpired: Bool = (current.assetClass == .crypto)
+                    ? (bar.openTimeEpochSeconds >= expiryCutoff)
+                    : (postSignalClosedBarsProcessed > maxFillBars)
+                if isBarExpired {
+                    let closeTs = (current.assetClass == .crypto) ? max(expiryCutoff, current.createdAt) : max(barClose, current.createdAt)
+                    expirePending(&current, closedAt: closeTs, reason: "Fill window expired", candle: bar)
                     continue
                 }
 
@@ -1137,7 +1150,9 @@ public enum SignalJournalEngine {
                     let tp1BeforeFill = (current.direction == .long)
                         ? (bar.high >= current.target1)
                         : (bar.low <= current.target1)
-                    let timedOut = (barClose >= expiryCutoff)
+                    let timedOut: Bool = (current.assetClass == .crypto)
+                        ? (barClose >= expiryCutoff)
+                        : (postSignalClosedBarsProcessed >= maxFillBars)
 
                     if tp1BeforeFill || timedOut {
                         let reason = tp1BeforeFill ? "Invalidated pre-entry (TP1 touched before fill)" : "Fill window expired"
@@ -1240,7 +1255,7 @@ public enum SignalJournalEngine {
         }
 
         // Check elapsed-time expiries as of `now` even if no new closed bar arrived yet
-        if current.status == .pending && (now - current.createdAt) >= pendingExpirySeconds(for: current.timeframe) {
+        if current.status == .pending && current.assetClass == .crypto && (now - current.createdAt) >= pendingExpirySeconds(for: current.timeframe) {
             expirePending(&current, closedAt: now, reason: "Fill window expired")
             current.lastEvaluatedAt = max(current.lastEvaluatedAt, now)
             return current

@@ -317,7 +317,8 @@ private struct SignalValidityHeaderLeafView: View {
         let style = statusVisuals(for: assessment.status)
         let countdownText = TimeDisplayFormatter.formatValidityCountdown(remainingSeconds: assessment.remainingSeconds)
         let givenText = TimeDisplayFormatter.formatSignalGivenTime(
-            barCloseEpochSeconds: assessment.signalAnchorEpochSeconds,
+            generatedAtEpochSeconds: signal.generatedAtEpochSeconds,
+            barCloseEpochSeconds: signal.barCloseEpochSeconds,
             nowEpochSeconds: now,
             use24Hour: use24HourTime,
             useUTC: useUTCTimeZone
@@ -1343,12 +1344,14 @@ public struct SignalCardView: View {
                             .foregroundStyle(palette.color(for: signal.tier))
                     }
                     if let calProb = signal.calibratedProbability {
+                        let clampedCal = max(1, min(99, Int((calProb * 100.0).rounded())))
+                        let sampleLabel = signal.calibrationSampleCount.map { " (n=\($0))" } ?? ""
                         HStack {
-                            Text("Calibrated Win Prob. (n=\(signal.calibrationSampleCount ?? 100))")
+                            Text("Calibrated Win Prob.\(sampleLabel)")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(palette.secondaryInk)
                             Spacer()
-                            Text("\(Int((calProb * 100.0).rounded()))%")
+                            Text("\(clampedCal)%")
                                 .font(.caption2.weight(.bold).monospacedDigit())
                                 .foregroundStyle(palette.champagneGold)
                         }
@@ -1377,7 +1380,7 @@ public struct SignalCardView: View {
             }
 
             if !signal.alignedStrategies.isEmpty || !signal.matchedStrategyIDs.isEmpty {
-                let matchedCount = max(signal.matchedStrategyIDs.count, signal.alignedStrategies.count)
+                let matchedCount = !signal.matchedStrategyIDs.isEmpty ? signal.matchedStrategyIDs.count : signal.alignedStrategies.count
                 VStack(alignment: .leading, spacing: 7) {
                     HStack {
                         Text("Matched Strategies (\(matchedCount))")
@@ -1425,10 +1428,11 @@ public struct SignalCardView: View {
                             }
                         } else {
                             ForEach(signal.alignedStrategies) { strat in
+                                let label = StrategyID.displayName(forRawKey: strat.name)
                                 Button {
-                                    onOpenGlossaryTerm?(strat.name)
+                                    onOpenGlossaryTerm?(label)
                                 } label: {
-                                    badgePill(StrategyID.displayName(forRawKey: strat.name), color: palette.primaryInk, fill: palette.elevatedSurface)
+                                    badgePill(label, color: palette.primaryInk, fill: palette.elevatedSurface)
                                 }
                                 .buttonStyle(.plain)
                             }

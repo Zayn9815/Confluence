@@ -169,8 +169,12 @@ public enum BackupArchiveService {
         let archive = buildArchive(settings: settings, store: store, appVersion: appVersion)
         guard let data = try? encodeRedactedArchiveData(archive) else { return nil }
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("Confluence_Backup_v\(archive.schemaVersion).json")
-        try? data.write(to: tmp, options: .atomic)
-        return tmp
+        do {
+            try data.write(to: tmp, options: .atomic)
+            return tmp
+        } catch {
+            return nil
+        }
     }
 
     public static func decodeAndValidateArchive(from data: Data) throws -> ConfluenceBackupArchive {
@@ -221,23 +225,62 @@ public enum BackupArchiveService {
         for sig in archive.signals {
             dataStore.upsertSignal(sig)
         }
+        let existingLedgerById: [String: TradeLedgerSnapshot] = (mode == .merge)
+            ? Dictionary(dataStore.fetchTradeLedger(limit: 500).map { ($0.fingerprint, $0) }, uniquingKeysWith: { first, _ in first })
+            : [:]
+        let existingOutcomesById: [String: SignalOutcomeRecord] = (mode == .merge)
+            ? Dictionary(dataStore.fetchOutcomeRecords().map { ($0.signalId, $0) }, uniquingKeysWith: { _, latest in latest })
+            : [:]
         for ledger in archive.tradeLedger {
+            if mode == .merge, ledger.status.isActive {
+                if let local = existingLedgerById[ledger.fingerprint], !local.status.isActive {
+                    continue
+                }
+                if let localOutcome = existingOutcomesById[ledger.fingerprint],
+                   localOutcome.status != .open && localOutcome.status != .pending {
+                    continue
+                }
+            }
             dataStore.upsertTradeLedgerSnapshot(ledger)
         }
+        var acceptedOutcomeCount = 0
         for outcome in archive.outcomes {
+            if mode == .merge, (outcome.status == .open || outcome.status == .pending) {
+                if let local = existingLedgerById[outcome.signalId], !local.status.isActive {
+                    continue
+                }
+                if let localOutcome = existingOutcomesById[outcome.signalId],
+                   localOutcome.status != .open && localOutcome.status != .pending {
+                    continue
+                }
+            }
             dataStore.updateOutcome(outcome)
+            acceptedOutcomeCount += 1
         }
         for entry in archive.journalEntries {
             dataStore.upsertJournalEntry(entry)
         }
+        var acceptedTrackedCount = 0
         if !archive.trackedJournalEntries.isEmpty {
-            dataStore.upsertTrackedJournalEntries(archive.trackedJournalEntries)
+            let existingTrackedById: [String: TrackedJournalTrade] = (mode == .merge)
+                ? Dictionary(dataStore.loadTrackedJournalEntries().map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                : [:]
+            let toImport = archive.trackedJournalEntries.filter { candidate in
+                guard mode == .merge, let local = existingTrackedById[candidate.id] else { return true }
+                if !local.status.isOpen && candidate.status.isOpen { return false }
+                if local.isWinLocked && !candidate.isWinLocked { return false }
+                if local.filledAt != nil && candidate.filledAt == nil { return false }
+                if local.status == .winTP2 && candidate.status == .winTP1 { return false }
+                return true
+            }
+            let violations = dataStore.upsertTrackedJournalEntries(toImport)
+            acceptedTrackedCount = max(0, toImport.count - violations.count)
         }
 
         return BackupImportSummary(
             signalsImported: archive.signals.count,
-            outcomesImported: archive.outcomes.count,
-            journalImported: archive.trackedJournalEntries.count + archive.journalEntries.count,
+            outcomesImported: acceptedOutcomeCount,
+            journalImported: acceptedTrackedCount + archive.journalEntries.count,
             settingsRestored: true,
             schemaVersion: archive.schemaVersion
         )

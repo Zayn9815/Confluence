@@ -114,7 +114,8 @@ public enum ScanSchedulePolicy {
             )
         }
 
-        let totalActiveMinutes = max(0, activeHoursPerDay * 60.0)
+        let clampedActiveHours = activeHoursPerDay.isFinite ? min(24.0, max(0.0, activeHoursPerDay)) : 0.0
+        let totalActiveMinutes = clampedActiveHours * 60.0
         let scans = max(1, Int(floor(totalActiveMinutes / Double(effective))))
         let requests = scans * max(1, symbolCount) * max(1, requestsPerSymbolPerScan)
         let lpNote = clamped ? " (Low Power cap: 30m)" : ""

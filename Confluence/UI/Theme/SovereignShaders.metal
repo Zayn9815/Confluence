@@ -38,7 +38,7 @@ using namespace metal;
     float2 hDelta = (uv - horizonCenter) * float2(1.0, 1.85);
     float dHorizon = length(hDelta);
     float horizonHalo = exp(-dHorizon * dHorizon * 4.2) * 0.24;
-    float horizonRim = exp(-pow(abs(dHorizon - 0.34), 2.0) * 260.0) * 0.20 * smoothstep(0.32, 0.0, uv.y);
+    float horizonRim = exp(-pow(abs(dHorizon - 0.34), 2.0) * 260.0) * 0.20 * (1.0 - smoothstep(0.0, 0.32, uv.y));
     col += half3(0.902h, 0.745h, 0.408h) * half(horizonHalo + horizonRim);
 
     // 2. Hero center globe emerald-gold holographic aura

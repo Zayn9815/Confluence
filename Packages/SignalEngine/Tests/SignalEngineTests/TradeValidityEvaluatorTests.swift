@@ -130,7 +130,7 @@ final class TradeValidityEvaluatorTests: XCTestCase {
         XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .h4), 28_800)
         XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .d1), 86_400)
 
-        let barClose: TimeInterval = 1_760_000_000
+        let barClose: TimeInterval = 1_759_993_200 // 2025-10-09 07:00:00 UTC = 08:00:00 BST (.london)
         // Scan ran 30m after bar close; 15m window (45m) MUST anchor to barClose, NOT generatedAt
         let signal = makeSignal(
             timeframe: .m15,
@@ -170,7 +170,7 @@ final class TradeValidityEvaluatorTests: XCTestCase {
     // MARK: - Core 5 States (Long & Short)
 
     func testValidTakeNowLongAndShort() {
-        let barClose: TimeInterval = 1_760_000_000
+        let barClose: TimeInterval = 1_759_993_200 // 2025-10-09 07:00:00 UTC = 08:00:00 BST (.london)
         let now = barClose + 600 // 10m into 3h (1H) window
 
         let longSig = makeSignal(timeframe: .h1, direction: .long, barCloseEpochSeconds: barClose)
@@ -369,18 +369,20 @@ final class TradeValidityEvaluatorTests: XCTestCase {
         XCTAssertEqual(hvRes.primaryReasonCode, .highVolatilityRegime)
 
         // 3. Off-session caution on Forex, but NOT on 24/7 Crypto
-        let fxOff = makeSignal(symbol: "EUR/USD", marketClass: .forex, killzone: .offSession, barCloseEpochSeconds: barClose)
+        let offSessionNow: TimeInterval = 1_760_000_600 // 2025-10-09 09:03:20 UTC = 10:03:20 BST / 05:03:20 EDT (.offSession)
+        let offSessionBarClose: TimeInterval = offSessionNow - 300
+        let fxOff = makeSignal(symbol: "EUR/USD", marketClass: .forex, killzone: .offSession, barCloseEpochSeconds: offSessionBarClose)
         let fxOffRes = TradeValidityEvaluator.evaluate(
             signal: fxOff,
-            context: TradeValidityContext(nowEpochSeconds: now, liveQuotePrice: 100.0, liveQuoteEpochSeconds: now - 2)
+            context: TradeValidityContext(nowEpochSeconds: offSessionNow, liveQuotePrice: 100.0, liveQuoteEpochSeconds: offSessionNow - 2)
         )
         XCTAssertEqual(fxOffRes.status, .cautionRisk)
         XCTAssertEqual(fxOffRes.primaryReasonCode, .offSessionLiquidity)
 
-        let cryptoOff = makeSignal(symbol: "BTC/USDT", marketClass: .crypto, killzone: .offSession, barCloseEpochSeconds: barClose)
+        let cryptoOff = makeSignal(symbol: "BTC/USDT", marketClass: .crypto, killzone: .offSession, barCloseEpochSeconds: offSessionBarClose)
         let cryptoOffRes = TradeValidityEvaluator.evaluate(
             signal: cryptoOff,
-            context: TradeValidityContext(nowEpochSeconds: now, liveQuotePrice: 100.0, liveQuoteEpochSeconds: now - 2)
+            context: TradeValidityContext(nowEpochSeconds: offSessionNow, liveQuotePrice: 100.0, liveQuoteEpochSeconds: offSessionNow - 2)
         )
         XCTAssertEqual(cryptoOffRes.status, .validTakeNow)
 
@@ -476,7 +478,7 @@ final class TradeValidityEvaluatorTests: XCTestCase {
     // MARK: - Pre-News Blackout & Pre-Actual Post-News Whipsaw Guard
 
     func testPostNewsWhipsawFiresBeforeActualPublishesAndOnForexFactoryFallback() {
-        let barClose: TimeInterval = 1_760_000_000
+        let barClose: TimeInterval = 1_759_993_200 // 2025-10-09 07:00:00 UTC = 08:00:00 BST (.london)
         let now = barClose + 600
         let goldSignal = makeSignal(symbol: "XAU/USD", marketClass: .metals, barCloseEpochSeconds: barClose)
 

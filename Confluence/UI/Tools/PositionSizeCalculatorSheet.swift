@@ -46,13 +46,8 @@ public struct PositionSizeCalculatorSheet: View {
         _pointValueText = State(initialValue: String(format: "%.2f", spec.pointValue))
     }
 
-    private func parseDecimal(_ raw: String) -> Double? {
-        let cleaned = raw
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: " ", with: "")
-            .replacingOccurrences(of: ",", with: ".")
-        guard let value = Double(cleaned), value.isFinite else { return nil }
-        return value
+    private func parseDecimal(_ raw: String, locale: Locale = .current) -> Double? {
+        LocaleDecimalParser.parse(raw, locale: locale)
     }
 
     private var fxCrossQuoteCurrency: String? {
@@ -109,7 +104,9 @@ public struct PositionSizeCalculatorSheet: View {
     }
 
     private var showContractSpecEditor: Bool {
-        signal.marketClass == .indices || signal.marketClass == .metals
+        let sym = signal.symbol.uppercased()
+        if sym == "SPY" || sym == "QQQ" { return false }
+        return signal.marketClass == .indices || signal.marketClass == .metals
     }
 
     public var body: some View {
