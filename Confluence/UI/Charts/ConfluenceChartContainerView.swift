@@ -17,6 +17,10 @@ public struct ConfluenceChartContainerView: View {
     public let palette: ConfluencePalette
     public let isDark: Bool
     public let showMovingAverages: Bool
+    public let focusedStrategyEvidence: StrategyChartEvidence?
+    public let use24HourTime: Bool
+    public let useUTCTimeZone: Bool
+    public let onInspectStrategy: (StrategyChartEvidence) -> Void
     @Binding public var tradingViewPreferDesktop: Bool
 
     @State private var crosshairReadout: ChartCrosshairReadout? = nil
@@ -34,6 +38,10 @@ public struct ConfluenceChartContainerView: View {
         palette: ConfluencePalette,
         isDark: Bool,
         showMovingAverages: Bool = true,
+        focusedStrategyEvidence: StrategyChartEvidence? = nil,
+        use24HourTime: Bool = true,
+        useUTCTimeZone: Bool = true,
+        onInspectStrategy: @escaping (StrategyChartEvidence) -> Void = { _ in },
         tradingViewPreferDesktop: Binding<Bool> = .constant(false)
     ) {
         self.selectedEngine = selectedEngine
@@ -48,7 +56,20 @@ public struct ConfluenceChartContainerView: View {
         self.palette = palette
         self.isDark = isDark
         self.showMovingAverages = showMovingAverages
+        self.focusedStrategyEvidence = focusedStrategyEvidence
+        self.use24HourTime = use24HourTime
+        self.useUTCTimeZone = useUTCTimeZone
+        self.onInspectStrategy = onInspectStrategy
         self._tradingViewPreferDesktop = tradingViewPreferDesktop
+    }
+
+    private var latestClosedCandle: Candle? {
+        closedCandles.last
+    }
+
+    private var previousClosedCandle: Candle? {
+        guard closedCandles.count >= 2 else { return nil }
+        return closedCandles[closedCandles.count - 2]
     }
 
     public var body: some View {
@@ -56,7 +77,9 @@ public struct ConfluenceChartContainerView: View {
             if selectedEngine != .tradingViewWeb {
                 ChartCrosshairOHLCVHUD(
                     readout: crosshairReadout,
-                    fallbackCandle: formingCandle ?? closedCandles.last,
+                    formingCandle: formingCandle,
+                    latestClosedCandle: latestClosedCandle,
+                    previousClosedCandle: previousClosedCandle,
                     overlayModel: overlayModel,
                     precision: pricePrecision,
                     palette: palette
@@ -78,6 +101,10 @@ public struct ConfluenceChartContainerView: View {
                     isDark: isDark,
                     resetTrigger: fitRequestToken,
                     showMovingAverages: showMovingAverages,
+                    focusedStrategyEvidence: focusedStrategyEvidence,
+                    use24HourTime: use24HourTime,
+                    useUTCTimeZone: useUTCTimeZone,
+                    onInspectStrategy: onInspectStrategy,
                     onCrosshairChange: { readout in
                         crosshairReadout = readout
                     }

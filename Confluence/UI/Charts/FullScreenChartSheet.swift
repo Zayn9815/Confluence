@@ -176,9 +176,38 @@ public struct FullScreenChartSheet: View {
     @State private var lastLoadedNativeTimeframe: Timeframe? = nil
     @State private var loadTask: Task<Void, Never>? = nil
     @State private var loadGeneration: Int = 0
+    @State private var selectedStrategyChipID: String? = nil
+    @State private var inspectedStrategyEvidence: StrategyChartEvidence? = nil
 
     private var activeLayers: ChartOverlayLayerSet {
         ChartOverlayLayerSet(rawValue: overlayLayersRaw)
+    }
+
+    private var use24HourTime: Bool {
+        coordinator?.settings.payload.use24HourTime ?? true
+    }
+
+    private var useUTCTimeZone: Bool {
+        coordinator?.settings.payload.useUTCTimeZone ?? true
+    }
+
+    private var availableStrategyChips: [StrategyChipItem] {
+        guard let sig = sourceSignal else { return [] }
+        return StrategyChartEvidenceBuilder.availableChips(for: sig)
+    }
+
+    private var focusedStrategyEvidence: StrategyChartEvidence? {
+        guard activeChartEngine == .nativeLevels,
+              let chipID = selectedStrategyChipID,
+              let sig = sourceSignal,
+              let chip = availableStrategyChips.first(where: { $0.id == chipID })
+        else { return nil }
+        return StrategyChartEvidenceBuilder.build(
+            chip: chip,
+            signal: sig,
+            chartCandles: session.closedCandles,
+            chartTimeframe: session.timeframe
+        )
     }
 
     private func toggleOverlayLayer(_ layer: ChartOverlayLayerSet) {
@@ -430,14 +459,23 @@ public struct FullScreenChartSheet: View {
                 if let lv = effectiveLevels {
                     collapsibleRiskStrip(levels: lv, precision: prec, scaleResult: scaleResult)
                     Divider().overlay(palette.border)
-                } else if !isReplayMode, let liveService = coordinator?.livePriceService {
-                    ChartSheetLiveQuoteOnlyBar(
-                        symbol: symbol,
-                        precision: prec,
-                        livePriceService: liveService,
-                        palette: palette
-                    )
-                    Divider().overlay(palette.border)
+                } else {
+                    if !isReplayMode, let liveService = coordinator?.livePriceService {
+                        ChartSheetLiveQuoteOnlyBar(
+                            symbol: symbol,
+                            precision: prec,
+                            livePriceService: liveService,
+                            palette: palette
+                        )
+                        Divider().overlay(palette.border)
+                    }
+                    if !availableStrategyChips.isEmpty {
+                        strategyChipsRow(chips: availableStrategyChips)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .background(palette.surface)
+                        Divider().overlay(palette.border)
+                    }
                 }
 
                 // Live Timeframe & Native Overlay Controls Bar
@@ -530,6 +568,12 @@ public struct FullScreenChartSheet: View {
                         palette: palette,
                         isDark: colorScheme == .dark,
                         showMovingAverages: activeLayers.contains(.movingAverages),
+                        focusedStrategyEvidence: focusedStrategyEvidence,
+                        use24HourTime: use24HourTime,
+                        useUTCTimeZone: useUTCTimeZone,
+                        onInspectStrategy: { evidence in
+                            inspectedStrategyEvidence = evidence
+                        },
                         tradingViewPreferDesktop: Binding(
                             get: { coordinator?.settings.payload.tradingViewPreferDesktop ?? false },
                             set: { newVal in
@@ -629,6 +673,7 @@ public struct FullScreenChartSheet: View {
                         scheduleReloadChartData()
                     }
                 } else if newMode == .tradingView && !isReplayMode {
+                    inspectedStrategyEvidence = nil
                     coordinator?.liveOrderFlowService.unfocus(symbol: symbol)
                 }
             }
@@ -646,6 +691,20 @@ public struct FullScreenChartSheet: View {
             }
         }
         .interactiveDismissDisabled(true)
+        .sheet(item: $inspectedStrategyEvidence) { evidence in
+            StrategyEvidenceSheetView(
+                evidence: evidence,
+                precision: prec,
+                palette: palette,
+                use24HourTime: use24HourTime,
+                useUTCTimeZone: useUTCTimeZone,
+                onDismiss: { inspectedStrategyEvidence = nil }
+            )
+            .presentationDetents([.fraction(0.42), .medium, .large])
+            .presentationBackgroundInteraction(.enabled(upThrough: .fraction(0.42)))
+            .presentationDragIndicator(.visible)
+            .presentationCornerRadius(20)
+        }
     }
 
     private func focusOrderFlowIfEligible() {
@@ -672,12 +731,17 @@ public struct FullScreenChartSheet: View {
         precision prec: ChartPricePrecision,
         scaleResult: ChartScaleResult?
     ) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
+        let chips = availableStrategyChips
+        let nonCoreOffScale = (scaleResult?.offScaleOverlays ?? []).filter { notice in
+            !["entry", "sl", "t1", "t2"].contains(notice.id)
+        }
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
                 if let sig = sourceSignal {
                     let isLong = sig.direction == .long
                     let dirColor = isLong ? palette.longEmerald : palette.shortCrimson
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3) {
                         Image(systemName: isLong ? "arrow.up.right" : "arrow.down.right")
                             .font(.system(size: 9, weight: .bold))
                         Text(isLong ? "BUY" : "SELL")
@@ -685,8 +749,10 @@ public struct FullScreenChartSheet: View {
                         Text("· \(Int(sig.confidencePercent.rounded()))%")
                             .font(.system(size: 10, weight: .bold).monospacedDigit())
                     }
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundStyle(dirColor)
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 7)
                     .padding(.vertical, 3)
                     .background(dirColor.opacity(0.14), in: Capsule())
                 }
@@ -698,18 +764,20 @@ public struct FullScreenChartSheet: View {
                         palette: palette
                     )
                 }
-                Spacer()
+                Spacer(minLength: 4)
                 Button {
                     withAnimation(.easeInOut(duration: 0.18)) {
                         showRiskStrip.toggle()
                     }
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 3) {
                         Text("Signal & Levels")
                             .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
                         Image(systemName: showRiskStrip ? "chevron.up" : "chevron.down")
                             .font(.system(size: 9, weight: .bold))
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundStyle(palette.secondaryInk)
                 }
                 .buttonStyle(.plain)
@@ -740,10 +808,14 @@ public struct FullScreenChartSheet: View {
                     }
                 }
 
-                if let offScale = scaleResult?.offScaleOverlays, !offScale.isEmpty {
+                if !chips.isEmpty {
+                    strategyChipsRow(chips: chips)
+                }
+
+                if !nonCoreOffScale.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
-                            ForEach(offScale) { notice in
+                            ForEach(nonCoreOffScale) { notice in
                                 Text("\(notice.label) off-scale (\(prec.format(notice.price)))")
                                     .font(.system(size: 10, weight: .semibold).monospacedDigit())
                                     .foregroundStyle(palette.trapAmber)
@@ -759,6 +831,80 @@ public struct FullScreenChartSheet: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .background(palette.surface)
+    }
+
+    private func strategyChipsRow(chips: [StrategyChipItem]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                let isAllSelected = (selectedStrategyChipID == nil)
+                Button {
+                    selectedStrategyChipID = nil
+                    inspectedStrategyEvidence = nil
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                } label: {
+                    Text("All")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .lineLimit(1)
+                        .foregroundStyle(isAllSelected ? palette.onAccentInk : palette.secondaryInk)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4.5)
+                        .background(isAllSelected ? palette.champagneGold : palette.elevatedSurface, in: Capsule())
+                        .overlay(
+                            Capsule().strokeBorder(
+                                isAllSelected ? palette.champagneGold : palette.border,
+                                lineWidth: 0.75
+                            )
+                        )
+                }
+                .buttonStyle(.plain)
+
+                ForEach(chips) { chip in
+                    let isSelected = (selectedStrategyChipID == chip.id)
+                    let chipAccent: Color = {
+                        switch chip.direction {
+                        case .long: return palette.longEmerald
+                        case .short: return palette.shortCrimson
+                        case .neutral: return palette.champagneGold
+                        }
+                    }()
+                    Button {
+                        if isSelected {
+                            selectedStrategyChipID = nil
+                            inspectedStrategyEvidence = nil
+                        } else {
+                            selectedStrategyChipID = chip.id
+                            inspectedStrategyEvidence = nil
+                            if surfaceMode != .levels {
+                                surfaceMode = .levels
+                            }
+                        }
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(isSelected ? palette.onAccentInk : chipAccent)
+                                .frame(width: 5, height: 5)
+                            Text(chip.shortTitle)
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(isSelected ? palette.onAccentInk : palette.primaryInk)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(isSelected ? chipAccent : palette.elevatedSurface, in: Capsule())
+                        .overlay(
+                            Capsule().strokeBorder(
+                                isSelected ? chipAccent : palette.border,
+                                lineWidth: 0.75
+                            )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.vertical, 1)
+        }
     }
 
     private func replayOutcomeBanner(
@@ -980,12 +1126,13 @@ private struct ChartSheetLiveQuoteInlineLeaf: View {
 
     var body: some View {
         let quote = livePriceService.latest(for: symbol)
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             if let q = quote {
                 Text(precision.format(q.price))
                     .font(.subheadline.weight(.bold).monospacedDigit())
                     .foregroundStyle(palette.primaryInk)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
             ChartSheetFreshnessBadge(quote: quote, palette: palette)
         }
@@ -1004,11 +1151,14 @@ private struct ChartSheetLiveQuoteOnlyBar: View {
                 Text("Live \(precision.format(quote.price))")
                     .font(.caption.weight(.bold).monospacedDigit())
                     .foregroundStyle(palette.primaryInk)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
                 ChartSheetFreshnessBadge(quote: quote, palette: palette)
-                Spacer()
+                Spacer(minLength: 4)
                 Text(quote.sourceLabel)
                     .font(.caption2)
                     .foregroundStyle(palette.tertiaryInk)
+                    .lineLimit(1)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
@@ -1024,7 +1174,16 @@ private struct ChartSheetFreshnessBadge: View {
     var body: some View {
         let now = Date().timeIntervalSince1970
         let freshness = quote?.freshness(nowEpochSeconds: now) ?? .offline
-        let text = quote?.statusBadgeText(nowEpochSeconds: now) ?? "OFFLINE"
+        let text: String = {
+            switch freshness {
+            case .live:
+                return quote?.isStreaming == true ? "LIVE" : "~10s"
+            case .delayed:
+                return "DELAYED"
+            case .offline:
+                return "OFFLINE"
+            }
+        }()
         let color: Color = {
             switch freshness {
             case .live: return quote?.isStreaming == true ? palette.longEmerald : palette.secondaryInk
@@ -1033,11 +1192,14 @@ private struct ChartSheetFreshnessBadge: View {
             }
         }()
         HStack(spacing: 4) {
-            Circle().fill(color).frame(width: 6, height: 6)
+            Circle().fill(color).frame(width: 5.5, height: 5.5)
             Text(text)
-                .font(.system(size: 10, weight: .bold))
+                .font(.system(size: 9.5, weight: .bold))
                 .foregroundStyle(color)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
         }
+        .fixedSize(horizontal: true, vertical: false)
         .padding(.horizontal, 7)
         .padding(.vertical, 3)
         .background(color.opacity(0.14), in: Capsule())

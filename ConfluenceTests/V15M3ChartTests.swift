@@ -111,4 +111,62 @@ final class V15M3ChartTests: XCTestCase {
         XCTAssertEqual(ChartEngineOption.fromStoredRawValue("unknown_engine"), .tradingViewWeb)
         XCTAssertEqual(ChartEngineOption.fromStoredRawValue("nativeLevels"), .nativeLevels)
     }
+
+    func testCrosshairHUDIdleReadoutSkipsFlatSingleTickFormingStubAndShowsRealPercent() throws {
+        let prevClosed = Candle(
+            openTimeEpochSeconds: 1_760_000_000,
+            closeTimeEpochSeconds: 1_760_003_600,
+            open: 1.08000, high: 1.08400, low: 1.07900, close: 1.08200,
+            volume: nil, isClosed: true
+        )
+        let latestClosed = Candle(
+            openTimeEpochSeconds: 1_760_003_600,
+            closeTimeEpochSeconds: 1_760_007_200,
+            open: 1.08200, high: 1.08850, low: 1.08150, close: 1.08741,
+            volume: nil, isClosed: true
+        )
+        let flatSingleTickForming = Candle(
+            openTimeEpochSeconds: 1_760_007_200,
+            closeTimeEpochSeconds: 1_760_010_800,
+            open: 1.08741, high: 1.08741, low: 1.08741, close: 1.08741,
+            volume: nil, isClosed: false
+        )
+
+        let readout = try XCTUnwrap(
+            ChartCrosshairOHLCVHUD.resolveIdleReadout(
+                formingCandle: flatSingleTickForming,
+                latestClosedCandle: latestClosed,
+                previousClosedCandle: prevClosed
+            )
+        )
+        XCTAssertEqual(readout.open, latestClosed.open, accuracy: 1e-8)
+        XCTAssertEqual(readout.close, latestClosed.close, accuracy: 1e-8)
+        let pct = try XCTUnwrap(readout.changePercent)
+        XCTAssertGreaterThan(abs(pct), 0.1, "Idle HUD must display real candle % change instead of 0.00% flat stub")
+    }
+
+    @MainActor
+    func testVolumePaneHiddenWhenNoVolumeDataPresentAndShownForCryptoVolume() {
+        let otcBars = [
+            Candle(
+                openTimeEpochSeconds: 1_760_000_000,
+                closeTimeEpochSeconds: 1_760_003_600,
+                open: 1.08, high: 1.09, low: 1.07, close: 1.085,
+                volume: nil, isClosed: true
+            )
+        ]
+        XCTAssertFalse(SwiftTradingViewAdapterView.hasVolumeData(bars: otcBars, marketClass: .forex))
+        XCTAssertFalse(SwiftTradingViewAdapterView.hasVolumeData(bars: otcBars, marketClass: .metals))
+        XCTAssertFalse(SwiftTradingViewAdapterView.hasVolumeData(bars: otcBars, marketClass: .indices))
+
+        let cryptoBars = [
+            Candle(
+                openTimeEpochSeconds: 1_760_000_000,
+                closeTimeEpochSeconds: 1_760_003_600,
+                open: 60_000, high: 60_500, low: 59_800, close: 60_400,
+                volume: 420.5, isClosed: true
+            )
+        ]
+        XCTAssertTrue(SwiftTradingViewAdapterView.hasVolumeData(bars: cryptoBars, marketClass: .crypto))
+    }
 }
