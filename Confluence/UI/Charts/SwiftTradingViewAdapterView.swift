@@ -221,7 +221,7 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
 
     private static let dailyAxisFormat: Date.FormatString = "\(month: .abbreviated) \(day: .defaultDigits)"
     private static let intraday24AxisFormat: Date.FormatString = "\(month: .twoDigits)/\(day: .twoDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits)"
-    private static let intraday12AxisFormat: Date.FormatString = "\(month: .twoDigits)/\(day: .twoDigits) \(hour: .defaultDigits(clock: .twelveHour, hourCycle: .oneBased)):\(minute: .twoDigits)\(dayPeriod: .narrow)"
+    private static let intraday12AxisFormat: Date.FormatString = "\(month: .twoDigits)/\(day: .twoDigits) \(hour: .defaultDigits(clock: .twelveHour, hourCycle: .oneBased)):\(minute: .twoDigits) \(dayPeriod: .standard(.abbreviated))"
 
     public init(
         candles: [Candle],
@@ -648,7 +648,7 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
                     }
 
                     // 2. Collision-free X-axis timestamps & vertical grid lines
-                    let estLabelWidth: Double = (timeframe == .d1) ? 56.0 : (use24HourTime ? 76.0 : 84.0)
+                    let estLabelWidth: Double = (timeframe == .d1) ? 56.0 : (use24HourTime ? 76.0 : 92.0)
                     let xTicks = XAxisTickLayout.resolve(
                         viewport: activeViewport,
                         totalBars: total,
