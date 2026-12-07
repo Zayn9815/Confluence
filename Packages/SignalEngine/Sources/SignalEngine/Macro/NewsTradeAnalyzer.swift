@@ -365,7 +365,8 @@ public enum NewsTradeAnalyzer {
         fearGreed: FearGreedSnapshot? = nil,
         config: EngineConfig = EngineConfig(),
         dataProvider: String,
-        serverNowEpochSeconds: TimeInterval
+        serverNowEpochSeconds: TimeInterval,
+        orderFlowSnapshot: OrderFlowSnapshot? = nil
     ) -> NewsTradeEvaluation {
         let assetImpact = summary.assetImpacts.first { $0.symbol.caseInsensitiveCompare(asset.symbol) == .orderedSame }
         let newsBias: NewsDirectionBias
@@ -391,7 +392,8 @@ public enum NewsTradeAnalyzer {
             fearGreed: fearGreed,
             config: config,
             dataProvider: dataProvider,
-            serverNowEpochSeconds: serverNowEpochSeconds
+            serverNowEpochSeconds: serverNowEpochSeconds,
+            orderFlowSnapshot: orderFlowSnapshot
         )
 
         var notes: [String] = []

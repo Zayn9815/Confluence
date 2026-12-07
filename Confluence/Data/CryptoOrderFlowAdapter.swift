@@ -1,8 +1,9 @@
 import Foundation
 import SignalEngine
 
-/// Normalizes canonical Confluence crypto symbols (e.g. `BTC/USDT`, `PEPE/USDT`, `SHIB-USD`)
-/// into exact venue-specific perpetual swap and spot symbols, including 1000-multiplier meme contracts.
+/// Normalizes canonical Confluence crypto symbols (e.g. `BTC/USDT`, `PEPE/USDT`, `SHIB-USD`, `10000SATS/USDT`)
+/// into exact venue-specific perpetual swap and spot symbols, and parses contract price multipliers
+/// (`1000`, `10000`, `1000000`, `1M`) directly from resolved venue symbols with spot-mid sanity checking.
 public struct CryptoOrderFlowVenueSymbols: Sendable, Equatable {
     public let base: String
     public let okxSwapInstId: String
@@ -12,7 +13,7 @@ public struct CryptoOrderFlowVenueSymbols: Sendable, Equatable {
     public let bybitSpotSymbol: String
     public let binanceFuturesSymbol: String
 
-    private static let thousandMultiplierBases: Set<String> = [
+    private static let knownThousandPerpBases: Set<String> = [
         "PEPE", "SHIB", "FLOKI", "BONK", "LUNC", "XEC", "SATS", "RATS", "CAT", "WHY"
     ]
 
@@ -22,23 +23,36 @@ public struct CryptoOrderFlowVenueSymbols: Sendable, Equatable {
             .replacingOccurrences(of: "-SWAP", with: "")
             .replacingOccurrences(of: "PERP", with: "")
 
-        let base: String
+        let rawBase: String
         if let slashIdx = cleaned.firstIndex(of: "/") {
-            base = String(cleaned[..<slashIdx])
+            rawBase = String(cleaned[..<slashIdx])
         } else if let dashIdx = cleaned.firstIndex(of: "-") {
-            base = String(cleaned[..<dashIdx])
+            rawBase = String(cleaned[..<dashIdx])
         } else if cleaned.hasSuffix("USDT") && cleaned.count > 4 {
-            base = String(cleaned.dropLast(4))
+            rawBase = String(cleaned.dropLast(4))
         } else if cleaned.hasSuffix("USD") && cleaned.count > 3 {
-            base = String(cleaned.dropLast(3))
+            rawBase = String(cleaned.dropLast(3))
         } else {
-            base = cleaned
+            rawBase = cleaned
         }
 
-        let normalizedBase = base.hasPrefix("1000") ? String(base.dropFirst(4)) : base
-        let uses1000Perp = thousandMultiplierBases.contains(normalizedBase)
-        let binancePerpBase = uses1000Perp ? "1000\(normalizedBase)" : normalizedBase
-        let bybitLinearBase = (normalizedBase == "SHIB") ? "SHIB1000" : binancePerpBase
+        let (strippedBase, explicitPrefix) = stripLeadingOrTrailingMultiplier(rawBase)
+        let normalizedBase = strippedBase.isEmpty ? rawBase : strippedBase
+
+        let binancePerpBase: String
+        let bybitLinearBase: String
+        if let explicitPrefix {
+            binancePerpBase = "\(explicitPrefix)\(normalizedBase)"
+            bybitLinearBase = (normalizedBase == "SHIB" && explicitPrefix == "1000")
+                ? "SHIB1000"
+                : "\(explicitPrefix)\(normalizedBase)"
+        } else if knownThousandPerpBases.contains(normalizedBase) {
+            binancePerpBase = "1000\(normalizedBase)"
+            bybitLinearBase = (normalizedBase == "SHIB") ? "SHIB1000" : binancePerpBase
+        } else {
+            binancePerpBase = normalizedBase
+            bybitLinearBase = normalizedBase
+        }
 
         return CryptoOrderFlowVenueSymbols(
             base: normalizedBase,
@@ -49,6 +63,96 @@ public struct CryptoOrderFlowVenueSymbols: Sendable, Equatable {
             bybitSpotSymbol: "\(normalizedBase)USDT",
             binanceFuturesSymbol: "\(binancePerpBase)USDT"
         )
+    }
+
+    /// Parses the contract price multiplier (`1000`, `10000`, `1000000`, `1M`) directly from a resolved
+    /// futures venue symbol (prefix or suffix, e.g. `1000PEPEUSDT`, `SHIB1000USDT`, `10000SATSUSDT`,
+    /// `1000000BABYDOGEUSDT`, `1MBABYDOGEUSDT`) instead of relying on a hardcoded coin list.
+    public static func contractPriceMultiplier(forVenueSymbol venueSymbol: String) -> Double {
+        var token = venueSymbol.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        for quoteSuffix in ["-USDT-SWAP", "-USD-SWAP", "-USDT", "-USD", "USDT", "USDC", "BUSD", "USD", "PERP"] {
+            if token.hasSuffix(quoteSuffix), token.count > quoteSuffix.count {
+                token = String(token.dropLast(quoteSuffix.count))
+                break
+            }
+        }
+        let prefixTokens: [(String, Double)] = [
+            ("1000000", 1_000_000.0),
+            ("1M", 1_000_000.0),
+            ("10000", 10_000.0),
+            ("1000", 1_000.0)
+        ]
+        for (prefix, mult) in prefixTokens {
+            if token.hasPrefix(prefix), token.count > prefix.count {
+                let remainder = token.dropFirst(prefix.count)
+                if remainder.first?.isLetter == true {
+                    return mult
+                }
+            }
+        }
+        let suffixTokens: [(String, Double)] = [
+            ("1000000", 1_000_000.0),
+            ("1M", 1_000_000.0),
+            ("10000", 10_000.0),
+            ("1000", 1_000.0)
+        ]
+        for (suffix, mult) in suffixTokens {
+            if token.hasSuffix(suffix), token.count > suffix.count {
+                let remainder = token.dropLast(suffix.count)
+                if remainder.last?.isLetter == true {
+                    return mult
+                }
+            }
+        }
+        return 1.0
+    }
+
+    /// Sanity-checks the symbol-parsed contract multiplier against a reference spot mid price.
+    /// If `futuresMid / spotMid` agrees with `parsedScale` within 25%, keeps `parsedScale`; otherwise
+    /// snaps to the closest power-of-10 contract scale (`1`, `100`, `1000`, `10000`, `100000`, `1000000`)
+    /// that reconciles futures prices into spot chart units.
+    public static func reconcilePriceScale(
+        parsedScale: Double,
+        futuresMid: Double,
+        spotMid: Double?
+    ) -> Double {
+        let safeParsed = (parsedScale.isFinite && parsedScale > 0) ? parsedScale : 1.0
+        guard let spot = spotMid, spot.isFinite, spot > 0,
+              futuresMid.isFinite, futuresMid > 0
+        else {
+            return safeParsed
+        }
+        let ratio = futuresMid / spot
+        guard ratio.isFinite, ratio > 0 else { return safeParsed }
+        if abs(ratio - safeParsed) / safeParsed <= 0.25 {
+            return safeParsed
+        }
+        let candidates: [Double] = [1.0, 100.0, 1_000.0, 10_000.0, 100_000.0, 1_000_000.0]
+        if let matched = candidates.first(where: { abs(ratio - $0) / $0 <= 0.25 }) {
+            return matched
+        }
+        return safeParsed
+    }
+
+    private static func stripLeadingOrTrailingMultiplier(_ raw: String) -> (base: String, prefix: String?) {
+        let prefixes = ["1000000", "1M", "10000", "1000"]
+        for p in prefixes {
+            if raw.hasPrefix(p), raw.count > p.count {
+                let rest = String(raw.dropFirst(p.count))
+                if rest.first?.isLetter == true {
+                    return (rest, p)
+                }
+            }
+        }
+        for s in prefixes {
+            if raw.hasSuffix(s), raw.count > s.count {
+                let rest = String(raw.dropLast(s.count))
+                if rest.last?.isLetter == true {
+                    return (rest, s)
+                }
+            }
+        }
+        return (raw, nil)
     }
 }
 
@@ -68,7 +172,8 @@ public actor CryptoOrderFlowAdapter {
     public func fetchSnapshot(
         symbol: String,
         assetClass: MarketClass,
-        preferredVenue: String? = nil
+        preferredVenue: String? = nil,
+        referenceSpotPrice: Double? = nil
     ) async -> OrderFlowSnapshot? {
         // HARD CRYPTO-ONLY GATE: zero network traffic on Forex/Metals/Indices/Stocks
         guard assetClass == .crypto else { return nil }
@@ -85,15 +190,15 @@ public actor CryptoOrderFlowAdapter {
             if Task.isCancelled { return nil }
             switch venue {
             case "OKX":
-                if let snap = await fetchOKXSnapshot(symbols: syms) {
+                if let snap = await fetchOKXSnapshot(symbols: syms, referenceSpotPrice: referenceSpotPrice) {
                     return snap
                 }
             case "Bybit":
-                if let snap = await fetchBybitSnapshot(symbols: syms) {
+                if let snap = await fetchBybitSnapshot(symbols: syms, referenceSpotPrice: referenceSpotPrice) {
                     return snap
                 }
             case "Binance":
-                if let snap = await fetchBinanceSnapshot(symbols: syms) {
+                if let snap = await fetchBinanceSnapshot(symbols: syms, referenceSpotPrice: referenceSpotPrice) {
                     return snap
                 }
             default:
@@ -105,34 +210,133 @@ public actor CryptoOrderFlowAdapter {
 
     /// Deep-book only refresh (OKX `sz=100` / Bybit `limit=50` / Binance `limit=100`) used by `LiveOrderFlowService`
     /// every 12–15s to prevent narrow-range `books5` blindness and delta drift.
+    /// When `requireDerivativeOnly == true` (used by live derivative WS sessions), never silently falls back to spot.
     public func fetchDeepBook(
         symbol: String,
         assetClass: MarketClass,
-        venue: String
+        venue: String,
+        requireDerivativeOnly: Bool = false,
+        referenceSpotPrice: Double? = nil
     ) async -> (bids: [OrderBookLevel], asks: [OrderBookLevel])? {
         guard assetClass == .crypto else { return nil }
         let syms = CryptoOrderFlowVenueSymbols.resolve(symbol: symbol)
         switch venue {
         case "OKX":
             if let swap = await fetchOKXOrderBook(instId: syms.okxSwapInstId) {
-                return swap
+                let scale = await resolveVerifiedPriceScale(
+                    venueSymbol: syms.okxSwapInstId,
+                    rawBook: swap,
+                    symbols: syms,
+                    referenceSpotPrice: referenceSpotPrice
+                )
+                return Self.scaleBook(swap, divisor: scale)
             }
+            guard !requireDerivativeOnly else { return nil }
             return await fetchOKXOrderBook(instId: syms.okxSpotInstId)
         case "Bybit":
             if let linear = await fetchBybitOrderBook(category: "linear", symbol: syms.bybitLinearSymbol) {
-                return linear
+                let scale = await resolveVerifiedPriceScale(
+                    venueSymbol: syms.bybitLinearSymbol,
+                    rawBook: linear,
+                    symbols: syms,
+                    referenceSpotPrice: referenceSpotPrice
+                )
+                return Self.scaleBook(linear, divisor: scale)
             }
+            guard !requireDerivativeOnly else { return nil }
             return await fetchBybitOrderBook(category: "spot", symbol: syms.bybitSpotSymbol)
         case "Binance":
-            return await fetchBinanceFuturesOrderBook(symbol: syms.binanceFuturesSymbol)
+            guard let raw = await fetchBinanceFuturesOrderBook(symbol: syms.binanceFuturesSymbol) else { return nil }
+            let scale = await resolveVerifiedPriceScale(
+                venueSymbol: syms.binanceFuturesSymbol,
+                rawBook: raw,
+                symbols: syms,
+                referenceSpotPrice: referenceSpotPrice
+            )
+            return Self.scaleBook(raw, divisor: scale)
         default:
             return nil
         }
     }
 
+    /// Fetches a lightweight spot mid-price for sanity-checking derivative contract multipliers.
+    public func fetchSpotMidPrice(symbols: CryptoOrderFlowVenueSymbols) async -> Double? {
+        if let spotBook = await fetchBybitOrderBook(category: "spot", symbol: symbols.bybitSpotSymbol, limit: 1),
+           let b = spotBook.bids.first?.price, let a = spotBook.asks.first?.price, a > b {
+            return (b + a) * 0.5
+        }
+        if let okxSpot = await fetchOKXOrderBook(instId: symbols.okxSpotInstId, size: 1),
+           let b = okxSpot.bids.first?.price, let a = okxSpot.asks.first?.price, a > b {
+            return (b + a) * 0.5
+        }
+        return nil
+    }
+
+    private func resolveVerifiedPriceScale(
+        venueSymbol: String,
+        rawBook: (bids: [OrderBookLevel], asks: [OrderBookLevel]),
+        symbols: CryptoOrderFlowVenueSymbols,
+        referenceSpotPrice: Double?
+    ) async -> Double {
+        let parsed = CryptoOrderFlowVenueSymbols.contractPriceMultiplier(forVenueSymbol: venueSymbol)
+        guard let bestBid = rawBook.bids.map(\.price).max(),
+              let bestAsk = rawBook.asks.map(\.price).min(),
+              bestAsk > bestBid
+        else { return parsed }
+        let futuresMid = (bestBid + bestAsk) * 0.5
+
+        var spotMid = referenceSpotPrice
+        if spotMid == nil && parsed > 1.0 {
+            spotMid = await fetchSpotMidPrice(symbols: symbols)
+        }
+        return CryptoOrderFlowVenueSymbols.reconcilePriceScale(
+            parsedScale: parsed,
+            futuresMid: futuresMid,
+            spotMid: spotMid
+        )
+    }
+
+    public static func scaleBook(
+        _ book: (bids: [OrderBookLevel], asks: [OrderBookLevel]),
+        divisor: Double
+    ) -> (bids: [OrderBookLevel], asks: [OrderBookLevel]) {
+        guard divisor.isFinite, divisor > 0, abs(divisor - 1.0) > 1e-9 else { return book }
+        return (
+            bids: book.bids.map { OrderBookLevel(price: $0.price / divisor, quantity: $0.quantity) },
+            asks: book.asks.map { OrderBookLevel(price: $0.price / divisor, quantity: $0.quantity) }
+        )
+    }
+
+    public static func scaleTrades(_ trades: [OrderFlowTrade], divisor: Double) -> [OrderFlowTrade] {
+        guard divisor.isFinite, divisor > 0, abs(divisor - 1.0) > 1e-9 else { return trades }
+        return trades.map {
+            OrderFlowTrade(
+                price: $0.price / divisor,
+                quantity: $0.quantity,
+                isBuyerMaker: $0.isBuyerMaker,
+                timestampEpochSeconds: $0.timestampEpochSeconds
+            )
+        }
+    }
+
+    public static func scaleLiquidations(_ liqs: [OrderFlowLiquidation], divisor: Double) -> [OrderFlowLiquidation] {
+        guard divisor.isFinite, divisor > 0, abs(divisor - 1.0) > 1e-9 else { return liqs }
+        return liqs.map {
+            OrderFlowLiquidation(
+                price: $0.price / divisor,
+                sizeInSameUnits: $0.sizeInSameUnits,
+                isLongLiquidation: $0.isLongLiquidation,
+                timestampEpochSeconds: $0.timestampEpochSeconds
+            )
+        }
+    }
+
     // MARK: - Venue 1: OKX v5 Public
 
-    private func fetchOKXSnapshot(symbols: CryptoOrderFlowVenueSymbols) async -> OrderFlowSnapshot? {
+    private func fetchOKXSnapshot(
+        symbols: CryptoOrderFlowVenueSymbols,
+        referenceSpotPrice: Double?
+    ) async -> OrderFlowSnapshot? {
         var instId = symbols.okxSwapInstId
         var book = await fetchOKXOrderBook(instId: instId)
         var isSwap = true
@@ -149,18 +353,22 @@ public actor CryptoOrderFlowAdapter {
             : []
 
         let (trades, liqs) = await (tradesTask, liqsTask)
+        let scale = isSwap
+            ? await resolveVerifiedPriceScale(venueSymbol: instId, rawBook: validBook, symbols: symbols, referenceSpotPrice: referenceSpotPrice)
+            : 1.0
+        let scaledBook = Self.scaleBook(validBook, divisor: scale)
         return Self.buildValidatedSnapshot(
             venue: "OKX",
             isLiveWebSocket: false,
-            bids: validBook.bids,
-            asks: validBook.asks,
-            trades: trades,
-            liquidations: liqs
+            bids: scaledBook.bids,
+            asks: scaledBook.asks,
+            trades: Self.scaleTrades(trades, divisor: scale),
+            liquidations: Self.scaleLiquidations(liqs, divisor: scale)
         )
     }
 
-    private func fetchOKXOrderBook(instId: String) async -> (bids: [OrderBookLevel], asks: [OrderBookLevel])? {
-        guard let url = URL(string: "https://www.okx.com/api/v5/market/books?instId=\(instId)&sz=100") else { return nil }
+    private func fetchOKXOrderBook(instId: String, size: Int = 100) async -> (bids: [OrderBookLevel], asks: [OrderBookLevel])? {
+        guard let url = URL(string: "https://www.okx.com/api/v5/market/books?instId=\(instId)&sz=\(size)") else { return nil }
         guard let data = await sendFastGET(url: url) else { return nil }
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               (root["code"] as? String) == "0",
@@ -235,7 +443,10 @@ public actor CryptoOrderFlowAdapter {
 
     // MARK: - Venue 2: Bybit v5 Public
 
-    private func fetchBybitSnapshot(symbols: CryptoOrderFlowVenueSymbols) async -> OrderFlowSnapshot? {
+    private func fetchBybitSnapshot(
+        symbols: CryptoOrderFlowVenueSymbols,
+        referenceSpotPrice: Double?
+    ) async -> OrderFlowSnapshot? {
         var category = "linear"
         var sym = symbols.bybitLinearSymbol
         var book = await fetchBybitOrderBook(category: category, symbol: sym)
@@ -247,18 +458,22 @@ public actor CryptoOrderFlowAdapter {
         guard let validBook = book else { return nil }
 
         let trades = await fetchBybitTrades(category: category, symbol: sym)
+        let scale = (category == "linear")
+            ? await resolveVerifiedPriceScale(venueSymbol: sym, rawBook: validBook, symbols: symbols, referenceSpotPrice: referenceSpotPrice)
+            : 1.0
+        let scaledBook = Self.scaleBook(validBook, divisor: scale)
         return Self.buildValidatedSnapshot(
             venue: "Bybit",
             isLiveWebSocket: false,
-            bids: validBook.bids,
-            asks: validBook.asks,
-            trades: trades,
+            bids: scaledBook.bids,
+            asks: scaledBook.asks,
+            trades: Self.scaleTrades(trades, divisor: scale),
             liquidations: []
         )
     }
 
-    private func fetchBybitOrderBook(category: String, symbol: String) async -> (bids: [OrderBookLevel], asks: [OrderBookLevel])? {
-        guard let url = URL(string: "https://api.bybit.com/v5/market/orderbook?category=\(category)&symbol=\(symbol)&limit=50") else { return nil }
+    private func fetchBybitOrderBook(category: String, symbol: String, limit: Int = 50) async -> (bids: [OrderBookLevel], asks: [OrderBookLevel])? {
+        guard let url = URL(string: "https://api.bybit.com/v5/market/orderbook?category=\(category)&symbol=\(symbol)&limit=\(limit)") else { return nil }
         guard let data = await sendFastGET(url: url),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               (root["retCode"] as? Int) == 0,
@@ -300,17 +515,27 @@ public actor CryptoOrderFlowAdapter {
 
     // MARK: - Venue 3: Binance USD-M Futures Public (Instant Failover on HTTP 451/403)
 
-    private func fetchBinanceSnapshot(symbols: CryptoOrderFlowVenueSymbols) async -> OrderFlowSnapshot? {
+    private func fetchBinanceSnapshot(
+        symbols: CryptoOrderFlowVenueSymbols,
+        referenceSpotPrice: Double?
+    ) async -> OrderFlowSnapshot? {
         guard let book = await fetchBinanceFuturesOrderBook(symbol: symbols.binanceFuturesSymbol) else {
             return nil
         }
         let trades = await fetchBinanceFuturesAggTrades(symbol: symbols.binanceFuturesSymbol)
+        let scale = await resolveVerifiedPriceScale(
+            venueSymbol: symbols.binanceFuturesSymbol,
+            rawBook: book,
+            symbols: symbols,
+            referenceSpotPrice: referenceSpotPrice
+        )
+        let scaledBook = Self.scaleBook(book, divisor: scale)
         return Self.buildValidatedSnapshot(
             venue: "Binance",
             isLiveWebSocket: false,
-            bids: book.bids,
-            asks: book.asks,
-            trades: trades,
+            bids: scaledBook.bids,
+            asks: scaledBook.asks,
+            trades: Self.scaleTrades(trades, divisor: scale),
             liquidations: []
         )
     }

@@ -964,7 +964,11 @@ public final class MarketScannerCoordinator {
                     if Task.isCancelled { return }
                     let existingAge = ofBySym[asset.symbol].map { nowEpoch - $0.timestampEpochSeconds } ?? 999
                     if existingAge > 15.0 {
-                        if let fresh = await self.orderFlowAdapter.fetchSnapshot(symbol: asset.symbol, assetClass: .crypto) {
+                        if let fresh = await self.orderFlowAdapter.fetchSnapshot(
+                            symbol: asset.symbol,
+                            assetClass: .crypto,
+                            referenceSpotPrice: entryBySym[asset.symbol]?.last?.close
+                        ) {
                             ofBySym[asset.symbol] = fresh
                         }
                     }
@@ -1420,7 +1424,11 @@ public final class MarketScannerCoordinator {
 
             var cryptoOrderFlowSnap: OrderFlowSnapshot? = nil
             if engineConfig.isOrderFlowEnabled && asset.marketClass == .crypto {
-                cryptoOrderFlowSnap = await orderFlowAdapter.fetchSnapshot(symbol: asset.symbol, assetClass: asset.marketClass)
+                cryptoOrderFlowSnap = await orderFlowAdapter.fetchSnapshot(
+                    symbol: asset.symbol,
+                    assetClass: asset.marketClass,
+                    referenceSpotPrice: entryRes.candles.last?.close
+                )
             }
 
             try Task.checkCancellation()
@@ -2193,6 +2201,18 @@ public final class MarketScannerCoordinator {
             }
         }
 
+        var cryptoOrderFlowSnap: OrderFlowSnapshot? = nil
+        if config.isOrderFlowEnabled && asset.marketClass == .crypto {
+            cryptoOrderFlowSnap = await orderFlowAdapter.fetchSnapshot(
+                symbol: asset.symbol,
+                assetClass: .crypto,
+                referenceSpotPrice: entryCandles.last?.close
+            )
+            if let snap = cryptoOrderFlowSnap {
+                cachedOrderFlowBySymbol[asset.symbol] = snap
+            }
+        }
+
         let clockSkew = await http.estimatedClockSkewSeconds()
         let serverNow = Date().timeIntervalSince1970 + clockSkew
 
@@ -2210,7 +2230,8 @@ public final class MarketScannerCoordinator {
             fearGreed: fearGreed,
             config: config,
             dataProvider: providerName,
-            serverNowEpochSeconds: serverNow
+            serverNowEpochSeconds: serverNow,
+            orderFlowSnapshot: cryptoOrderFlowSnap
         )
 
         if eval.verdict == .actionableSetup, let sig = eval.signal, sig.levels != nil {
