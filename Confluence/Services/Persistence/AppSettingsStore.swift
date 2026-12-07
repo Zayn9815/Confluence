@@ -121,7 +121,7 @@ public struct PersistedSettingsPayload: Codable, Sendable {
     public var fixedStopLossPercent: Double = 1.0
     public var fixedTP1Percent: Double = 2.0
     public var fixedTP2Percent: Double = 3.5
-    public var enableTP2Target: Bool = true
+    public var enableTP2Target: Bool = false
     public var minimumAlignedStrategies: Int = 3
     /// v1.6 individual strategy toggles (JSON array of `StrategyID` raw values). Fresh installs start with Proven Winners.
     public var enabledStrategies: Set<StrategyID> = StrategyID.provenWinners

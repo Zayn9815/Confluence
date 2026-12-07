@@ -20,6 +20,8 @@ public struct StatsCalibrationTabView: View {
 
     public var body: some View {
         let headline = coordinator.headlineCalibrationSummary
+        let headlineInclLive = coordinator.headlineCalibrationInclLiveTicksSummary
+        let unrederivedLiveExcluded = coordinator.closedCandleUnrederivedLiveTickCount
         let custom = coordinator.calibrationSummary
         let ofEdge = WinRateBreakdown.cryptoOrderFlowEdgeDelta(entries: coordinator.journalCoordinator.allEntries)
         let filterConfig = coordinator.settings.buildCalibrationFilterConfig()
@@ -57,10 +59,12 @@ public struct StatsCalibrationTabView: View {
                 } else {
                     ScrollView {
                         VStack(spacing: 14) {
-                            // 1. Fixed 2x2 Headline KPI Grid (Win Rate + CI, Closed Trades n, Avg Realized R:R, Brier Score)
+                            // 1. Fixed 2x2 Headline KPI Grid (Closed-Candle Win Rate + Incl. Live Ticks, Closed Trades n, Avg Realized R:R, Brier Score)
                             LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
                                 headlineWinRateKPICard(
                                     summary: headline,
+                                    inclLiveTicks: headlineInclLive,
+                                    unrederivedExcluded: unrederivedLiveExcluded,
                                     accent: headline.resolvedSignals > 0
                                         ? (headline.winRate >= 0.5 ? palette.longEmerald : palette.shortCrimson)
                                         : palette.champagneGold
@@ -74,7 +78,7 @@ public struct StatsCalibrationTabView: View {
                                 kpiCard(
                                     title: "AVG REALIZED R:R",
                                     value: headline.resolvedSignals > 0 ? String(format: "%+.2fR", headline.expectancyR) : "—",
-                                    sub: "Net of cost bps · Filled Strong",
+                                    sub: "Net of cost bps · Full TP1 R",
                                     accent: headline.resolvedSignals > 0
                                         ? (headline.expectancyR >= 0 ? palette.longEmerald : palette.shortCrimson)
                                         : palette.secondaryInk
@@ -101,7 +105,7 @@ public struct StatsCalibrationTabView: View {
                             orderFlowEdgeCard(ofEdge)
 
                             // Lifecycle & Legacy Transparency Strip
-                            if headline.notFilledCount > 0 || headline.invalidatedCount > 0 || headline.openCount > 0 || headline.legacyExcludedCount > 0 {
+                            if headline.notFilledCount > 0 || headline.invalidatedCount > 0 || headline.openCount > 0 || headline.legacyExcludedCount > 0 || unrederivedLiveExcluded > 0 {
                                 VStack(alignment: .leading, spacing: 5) {
                                     HStack(spacing: 8) {
                                         Image(systemName: "checkmark.shield")
@@ -120,6 +124,11 @@ public struct StatsCalibrationTabView: View {
                                     Text("Not filled: \(headline.notFilledCount) · Invalidated before fill: \(headline.invalidatedCount) (excluded from Win Rate denominator)")
                                         .font(.caption2.monospacedDigit())
                                         .foregroundStyle(palette.secondaryInk)
+                                    if unrederivedLiveExcluded > 0 {
+                                        Text("Closed-candle headline (n=\(headline.resolvedSignals)) excludes \(unrederivedLiveExcluded) live-tick trade(s) without stored closed candles yet (potential coverage bias; see Incl. Live Ticks n=\(headlineInclLive.resolvedSignals)).")
+                                            .font(.caption2)
+                                            .foregroundStyle(palette.trapAmber)
+                                    }
                                     if headline.legacyExcludedCount > 0 {
                                         Text("Excludes \(headline.legacyExcludedCount) pre-v1.4 legacy-immediate-fill trade(s) from the headline Win Rate.")
                                             .font(.caption2)
@@ -359,11 +368,22 @@ public struct StatsCalibrationTabView: View {
         .background(palette.elevatedSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
-    private func headlineWinRateKPICard(summary: CalibrationSummary, accent: Color) -> some View {
+    private func headlineWinRateKPICard(
+        summary: CalibrationSummary,
+        inclLiveTicks: CalibrationSummary,
+        unrederivedExcluded: Int,
+        accent: Color
+    ) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("WIN RATE")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(palette.tertiaryInk)
+            HStack(spacing: 4) {
+                Text("WIN RATE · CLOSED")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(palette.tertiaryInk)
+                Spacer(minLength: 2)
+                Text("n=\(summary.resolvedSignals)")
+                    .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(palette.secondaryInk)
+            }
             Text(summary.resolvedSignals > 0 ? String(format: "%.1f%%", summary.winRate * 100.0) : "—")
                 .font(.title2.weight(.bold).monospacedDigit())
                 .foregroundStyle(accent)
@@ -373,15 +393,28 @@ public struct StatsCalibrationTabView: View {
                     .foregroundStyle(palette.secondaryInk)
                     .lineLimit(1)
             } else {
-                Text("Awaiting filled trades")
+                Text("Awaiting closed bars")
                     .font(.caption2)
                     .foregroundStyle(palette.tertiaryInk)
                     .lineLimit(1)
             }
-            Text("Strong · TP1/TP2 · Filled")
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(palette.champagneGold)
-                .lineLimit(1)
+            if inclLiveTicks.resolvedSignals > 0 {
+                Text(String(format: "Incl. live ticks: %.1f%% (n=%d)", inclLiveTicks.winRate * 100.0, inclLiveTicks.resolvedSignals))
+                    .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(palette.champagneGold)
+                    .lineLimit(1)
+            } else {
+                Text("Strong · TP1 · Filled")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(palette.champagneGold)
+                    .lineLimit(1)
+            }
+            if unrederivedExcluded > 0 {
+                Text("+\(unrederivedExcluded) live-only awaiting bars")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(palette.trapAmber)
+                    .lineLimit(1)
+            }
         }
         .padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)

@@ -292,6 +292,6 @@ final class Phase2NarrativeAndForensicsTests: XCTestCase {
         XCTAssertEqual(f.exitCandleTimestamp, exitBar.openTimeEpochSeconds)
         XCTAssertNotNil(f.exitCandleOHLC)
         XCTAssertTrue(f.exitCandleOHLC?.contains("H:107.50000") == true)
-        XCTAssertEqual(f.exitReason, "Target 2 reached (50/50 blended TP1+TP2)")
+        XCTAssertEqual(f.exitReason, "Target 2 reached (informational; full TP1 R booked)")
     }
 }

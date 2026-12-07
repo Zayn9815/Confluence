@@ -1042,12 +1042,218 @@ public enum PassiveOutcomeEvaluator {
         )
     }
 
+    /// Re-derives a strictly closed-candle journal outcome from `closedCandles` for a trade that was
+    /// originally resolved by a live tick, so closed-candle calibration never silently drops live-tick
+    /// trades when historical closed candles are available.
+    public static func rederiveClosedCandleTrade(
+        for trade: TrackedJournalTrade,
+        closedCandles: [Candle]
+    ) -> TrackedJournalTrade? {
+        let firstPostSignalBarOpen = trade.signalBarTimestamp + trade.timeframe.seconds
+        let postSignalBars = closedCandles
+            .filter {
+                $0.isClosed &&
+                $0.openTimeEpochSeconds >= firstPostSignalBarOpen &&
+                $0.high.isFinite && $0.low.isFinite && $0.close.isFinite && $0.high >= $0.low
+            }
+            .sorted { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }
+        guard let latestBar = postSignalBars.last else { return nil }
+
+        let isImmediateFill = (trade.forensics?.fillTriggerType == "immediate_zone_fill")
+        var cleanForensics = trade.resolvedForensicsPayload()
+        cleanForensics.hadLiveTickResolution = false
+        cleanForensics.exitTriggerType = nil
+        cleanForensics.exitCandleTimestamp = nil
+        cleanForensics.exitCandleOHLC = nil
+        cleanForensics.exitReason = nil
+        cleanForensics.barsHeld = 0
+        cleanForensics.mfeR = nil
+        cleanForensics.maeR = nil
+        if !isImmediateFill {
+            cleanForensics.fillTriggerType = nil
+            cleanForensics.fillCandleTimestamp = nil
+            cleanForensics.fillSlippageR = nil
+        }
+
+        let seed = TrackedJournalTrade(
+            id: trade.id,
+            symbol: trade.symbol,
+            assetClass: trade.assetClass,
+            timeframe: trade.timeframe,
+            direction: trade.direction,
+            section: trade.section,
+            status: isImmediateFill ? .live : .pending,
+            score: trade.score,
+            signalBarTimestamp: trade.signalBarTimestamp,
+            entryZoneLow: trade.entryZoneLow,
+            entryZoneHigh: trade.entryZoneHigh,
+            entryPrice: trade.entryPrice,
+            fillPrice: isImmediateFill ? (trade.fillPrice ?? trade.entryPrice) : nil,
+            stopLoss: trade.stopLoss,
+            target1: trade.target1,
+            target2: trade.target2,
+            isTP2Enabled: trade.isTP2Enabled,
+            currentPrice: trade.entryPrice,
+            livePnLPercent: 0.0,
+            liveRMultiple: 0.0,
+            realizedR: nil,
+            isWinLocked: false,
+            activeStrategyProfileKey: trade.activeStrategyProfileKey,
+            orderFlowStatus: trade.orderFlowStatus,
+            orderFlowSummary: trade.orderFlowSummary,
+            orderFlowCapturedAt: trade.orderFlowCapturedAt,
+            createdAt: trade.createdAt,
+            filledAt: isImmediateFill ? trade.createdAt : nil,
+            tp1HitAt: nil,
+            closedAt: nil,
+            lastEvaluatedAt: firstPostSignalBarOpen,
+            filterReason: trade.filterReason,
+            matchedStrategyIDs: trade.matchedStrategyIDs,
+            isLookaheadQuarantined: trade.isLookaheadQuarantined,
+            quarantineReason: trade.quarantineReason,
+            canonicalKey: trade.canonicalKey,
+            trapKey: trade.trapKey,
+            fillSlippageR: isImmediateFill ? trade.fillSlippageR : nil,
+            forensics: cleanForensics
+        )
+
+        let replayed = SignalJournalEngine.reconcile(
+            entry: seed,
+            againstClosedCandles: postSignalBars,
+            livePrice: nil,
+            livePriceTimestamp: nil,
+            now: max(latestBar.closeTimeEpochSeconds, trade.createdAt)
+        )
+        return replayed.isLiveTickDrivenResolution ? nil : replayed
+    }
+
+    private static func mapJournalTradeToOutcomeRecord(_ trade: TrackedJournalTrade) -> (key: String, record: SignalOutcomeRecord) {
+        let key = CanonicalSignalKey.make(for: trade)
+        let mappedStatus: SignalOutcomeStatus
+        let mappedLifecycle: SignalLifecycleStatus
+        let rValue: Double
+        let resolvedAt: TimeInterval?
+
+        switch trade.status {
+        case .pending:
+            mappedStatus = .pending
+            mappedLifecycle = .pending
+            rValue = 0.0
+            resolvedAt = nil
+        case .live:
+            mappedStatus = .open
+            mappedLifecycle = .open
+            rValue = 0.0
+            resolvedAt = nil
+        case .winTrackingTP2:
+            mappedStatus = .hitTP1
+            mappedLifecycle = .resolved
+            rValue = trade.realizedR ?? EntryFillPolicy.partialTP1LockedR(
+                tp1: trade.target1,
+                fillAnchor: trade.anchorEntryPrice,
+                entryPrice: trade.entryPrice,
+                stopLoss: trade.stopLoss,
+                direction: trade.direction,
+                roundTripCostBps: trade.assetClass.defaultRoundTripCostBps,
+                hasDistinctTP2: trade.hasDistinctTP2
+            )
+            resolvedAt = trade.tp1HitAt ?? trade.lastEvaluatedAt
+        case .winTP1:
+            mappedStatus = .hitTP1
+            mappedLifecycle = .resolved
+            rValue = trade.realizedR ?? trade.effectiveRMultiple
+            resolvedAt = trade.closedAt ?? trade.tp1HitAt
+        case .winTP2:
+            mappedStatus = .hitTP2
+            mappedLifecycle = .resolved
+            rValue = trade.realizedR ?? trade.effectiveRMultiple
+            resolvedAt = trade.closedAt
+        case .loss:
+            mappedStatus = .hitSL
+            mappedLifecycle = .resolved
+            rValue = trade.realizedR ?? -1.0
+            resolvedAt = trade.closedAt
+        case .expired:
+            let reasonLower = (trade.forensics?.exitReason ?? "").lowercased()
+            if reasonLower.contains("invalidated") {
+                mappedStatus = .invalidated
+                mappedLifecycle = .invalidated
+            } else {
+                mappedStatus = .notFilled
+                mappedLifecycle = .notFilled
+            }
+            rValue = 0.0
+            resolvedAt = trade.closedAt
+        }
+
+        let plannedRiskPct = EntryFillPolicy.plannedRiskPercent(entryPrice: trade.entryPrice, stopLoss: trade.stopLoss)
+        let plannedRR = EntryFillPolicy.grossR(
+            markPrice: trade.target1,
+            fillAnchor: trade.entryPrice,
+            entryPrice: trade.entryPrice,
+            stopLoss: trade.stopLoss,
+            direction: trade.direction
+        )
+        let record = SignalOutcomeRecord(
+            signalId: trade.id,
+            symbol: trade.symbol,
+            marketClass: trade.assetClass,
+            category: CanonicalSignalKey.category(for: trade.section),
+            direction: trade.direction,
+            predictedProbability: min(0.99, max(0.01, trade.score / 100.0)),
+            status: mappedStatus,
+            netReturnPercent: rValue * plannedRiskPct,
+            rMultiple: rValue,
+            strategyIds: trade.matchedStrategyIDs,
+            hadMacroCatalyst: trade.matchedStrategyIDs.contains(StrategyID.macroSurpriseCatalyst.rawValue),
+            resolvedAtEpochSeconds: resolvedAt,
+            regime: trade.forensics?.regime,
+            killzone: trade.forensics?.killzone,
+            timeframe: trade.timeframe,
+            dataProvider: trade.forensics?.dataProvider,
+            riskRewardRatio: plannedRR.isFinite ? plannedRR : nil,
+            entryBarCloseEpochSeconds: trade.signalBarTimestamp + trade.timeframe.seconds,
+            lifecycleStatus: mappedLifecycle,
+            filledAtEpochSeconds: trade.filledAt,
+            fillWindowBars: defaultFillWindowBars(for: trade.timeframe),
+            isLegacyImmediateFill: false,
+            origin: .scanner,
+            activeStrategyProfileKey: trade.activeStrategyProfileKey,
+            enabledStrategyIDsCSV: trade.matchedStrategyIDs.sorted().joined(separator: ","),
+            orderFlowStatus: trade.orderFlowStatus,
+            canonicalKey: key,
+            fillSlippageR: trade.fillSlippageR
+        )
+        return (key, record)
+    }
+
+    private static func lookupCandles(
+        for trade: TrackedJournalTrade,
+        in map: [String: [Candle]]
+    ) -> [Candle]? {
+        let symTFKey = "\(trade.symbol)|\(trade.timeframe.rawValue)"
+        if let exact = map[symTFKey], !exact.isEmpty {
+            return exact
+        }
+        if let fallback = map[trade.symbol], !fallback.isEmpty {
+            return fallback
+        }
+        return nil
+    }
+
     /// Reconciles `SignalOutcomeRecord` rows with forward-only, non-quarantined `TrackedJournalTrade` rows
     /// on one `CanonicalSignalKey` (with one-time legacy fallback matcher), crediting `.winTrackingTP2` TP1 hits
     /// into `tp1Hits`, `winRate`, `strategyBreakdowns`, and `marketStats`.
+    /// - When `includeLiveTicks == false` (default, closed-candle headline), live-tick-driven journal trades are
+    ///   re-derived strictly from `closedCandlesBySymbolTimeframe` whenever stored candles exist (instead of being
+    ///   dropped), while still preventing unconfirmed live ticks from leaking into closed-candle calibration.
+    /// - When `includeLiveTicks == true` ("Incl. Live Ticks" companion stat), fair live-tick-driven wins/losses
+    ///   are included directly alongside closed-candle outcomes.
     public static func reconcileWithJournal(
         records: [SignalOutcomeRecord],
-        journalEntries: [TrackedJournalTrade]
+        journalEntries: [TrackedJournalTrade],
+        includeLiveTicks: Bool = false,
+        closedCandlesBySymbolTimeframe: [String: [Candle]] = [:]
     ) -> [SignalOutcomeRecord] {
         var merged: [SignalOutcomeRecord] = records
         var indexByCanonical: [String: Int] = [:]
@@ -1057,109 +1263,19 @@ public enum PassiveOutcomeEvaluator {
             }
         }
 
-        // Exclude both lookahead-quarantined trades AND live-tick-driven resolutions so unclosed
-        // display/live ticks NEVER leak into closed-candle Win Rate or Brier calibration.
-        let validJournal = journalEntries.filter {
-            !$0.isLookaheadQuarantined && !$0.isLiveTickDrivenResolution
+        var effectiveTrades: [TrackedJournalTrade] = []
+        effectiveTrades.reserveCapacity(journalEntries.count)
+        for trade in journalEntries where !trade.isLookaheadQuarantined {
+            if includeLiveTicks || !trade.isLiveTickDrivenResolution {
+                effectiveTrades.append(trade)
+            } else if let bars = lookupCandles(for: trade, in: closedCandlesBySymbolTimeframe),
+                      let rederived = rederiveClosedCandleTrade(for: trade, closedCandles: bars) {
+                effectiveTrades.append(rederived)
+            }
         }
 
-        for trade in validJournal {
-            let key = CanonicalSignalKey.make(for: trade)
-            let mappedStatus: SignalOutcomeStatus
-            let mappedLifecycle: SignalLifecycleStatus
-            let rValue: Double
-            let resolvedAt: TimeInterval?
-
-            switch trade.status {
-            case .pending:
-                mappedStatus = .pending
-                mappedLifecycle = .pending
-                rValue = 0.0
-                resolvedAt = nil
-            case .live:
-                mappedStatus = .open
-                mappedLifecycle = .open
-                rValue = 0.0
-                resolvedAt = nil
-            case .winTrackingTP2:
-                mappedStatus = .hitTP1
-                mappedLifecycle = .resolved
-                rValue = trade.realizedR ?? EntryFillPolicy.partialTP1LockedR(
-                    tp1: trade.target1,
-                    fillAnchor: trade.anchorEntryPrice,
-                    entryPrice: trade.entryPrice,
-                    stopLoss: trade.stopLoss,
-                    direction: trade.direction,
-                    roundTripCostBps: trade.assetClass.defaultRoundTripCostBps,
-                    hasDistinctTP2: trade.hasDistinctTP2
-                )
-                resolvedAt = trade.tp1HitAt ?? trade.lastEvaluatedAt
-            case .winTP1:
-                mappedStatus = .hitTP1
-                mappedLifecycle = .resolved
-                rValue = trade.realizedR ?? trade.effectiveRMultiple
-                resolvedAt = trade.closedAt ?? trade.tp1HitAt
-            case .winTP2:
-                mappedStatus = .hitTP2
-                mappedLifecycle = .resolved
-                rValue = trade.realizedR ?? trade.effectiveRMultiple
-                resolvedAt = trade.closedAt
-            case .loss:
-                mappedStatus = .hitSL
-                mappedLifecycle = .resolved
-                rValue = trade.realizedR ?? -1.0
-                resolvedAt = trade.closedAt
-            case .expired:
-                let reasonLower = (trade.forensics?.exitReason ?? "").lowercased()
-                if reasonLower.contains("invalidated") {
-                    mappedStatus = .invalidated
-                    mappedLifecycle = .invalidated
-                } else {
-                    mappedStatus = .notFilled
-                    mappedLifecycle = .notFilled
-                }
-                rValue = 0.0
-                resolvedAt = trade.closedAt
-            }
-
-            let plannedRiskPct = EntryFillPolicy.plannedRiskPercent(entryPrice: trade.entryPrice, stopLoss: trade.stopLoss)
-            let plannedRR = EntryFillPolicy.grossR(
-                markPrice: trade.target1,
-                fillAnchor: trade.entryPrice,
-                entryPrice: trade.entryPrice,
-                stopLoss: trade.stopLoss,
-                direction: trade.direction
-            )
-            let journalRecord = SignalOutcomeRecord(
-                signalId: trade.id,
-                symbol: trade.symbol,
-                marketClass: trade.assetClass,
-                category: CanonicalSignalKey.category(for: trade.section),
-                direction: trade.direction,
-                predictedProbability: min(0.99, max(0.01, trade.score / 100.0)),
-                status: mappedStatus,
-                netReturnPercent: rValue * plannedRiskPct,
-                rMultiple: rValue,
-                strategyIds: trade.matchedStrategyIDs,
-                hadMacroCatalyst: trade.matchedStrategyIDs.contains(StrategyID.macroSurpriseCatalyst.rawValue),
-                resolvedAtEpochSeconds: resolvedAt,
-                regime: trade.forensics?.regime,
-                killzone: trade.forensics?.killzone,
-                timeframe: trade.timeframe,
-                dataProvider: trade.forensics?.dataProvider,
-                riskRewardRatio: plannedRR.isFinite ? plannedRR : nil,
-                entryBarCloseEpochSeconds: trade.signalBarTimestamp + trade.timeframe.seconds,
-                lifecycleStatus: mappedLifecycle,
-                filledAtEpochSeconds: trade.filledAt,
-                fillWindowBars: defaultFillWindowBars(for: trade.timeframe),
-                isLegacyImmediateFill: false,
-                origin: .scanner,
-                activeStrategyProfileKey: trade.activeStrategyProfileKey,
-                enabledStrategyIDsCSV: trade.matchedStrategyIDs.sorted().joined(separator: ","),
-                orderFlowStatus: trade.orderFlowStatus,
-                canonicalKey: key,
-                fillSlippageR: trade.fillSlippageR
-            )
+        for trade in effectiveTrades {
+            let (key, journalRecord) = mapJournalTradeToOutcomeRecord(trade)
 
             let existingIdx: Int? = indexByCanonical[key] ?? merged.firstIndex(where: {
                 CanonicalSignalKey.legacyMatches(outcome: $0, trade: trade)
@@ -1167,7 +1283,7 @@ public enum PassiveOutcomeEvaluator {
 
             if let idx = existingIdx {
                 let existing = merged[idx]
-                // Upgrade non-resolved record when journal has a resolved outcome (e.g. live tick / .winTrackingTP2)
+                // Upgrade non-resolved record when journal has a resolved outcome
                 if !existing.isResolved && journalRecord.isResolved {
                     let combinedStrategies = existing.strategyIds.isEmpty ? journalRecord.strategyIds : existing.strategyIds
                     merged[idx] = SignalOutcomeRecord(
@@ -1208,6 +1324,38 @@ public enum PassiveOutcomeEvaluator {
         }
 
         return merged
+    }
+
+    /// Counts how many resolved live-tick journal trades (matching `filter`) could not be represented as
+    /// resolved closed-candle outcomes (either already in `records` or re-derived from stored closed candles),
+    /// enabling honest sample-coverage and potential selection-bias disclosure in Calibration UI.
+    public static func countUnrederivedLiveTickExclusions(
+        records: [SignalOutcomeRecord],
+        journalEntries: [TrackedJournalTrade],
+        closedCandlesBySymbolTimeframe: [String: [Candle]] = [:],
+        filter: CalibrationFilterConfig = .headlineFixed
+    ) -> Int {
+        let closedReconciled = reconcileWithJournal(
+            records: records,
+            journalEntries: journalEntries,
+            includeLiveTicks: false,
+            closedCandlesBySymbolTimeframe: closedCandlesBySymbolTimeframe
+        )
+        var resolvedClosedKeys: Set<String> = []
+        for rec in closedReconciled where filter.matchesRecord(rec) && filter.isCountedInWinRateDenominator(rec.status) {
+            if let k = CanonicalSignalKey.make(for: rec) {
+                resolvedClosedKeys.insert(k)
+            }
+        }
+        var excluded = 0
+        for trade in journalEntries where !trade.isLookaheadQuarantined && trade.isLiveTickDrivenResolution {
+            let (key, rec) = mapJournalTradeToOutcomeRecord(trade)
+            guard filter.matchesRecord(rec) && filter.isCountedInWinRateDenominator(rec.status) else { continue }
+            if !resolvedClosedKeys.contains(key) {
+                excluded += 1
+            }
+        }
+        return excluded
     }
 
     /// Computes per-strategy win/loss/expectancy/Brier contribution plus Wilson 95% CI and best/worst pairs & regimes.

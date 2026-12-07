@@ -282,8 +282,8 @@ public enum SettingHelpKey: String, CaseIterable, Sendable, Identifiable {
         case .enableTarget2:
             return SettingCopy(
                 label: "Show extended Target 2",
-                subtitle: "Calculate and plot a second farther target beyond Target 1.",
-                helpText: "When off, signal cards and charts display only Entry, Stop loss, and Target 1. Target 2 is always capped to realistic timeframe and volatility bounds."
+                subtitle: "Calculate and plot an informational Target 2 beyond Target 1.",
+                helpText: "Off by default. When on, signal cards and charts also plot Target 2 for reference. Hitting Target 1 always locks a full Target 1 win (100% TP1 Net R) even if price pulls back or continues to Target 2."
             )
         case .showWeakFilteredSignals:
             return SettingCopy(

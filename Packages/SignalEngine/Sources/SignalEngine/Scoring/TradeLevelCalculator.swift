@@ -291,7 +291,8 @@ public enum TradeLevelCalculator {
         candles: [Candle],
         atr: Double,
         marketClass: MarketClass,
-        timeframe: Timeframe
+        timeframe: Timeframe,
+        enableTP2Target: Bool = true
     ) -> TradeLevels? {
         guard trap.level.isFinite, trap.level > 0,
               trap.extremePrice.isFinite, trap.extremePrice > 0
@@ -392,19 +393,22 @@ public enum TradeLevelCalculator {
         let rr2 = reward2Dist / riskDistance
         guard riskPct.isFinite, reward1Pct.isFinite, reward2Pct.isFinite, rr1.isFinite, rr2.isFinite else { return nil }
 
+        let effectiveTP2 = enableTP2Target ? tp2 : tp1
+        let effectiveReward2Pct = enableTP2Target ? reward2Pct : reward1Pct
+        let effectiveRR2 = enableTP2Target ? rr2 : rr1
         return TradeLevels(
             entryLow: orderedLow,
             entryHigh: orderedHigh,
             entryMid: entryMid,
             stopLoss: stopLoss,
             tp1: tp1,
-            tp2: tp2,
+            tp2: effectiveTP2,
             riskPercent: riskPct,
             reward1Percent: reward1Pct,
-            reward2Percent: reward2Pct,
+            reward2Percent: effectiveReward2Pct,
             riskRewardRatio: rr1,
-            tp2RiskRewardRatio: rr2,
-            isTP2Enabled: true
+            tp2RiskRewardRatio: effectiveRR2,
+            isTP2Enabled: enableTP2Target
         )
     }
 }

@@ -104,6 +104,8 @@ public final class MarketScannerCoordinator {
     public var breakingNews: [BreakingNewsItem] = []
     public var fearGreed: FearGreedSnapshot?
     public var headlineCalibrationSummary: CalibrationSummary = PassiveOutcomeEvaluator.summarize(records: [], filter: .headlineFixed)
+    public var headlineCalibrationInclLiveTicksSummary: CalibrationSummary = PassiveOutcomeEvaluator.summarize(records: [], filter: .headlineFixed)
+    public var closedCandleUnrederivedLiveTickCount: Int = 0
     public var calibrationSummary: CalibrationSummary = PassiveOutcomeEvaluator.summarize(records: [])
     public var confidenceCalibrator: ConfidenceCalibrator = .inactive
     public var outcomeRecords: [SignalOutcomeRecord] = [] {
@@ -385,11 +387,12 @@ public final class MarketScannerCoordinator {
             acquireActivePositionsLiveFeed()
             Task { [weak self] in
                 guard let self else { return }
-                let liveMap = self.currentLivePricesMap()
+                let liveSnapshot = self.currentLivePriceSnapshot()
                 await self.journalCoordinator.reconcileClosedCandles(
                     candlesBySymbol: self.cachedClosedCandlesBySymbol,
                     candlesTimeframe: self.settings.payload.entryTimeframe,
-                    livePrices: liveMap
+                    livePrices: liveSnapshot.prices,
+                    livePriceTimestamps: liveSnapshot.timestamps
                 )
             }
             scanOnOpenIfDue()
@@ -517,16 +520,23 @@ public final class MarketScannerCoordinator {
         }
     }
 
-    private func currentLivePricesMap() -> [String: Double] {
-        var map: [String: Double] = [:]
+    private func currentLivePriceSnapshot() -> (prices: [String: Double], timestamps: [String: TimeInterval]) {
+        var prices: [String: Double] = [:]
+        var timestamps: [String: TimeInterval] = [:]
         for sym in Set(signals.map(\.symbol) + journalCoordinator.openTrackedSymbols) {
             if let q = livePriceService.latest(for: sym), q.price.isFinite, q.price > 0 {
-                map[sym] = q.price
-            } else if let c = cachedClosedCandlesBySymbol[sym]?.last?.close, c.isFinite, c > 0 {
-                map[sym] = c
+                prices[sym] = q.price
+                timestamps[sym] = q.asOfEpochSeconds
+            } else if let lastBar = cachedClosedCandlesBySymbol[sym]?.last, lastBar.close.isFinite, lastBar.close > 0 {
+                prices[sym] = lastBar.close
+                timestamps[sym] = lastBar.closeTimeEpochSeconds
             }
         }
-        return map
+        return (prices, timestamps)
+    }
+
+    private func currentLivePricesMap() -> [String: Double] {
+        currentLivePriceSnapshot().prices
     }
 
     public func handleLivePriceTick(_ quote: LivePriceQuote) {
@@ -758,9 +768,60 @@ public final class MarketScannerCoordinator {
             )
         }
         let trackedEntries = journalCoordinator.allEntries
+        var candlesBySymTF: [String: [Candle]] = [:]
+        let activeEntryTFKey = settings.payload.entryTimeframe.rawValue
+        for (sym, bars) in cachedClosedCandlesBySymbol where !bars.isEmpty {
+            candlesBySymTF["\(sym)|\(activeEntryTFKey)"] = bars
+        }
+        var fingerprintsBySymTF: [String: [String]] = [:]
+        for (fp, sig) in signalsByFP {
+            let key = "\(sig.symbol)|\(sig.timeframe.rawValue)"
+            fingerprintsBySymTF[key, default: []].append(fp)
+            if !sig.recentCandles.isEmpty {
+                var mergedBars = candlesBySymTF[key] ?? []
+                mergedBars.append(contentsOf: sig.recentCandles)
+                candlesBySymTF[key] = mergedBars
+            }
+        }
+        let liveTickSymTFs = Set(
+            trackedEntries
+                .filter { !$0.isLookaheadQuarantined && $0.isLiveTickDrivenResolution }
+                .map { "\($0.symbol)|\($0.timeframe.rawValue)" }
+        )
+        for key in liveTickSymTFs {
+            if let fps = fingerprintsBySymTF[key] {
+                for fp in fps {
+                    if let replay = store.fetchReplayCandles(fingerprint: fp), !replay.candles.isEmpty {
+                        candlesBySymTF[key, default: []].append(contentsOf: replay.candles)
+                    }
+                }
+            }
+        }
+        for (key, bars) in candlesBySymTF {
+            var dedup: [TimeInterval: Candle] = [:]
+            for b in bars where b.isClosed {
+                dedup[b.openTimeEpochSeconds] = b
+            }
+            candlesBySymTF[key] = dedup.values.sorted { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }
+        }
+
         let reconciled = PassiveOutcomeEvaluator.reconcileWithJournal(
             records: enriched,
-            journalEntries: trackedEntries
+            journalEntries: trackedEntries,
+            includeLiveTicks: false,
+            closedCandlesBySymbolTimeframe: candlesBySymTF
+        )
+        let reconciledInclLiveTicks = PassiveOutcomeEvaluator.reconcileWithJournal(
+            records: enriched,
+            journalEntries: trackedEntries,
+            includeLiveTicks: true,
+            closedCandlesBySymbolTimeframe: candlesBySymTF
+        )
+        self.closedCandleUnrederivedLiveTickCount = PassiveOutcomeEvaluator.countUnrederivedLiveTickExclusions(
+            records: enriched,
+            journalEntries: trackedEntries,
+            closedCandlesBySymbolTimeframe: candlesBySymTF,
+            filter: .headlineFixed
         )
         self.journalSectionStats = WinRateBreakdown.byJournalSection(entries: trackedEntries)
 
@@ -783,6 +844,11 @@ public final class MarketScannerCoordinator {
         }
         self.headlineCalibrationSummary = PassiveOutcomeEvaluator.summarize(
             records: reconciled,
+            trapStats: trapStats,
+            filter: .headlineFixed
+        )
+        self.headlineCalibrationInclLiveTicksSummary = PassiveOutcomeEvaluator.summarize(
+            records: reconciledInclLiveTicks,
             trapStats: trapStats,
             filter: .headlineFixed
         )
@@ -1810,22 +1876,24 @@ public final class MarketScannerCoordinator {
 
         // Auto-capture scanned setups/traps into the 3-section Signal Journal & reconcile open trades
         let postScanNow = Date().timeIntervalSince1970
-        let livePriceMap = currentLivePricesMap()
+        let liveSnapshot = currentLivePriceSnapshot()
         let capturedJournalCount = journalCoordinator.captureFromScan(
             signals: scannedSignals,
             traps: scannedTraps,
             candlesBySymbol: sanitizedClosedBySymbol,
-            livePrices: livePriceMap,
+            livePrices: liveSnapshot.prices,
             timeframe: entryTF,
             activeProfileKey: settings.activeStrategyProfile.profileKey,
             regimeBySymbol: regimeBySymbol,
             providerBySymbol: providerBySymbol,
+            enableTP2Target: settings.payload.enableTP2Target,
             now: postScanNow
         )
         await journalCoordinator.reconcileClosedCandles(
             candlesBySymbol: sanitizedClosedBySymbol,
             candlesTimeframe: entryTF,
-            livePrices: livePriceMap,
+            livePrices: liveSnapshot.prices,
+            livePriceTimestamps: liveSnapshot.timestamps,
             now: postScanNow
         )
         guard !Task.isCancelled, generation == scanGeneration else { return }

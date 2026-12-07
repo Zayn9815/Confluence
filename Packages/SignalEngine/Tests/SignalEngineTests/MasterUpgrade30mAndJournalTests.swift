@@ -253,13 +253,13 @@ final class MasterUpgrade30mAndJournalTests: XCTestCase {
         XCTAssertTrue(t1.isWinLocked)
         XCTAssertTrue(t1.status.isCountedWin)
 
-        // Hit TP2 (107.0) -> WIN (TP2) using unified 50/50 partial-TP:
-        // leg1NetR = 2.0 - 0.075 = 1.925; leg2NetR = 3.5 - 0.075 = 3.425 -> 0.5*1.925 + 0.5*3.425 = 2.675
+        // Hit TP2 (107.0) -> informational WIN (TP2), booking full 100% TP1 Net R:
+        // leg1NetR = 2.0 - 0.075 = 1.925
         t1 = SignalJournalEngine.evaluateLiveTick(entry: t1, livePrice: 107.5, now: created + 2_400)
         XCTAssertEqual(t1.status, .winTP2)
-        XCTAssertEqual(t1.realizedR ?? 0, 2.675, accuracy: 1e-6)
+        XCTAssertEqual(t1.realizedR ?? 0, 1.925, accuracy: 1e-6)
 
-        // 3. Locked WIN pullback to SL/breakeven MUST lock as .winTP1 and NEVER flip to .loss
+        // 3. Locked WIN pullback to SL/breakeven MUST lock as .winTP1 with full TP1 Net R and NEVER flip to .loss
         guard var pullbackTrade = SignalJournalEngine.createEntry(from: longSig, section: .strongSignals, currentPrice: 100.0, now: created) else {
             return XCTFail("Expected live trade")
         }
@@ -267,11 +267,11 @@ final class MasterUpgrade30mAndJournalTests: XCTestCase {
         XCTAssertEqual(pullbackTrade.status, .winTrackingTP2)
         XCTAssertTrue(pullbackTrade.isWinLocked)
 
-        // Price crashes all the way below stopLoss (96.0) -> MUST lock as .winTP1 (50% TP1 + 50% BE net of cost = 0.925R), NEVER .loss!
+        // Price crashes all the way below stopLoss (96.0) -> MUST lock as .winTP1 (full 100% TP1 Net R = 1.925R), NEVER .loss!
         pullbackTrade = SignalJournalEngine.evaluateLiveTick(entry: pullbackTrade, livePrice: 96.0, now: created + 2_400)
         XCTAssertEqual(pullbackTrade.status, .winTP1)
         XCTAssertNotEqual(pullbackTrade.status, .loss)
-        XCTAssertEqual(pullbackTrade.realizedR ?? 0, 0.925, accuracy: 1e-6)
+        XCTAssertEqual(pullbackTrade.realizedR ?? 0, 1.925, accuracy: 1e-6)
 
         // 4. Runner 2x-expiry lock (30m pending = 6h, runner = 12h)
         guard var runnerExp = SignalJournalEngine.createEntry(from: longSig, section: .strongSignals, currentPrice: 100.0, now: created) else {
@@ -400,7 +400,7 @@ final class MasterUpgrade30mAndJournalTests: XCTestCase {
         XCTAssertEqual(shortBounded.realizedR ?? 0, (71.37 - 71.51) / 0.18 - shortPlannedCostR, accuracy: 1e-6)
         XCTAssertTrue(shortBounded.status.isCountedLoss)
 
-        // 2. SHORT filled within tolerance at 71.37 -> hits TP1 (70.90) -> locks 50% leg1NetR anchored to plannedRisk 0.18
+        // 2. SHORT filled within tolerance at 71.37 -> hits TP1 (70.90) -> locks 100% leg1NetR anchored to plannedRisk 0.18
         guard var shortWin = SignalJournalEngine.createEntry(
             from: shortSig,
             section: .strongSignals,
@@ -412,7 +412,7 @@ final class MasterUpgrade30mAndJournalTests: XCTestCase {
         let expectedLeg1NetR = (71.37 - 70.90) / 0.18 - shortPlannedCostR
         shortWin = SignalJournalEngine.evaluateLiveTick(entry: shortWin, livePrice: 70.90, now: created + 3_600)
         XCTAssertEqual(shortWin.status, .winTrackingTP2)
-        XCTAssertEqual(shortWin.realizedR ?? 0, 0.50 * expectedLeg1NetR, accuracy: 1e-6)
+        XCTAssertEqual(shortWin.realizedR ?? 0, expectedLeg1NetR, accuracy: 1e-6)
         // Breakeven pullback triggers at actual fill (71.37), NOT prematurely at planned entryMid (71.33)
         shortWin = SignalJournalEngine.evaluateLiveTick(entry: shortWin, livePrice: 71.35, now: created + 3_900)
         XCTAssertEqual(shortWin.status, .winTrackingTP2)

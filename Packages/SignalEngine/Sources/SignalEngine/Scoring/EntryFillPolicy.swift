@@ -219,7 +219,7 @@ public enum EntryFillPolicy: Sendable {
         return net.isFinite ? net : 0.0
     }
 
-    /// Locked partial R when TP1 is hit while TP2 runner remains active (`0.50 * leg1NetR`).
+    /// Locked full TP1 net R when TP1 is hit (`100% leg1NetR`; TP2 tracking is informational only).
     public static func partialTP1LockedR(
         tp1: Double,
         fillAnchor: Double,
@@ -229,7 +229,8 @@ public enum EntryFillPolicy: Sendable {
         roundTripCostBps: Double,
         hasDistinctTP2: Bool
     ) -> Double {
-        let leg1 = legNetR(
+        _ = hasDistinctTP2
+        return legNetR(
             targetPrice: tp1,
             fillAnchor: fillAnchor,
             entryPrice: entryPrice,
@@ -237,10 +238,9 @@ public enum EntryFillPolicy: Sendable {
             direction: direction,
             roundTripCostBps: roundTripCostBps
         )
-        return hasDistinctTP2 ? (0.50 * leg1) : leg1
     }
 
-    /// Live blended R while tracking TP2 after TP1 is locked: `0.50 * leg1NetR + 0.50 * runnerLiveR`.
+    /// Live booked R while tracking informational TP2 after TP1 is locked (`100% leg1NetR`).
     public static func blendedTrackingTP2LiveR(
         tp1: Double,
         markPrice: Double,
@@ -250,7 +250,8 @@ public enum EntryFillPolicy: Sendable {
         direction: TradeDirection,
         roundTripCostBps: Double
     ) -> Double {
-        let leg1 = legNetR(
+        _ = markPrice
+        return legNetR(
             targetPrice: tp1,
             fillAnchor: fillAnchor,
             entryPrice: entryPrice,
@@ -258,18 +259,9 @@ public enum EntryFillPolicy: Sendable {
             direction: direction,
             roundTripCostBps: roundTripCostBps
         )
-        let runnerLive = grossR(
-            markPrice: markPrice,
-            fillAnchor: fillAnchor,
-            entryPrice: entryPrice,
-            stopLoss: stopLoss,
-            direction: direction
-        )
-        let blended = 0.50 * leg1 + 0.50 * runnerLive
-        return blended.isFinite ? blended : 0.0
     }
 
-    /// Final net R when TP2 is hit: `0.50 * leg1NetR + 0.50 * leg2NetR` (or `leg1NetR` if no distinct TP2).
+    /// Final net R when informational TP2 is reached: always books `100% leg1NetR` (TP2 touch is informational only).
     public static func finalizedTP2NetR(
         tp1: Double,
         tp2: Double,
@@ -280,7 +272,9 @@ public enum EntryFillPolicy: Sendable {
         roundTripCostBps: Double,
         hasDistinctTP2: Bool
     ) -> Double {
-        let leg1 = legNetR(
+        _ = tp2
+        _ = hasDistinctTP2
+        return legNetR(
             targetPrice: tp1,
             fillAnchor: fillAnchor,
             entryPrice: entryPrice,
@@ -288,21 +282,9 @@ public enum EntryFillPolicy: Sendable {
             direction: direction,
             roundTripCostBps: roundTripCostBps
         )
-        guard hasDistinctTP2 else { return leg1 }
-        let leg2 = legNetR(
-            targetPrice: tp2,
-            fillAnchor: fillAnchor,
-            entryPrice: entryPrice,
-            stopLoss: stopLoss,
-            direction: direction,
-            roundTripCostBps: roundTripCostBps
-        )
-        let blended = 0.50 * leg1 + 0.50 * leg2
-        return blended.isFinite ? blended : 0.0
     }
 
-    /// Final net R when runner exits at BE or expires after TP1:
-    /// `0.50 * leg1NetR + 0.50 * (-costR)` when `hasDistinctTP2 == true`, else `1.0 * leg1NetR`.
+    /// Final net R when trade locks TP1 (including after pullback to BE/SL or runner expiry): always books `100% leg1NetR`.
     public static func finalizedTP1NetR(
         tp1: Double,
         fillAnchor: Double,
@@ -312,7 +294,8 @@ public enum EntryFillPolicy: Sendable {
         roundTripCostBps: Double,
         hasDistinctTP2: Bool
     ) -> Double {
-        let leg1 = legNetR(
+        _ = hasDistinctTP2
+        return legNetR(
             targetPrice: tp1,
             fillAnchor: fillAnchor,
             entryPrice: entryPrice,
@@ -320,10 +303,6 @@ public enum EntryFillPolicy: Sendable {
             direction: direction,
             roundTripCostBps: roundTripCostBps
         )
-        guard hasDistinctTP2 else { return leg1 }
-        let cost = roundTripCostR(entryPrice: entryPrice, stopLoss: stopLoss, roundTripCostBps: roundTripCostBps)
-        let blended = 0.50 * leg1 + 0.50 * (-cost)
-        return blended.isFinite ? blended : 0.0
     }
 
     /// Final net R when Stop Loss is hit, anchored strictly to planned 1R.

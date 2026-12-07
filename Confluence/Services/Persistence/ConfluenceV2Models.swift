@@ -1211,7 +1211,7 @@ public final class TrackedSignalJournalEntry {
     public var stopLoss: Double = 0
     public var target1: Double = 0
     public var target2: Double = 0
-    public var isTP2Enabled: Bool = true
+    public var isTP2Enabled: Bool = false
     public var currentPrice: Double = 0
     public var livePnLPercent: Double = 0
     public var liveRMultiple: Double = 0
@@ -1320,6 +1320,7 @@ public final class TrackedSignalJournalEntry {
             .split(separator: ",")
             .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+        let effectiveTP2Enabled = (decodedForensics?.tp2UserEnabled == true) && isTP2Enabled
         return TrackedJournalTrade(
             id: id,
             symbol: symbol,
@@ -1337,7 +1338,7 @@ public final class TrackedSignalJournalEntry {
             stopLoss: stopLoss,
             target1: target1,
             target2: target2,
-            isTP2Enabled: isTP2Enabled,
+            isTP2Enabled: effectiveTP2Enabled,
             currentPrice: currentPrice,
             livePnLPercent: livePnLPercent,
             liveRMultiple: liveRMultiple,

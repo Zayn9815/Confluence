@@ -834,4 +834,176 @@ final class TradeValidityEvaluatorTests: XCTestCase {
         )
         XCTAssertEqual(closedReconciled.first?.status, .hitTP1)
     }
+
+    func testWave1StaleTickGuardImmediateFillCatchUpStickyLiveTickRederivationAndLegacyTP2Decode() throws {
+        let base: TimeInterval = 1_760_000_000
+        let sig = makeSignal(
+            symbol: "BTC/USDT",
+            marketClass: .crypto,
+            timeframe: .h1,
+            direction: .long,
+            barCloseEpochSeconds: base + 3_600
+        )
+
+        // 1. Stale pre-signal live tick (<= max(signalBarClose, createdAt)) MUST be rejected
+        guard let immediateTrade = SignalJournalEngine.createEntry(
+            from: sig,
+            section: .strongSignals,
+            currentPrice: 100.0,
+            now: base + 3_660
+        ) else {
+            return XCTFail("Expected immediate in-zone live trade")
+        }
+        XCTAssertEqual(immediateTrade.status, .live)
+        XCTAssertEqual(immediateTrade.forensics?.fillTriggerType, "immediate_zone_fill")
+        XCTAssertEqual(immediateTrade.forensics?.tp2UserEnabled, true)
+
+        let staleTickAtCreate = SignalJournalEngine.evaluateLiveTick(
+            entry: immediateTrade,
+            livePrice: 105.0,
+            now: base + 3_660 // == createdAt -> stale!
+        )
+        XCTAssertEqual(staleTickAtCreate.status, .live, "Tick at/before max(signalBarClose, createdAt) must be rejected")
+        XCTAssertFalse(staleTickAtCreate.isWinLocked)
+
+        let staleTickBeforeSignalClose = SignalJournalEngine.evaluateLiveTick(
+            entry: immediateTrade,
+            livePrice: 95.0,
+            now: base + 3_500 // before signalBarClose -> stale!
+        )
+        XCTAssertEqual(staleTickBeforeSignalClose.status, .live, "Pre-signal stale tick must not trigger SL")
+
+        // Stale livePriceTimestamp passed via reconcile() must also be rejected
+        let reconcileStaleTick = SignalJournalEngine.reconcile(
+            entry: immediateTrade,
+            againstClosedCandles: [],
+            livePrice: 105.0,
+            livePriceTimestamp: base + 3_600,
+            now: base + 4_000
+        )
+        XCTAssertEqual(reconcileStaleTick.status, .live, "reconcile must pass real livePriceTimestamp to evaluateLiveTick")
+
+        // 2. App-closed catch-up for immediate_zone_fill counts TP1 on first post-signal bar if SL wasn't hit
+        let firstPostBarTP1 = makeBar(open: 100.1, high: 102.5, low: 99.6, close: 102.2, openTime: base + 3_600, duration: 3_600)
+        let caughtUpTP1 = SignalJournalEngine.reconcile(
+            entry: immediateTrade,
+            againstClosedCandles: [firstPostBarTP1],
+            livePrice: nil,
+            now: base + 7_300
+        )
+        XCTAssertTrue(caughtUpTP1.isWinLocked, "Immediate zone fill must catch up TP1 on first post-signal closed bar when SL not hit")
+        XCTAssertEqual(caughtUpTP1.status, .winTrackingTP2)
+
+        // Same-bar SL + TP1 on first post-signal bar still resolves pessimistically as .loss
+        let firstPostBarBoth = makeBar(open: 100.1, high: 102.5, low: 98.5, close: 102.0, openTime: base + 3_600, duration: 3_600)
+        let caughtUpSL = SignalJournalEngine.reconcile(
+            entry: immediateTrade,
+            againstClosedCandles: [firstPostBarBoth],
+            livePrice: nil,
+            now: base + 7_300
+        )
+        XCTAssertEqual(caughtUpSL.status, .loss)
+
+        // 3. Sticky hadLiveTickResolution survives closed_bar_be + Closed-candle re-derivation from stored candles
+        let liveTP1 = SignalJournalEngine.evaluateLiveTick(entry: immediateTrade, livePrice: 102.5, now: base + 4_000)
+        XCTAssertEqual(liveTP1.status, .winTrackingTP2)
+        XCTAssertTrue(liveTP1.isLiveTickDrivenResolution)
+        XCTAssertTrue(liveTP1.forensics?.hadLiveTickResolution == true)
+
+        let closedBEBar = makeBar(open: 102.0, high: 102.2, low: 99.8, close: 100.0, openTime: base + 7_200, duration: 3_600)
+        let closedAfterLive = SignalJournalEngine.reconcile(
+            entry: liveTP1,
+            againstClosedCandles: [closedBEBar],
+            livePrice: nil,
+            now: base + 10_900
+        )
+        XCTAssertEqual(closedAfterLive.status, .winTP1)
+        XCTAssertEqual(closedAfterLive.forensics?.exitTriggerType, "closed_bar_be")
+        XCTAssertTrue(closedAfterLive.isLiveTickDrivenResolution, "hadLiveTickResolution must stay sticky after closed_bar_be")
+
+        // Without stored candles: closed-candle excludes live-tick trade (counted in exclusions), while inclLiveTicks includes it
+        let closedNoBars = PassiveOutcomeEvaluator.reconcileWithJournal(
+            records: [],
+            journalEntries: [closedAfterLive],
+            includeLiveTicks: false,
+            closedCandlesBySymbolTimeframe: [:]
+        )
+        XCTAssertTrue(closedNoBars.isEmpty)
+        XCTAssertEqual(
+            PassiveOutcomeEvaluator.countUnrederivedLiveTickExclusions(
+                records: [],
+                journalEntries: [closedAfterLive],
+                closedCandlesBySymbolTimeframe: [:],
+                filter: .headlineFixed
+            ),
+            1
+        )
+        let inclLive = PassiveOutcomeEvaluator.reconcileWithJournal(
+            records: [],
+            journalEntries: [closedAfterLive],
+            includeLiveTicks: true,
+            closedCandlesBySymbolTimeframe: [:]
+        )
+        XCTAssertEqual(inclLive.count, 1)
+        XCTAssertEqual(inclLive.first?.status, .hitTP1)
+
+        // With stored closed candles: closed-candle calibration RE-DERIVES outcome instead of dropping it
+        let rederivedClosed = PassiveOutcomeEvaluator.reconcileWithJournal(
+            records: [],
+            journalEntries: [closedAfterLive],
+            includeLiveTicks: false,
+            closedCandlesBySymbolTimeframe: ["BTC/USDT|1h": [firstPostBarTP1, closedBEBar]]
+        )
+        XCTAssertEqual(rederivedClosed.count, 1, "Live-tick trade must be re-derived on closed candles when stored bars exist")
+        XCTAssertEqual(rederivedClosed.first?.status, .hitTP1)
+        XCTAssertEqual(
+            PassiveOutcomeEvaluator.countUnrederivedLiveTickExclusions(
+                records: [],
+                journalEntries: [closedAfterLive],
+                closedCandlesBySymbolTimeframe: ["BTC/USDT|1h": [firstPostBarTP1, closedBEBar]],
+                filter: .headlineFixed
+            ),
+            0
+        )
+
+        // 4. Forward-only: already-closed legacy trade retains its stored realizedR untouched
+        let legacyClosedJSON = """
+        {
+          "id": "legacy-closed-1",
+          "symbol": "BTC/USDT",
+          "assetClass": "crypto",
+          "timeframe": "1h",
+          "direction": "long",
+          "section": "strong_signals",
+          "status": "win_tp2",
+          "score": 82.0,
+          "signalBarTimestamp": 1760000000,
+          "entryZoneLow": 99.8,
+          "entryZoneHigh": 100.2,
+          "entryPrice": 100.0,
+          "fillPrice": 100.0,
+          "stopLoss": 98.0,
+          "target1": 104.0,
+          "target2": 107.0,
+          "isTP2Enabled": true,
+          "currentPrice": 107.2,
+          "realizedR": 2.675,
+          "isWinLocked": true,
+          "createdAt": 1760003600,
+          "filledAt": 1760003600,
+          "closedAt": 1760010800
+        }
+        """.data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(TrackedJournalTrade.self, from: legacyClosedJSON)
+        XCTAssertFalse(decodedLegacy.isTP2Enabled, "Legacy decoded row with isTP2Enabled=true and no forensics.tp2UserEnabled must NOT be treated as user-enabled TP2")
+        XCTAssertFalse(decodedLegacy.hasDistinctTP2)
+        XCTAssertEqual(decodedLegacy.realizedR ?? 0, 2.675, accuracy: 1e-6, "Old closed trade must retain its stored realizedR forward-only")
+        let afterReconcile = SignalJournalEngine.reconcile(
+            entry: decodedLegacy,
+            againstClosedCandles: [firstPostBarTP1],
+            livePrice: 95.0,
+            now: base + 20_000
+        )
+        XCTAssertEqual(afterReconcile.realizedR ?? 0, 2.675, accuracy: 1e-6)
+    }
 }

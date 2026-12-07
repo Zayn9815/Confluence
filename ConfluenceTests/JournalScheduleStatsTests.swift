@@ -37,7 +37,7 @@ final class JournalScheduleStatsTests: XCTestCase {
             section: .strongSignals,
             status: .live,
             score: 82.0,
-            signalBarTimestamp: now - 600,
+            signalBarTimestamp: now - 2_400,
             entryZoneLow: 59_900,
             entryZoneHigh: 60_100,
             entryPrice: 60_000,
@@ -58,6 +58,58 @@ final class JournalScheduleStatsTests: XCTestCase {
         XCTAssertEqual(updated.status, .live)
         XCTAssertEqual(updated.liveRMultiple, 1.0, accuracy: 0.001)
         XCTAssertEqual(updated.livePnLPercent, (1_000.0 / 60_000.0) * 100.0, accuracy: 0.01)
+    }
+
+    @MainActor
+    func testTP2DefaultOffLegacyRowNotUserEnabledAndDualCalibrationSummaries() {
+        let settings = AppSettingsStore()
+        XCTAssertFalse(settings.payload.enableTP2Target, "Fresh installs must default enableTP2Target to false")
+
+        let store = ConfluenceDataStore(inMemory: true)
+        let base: TimeInterval = 1_776_175_200
+        // Simulate an old SwiftData row stored with legacy isTP2Enabled = true and forensics.tp2UserEnabled == nil
+        let legacyTrade = TrackedJournalTrade(
+            id: "legacy-sd-tp2",
+            symbol: "BTC/USDT",
+            assetClass: .crypto,
+            timeframe: .h1,
+            direction: .long,
+            section: .strongSignals,
+            status: .winTP1,
+            score: 84.0,
+            signalBarTimestamp: base - 7_200,
+            entryZoneLow: 59_900,
+            entryZoneHigh: 60_100,
+            entryPrice: 60_000,
+            fillPrice: 60_000,
+            stopLoss: 59_000,
+            target1: 62_000,
+            target2: 63_500,
+            isTP2Enabled: true,
+            currentPrice: 62_100,
+            realizedR: 1.925,
+            isWinLocked: true,
+            createdAt: base - 3_600,
+            filledAt: base - 3_600,
+            tp1HitAt: base - 1_800,
+            closedAt: base - 1_800,
+            forensics: JournalForensicsPayload(
+                exitTriggerType: "live_tick_tp1",
+                hadLiveTickResolution: true,
+                tp2UserEnabled: nil
+            )
+        )
+        _ = store.upsertTrackedJournalEntry(legacyTrade)
+        let loaded = store.loadTrackedJournalEntries()
+        XCTAssertEqual(loaded.count, 1)
+        XCTAssertFalse(loaded.first?.isTP2Enabled ?? true, "Legacy SwiftData row without tp2UserEnabled must decode with isTP2Enabled == false")
+
+        let coord = MarketScannerCoordinator(settings: settings, store: store)
+        coord.recomputeCalibration()
+        XCTAssertEqual(coord.headlineCalibrationSummary.resolvedSignals, 0)
+        XCTAssertEqual(coord.closedCandleUnrederivedLiveTickCount, 1)
+        XCTAssertEqual(coord.headlineCalibrationInclLiveTicksSummary.resolvedSignals, 1)
+        XCTAssertEqual(coord.headlineCalibrationInclLiveTicksSummary.winRate, 1.0, accuracy: 1e-6)
     }
 
     // MARK: - ScanOnOpenTests

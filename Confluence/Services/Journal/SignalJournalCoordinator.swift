@@ -232,6 +232,7 @@ public final class SignalJournalCoordinator {
         activeProfileKey: String = "",
         regimeBySymbol: [String: MarketRegime] = [:],
         providerBySymbol: [String: String] = [:],
+        enableTP2Target: Bool = false,
         now: TimeInterval = Date().timeIntervalSince1970
     ) -> Int {
         var working = allEntries.filter { !$0.isLookaheadQuarantined }
@@ -458,7 +459,8 @@ public final class SignalJournalCoordinator {
                 dataProvider: providerBySymbol[trap.symbol] ?? matchingSig?.dataProvider,
                 regime: regime,
                 killzone: matchingSig?.killzone,
-                htfBias: matchingSig?.htfBias
+                htfBias: matchingSig?.htfBias,
+                enableTP2Target: enableTP2Target
             ) else {
                 recordSuppressed(
                     symbol: trap.symbol,
@@ -635,6 +637,7 @@ public final class SignalJournalCoordinator {
         candlesBySymbol: [String: [Candle]],
         candlesTimeframe: Timeframe,
         livePrices: [String: Double],
+        livePriceTimestamps: [String: TimeInterval] = [:],
         now: TimeInterval = Date().timeIntervalSince1970
     ) async {
         let openEntries = allEntries
@@ -647,10 +650,12 @@ public final class SignalJournalCoordinator {
             for entry in openEntries {
                 let bars = candlesBySymbol[entry.symbol] ?? []
                 let liveP = livePrices[entry.symbol]
+                let liveTs = livePriceTimestamps[entry.symbol]
                 let next = SignalJournalEngine.reconcile(
                     entry: entry,
                     againstClosedCandles: bars,
                     livePrice: liveP,
+                    livePriceTimestamp: liveTs,
                     now: now
                 )
                 if next != entry {

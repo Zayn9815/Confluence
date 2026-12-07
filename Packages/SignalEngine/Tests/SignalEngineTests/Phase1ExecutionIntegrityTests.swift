@@ -287,21 +287,21 @@ final class Phase1ExecutionIntegrityTests: XCTestCase {
             return XCTFail("Expected pending entry")
         }
 
-        // Case A: TP2 win -> Journal & PassiveOutcomeEvaluator MUST produce identical net R (2.675R)
+        // Case A: Informational TP2 touch -> Journal & PassiveOutcomeEvaluator MUST both book 100% TP1 Net R (1.925R)
         let journalTP2 = SignalJournalEngine.reconcile(entry: pending, againstClosedCandles: [fillBar, tp1Bar, tp2Bar], livePrice: nil, now: base + 14_400)
         let passiveTP2 = PassiveOutcomeEvaluator.evaluate(signal: sig, subsequentClosedCandles: [fillBar, tp1Bar, tp2Bar])
         XCTAssertEqual(journalTP2.status, .winTP2)
         XCTAssertEqual(passiveTP2.status, .hitTP2)
         XCTAssertEqual(journalTP2.realizedR ?? 0, passiveTP2.rMultiple, accuracy: 1e-6)
-        XCTAssertEqual(journalTP2.realizedR ?? 0, 2.675, accuracy: 1e-6)
+        XCTAssertEqual(journalTP2.realizedR ?? 0, 1.925, accuracy: 1e-6)
 
-        // Case B: TP1 hit then BE pullback -> Journal & PassiveOutcomeEvaluator MUST produce identical net R (0.925R)
+        // Case B: TP1 hit then BE pullback -> Journal & PassiveOutcomeEvaluator MUST both book full 100% TP1 Net R (1.925R)
         let journalTP1 = SignalJournalEngine.reconcile(entry: pending, againstClosedCandles: [fillBar, tp1Bar, beBar], livePrice: nil, now: base + 14_400)
         let passiveTP1 = PassiveOutcomeEvaluator.evaluate(signal: sig, subsequentClosedCandles: [fillBar, tp1Bar, beBar])
         XCTAssertEqual(journalTP1.status, .winTP1)
         XCTAssertEqual(passiveTP1.status, .hitTP1)
         XCTAssertEqual(journalTP1.realizedR ?? 0, passiveTP1.rMultiple, accuracy: 1e-6)
-        XCTAssertEqual(journalTP1.realizedR ?? 0, 0.925, accuracy: 1e-6)
+        XCTAssertEqual(journalTP1.realizedR ?? 0, 1.925, accuracy: 1e-6)
 
         // Case C: Canonical reconciliation credits .winTrackingTP2 (active TP1 hit) into calibration summary
         let journalTracking = SignalJournalEngine.reconcile(entry: pending, againstClosedCandles: [fillBar, tp1Bar], livePrice: nil, now: base + 10_800)
