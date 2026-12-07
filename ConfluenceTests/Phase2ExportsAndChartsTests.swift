@@ -36,6 +36,74 @@ final class Phase2ExportsAndChartsTests: XCTestCase {
         XCTAssertNotEqual(k1, k2)
     }
 
+    func testTradingViewWebViewHardeningNavigationPolicyAndNoReflowJS() {
+        // 30s idle teardown timeout
+        XCTAssertEqual(TradingViewWebSessionManager.idleTeardownSeconds, 30.0)
+
+        // Allow TradingView, OAuth sign-in providers, and about:blank
+        XCTAssertEqual(
+            TradingViewWebSessionManager.navigationDecision(for: URL(string: "https://www.tradingview.com/chart/abc/?symbol=BINANCE:BTCUSDT")),
+            .allow
+        )
+        XCTAssertEqual(
+            TradingViewWebSessionManager.navigationDecision(for: URL(string: "https://tradingview.com/")),
+            .allow
+        )
+        XCTAssertEqual(
+            TradingViewWebSessionManager.navigationDecision(for: URL(string: "https://accounts.google.com/o/oauth2/v2/auth")),
+            .allow
+        )
+        XCTAssertEqual(
+            TradingViewWebSessionManager.navigationDecision(for: URL(string: "https://appleid.apple.com/auth/authorize")),
+            .allow
+        )
+        XCTAssertEqual(
+            TradingViewWebSessionManager.navigationDecision(for: URL(string: "about:blank")),
+            .allow
+        )
+
+        // External HTTPS links (including lookalike suffix-spoofed hosts) must open externally, not inside WKWebView
+        XCTAssertEqual(
+            TradingViewWebSessionManager.navigationDecision(for: URL(string: "https://example.com/article")),
+            .openExternally
+        )
+        XCTAssertEqual(
+            TradingViewWebSessionManager.navigationDecision(for: URL(string: "https://evil-tradingview.com/login")),
+            .openExternally
+        )
+
+        // Unsafe or non-HTTPS schemes must be cancelled
+        XCTAssertEqual(
+            TradingViewWebSessionManager.navigationDecision(for: URL(string: "http://www.tradingview.com/chart/")),
+            .cancel
+        )
+        XCTAssertEqual(
+            TradingViewWebSessionManager.navigationDecision(for: URL(string: "file:///etc/passwd")),
+            .cancel
+        )
+        XCTAssertEqual(
+            TradingViewWebSessionManager.navigationDecision(for: URL(string: "javascript:alert(1)")),
+            .cancel
+        )
+        XCTAssertEqual(
+            TradingViewWebSessionManager.navigationDecision(for: URL(string: "data:text/html,<h1>x</h1>")),
+            .cancel
+        )
+        XCTAssertEqual(
+            TradingViewWebSessionManager.navigationDecision(for: nil),
+            .cancel
+        )
+
+        // Injected JS must avoid layout-thrashing forced reflows & full-subtree observers
+        let js = TradingViewWebSessionManager.injectedAugmentationJS
+        XCTAssertFalse(js.contains("getBoundingClientRect"), "Injected JS must not force layout reflows via getBoundingClientRect")
+        XCTAssertFalse(js.contains("innerText"), "Injected JS must use textContent instead of layout-forcing innerText")
+        XCTAssertFalse(js.contains("subtree: true"), "Injected JS must not attach a full-subtree MutationObserver")
+        XCTAssertFalse(js.contains("querySelectorAll('div, section, aside')"), "Injected JS must not scan every div/section/aside")
+        XCTAssertTrue(js.contains("confluence-tv-augment-style"))
+        XCTAssertTrue(js.contains("confluenceBridge"))
+    }
+
     // MARK: - 2.3 45-Column Tracked Journal CSV & RFC-4180 Quoting
 
     func testTrackedJournalCSVHas45ColumnsPreservesFirst24AndQuotesRFC4180() {
