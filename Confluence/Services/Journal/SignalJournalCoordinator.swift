@@ -631,6 +631,20 @@ public final class SignalJournalCoordinator {
         }
     }
 
+    /// Distinct `(symbol, timeframe)` pairs for open non-quarantined journal entries, optionally excluding one timeframe.
+    public func openTrackedSymbolTimeframes(excluding excludedTimeframe: Timeframe? = nil) -> [(symbol: String, timeframe: Timeframe)] {
+        var seen: Set<String> = []
+        var result: [(symbol: String, timeframe: Timeframe)] = []
+        for entry in allEntries where !entry.isLookaheadQuarantined && entry.status.isOpen {
+            if let excluded = excludedTimeframe, entry.timeframe == excluded { continue }
+            let key = "\(entry.symbol)|\(entry.timeframe.rawValue)"
+            if seen.insert(key).inserted {
+                result.append((entry.symbol, entry.timeframe))
+            }
+        }
+        return result.sorted { ($0.timeframe.seconds, $0.symbol) < ($1.timeframe.seconds, $1.symbol) }
+    }
+
     /// Reconciles open non-quarantined entries strictly matching `candlesTimeframe` against closed candles
     /// (run on foreground resume and after every scan).
     public func reconcileClosedCandles(
@@ -640,15 +654,33 @@ public final class SignalJournalCoordinator {
         livePriceTimestamps: [String: TimeInterval] = [:],
         now: TimeInterval = Date().timeIntervalSince1970
     ) async {
+        await reconcileClosedCandlesByTimeframe(
+            candlesByTimeframeAndSymbol: [candlesTimeframe: candlesBySymbol],
+            livePrices: livePrices,
+            livePriceTimestamps: livePriceTimestamps,
+            now: now
+        )
+    }
+
+    /// Multi-timeframe reconciler: reconciles open non-quarantined entries across every timeframe present
+    /// in `candlesByTimeframeAndSymbol` so switching `entryTimeframe` never strands open trades.
+    public func reconcileClosedCandlesByTimeframe(
+        candlesByTimeframeAndSymbol: [Timeframe: [String: [Candle]]],
+        livePrices: [String: Double],
+        livePriceTimestamps: [String: TimeInterval] = [:],
+        now: TimeInterval = Date().timeIntervalSince1970
+    ) async {
+        let coveredTimeframes = Set(candlesByTimeframeAndSymbol.keys)
+        guard !coveredTimeframes.isEmpty else { return }
         let openEntries = allEntries
             .map { liveEntryShadowById[$0.id] ?? $0 }
-            .filter { !$0.isLookaheadQuarantined && $0.status.isOpen && $0.timeframe == candlesTimeframe }
+            .filter { !$0.isLookaheadQuarantined && $0.status.isOpen && coveredTimeframes.contains($0.timeframe) }
         guard !openEntries.isEmpty else { return }
 
         let reconciled: [TrackedJournalTrade] = await Task.detached(priority: .utility) {
             var changed: [TrackedJournalTrade] = []
             for entry in openEntries {
-                let bars = candlesBySymbol[entry.symbol] ?? []
+                let bars = candlesByTimeframeAndSymbol[entry.timeframe]?[entry.symbol] ?? []
                 let liveP = livePrices[entry.symbol]
                 let liveTs = livePriceTimestamps[entry.symbol]
                 let next = SignalJournalEngine.reconcile(

@@ -133,6 +133,7 @@ public final class MarketScannerCoordinator {
     private var cachedClosedCandlesBySymbol: [String: [Candle]] = [:] {
         didSet { signalsMutationVersion &+= 1 }
     }
+    @ObservationIgnored private var cachedClosedCandlesByTimeframe: [Timeframe: [String: [Candle]]] = [:]
     @ObservationIgnored private var cachedHTFCandlesBySymbol: [String: [Candle]] = [:]
     @ObservationIgnored private var cachedProviderBySymbol: [String: String] = [:]
     @ObservationIgnored private var cachedOrderFlowBySymbol: [String: OrderFlowSnapshot] = [:]
@@ -388,9 +389,15 @@ public final class MarketScannerCoordinator {
             Task { [weak self] in
                 guard let self else { return }
                 let liveSnapshot = self.currentLivePriceSnapshot()
-                await self.journalCoordinator.reconcileClosedCandles(
-                    candlesBySymbol: self.cachedClosedCandlesBySymbol,
-                    candlesTimeframe: self.settings.payload.entryTimeframe,
+                var byTF = self.cachedClosedCandlesByTimeframe
+                if !self.cachedClosedCandlesBySymbol.isEmpty {
+                    byTF[self.settings.payload.entryTimeframe] = self.cachedClosedCandlesBySymbol
+                }
+                if byTF.isEmpty {
+                    byTF[self.settings.payload.entryTimeframe] = [:]
+                }
+                await self.journalCoordinator.reconcileClosedCandlesByTimeframe(
+                    candlesByTimeframeAndSymbol: byTF,
                     livePrices: liveSnapshot.prices,
                     livePriceTimestamps: liveSnapshot.timestamps
                 )
@@ -769,6 +776,11 @@ public final class MarketScannerCoordinator {
         }
         let trackedEntries = journalCoordinator.allEntries
         var candlesBySymTF: [String: [Candle]] = [:]
+        for (tf, bySym) in cachedClosedCandlesByTimeframe {
+            for (sym, bars) in bySym where !bars.isEmpty {
+                candlesBySymTF["\(sym)|\(tf.rawValue)"] = bars
+            }
+        }
         let activeEntryTFKey = settings.payload.entryTimeframe.rawValue
         for (sym, bars) in cachedClosedCandlesBySymbol where !bars.isEmpty {
             candlesBySymTF["\(sym)|\(activeEntryTFKey)"] = bars
@@ -1818,20 +1830,110 @@ public final class MarketScannerCoordinator {
             return
         }
 
-        // 4. Passively evaluate prior signals (strong, traps, weak/filtered for stats, and news setups)
-        // strictly against sanitized closed candles (zero lookahead). Weak/filtered signals stay hidden from
-        // the feed and never fire notifications when "Show Weak / Filtered" is OFF.
+        // 4. Multi-timeframe passive outcome evaluation & journal reconciliation:
+        // Discover any open/pending prior signals or open journal trades on timeframes other than `entryTF`,
+        // reuse already-fetched `htfTF` bars where possible, and fetch missing off-timeframe closed bars
+        // (bounded concurrency, capped at 24 pairs per scan) so switching timeframes never strands open trades.
         let existingOutcomesById = Dictionary(
             store.fetchOutcomeRecords().map { ($0.signalId, $0) },
             uniquingKeysWith: { _, latest in latest }
         )
         let persisted = store.fetchSignals(limit: 250)
+
+        var sanitizedClosedByTF: [Timeframe: [String: [Candle]]] = [entryTF: sanitizedClosedBySymbol]
+        if !cachedHTFCandlesBySymbol.isEmpty {
+            sanitizedClosedByTF[htfTF] = cachedHTFCandlesBySymbol
+        }
+
+        var offTFSeen: Set<String> = []
+        var offTFPairs: [(asset: AssetDescriptor, timeframe: Timeframe)] = []
+        func enqueueOffTF(symbol: String, timeframe: Timeframe) {
+            guard timeframe != entryTF else { return }
+            if let existingBars = sanitizedClosedByTF[timeframe]?[symbol], !existingBars.isEmpty { return }
+            let key = "\(symbol)|\(timeframe.rawValue)"
+            guard offTFSeen.insert(key).inserted,
+                  let asset = WatchlistDefaults.descriptor(for: symbol)
+            else { return }
+            offTFPairs.append((asset, timeframe))
+        }
+        for pair in journalCoordinator.openTrackedSymbolTimeframes(excluding: entryTF) {
+            enqueueOffTF(symbol: pair.symbol, timeframe: pair.timeframe)
+        }
+        for prior in persisted where prior.levels != nil && prior.timeframe != entryTF {
+            if let existing = existingOutcomesById[prior.fingerprint], existing.isTerminal { continue }
+            enqueueOffTF(symbol: prior.symbol, timeframe: prior.timeframe)
+        }
+
+        if !offTFPairs.isEmpty {
+            let cappedPairs = Array(offTFPairs.prefix(24))
+            let offSkew = await httpClient.estimatedClockSkewSeconds()
+            let offServerNow = Date().timeIntervalSince1970 + offSkew
+            let fetchedOffTF: [(symbol: String, timeframe: Timeframe, candles: [Candle])] = await withTaskGroup(
+                of: (symbol: String, timeframe: Timeframe, candles: [Candle])?.self
+            ) { group in
+                var idx = 0
+                @MainActor func spawnNext() {
+                    guard idx < cappedPairs.count, !Task.isCancelled else { return }
+                    let pair = cappedPairs[idx]
+                    idx += 1
+                    group.addTask(priority: .utility) {
+                        do {
+                            let res: OHLCVFetchResult
+                            if pair.asset.marketClass == .crypto {
+                                res = try await cRouter.fetchCandles(
+                                    asset: pair.asset,
+                                    timeframe: pair.timeframe,
+                                    primary: cryptoPrimary
+                                )
+                            } else {
+                                res = try await tRouter.fetchCandles(
+                                    asset: pair.asset,
+                                    timeframe: pair.timeframe,
+                                    preference: tradFiPref
+                                )
+                            }
+                            let sanitized = CandleHygieneEngine.sanitize(
+                                rawCandles: res.candles,
+                                symbol: pair.asset.symbol,
+                                marketClass: pair.asset.marketClass,
+                                timeframe: pair.timeframe,
+                                providerName: res.providerName,
+                                serverNowEpochSeconds: offServerNow,
+                                clockSkewSeconds: 0,
+                                enforceMinimumBars: false,
+                                asset: pair.asset
+                            )
+                            guard !sanitized.candles.isEmpty else { return nil }
+                            return (symbol: pair.asset.symbol, timeframe: pair.timeframe, candles: Array(sanitized.candles.suffix(Self.maxCachedBarsPerSymbol)))
+                        } catch {
+                            return nil
+                        }
+                    }
+                }
+
+                for _ in 0..<min(Self.maxScanAssetConcurrency, cappedPairs.count) {
+                    spawnNext()
+                }
+                var collected: [(symbol: String, timeframe: Timeframe, candles: [Candle])] = []
+                while let item = await group.next() {
+                    if let item {
+                        collected.append(item)
+                    }
+                    spawnNext()
+                }
+                return collected
+            }
+            for item in fetchedOffTF {
+                sanitizedClosedByTF[item.timeframe, default: [:]][item.symbol] = item.candles
+            }
+        }
+        guard !Task.isCancelled, generation == scanGeneration else { return }
+
         for prior in persisted where prior.levels != nil {
             if let existing = existingOutcomesById[prior.fingerprint], existing.isTerminal {
                 continue
             }
-            guard prior.timeframe == entryTF,
-                  let freshBars = sanitizedClosedBySymbol[prior.symbol], !freshBars.isEmpty
+            guard let freshBars = sanitizedClosedByTF[prior.timeframe]?[prior.symbol], !freshBars.isEmpty
             else { continue }
             // Merge cached replay window so sliding-window scans past 300 bars never lose the original fill window
             let cachedBars = store.fetchReplayCandles(fingerprint: prior.fingerprint)?.candles ?? []
@@ -1873,8 +1975,11 @@ public final class MarketScannerCoordinator {
             }
         }
         self.cachedClosedCandlesBySymbol = sanitizedClosedBySymbol
+        for (tf, bySym) in sanitizedClosedByTF {
+            self.cachedClosedCandlesByTimeframe[tf, default: [:]].merge(bySym) { _, latest in latest }
+        }
 
-        // Auto-capture scanned setups/traps into the 3-section Signal Journal & reconcile open trades
+        // Auto-capture scanned setups/traps into the 3-section Signal Journal & reconcile open trades across all timeframes
         let postScanNow = Date().timeIntervalSince1970
         let liveSnapshot = currentLivePriceSnapshot()
         let capturedJournalCount = journalCoordinator.captureFromScan(
@@ -1889,9 +1994,8 @@ public final class MarketScannerCoordinator {
             enableTP2Target: settings.payload.enableTP2Target,
             now: postScanNow
         )
-        await journalCoordinator.reconcileClosedCandles(
-            candlesBySymbol: sanitizedClosedBySymbol,
-            candlesTimeframe: entryTF,
+        await journalCoordinator.reconcileClosedCandlesByTimeframe(
+            candlesByTimeframeAndSymbol: sanitizedClosedByTF,
             livePrices: liveSnapshot.prices,
             livePriceTimestamps: liveSnapshot.timestamps,
             now: postScanNow

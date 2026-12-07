@@ -112,6 +112,105 @@ final class JournalScheduleStatsTests: XCTestCase {
         XCTAssertEqual(coord.headlineCalibrationInclLiveTicksSummary.winRate, 1.0, accuracy: 1e-6)
     }
 
+    @MainActor
+    func testMultiTimeframeJournalReconciliationResolvesNonActiveTimeframes() async {
+        let store = ConfluenceDataStore(inMemory: true)
+        let journal = SignalJournalCoordinator(store: store)
+        let base: TimeInterval = 1_776_175_200
+
+        // Open H4 trade and open M30 trade while user switched entryTimeframe to H1
+        let h4Trade = TrackedJournalTrade(
+            id: "mtf-h4-1",
+            symbol: "BTC/USDT",
+            assetClass: .crypto,
+            timeframe: .h4,
+            direction: .long,
+            section: .strongSignals,
+            status: .live,
+            score: 82.0,
+            signalBarTimestamp: base,
+            entryZoneLow: 99.8,
+            entryZoneHigh: 100.2,
+            entryPrice: 100.0,
+            fillPrice: 100.0,
+            stopLoss: 98.0,
+            target1: 104.0,
+            target2: 104.0,
+            isTP2Enabled: false,
+            currentPrice: 100.0,
+            createdAt: base + 14_400,
+            filledAt: base + 14_400,
+            lastEvaluatedAt: base + 14_400,
+            forensics: JournalForensicsPayload(fillTriggerType: "immediate_zone_fill", tp2UserEnabled: false)
+        )
+        let m30Trade = TrackedJournalTrade(
+            id: "mtf-m30-1",
+            symbol: "ETH/USDT",
+            assetClass: .crypto,
+            timeframe: .m30,
+            direction: .long,
+            section: .strongSignals,
+            status: .live,
+            score: 79.0,
+            signalBarTimestamp: base,
+            entryZoneLow: 199.5,
+            entryZoneHigh: 200.5,
+            entryPrice: 200.0,
+            fillPrice: 200.0,
+            stopLoss: 196.0,
+            target1: 208.0,
+            target2: 208.0,
+            isTP2Enabled: false,
+            currentPrice: 200.0,
+            createdAt: base + 1_800,
+            filledAt: base + 1_800,
+            lastEvaluatedAt: base + 1_800,
+            forensics: JournalForensicsPayload(fillTriggerType: "immediate_zone_fill", tp2UserEnabled: false)
+        )
+        _ = store.upsertTrackedJournalEntries([h4Trade, m30Trade])
+        journal.loadFromStore()
+
+        let offTFPairs = journal.openTrackedSymbolTimeframes(excluding: .h1)
+        XCTAssertEqual(offTFPairs.count, 2)
+        XCTAssertTrue(offTFPairs.contains { $0.symbol == "BTC/USDT" && $0.timeframe == .h4 })
+        XCTAssertTrue(offTFPairs.contains { $0.symbol == "ETH/USDT" && $0.timeframe == .m30 })
+
+        let h4WinBar = Candle(
+            openTimeEpochSeconds: base + 14_400,
+            closeTimeEpochSeconds: base + 28_800,
+            open: 100.2,
+            high: 104.8,
+            low: 99.5,
+            close: 104.4,
+            volume: 500,
+            isClosed: true
+        )
+        let m30LossBar = Candle(
+            openTimeEpochSeconds: base + 1_800,
+            closeTimeEpochSeconds: base + 3_600,
+            open: 200.0,
+            high: 201.0,
+            low: 195.0,
+            close: 195.5,
+            volume: 300,
+            isClosed: true
+        )
+
+        await journal.reconcileClosedCandlesByTimeframe(
+            candlesByTimeframeAndSymbol: [
+                .h4: ["BTC/USDT": [h4WinBar]],
+                .m30: ["ETH/USDT": [m30LossBar]]
+            ],
+            livePrices: [:],
+            livePriceTimestamps: [:],
+            now: base + 29_000
+        )
+
+        let updatedById = Dictionary(uniqueKeysWithValues: journal.allEntries.map { ($0.id, $0) })
+        XCTAssertEqual(updatedById["mtf-h4-1"]?.status, .winTP1)
+        XCTAssertEqual(updatedById["mtf-m30-1"]?.status, .loss)
+    }
+
     // MARK: - ScanOnOpenTests
 
     @MainActor
