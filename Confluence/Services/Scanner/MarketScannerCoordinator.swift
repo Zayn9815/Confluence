@@ -1976,6 +1976,7 @@ public final class MarketScannerCoordinator {
 
         if !offTFPairs.isEmpty {
             let cappedPairs = Array(offTFPairs.prefix(24))
+            let maxCachedBars = Self.maxCachedBarsPerSymbol
             let offSkew = await httpClient.estimatedClockSkewSeconds()
             let offServerNow = Date().timeIntervalSince1970 + offSkew
             let fetchedOffTF: [(symbol: String, timeframe: Timeframe, candles: [Candle])] = await withTaskGroup(
@@ -2014,7 +2015,7 @@ public final class MarketScannerCoordinator {
                                 asset: pair.asset
                             )
                             guard !sanitized.candles.isEmpty else { return nil }
-                            return (symbol: pair.asset.symbol, timeframe: pair.timeframe, candles: Array(sanitized.candles.suffix(Self.maxCachedBarsPerSymbol)))
+                            return (symbol: pair.asset.symbol, timeframe: pair.timeframe, candles: Array(sanitized.candles.suffix(maxCachedBars)))
                         } catch {
                             return nil
                         }
