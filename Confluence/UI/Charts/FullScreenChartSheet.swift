@@ -590,12 +590,12 @@ public struct FullScreenChartSheet: View {
                             palette: palette
                         )
                         .allowsHitTesting(false)
-                    } else if activeChartEngine == .nativeLevels && (session.isLoadingInitial || session.isLoadingOlder) {
+                    } else if activeChartEngine == .nativeLevels && session.isLoadingInitial {
                         VStack {
                             HStack(spacing: 8) {
                                 ProgressView()
                                     .tint(palette.champagneGold)
-                                Text(session.isLoadingOlder ? "Loading older bars..." : "Loading \(session.timeframe.displayLabel)...")
+                                Text("Loading \(session.timeframe.displayLabel)...")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(palette.primaryInk)
                             }

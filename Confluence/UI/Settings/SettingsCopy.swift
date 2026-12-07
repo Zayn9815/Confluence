@@ -402,7 +402,6 @@ public enum SettingHelpKey: String, CaseIterable, Sendable, Identifiable {
         var labels: [String] = []
         labels.append(contentsOf: TradFiLiveFeedMode.allCases.map(\.displayLabel))
         labels.append(contentsOf: CryptoLiveFeedMode.allCases.map(\.displayLabel))
-        labels.append(contentsOf: DefaultChartViewMode.allCases.map(\.displayLabel))
         labels.append(contentsOf: ScanIntervalOption.allCases.map(\.displayLabel))
         labels.append(contentsOf: TradeLevelMode.allCases.map { displayLabel(for: $0) })
         labels.append(contentsOf: CalibrationWinDefinition.allCases.map { displayLabel(for: $0) })

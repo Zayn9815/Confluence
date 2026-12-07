@@ -3,7 +3,7 @@ using namespace metal;
 
 /// Subtle volumetric Obsidian Sovereign atmospheric shader for iOS 17+ SwiftUI `.colorEffect(...)`.
 /// Renders pitch obsidian (#040507) with a warm champagne-gold upper-right horizon halo,
-/// subtle emerald/gold center bloom behind the holographic globe, and delicate cosmic starlight.
+/// subtle emerald/gold center bloom, and delicate cosmic starlight.
 [[ stitchable ]] half4 sovereignAurora(
     float2 position,
     half4 currentColor,
@@ -41,12 +41,12 @@ using namespace metal;
     float horizonRim = exp(-pow(abs(dHorizon - 0.34), 2.0) * 260.0) * 0.20 * (1.0 - smoothstep(0.0, 0.32, uv.y));
     col += half3(0.902h, 0.745h, 0.408h) * half(horizonHalo + horizonRim);
 
-    // 2. Hero center globe emerald-gold holographic aura
-    float2 globeCenter = float2(0.50, 0.28);
-    float2 gDelta = (uv - globeCenter) * float2(1.2, 2.0);
-    float dGlobe = length(gDelta);
-    float emeraldAura = exp(-dGlobe * dGlobe * 5.8) * 0.12;
-    float goldCore = exp(-dGlobe * dGlobe * 16.0) * 0.14;
+    // 2. Hero center emerald-gold ambient aura
+    float2 heroCenter = float2(0.50, 0.28);
+    float2 hCenterDelta = (uv - heroCenter) * float2(1.2, 2.0);
+    float dHero = length(hCenterDelta);
+    float emeraldAura = exp(-dHero * dHero * 5.8) * 0.12;
+    float goldCore = exp(-dHero * dHero * 16.0) * 0.14;
     col += half3(0.063h, 0.898h, 0.608h) * half(emeraldAura);
     col += half3(0.961h, 0.839h, 0.557h) * half(goldCore);
 

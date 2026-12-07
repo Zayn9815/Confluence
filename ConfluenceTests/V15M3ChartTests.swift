@@ -14,42 +14,8 @@ final class V15M3ChartTests: XCTestCase {
         XCTAssertTrue(throttle.shouldEmit(at: 102.1))
     }
 
-    func testChartPagingPolicyTriggersNearLeftEdgeAndStopsAtCap() {
-        XCTAssertTrue(ChartPagingPolicy.shouldRequestOlderPage(
-            visibleFromLogical: 25,
-            currentBarCount: 500,
-            isLoadingInitial: false,
-            isLoadingOlder: false,
-            hasReachedHistoryEnd: false
-        ))
-        // Far from left edge -> do not page
-        XCTAssertFalse(ChartPagingPolicy.shouldRequestOlderPage(
-            visibleFromLogical: 180,
-            currentBarCount: 500,
-            isLoadingInitial: false,
-            isLoadingOlder: false,
-            hasReachedHistoryEnd: false
-        ))
-        // Already at 5,000 cap -> do not page
-        XCTAssertFalse(ChartPagingPolicy.shouldRequestOlderPage(
-            visibleFromLogical: 5,
-            currentBarCount: 5_000,
-            isLoadingInitial: false,
-            isLoadingOlder: false,
-            hasReachedHistoryEnd: false
-        ))
-        // Currently loading -> do not double-fetch
-        XCTAssertFalse(ChartPagingPolicy.shouldRequestOlderPage(
-            visibleFromLogical: 5,
-            currentBarCount: 500,
-            isLoadingInitial: false,
-            isLoadingOlder: true,
-            hasReachedHistoryEnd: false
-        ))
-    }
-
     @MainActor
-    func testChartSessionControllerLiveUpdateAndOlderMergePreserveFitToken() {
+    func testChartSessionControllerLiveUpdatePreservesFitToken() {
         let base: TimeInterval = 1_760_000_400
         let step: TimeInterval = 3_600
         let initial = (10..<30).map { i in
@@ -82,20 +48,6 @@ final class V15M3ChartTests: XCTestCase {
         XCTAssertEqual(forming?.isClosed, false)
         XCTAssertEqual(ctrl.fitRequestToken, initialFitToken)
         XCTAssertEqual(ctrl.formingCandle?.close, 59_450)
-
-        // Merging older history appends bars WITHOUT bumping fitRequestToken
-        let older = (0..<10).map { i in
-            Candle(
-                openTimeEpochSeconds: base + Double(i) * step,
-                closeTimeEpochSeconds: base + Double(i + 1) * step,
-                open: 58_000, high: 58_600, low: 57_800, close: 58_400,
-                volume: 90, isClosed: true
-            )
-        }
-        ctrl.beginOlderPageLoad()
-        ctrl.finishOlderPageLoad(olderCandles: older, serverNowEpochSeconds: base + 31 * step)
-        XCTAssertEqual(ctrl.closedCandles.count, 30)
-        XCTAssertEqual(ctrl.fitRequestToken, initialFitToken)
 
         // Reset explicitly bumps fitRequestToken
         ctrl.requestResetView()

@@ -24,26 +24,7 @@ public struct LiveChartThrottle: Sendable, Equatable {
     }
 }
 
-/// Pure policy deciding when panning left should request another older page of closed candles.
-public enum ChartPagingPolicy {
-    public static let triggerBarsBeforeLeftEdge: Double = 40.0
-    public static let maxLoadedBars: Int = HistoryMerge.defaultCap
-
-    public static func shouldRequestOlderPage(
-        visibleFromLogical: Double,
-        currentBarCount: Int,
-        isLoadingInitial: Bool,
-        isLoadingOlder: Bool,
-        hasReachedHistoryEnd: Bool,
-        cap: Int = maxLoadedBars
-    ) -> Bool {
-        guard !isLoadingInitial, !isLoadingOlder, !hasReachedHistoryEnd else { return false }
-        guard currentBarCount > 0, currentBarCount < cap else { return false }
-        return visibleFromLogical <= triggerBarsBeforeLeftEdge
-    }
-}
-
-/// Display-only controller for `FullScreenChartSheet` managing closed history, lazy pan-left paging,
+/// Display-only controller for `FullScreenChartSheet` managing closed history
 /// and live display-only forming candle updates. Forming candles NEVER flow back to `SignalEngine`.
 @MainActor
 @Observable
@@ -55,8 +36,6 @@ public final class ChartSessionController {
     public private(set) var closedCandles: [Candle]
     public private(set) var formingCandle: Candle?
     public private(set) var isLoadingInitial: Bool = false
-    public private(set) var isLoadingOlder: Bool = false
-    public private(set) var hasReachedHistoryEnd: Bool = false
     public private(set) var fitRequestToken: Int = 1
 
     private var aggregator: LiveCandleAggregator
@@ -81,14 +60,9 @@ public final class ChartSessionController {
         )
     }
 
-    public var oldestOpenTimeEpochSeconds: TimeInterval? {
-        closedCandles.first?.openTimeEpochSeconds
-    }
-
     public func beginInitialLoad(for newTimeframe: Timeframe) {
         timeframe = newTimeframe
         isLoadingInitial = true
-        hasReachedHistoryEnd = false
         formingCandle = nil
     }
 
@@ -104,36 +78,11 @@ public final class ChartSessionController {
             marketClass: marketClass
         )
         isLoadingInitial = false
-        hasReachedHistoryEnd = sorted.count < 20
         fitRequestToken += 1
     }
 
     public func failInitialLoad() {
         isLoadingInitial = false
-    }
-
-    public func beginOlderPageLoad() {
-        isLoadingOlder = true
-    }
-
-    public func finishOlderPageLoad(olderCandles: [Candle], serverNowEpochSeconds: TimeInterval) {
-        let beforeCount = closedCandles.count
-        let merged = HistoryMerge.merge(
-            existing: closedCandles,
-            older: olderCandles,
-            serverNowEpochSeconds: serverNowEpochSeconds,
-            cap: ChartPagingPolicy.maxLoadedBars
-        )
-        closedCandles = merged
-        isLoadingOlder = false
-        if merged.count <= beforeCount || merged.count >= ChartPagingPolicy.maxLoadedBars {
-            hasReachedHistoryEnd = true
-        }
-        // Do NOT bump fitRequestToken so user scroll stays intact!
-    }
-
-    public func failOlderPageLoad() {
-        isLoadingOlder = false
     }
 
     public func requestResetView() {
@@ -154,8 +103,8 @@ public final class ChartSessionController {
         case .rolledOver(let closed, let nextForming):
             if let last = closedCandles.last, closed.openTimeEpochSeconds > last.openTimeEpochSeconds {
                 closedCandles.append(closed)
-                if closedCandles.count > ChartPagingPolicy.maxLoadedBars {
-                    closedCandles.removeFirst(closedCandles.count - ChartPagingPolicy.maxLoadedBars)
+                if closedCandles.count > HistoryMerge.defaultCap {
+                    closedCandles.removeFirst(closedCandles.count - HistoryMerge.defaultCap)
                 }
             }
             formingCandle = nextForming

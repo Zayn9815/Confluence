@@ -529,13 +529,11 @@ public final class MarketScannerCoordinator {
     }
 
     public func acquireActivePositionsLiveFeed() {
-        let trackedSyms = journalCoordinator.openTrackedSymbols
-        let openJournalSyms = journalEntries.filter { $0.outcome == .open }.map(\.symbol)
-        let combined = Array(Set(trackedSyms + openJournalSyms)).sorted()
-        if combined.isEmpty {
+        let trackedSyms = Array(Set(journalCoordinator.openTrackedSymbols)).sorted()
+        if trackedSyms.isEmpty {
             livePriceService.release(owner: "positions_monitor")
         } else {
-            livePriceService.acquire(owner: "positions_monitor", symbols: combined)
+            livePriceService.acquire(owner: "positions_monitor", symbols: trackedSyms)
         }
     }
 

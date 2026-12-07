@@ -38,20 +38,6 @@ public enum CryptoLiveFeedMode: String, Codable, Sendable, CaseIterable, Identif
     }
 }
 
-public enum DefaultChartViewMode: String, Codable, Sendable, CaseIterable, Identifiable {
-    case confluence = "confluence"
-    case tradingView = "tradingview"
-
-    public var id: String { rawValue }
-
-    public var displayLabel: String {
-        switch self {
-        case .confluence: return "Confluence chart"
-        case .tradingView: return "TradingView chart"
-        }
-    }
-}
-
 public enum LivePriceFreshness: String, Codable, Sendable, Equatable {
     case live = "LIVE"
     case delayed = "DELAYED"

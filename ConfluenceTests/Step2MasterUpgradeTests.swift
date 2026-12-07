@@ -110,13 +110,12 @@ final class Step2MasterUpgradeTests: XCTestCase {
     // MARK: - PersistedSettingsPayload Backwards Compatibility & Core Floor
 
     func testPersistedSettingsPayloadDecodesMissingOrderFlowAndDesktopWebFlagsSafely() throws {
-        // Minimal legacy JSON omitting new Step 2+ fields must decode with safe defaults
-        let legacyJSON = Data("{}".utf8)
+        // Minimal legacy JSON omitting new Step 2+ fields and containing removed defaultChartViewMode must decode safely
+        let legacyJSON = Data("{\"defaultChartViewMode\":\"confluence\"}".utf8)
         let decoded = try JSONDecoder().decode(PersistedSettingsPayload.self, from: legacyJSON)
         XCTAssertFalse(decoded.isOrderFlowEnabled)
         XCTAssertFalse(decoded.tradingViewPreferDesktop)
         XCTAssertEqual(decoded.chartEngine, .tradingViewWeb)
-        XCTAssertEqual(decoded.defaultChartViewMode, .tradingView)
     }
 
     @MainActor

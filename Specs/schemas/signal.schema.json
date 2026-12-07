@@ -461,6 +461,30 @@
         "object",
         "null"
       ]
+    },
+    "narrative": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "title",
+        "summary"
+      ],
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "actionHint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
     }
   }
 }

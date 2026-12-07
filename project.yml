@@ -38,10 +38,6 @@ targets:
         buildPhase: resources
       - path: Confluence/Resources/Sounds/news_release_ping.caf
         buildPhase: resources
-      - path: Confluence/Resources/Textures/globe_continents_dots.png
-        buildPhase: resources
-      - path: Confluence/Resources/Textures/globe_emissive_glow.png
-        buildPhase: resources
     info:
       path: Confluence/Resources/Info.plist
     settings:
