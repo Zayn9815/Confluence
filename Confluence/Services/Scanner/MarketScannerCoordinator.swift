@@ -87,11 +87,19 @@ public final class MarketScannerCoordinator {
     private let geminiClient: GeminiJudgeClient
     private let deepseekClient: OpenAICompatibleJudgeClient
     private let openRouterClient: OpenAICompatibleJudgeClient
+    public static let dismissedSignalsDefaultsKey = "confluence.dismissedSignalFingerprints.v1"
+    public static let dismissedSignalTTLSeconds: TimeInterval = 14.0 * 86_400.0
+
     @ObservationIgnored private var dismissedSignalFingerprints: Set<String> = []
+    @ObservationIgnored private var dismissedSignalTimestamps: [String: TimeInterval] = [:]
     @ObservationIgnored private var feedHealthMap: [String: FeedHealthEntry] = [:]
     @ObservationIgnored private var lastManualScanStartedAt: Date?
     @ObservationIgnored private var lastMacroNewsRefreshAt: Date?
     @ObservationIgnored private var macroNewsRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var macroNewsRefreshGeneration: UInt64 = 0
+
+    public var didStoreFallbackToInMemory: Bool { store.didFallbackToInMemory }
+    public var storeFallbackWarningText: String? { store.storeFallbackErrorMessage }
 
     // Live terminal state (strictly real fetched / computed data — zero mock signals or prints)
     public var signals: [TradeSignal] = [] {
@@ -215,6 +223,7 @@ public final class MarketScannerCoordinator {
 
         self.journalCoordinator.onStatsChanged = { [weak self] in
             guard let self else { return }
+            self.trapLogs = self.store.fetchTrapLogs(limit: 300)
             self.recomputeCalibration()
             self.acquireActivePositionsLiveFeed()
         }
@@ -223,6 +232,7 @@ public final class MarketScannerCoordinator {
             self.diagnosticLog.log(.warn, category: .engine, message: msg)
         }
 
+        loadDismissedSignalFingerprints()
         wireNotificationRouter()
         wireLivePriceMonitor()
         loadPersistedState()
@@ -1249,9 +1259,15 @@ public final class MarketScannerCoordinator {
         }
         lastMacroNewsRefreshAt = now
         macroNewsRefreshTask?.cancel()
+        macroNewsRefreshGeneration &+= 1
+        let refreshToken = macroNewsRefreshGeneration
         macroNewsRefreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.macroNewsRefreshTask = nil }
+            defer {
+                if self.macroNewsRefreshGeneration == refreshToken {
+                    self.macroNewsRefreshTask = nil
+                }
+            }
             let finnhubKey = await KeychainStore.shared.read(.finnhubAPIKey)
 
             if self.settings.payload.economicCalendarEnabled {
@@ -1523,7 +1539,6 @@ public final class MarketScannerCoordinator {
         defer {
             if generation == scanGeneration {
                 isScanning = false
-                lastScanDate = Date()
             }
         }
 
@@ -1662,6 +1677,8 @@ public final class MarketScannerCoordinator {
                 .filter { $0.section == .trapAlerts && ($0.status == .winTP1 || $0.status == .winTP2 || $0.status == .winTrackingTP2) }
                 .compactMap(\.trapKey)
         )
+
+        var pendingNewArrivals: [(signal: TradeSignal, needsAI: Bool)] = []
 
         var nextIndex = 0
         await withTaskGroup(of: AssetScanOutcome.self) { group in
@@ -1840,39 +1857,21 @@ public final class MarketScannerCoordinator {
                             cooldownSeconds: engineConfig.signalCooldownSeconds
                         )
 
-                        // Optional AI second-opinion ONLY on new Strong Signals or Trap Alerts when enabled
-                        if isNew,
-                           settings.payload.geminiEnabled,
-                           let key = aiAPIKey, !key.isEmpty,
-                           (signal.category == .strongSignal || signal.category == .trapAlert) {
-                            let client = aiClient(for: activeAIProvider)
-                            if let judgment = try? await client.judgeSignal(
-                                signal,
-                                apiKey: key,
-                                dailyLimit: settings.payload.geminiDailyCallLimit,
-                                modelID: settings.payload.aiModelID
-                            ) {
-                                signal = signal.withAIJudgment(judgment, threshold: settings.payload.geminiConfirmationThreshold)
-                                self.geminiDailyCallsUsed = AIDailyUsageTracker.currentCount()
-                            } else {
-                                diagnosticLog.log(.warn, category: .ai, message: "\(activeAIProvider.shortLabel) second-opinion skipped or failed for \(signal.symbol).")
-                            }
-                            if Task.isCancelled || generation != scanGeneration {
-                                group.cancelAll()
-                                break
-                            }
-                        }
-
                         if let existingGenAt = self.signals.first(where: { $0.fingerprint == signal.fingerprint })?.generatedAtEpochSeconds,
                            existingGenAt.isFinite, existingGenAt > 0 {
                             signal = signal.withGeneratedAt(existingGenAt)
                         }
-                        signal = store.upsertSignal(signal)
-                        scannedSignals.append(signal)
+
+                        let wantsAI = isNew
+                            && settings.payload.geminiEnabled
+                            && (aiAPIKey.map { !$0.isEmpty } ?? false)
+                            && (signal.category == .strongSignal || signal.category == .trapAlert)
 
                         if isNew && (signal.category == .strongSignal || signal.category == .trapAlert) {
-                            newlyArrivedSignalIds.insert(signal.id)
-                            await dispatchArrivalFeedback(for: signal, isBackground: isBackground)
+                            pendingNewArrivals.append((signal: signal, needsAI: wantsAI))
+                        } else {
+                            signal = store.upsertSignal(signal)
+                            scannedSignals.append(signal)
                         }
                     }
 
@@ -1887,6 +1886,60 @@ public final class MarketScannerCoordinator {
 
         if Task.isCancelled || abortedOffline || generation != scanGeneration {
             return
+        }
+
+        // 3b. Run optional AI second-opinion concurrently outside the OHLCV fetch loop so slow LLM responses
+        // never stall remaining OHLCV asset fetches.
+        if !pendingNewArrivals.isEmpty {
+            let aiTargets = pendingNewArrivals.filter(\.needsAI).map(\.signal)
+            var judgedByFP: [String: ReflexJudgment] = [:]
+            if !aiTargets.isEmpty, let key = aiAPIKey, !key.isEmpty {
+                let client = aiClient(for: activeAIProvider)
+                let dailyLimit = settings.payload.geminiDailyCallLimit
+                let modelID = settings.payload.aiModelID
+                let providerLabel = activeAIProvider.shortLabel
+                let aiResults: [(fingerprint: String, symbol: String, judgment: ReflexJudgment?)] = await withTaskGroup(
+                    of: (fingerprint: String, symbol: String, judgment: ReflexJudgment?).self
+                ) { group in
+                    for sig in aiTargets {
+                        group.addTask(priority: .utility) {
+                            let judgment = try? await client.judgeSignal(
+                                sig,
+                                apiKey: key,
+                                dailyLimit: dailyLimit,
+                                modelID: modelID
+                            )
+                            return (fingerprint: sig.fingerprint, symbol: sig.symbol, judgment: judgment)
+                        }
+                    }
+                    var out: [(fingerprint: String, symbol: String, judgment: ReflexJudgment?)] = []
+                    while let res = await group.next() {
+                        out.append(res)
+                    }
+                    return out
+                }
+                guard !Task.isCancelled, generation == scanGeneration else { return }
+                self.geminiDailyCallsUsed = AIDailyUsageTracker.currentCount()
+                for res in aiResults {
+                    if let j = res.judgment {
+                        judgedByFP[res.fingerprint] = j
+                    } else {
+                        diagnosticLog.log(.warn, category: .ai, message: "\(providerLabel) second-opinion skipped or failed for \(res.symbol).")
+                    }
+                }
+            }
+
+            for item in pendingNewArrivals {
+                guard !Task.isCancelled, generation == scanGeneration else { return }
+                var finalSig = item.signal
+                if let judgment = judgedByFP[finalSig.fingerprint] {
+                    finalSig = finalSig.withAIJudgment(judgment, threshold: settings.payload.geminiConfirmationThreshold)
+                }
+                finalSig = store.upsertSignal(finalSig)
+                scannedSignals.append(finalSig)
+                newlyArrivedSignalIds.insert(finalSig.id)
+                await dispatchArrivalFeedback(for: finalSig, isBackground: isBackground)
+            }
         }
 
         // 4. Multi-timeframe passive outcome evaluation & journal reconciliation:
@@ -2071,8 +2124,9 @@ public final class MarketScannerCoordinator {
         self.tradeLedger = store.fetchTradeLedger(limit: 300)
         self.trapLogs = store.fetchTrapLogs(limit: 300)
         self.journalEntries = store.fetchJournalEntries(limit: 500)
-        recomputeCalibration()
-        recomputeCorrelations()
+        self.recomputeCalibration()
+        self.recomputeCorrelations()
+        self.lastScanDate = Date()
 
         let elapsed = Date().timeIntervalSince(scanStart)
         diagnosticLog.log(
@@ -2089,7 +2143,7 @@ public final class MarketScannerCoordinator {
     // MARK: - Permanent Signal Feed Deletion (Calibration Stats & Trade Ledger Preserved)
 
     public func deleteSignal(fingerprint: String) {
-        dismissedSignalFingerprints.insert(fingerprint)
+        recordDismissedFingerprints([fingerprint])
         store.deleteSignal(fingerprint: fingerprint)
         signals.removeAll { $0.fingerprint == fingerprint }
         recomputeCorrelations()
@@ -2098,7 +2152,7 @@ public final class MarketScannerCoordinator {
 
     public func deleteSignals(fingerprints: Set<String>) {
         guard !fingerprints.isEmpty else { return }
-        dismissedSignalFingerprints.formUnion(fingerprints)
+        recordDismissedFingerprints(fingerprints)
         store.deleteSignals(fingerprints: fingerprints)
         signals.removeAll { fingerprints.contains($0.fingerprint) }
         recomputeCorrelations()
@@ -2107,7 +2161,7 @@ public final class MarketScannerCoordinator {
 
     public func deleteSignals(in category: SignalCategory) {
         let matching = Set(signals.filter { $0.category == category }.map(\.fingerprint))
-        dismissedSignalFingerprints.formUnion(matching)
+        recordDismissedFingerprints(matching)
         store.deleteSignals(category: category)
         signals.removeAll { $0.category == category }
         recomputeCorrelations()
@@ -2115,11 +2169,45 @@ public final class MarketScannerCoordinator {
     }
 
     public func deleteAllSignals() {
-        dismissedSignalFingerprints.formUnion(signals.map(\.fingerprint))
+        recordDismissedFingerprints(Set(signals.map(\.fingerprint)))
         store.deleteAllSignals()
         signals = []
         recomputeCorrelations()
         diagnosticLog.log(.info, category: .engine, message: "Cleared all signal cards from Signals feed (Calibration Stats preserved).")
+    }
+
+    public func isSignalDismissed(_ fingerprint: String) -> Bool {
+        dismissedSignalFingerprints.contains(fingerprint)
+    }
+
+    private func loadDismissedSignalFingerprints(now: TimeInterval = Date().timeIntervalSince1970) {
+        guard let data = UserDefaults.standard.data(forKey: Self.dismissedSignalsDefaultsKey),
+              let raw = try? JSONDecoder().decode([String: TimeInterval].self, from: data)
+        else {
+            dismissedSignalTimestamps = [:]
+            dismissedSignalFingerprints = []
+            return
+        }
+        let cutoff = now - Self.dismissedSignalTTLSeconds
+        let fresh = raw.filter { $0.value.isFinite && $0.value >= cutoff }
+        dismissedSignalTimestamps = fresh
+        dismissedSignalFingerprints = Set(fresh.keys)
+        if fresh.count != raw.count, let encoded = try? JSONEncoder().encode(fresh) {
+            UserDefaults.standard.set(encoded, forKey: Self.dismissedSignalsDefaultsKey)
+        }
+    }
+
+    private func recordDismissedFingerprints(_ fingerprints: Set<String>, now: TimeInterval = Date().timeIntervalSince1970) {
+        guard !fingerprints.isEmpty else { return }
+        let cutoff = now - Self.dismissedSignalTTLSeconds
+        dismissedSignalTimestamps = dismissedSignalTimestamps.filter { $0.value.isFinite && $0.value >= cutoff }
+        for fp in fingerprints {
+            dismissedSignalTimestamps[fp] = now
+        }
+        dismissedSignalFingerprints = Set(dismissedSignalTimestamps.keys)
+        if let encoded = try? JSONEncoder().encode(dismissedSignalTimestamps) {
+            UserDefaults.standard.set(encoded, forKey: Self.dismissedSignalsDefaultsKey)
+        }
     }
 
     // MARK: - Interactive News + Math Trade Evaluation

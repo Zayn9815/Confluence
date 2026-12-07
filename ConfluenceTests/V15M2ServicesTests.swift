@@ -1616,6 +1616,79 @@ final class V15M2ServicesTests: XCTestCase {
         )
         XCTAssertEqual(organized.entries.map(\.id), ["fp-same-bar-newer", "fp-same-bar-older"])
     }
+
+    @MainActor
+    func testWave1Commit5TrapBackupDismissedSignalTTLAndTrapInvalidationReload() throws {
+        // 1. TrapLogSnapshot backup & restore round-trip + backward-compatible decode when trapLogs absent
+        let store = ConfluenceDataStore(inMemory: true)
+        XCTAssertFalse(store.didFallbackToInMemory)
+        let settings = AppSettingsStore()
+        let base: TimeInterval = 1_776_175_200
+        let trap = BehavioralTrap(
+            id: "trap-bkp-1",
+            symbol: "BTC/USDT",
+            direction: .bullTrap,
+            triggerKind: .liquiditySwingSweep,
+            level: 60_000,
+            extremePrice: 60_400,
+            triggerBarIndex: 1,
+            triggerEpochSeconds: base,
+            state: .active,
+            expiresAtEpochSeconds: base + 86_400,
+            pierceATRMultiple: 0.7,
+            detail: "Swept 60k high",
+            computedScore: 76,
+            alignedPillarCount: 3
+        )
+        store.upsertTrapLog(trap: trap, timeframe: .h1, positioningContext: "OKX", candles: [], postTrapOutcome: .respected)
+        let archive = BackupArchiveService.buildArchive(settings: settings.payload, store: store, appVersion: "2.0.0")
+        XCTAssertEqual(archive.trapLogs.count, 1)
+        let encoded = try BackupArchiveService.encodeRedactedArchiveData(archive)
+
+        let targetStore = ConfluenceDataStore(inMemory: true)
+        let targetSettings = AppSettingsStore()
+        _ = try BackupArchiveService.restoreArchive(from: encoded, mode: .replace, settingsStore: targetSettings, dataStore: targetStore)
+        let restoredTraps = targetStore.fetchTrapLogs()
+        XCTAssertEqual(restoredTraps.count, 1)
+        XCTAssertEqual(restoredTraps.first?.postTrapOutcome, .respected)
+
+        // 2. Dismissed signal fingerprints persist across coordinator restart and prune entries older than 14 days
+        let defaultsKey = MarketScannerCoordinator.dismissedSignalsDefaultsKey
+        let prevDefaults = UserDefaults.standard.data(forKey: defaultsKey)
+        defer {
+            if let prevDefaults {
+                UserDefaults.standard.set(prevDefaults, forKey: defaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: defaultsKey)
+            }
+        }
+        UserDefaults.standard.removeObject(forKey: defaultsKey)
+
+        let now = Date().timeIntervalSince1970
+        let staleEntry: [String: TimeInterval] = [
+            "fp-expired-15d": now - (15.0 * 86_400.0),
+            "fp-fresh-2d": now - (2.0 * 86_400.0)
+        ]
+        UserDefaults.standard.set(try JSONEncoder().encode(staleEntry), forKey: defaultsKey)
+
+        let coord1 = MarketScannerCoordinator(settings: settings, store: ConfluenceDataStore(inMemory: true))
+        XCTAssertFalse(coord1.isSignalDismissed("fp-expired-15d"), "Dismissed fingerprints >14d old must expire")
+        XCTAssertTrue(coord1.isSignalDismissed("fp-fresh-2d"), "Dismissed fingerprints within 14d must persist across restarts")
+
+        coord1.deleteSignal(fingerprint: "fp-just-deleted")
+        let coord2 = MarketScannerCoordinator(settings: settings, store: ConfluenceDataStore(inMemory: true))
+        XCTAssertTrue(coord2.isSignalDismissed("fp-just-deleted"), "Newly deleted fingerprint must persist into next launch")
+
+        // 3. Journal onStatsChanged reloads coordinator.trapLogs after trap invalidation
+        let trapStore = ConfluenceDataStore(inMemory: true)
+        trapStore.upsertTrapLog(trap: trap, timeframe: .h1, positioningContext: "OKX", candles: [], postTrapOutcome: .pending)
+        let trapCoord = MarketScannerCoordinator(settings: settings, store: trapStore)
+        XCTAssertEqual(trapCoord.trapLogs.first?.postTrapOutcome, .pending)
+        let trapKey = "\(trap.symbol)|\(Timeframe.h1.rawValue)|\(trap.direction.rawValue)|\(Int(trap.triggerEpochSeconds))"
+        trapStore.invalidateTrapLog(trapKey: trapKey, at: base + 3_600)
+        trapCoord.journalCoordinator.onStatsChanged?()
+        XCTAssertEqual(trapCoord.trapLogs.first?.postTrapOutcome, .invalidated, "onStatsChanged must reload trapLogs from store")
+    }
 }
 
 

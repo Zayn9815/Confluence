@@ -60,6 +60,8 @@ public final class ConfluenceDataStore {
     public let container: ModelContainer
     private let context: ModelContext
     public private(set) var didQuarantineCorruptStore: Bool = false
+    public private(set) var didFallbackToInMemory: Bool = false
+    public private(set) var storeFallbackErrorMessage: String? = nil
 
     public init(inMemory: Bool = false, customStoreURL: URL? = nil) {
         let schema = Schema([
@@ -102,10 +104,16 @@ public final class ConfluenceDataStore {
                 if let recovered = try? ModelContainer(for: schema, configurations: [config]) {
                     self.container = recovered
                 } else {
+                    self.didFallbackToInMemory = true
+                    self.storeFallbackErrorMessage = SecretRedactor.redact(error.localizedDescription)
                     self.container = Self.makeSafeInMemoryContainer(schema: schema)
                 }
             } else {
                 // Transient lock/file-protection error: use safe in-memory fallback without wiping on-disk data
+                if !inMemory {
+                    self.didFallbackToInMemory = true
+                    self.storeFallbackErrorMessage = SecretRedactor.redact(error.localizedDescription)
+                }
                 self.container = Self.makeSafeInMemoryContainer(schema: schema)
             }
         }
@@ -704,6 +712,44 @@ public final class ConfluenceDataStore {
             existing.invalidatedAt = act
         } else {
             existing.invalidatedAt = existing.invalidatedAt ?? invDate
+        }
+        try? context.save()
+    }
+
+    /// Upserts a `TrapLogSnapshot` (used during backup restoration), preserving monotonic invalidation status.
+    public func upsertTrapLogSnapshot(_ snapshot: TrapLogSnapshot) {
+        let key = snapshot.trapKey
+        let desc = FetchDescriptor<TrapLogEntry>(
+            predicate: #Predicate { $0.trapKey == key }
+        )
+        if let existing = try? context.fetch(desc).first {
+            if existing.postTrapOutcomeRaw != TrapRespectOutcome.invalidated.rawValue {
+                existing.currentStateRaw = snapshot.currentState.rawValue
+                existing.postTrapOutcomeRaw = snapshot.postTrapOutcome.rawValue
+            }
+            if existing.activatedAt == nil { existing.activatedAt = snapshot.activatedAt }
+            if existing.returnedAt == nil { existing.returnedAt = snapshot.returnedAt }
+            if existing.invalidatedAt == nil { existing.invalidatedAt = snapshot.invalidatedAt }
+            existing.isBackfilled = existing.isBackfilled && snapshot.isBackfilled
+        } else {
+            let entry = TrapLogEntry(
+                trapKey: snapshot.trapKey,
+                symbol: snapshot.symbol,
+                timeframeRaw: snapshot.timeframe.rawValue,
+                directionRaw: snapshot.direction.rawValue,
+                triggerKindRaw: snapshot.triggerKind.rawValue,
+                priceLevel: snapshot.priceLevel,
+                positioningContext: snapshot.positioningContext,
+                triggeredAt: snapshot.triggeredAt,
+                activatedAt: snapshot.activatedAt,
+                returnedAt: snapshot.returnedAt,
+                invalidatedAt: snapshot.invalidatedAt,
+                currentStateRaw: snapshot.currentState.rawValue,
+                postTrapOutcomeRaw: snapshot.postTrapOutcome.rawValue,
+                isBackfilled: snapshot.isBackfilled
+            )
+            context.insert(entry)
+            pruneTrapLogsIfNeeded()
         }
         try? context.save()
     }

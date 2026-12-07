@@ -21,6 +21,7 @@ public struct ConfluenceBackupArchive: Codable, Sendable {
     public let tradeLedger: [TradeLedgerSnapshot]
     public let journalEntries: [JournalEntrySnapshot]
     public let trackedJournalEntries: [TrackedJournalTrade]
+    public let trapLogs: [TrapLogSnapshot]
     /// Last opened TradingView chart URL (never includes raw auth cookies).
     public let tvLastChartURL: String?
 
@@ -35,6 +36,7 @@ public struct ConfluenceBackupArchive: Codable, Sendable {
         tradeLedger: [TradeLedgerSnapshot],
         journalEntries: [JournalEntrySnapshot],
         trackedJournalEntries: [TrackedJournalTrade] = [],
+        trapLogs: [TrapLogSnapshot] = [],
         tvLastChartURL: String? = nil
     ) {
         self.schemaVersion = schemaVersion
@@ -47,12 +49,13 @@ public struct ConfluenceBackupArchive: Codable, Sendable {
         self.tradeLedger = tradeLedger
         self.journalEntries = journalEntries
         self.trackedJournalEntries = trackedJournalEntries
+        self.trapLogs = trapLogs
         self.tvLastChartURL = tvLastChartURL
     }
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion, exportedAtISO8601, appBundleId, appVersion
-        case settings, signals, outcomes, tradeLedger, journalEntries, trackedJournalEntries, tvLastChartURL
+        case settings, signals, outcomes, tradeLedger, journalEntries, trackedJournalEntries, trapLogs, tvLastChartURL
     }
 
     public init(from decoder: Decoder) throws {
@@ -67,6 +70,7 @@ public struct ConfluenceBackupArchive: Codable, Sendable {
         tradeLedger = (try? c.decodeIfPresent([TradeLedgerSnapshot].self, forKey: .tradeLedger)) ?? []
         journalEntries = (try? c.decodeIfPresent([JournalEntrySnapshot].self, forKey: .journalEntries)) ?? []
         trackedJournalEntries = (try? c.decodeIfPresent([TrackedJournalTrade].self, forKey: .trackedJournalEntries)) ?? []
+        trapLogs = (try? c.decodeIfPresent([TrapLogSnapshot].self, forKey: .trapLogs)) ?? []
         tvLastChartURL = try? c.decodeIfPresent(String.self, forKey: .tvLastChartURL)
         // Legacy backups containing a "demoWallet" key decode cleanly with that key safely ignored.
     }
@@ -134,6 +138,7 @@ public enum BackupArchiveService {
             tradeLedger: store.fetchTradeLedger(limit: 500),
             journalEntries: store.fetchJournalEntries(limit: 500),
             trackedJournalEntries: store.loadTrackedJournalEntries(),
+            trapLogs: store.fetchTrapLogs(limit: 300),
             tvLastChartURL: savedTVURL
         )
     }
@@ -275,6 +280,10 @@ public enum BackupArchiveService {
             }
             let violations = dataStore.upsertTrackedJournalEntries(toImport)
             acceptedTrackedCount = max(0, toImport.count - violations.count)
+        }
+
+        for trapLog in archive.trapLogs {
+            dataStore.upsertTrapLogSnapshot(trapLog)
         }
 
         return BackupImportSummary(

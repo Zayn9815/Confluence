@@ -151,6 +151,14 @@ public final class DiagnosticLogStore {
         if store.didQuarantineCorruptStore {
             log(.warn, category: .engine, message: "Recovered from incompatible SQLite store via quarantine backup.")
         }
+        if store.didFallbackToInMemory {
+            log(
+                .error,
+                category: .engine,
+                message: "Local database fell back to temporary in-memory storage — changes this session will not persist until restart.",
+                detail: store.storeFallbackErrorMessage
+            )
+        }
     }
 
     public func log(

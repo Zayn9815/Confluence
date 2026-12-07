@@ -734,6 +734,14 @@ public struct SignalsTabView: View {
                                 macroCatalystTicker(items: macroItems)
                             }
 
+                            if coordinator.didStoreFallbackToInMemory {
+                                compactAlertBanner(
+                                    icon: "externaldrive.badge.exclamationmark",
+                                    text: "Temporary storage mode active — restart app to restore disk persistence.",
+                                    accent: palette.trapAmber
+                                )
+                            }
+
                             if hasActiveCrisis {
                                 compactAlertBanner(
                                     icon: "bolt.trianglebadge.exclamationmark.fill",
