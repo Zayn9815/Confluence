@@ -196,7 +196,8 @@ public struct TradFiOHLCVRouter: Sendable {
                     data: res.data,
                     timeframe: needs4HResample ? .h1 : timeframe,
                     marketClass: asset.marketClass,
-                    serverNowEpochSeconds: serverNow
+                    serverNowEpochSeconds: serverNow,
+                    symbol: asset.yahooSymbol
                 )
                 let finalBars = needs4HResample
                     ? CandleHygieneEngine.resample1HTo4H(hourlyCandles: candles, serverNowEpochSeconds: serverNow)
@@ -246,7 +247,8 @@ public struct TradFiOHLCVRouter: Sendable {
         data: Data,
         timeframe: Timeframe,
         marketClass: MarketClass,
-        serverNowEpochSeconds: TimeInterval
+        serverNowEpochSeconds: TimeInterval,
+        symbol: String? = nil
     ) throws -> [Candle] {
         struct YahooRoot: Decodable {
             struct Chart: Decodable {
@@ -325,7 +327,16 @@ public struct TradFiOHLCVRouter: Sendable {
         var out: [Candle] = []
         out.reserveCapacity(rawEntries.count)
         for item in rawEntries {
-            let closeSec = item.openSec + step
+            let closeSec: TimeInterval
+            if timeframe == .d1 {
+                closeSec = Self.yahooDailyCloseEpochSeconds(
+                    openSec: item.openSec,
+                    marketClass: marketClass,
+                    symbol: symbol
+                )
+            } else {
+                closeSec = item.openSec + step
+            }
             out.append(Candle(
                 openTimeEpochSeconds: item.openSec,
                 closeTimeEpochSeconds: closeSec,
@@ -335,6 +346,48 @@ public struct TradFiOHLCVRouter: Sendable {
             ))
         }
         return out
+    }
+
+    /// Computes the true closing timestamp for Yahoo daily (`1D`) bars.
+    /// For US stocks and US index ETFs (`SPY`, `QQQ`, etc.), Yahoo stamps daily bars at `09:30 ET`;
+    /// adding `+86400s` would wrongly hold a completed session open until next morning `09:30 ET`.
+    /// Instead, close at `16:00 ET` on regular NYSE sessions or `13:00 ET` on NYSE early-close holidays.
+    public static func yahooDailyCloseEpochSeconds(
+        openSec: TimeInterval,
+        marketClass: MarketClass,
+        symbol: String?
+    ) -> TimeInterval {
+        let upperSym = symbol?.uppercased() ?? ""
+        let isUSEquityIndexETF = (marketClass == .indices) && (
+            upperSym.isEmpty ||
+            upperSym == "SPY" || upperSym == "QQQ" ||
+            upperSym == "US500" || upperSym == "NAS100" ||
+            upperSym == "^GSPC" || upperSym == "^NDX"
+        )
+        guard marketClass == .stocks || isUSEquityIndexETF else {
+            return openSec + Timeframe.d1.seconds
+        }
+        let nyCal = MarketHolidayCalendar.newYorkCalendar
+        let openDate = Date(timeIntervalSince1970: openSec)
+        let comps = nyCal.dateComponents([.year, .month, .day], from: openDate)
+        guard let year = comps.year, let month = comps.month, let day = comps.day else {
+            return openSec + Timeframe.d1.seconds
+        }
+        let isEarlyClose = MarketHolidayCalendar.nyseHoliday(year: year, month: month, day: day)?.kind == .earlyClose1300ET
+        var closeComps = DateComponents()
+        closeComps.year = year
+        closeComps.month = month
+        closeComps.day = day
+        closeComps.hour = isEarlyClose ? 13 : 16
+        closeComps.minute = 0
+        closeComps.second = 0
+        if let closeDate = nyCal.date(from: closeComps) {
+            let closeEpoch = closeDate.timeIntervalSince1970
+            if closeEpoch > openSec {
+                return closeEpoch
+            }
+        }
+        return openSec + Timeframe.d1.seconds
     }
 
     private func fetchBiquoteOHLC(asset: AssetDescriptor, timeframe: Timeframe, limit: Int = 200) async throws -> OHLCVFetchResult {

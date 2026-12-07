@@ -137,6 +137,8 @@ public final class MarketScannerCoordinator {
     @ObservationIgnored private var cachedHTFCandlesBySymbol: [String: [Candle]] = [:]
     @ObservationIgnored private var cachedProviderBySymbol: [String: String] = [:]
     @ObservationIgnored private var cachedOrderFlowBySymbol: [String: OrderFlowSnapshot] = [:]
+    @ObservationIgnored private var cachedOKXBySymbol: [String: OKXDerivativesSnapshot] = [:]
+    @ObservationIgnored private var cachedCOTBySymbol: [String: [CFTCCOTRecord]] = [:]
     @ObservationIgnored private var reevaluationTask: Task<Void, Never>?
 
     // Notification Bell Inbox & Deep-Link Routing
@@ -903,6 +905,17 @@ public final class MarketScannerCoordinator {
         recomputeJournalSummary()
     }
 
+    /// Shared Empirical-Bayes strategy weight calculator (`Beta(10, 10)` prior, `n >= 15`, clamped to `[0.75, 1.30]`)
+    /// used identically across live scans, cached strategy-profile re-evaluation, and News-to-Trade evaluation.
+    public func computeAdaptiveStrategyWeights() -> [String: Double] {
+        var weights: [String: Double] = [:]
+        for stat in calibrationSummary.strategyRankings where stat.totalResolved >= 15 {
+            let shrunkWinRate = (Double(stat.wins) + 10.0) / (Double(stat.totalResolved) + 20.0)
+            weights[stat.strategyId] = max(0.75, min(1.30, 0.5 + shrunkWinRate))
+        }
+        return weights
+    }
+
     /// Instant off-main-actor re-evaluation triggered whenever any strategy toggle or Order Flow changes in Settings.
     /// Re-scores cached candles immediately (fetching fresh Crypto REST order flow if Order Flow was just turned ON)
     /// so Signals, Chart HUD, Calibration, and Psychology Reports reflect the new profile right away.
@@ -918,18 +931,18 @@ public final class MarketScannerCoordinator {
 
             let activeAssets = self.settings.activeWatchlistAssets
             let entryTF = self.settings.payload.entryTimeframe
-            let htfTF = self.settings.payload.htfTimeframe
             let orderFlowOn = self.settings.payload.isOrderFlowEnabled
+            let positioningOn = self.settings.payload.positioningFeedsEnabled
 
-            var weights: [String: Double] = [:]
-            for stat in self.calibrationSummary.strategyRankings where stat.totalResolved >= 5 {
-                weights[stat.strategyId] = max(0.65, min(1.40, 0.5 + stat.winRate))
-            }
+            let weights = self.computeAdaptiveStrategyWeights()
             let engineConfig = self.settings.buildEngineConfig(reliabilityWeights: weights)
+            let htfTF = engineConfig.htfTimeframe
             let calEvents = self.calendarEvents
             let newsItems = self.breakingNews
             let fgSnap = self.fearGreed
-            let nowEpoch = Date().timeIntervalSince1970
+            let dismissedSnapshot = self.dismissedSignalFingerprints
+            let clockSkew = await self.http.estimatedClockSkewSeconds()
+            let nowEpoch = Date().timeIntervalSince1970 + clockSkew
 
             // Build candidate symbol -> cached candle map strictly matching `entryTF`
             var entryBySym = self.cachedClosedCandlesBySymbol
@@ -963,10 +976,13 @@ public final class MarketScannerCoordinator {
             let htfSnap = htfBySym
             let provSnap = providerBySym
             let ofSnap = ofBySym
+            let okxBySym = self.cachedOKXBySymbol
+            let cotBySym = self.cachedCOTBySymbol
 
-            let evalTask = Task.detached(priority: .userInitiated) { () -> (signals: [TradeSignal], evaluatedSymbols: Set<String>) in
+            let evalTask = Task.detached(priority: .userInitiated) { () -> (signals: [TradeSignal], evaluatedSymbols: Set<String>, regimes: [String: MarketRegime]) in
                 var out: [TradeSignal] = []
                 var evalSyms: Set<String> = []
+                var regimes: [String: MarketRegime] = [:]
                 for asset in activeAssets {
                     if Task.isCancelled { break }
                     guard let entryBars = entrySnap[asset.symbol], entryBars.count >= CandleHygieneEngine.minimumRequiredBars else {
@@ -979,27 +995,44 @@ public final class MarketScannerCoordinator {
                     let provider = provSnap[asset.symbol] ?? "Cached Feed"
                     let cryptoOF = (orderFlowOn && asset.marketClass == .crypto) ? ofSnap[asset.symbol] : nil
                     let fg = (asset.marketClass == .crypto) ? fgSnap : nil
+                    let sessionStatus = SessionCalendar.sessionStatus(asset: asset, at: nowEpoch)
+
+                    var positioning: PositioningAssessment? = nil
+                    if positioningOn {
+                        if asset.marketClass == .crypto, let okx = okxBySym[asset.symbol], engineConfig.enabledStrategies.contains(.positioningOkx) {
+                            positioning = PositioningAnalyzer.analyzeOKX(snapshot: okx, candles: entryBars, timeframe: entryTF, isLiveEvaluation: true)
+                        }
+                        let isOKXNeutral = positioning.map { $0.proDirection == .neutral && $0.retailCrowdDirection == .neutral } ?? true
+                        if isOKXNeutral, let cot = cotBySym[asset.symbol], !cot.isEmpty, engineConfig.enabledStrategies.contains(.positioningCot) {
+                            positioning = PositioningAnalyzer.analyzeCFTCCOT(records: cot, asOfEpochSeconds: nowEpoch) ?? positioning
+                        }
+                    }
+
                     if let sig = SignalEngine.evaluateSanitized(
                         asset: asset,
                         entryCandles: entryBars,
                         htfCandles: htfBars,
                         timeframe: entryTF,
                         htfTimeframe: htfTF,
-                        positioning: nil,
+                        positioning: positioning,
                         calendarEvents: calEvents,
                         breakingNews: newsItems,
                         fearGreed: fg,
                         config: engineConfig,
                         dataProvider: provider,
-                        isMarketClosed: !SessionCalendar.sessionStatus(asset: asset, at: nowEpoch).isOpen,
+                        isMarketClosed: !sessionStatus.isOpen,
+                        marketClosedReason: sessionStatus.closedReason,
                         nowEpochSeconds: nowEpoch,
                         orderFlowSnapshot: cryptoOF,
                         isLiveEvaluation: true
                     ) {
-                        out.append(sig)
+                        regimes[asset.symbol] = sig.regime
+                        if !dismissedSnapshot.contains(sig.fingerprint) {
+                            out.append(sig)
+                        }
                     }
                 }
-                return (out, evalSyms)
+                return (out, evalSyms, regimes)
             }
             let evalResult = await withTaskCancellationHandler {
                 await evalTask.value
@@ -1019,6 +1052,7 @@ public final class MarketScannerCoordinator {
                     uniquingKeysWith: { first, _ in first }
                 )
                 var bySymbol: [String: TradeSignal] = [:]
+                var persistedSignals: [TradeSignal] = []
                 for sig in reevaluated {
                     var calibratedSig: TradeSignal
                     if self.confidenceCalibrator.isActive,
@@ -1032,11 +1066,27 @@ public final class MarketScannerCoordinator {
                     }
                     let persistedSig = self.store.upsertSignal(calibratedSig)
                     bySymbol[persistedSig.symbol] = persistedSig
+                    persistedSignals.append(persistedSig)
                 }
                 // Replace matching-timeframe signals for ALL evaluated symbols (removing stale signals that now evaluate to nil)
                 var merged = self.signals.filter { !($0.timeframe == entryTF && evaluatedSymbols.contains($0.symbol)) }
                 merged.insert(contentsOf: bySymbol.values, at: 0)
                 self.signals = merged.sorted { $0.generatedAtEpochSeconds > $1.generatedAtEpochSeconds }
+
+                let liveSnapshot = self.currentLivePriceSnapshot()
+                _ = self.journalCoordinator.captureFromScan(
+                    signals: persistedSignals,
+                    traps: [],
+                    candlesBySymbol: entrySnap,
+                    livePrices: liveSnapshot.prices,
+                    timeframe: entryTF,
+                    activeProfileKey: self.settings.activeStrategyProfile.profileKey,
+                    regimeBySymbol: evalResult.regimes,
+                    providerBySymbol: provSnap,
+                    enableTP2Target: self.settings.payload.enableTP2Target,
+                    now: nowEpoch
+                )
+                self.recomputeCalibration()
                 self.recomputeCorrelations()
                 self.diagnosticLog.log(
                     .info,
@@ -1556,12 +1606,7 @@ public final class MarketScannerCoordinator {
         guard !Task.isCancelled, generation == scanGeneration else { return }
 
         // 2. Build out-of-sample reliability weights with Beta-Binomial Empirical Bayes shrinkage (alpha0=10, beta0=10, n>=15)
-        var weights: [String: Double] = [:]
-        for stat in calibrationSummary.strategyRankings where stat.totalResolved >= 15 {
-            let shrunkWinRate = (Double(stat.wins) + 10.0) / (Double(stat.totalResolved) + 20.0)
-            weights[stat.strategyId] = max(0.75, min(1.30, 0.5 + shrunkWinRate))
-        }
-
+        let weights = computeAdaptiveStrategyWeights()
         let engineConfig = settings.buildEngineConfig(reliabilityWeights: weights)
         let dedupHistory = store.recentDeduplicationHistory()
         let entryTF = settings.payload.entryTimeframe
@@ -1703,6 +1748,12 @@ public final class MarketScannerCoordinator {
                     let asset = res.asset
                     if let snap = res.orderFlowSnap {
                         cachedOrderFlowBySymbol[asset.symbol] = snap
+                    }
+                    if let okx = res.okxSnap {
+                        cachedOKXBySymbol[asset.symbol] = okx
+                    }
+                    if !res.cotRecords.isEmpty {
+                        cachedCOTBySymbol[asset.symbol] = res.cotRecords
                     }
                     sanitizedClosedBySymbol[asset.symbol] = Array(res.sanitizedEntry.candles.suffix(Self.maxCachedBarsPerSymbol))
                     let sanitizedHTF = CandleHygieneEngine.sanitize(
@@ -2081,8 +2132,10 @@ public final class MarketScannerCoordinator {
             )
         }
 
+        let weights = computeAdaptiveStrategyWeights()
+        let config = settings.buildEngineConfig(reliabilityWeights: weights)
         let entryTF = settings.payload.entryTimeframe
-        let htfTF = settings.payload.htfTimeframe
+        let htfTF = config.htfTimeframe
 
         var entryCandles: [Candle] = []
         var htfCandles: [Candle] = []
@@ -2140,11 +2193,6 @@ public final class MarketScannerCoordinator {
             }
         }
 
-        var weights: [String: Double] = [:]
-        for stat in calibrationSummary.strategyRankings where stat.totalResolved >= 5 {
-            weights[stat.strategyId] = max(0.65, min(1.40, 0.5 + stat.winRate))
-        }
-        let config = settings.buildEngineConfig(reliabilityWeights: weights)
         let clockSkew = await http.estimatedClockSkewSeconds()
         let serverNow = Date().timeIntervalSince1970 + clockSkew
 

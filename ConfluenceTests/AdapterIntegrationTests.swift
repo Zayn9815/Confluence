@@ -1009,4 +1009,99 @@ final class AdapterIntegrationTests: XCTestCase {
         XCTAssertEqual(shifted.tp2, 2697.5, accuracy: 1e-9)
         XCTAssertEqual(sig.levels?.entryMid ?? 0, 2650.0, accuracy: 1e-9, "Raw signal levels must never be mutated by display offset")
     }
+
+    @MainActor
+    func testYahoo1DUSRegularAndEarlyCloseExchangeClockSkewAndSharedAdaptiveWeights() throws {
+        // 1. Yahoo 1D US stock regular session: 2026-07-15 09:30 ET = 13:30 UTC; closes 16:00 ET = 20:00 UTC
+        let iso = ISO8601DateFormatter()
+        let regularOpen = iso.date(from: "2026-07-15T13:30:00Z")!.timeIntervalSince1970
+        let regularBeforeClose = iso.date(from: "2026-07-15T19:30:00Z")!.timeIntervalSince1970
+        let regularAfterClose = iso.date(from: "2026-07-15T20:05:00Z")!.timeIntervalSince1970
+        let regularPayload = """
+        {"chart":{"result":[{"timestamp":[\(Int(regularOpen))],"indicators":{"quote":[{"open":[200.0],"high":[205.0],"low":[199.0],"close":[204.0],"volume":[1000000]}]}}]}}
+        """.data(using: .utf8)!
+
+        let beforeBars = try TradFiOHLCVRouter.parseYahooChartJSON(
+            data: regularPayload,
+            timeframe: .d1,
+            marketClass: .stocks,
+            serverNowEpochSeconds: regularBeforeClose,
+            symbol: "AAPL"
+        )
+        XCTAssertEqual(beforeBars.count, 1)
+        XCTAssertFalse(beforeBars[0].isClosed, "US 1D bar must remain open before 16:00 ET")
+
+        let afterBars = try TradFiOHLCVRouter.parseYahooChartJSON(
+            data: regularPayload,
+            timeframe: .d1,
+            marketClass: .stocks,
+            serverNowEpochSeconds: regularAfterClose,
+            symbol: "AAPL"
+        )
+        XCTAssertEqual(afterBars.count, 1)
+        XCTAssertTrue(afterBars[0].isClosed, "US 1D bar must mark closed at 16:00 ET (not next morning 09:30 ET)")
+        XCTAssertEqual(afterBars[0].closeTimeEpochSeconds, iso.date(from: "2026-07-15T20:00:00Z")!.timeIntervalSince1970, accuracy: 1.0)
+
+        // 2. NYSE early-close day (Black Friday 2026-11-27): 09:30 EST = 14:30 UTC; closes 13:00 EST = 18:00 UTC
+        let earlyOpen = iso.date(from: "2026-11-27T14:30:00Z")!.timeIntervalSince1970
+        let earlyAfterClose = iso.date(from: "2026-11-27T18:05:00Z")!.timeIntervalSince1970
+        let earlyPayload = """
+        {"chart":{"result":[{"timestamp":[\(Int(earlyOpen))],"indicators":{"quote":[{"open":[550.0],"high":[553.0],"low":[549.0],"close":[552.0],"volume":[500000]}]}}]}}
+        """.data(using: .utf8)!
+        let earlyBars = try TradFiOHLCVRouter.parseYahooChartJSON(
+            data: earlyPayload,
+            timeframe: .d1,
+            marketClass: .indices,
+            serverNowEpochSeconds: earlyAfterClose,
+            symbol: "SPY"
+        )
+        XCTAssertEqual(earlyBars.count, 1)
+        XCTAssertTrue(earlyBars[0].isClosed, "NYSE early-close 1D SPY bar must close at 13:00 ET")
+        XCTAssertEqual(earlyBars[0].closeTimeEpochSeconds, iso.date(from: "2026-11-27T18:00:00Z")!.timeIntervalSince1970, accuracy: 1.0)
+
+        // 3. Exchange-only HTTP clock skew filter rejects non-exchange hosts & >300s outliers
+        let localNow = Date(timeIntervalSince1970: 1_760_000_000)
+        XCTAssertNotNil(URLSessionHTTPClient.validatedClockSkew(
+            serverDate: localNow.addingTimeInterval(4.0),
+            localNow: localNow,
+            host: "data-api.binance.vision"
+        ))
+        XCTAssertNil(URLSessionHTTPClient.validatedClockSkew(
+            serverDate: localNow.addingTimeInterval(4.0),
+            localNow: localNow,
+            host: "api.deepseek.com"
+        ), "Non-exchange hosts must never overwrite candle clock skew")
+        XCTAssertNil(URLSessionHTTPClient.validatedClockSkew(
+            serverDate: localNow.addingTimeInterval(600.0),
+            localNow: localNow,
+            host: "query1.finance.yahoo.com"
+        ), "Outlier clock skew >300s must be ignored")
+
+        // 4. Shared Empirical-Bayes adaptive strategy weights ignore n < 15 and shrink n >= 15
+        let store = ConfluenceDataStore(inMemory: true)
+        let settings = AppSettingsStore()
+        for i in 0..<15 {
+            store.updateOutcome(SignalOutcomeRecord(
+                signalId: "eb-\(i)",
+                symbol: "BTC/USDT",
+                marketClass: .crypto,
+                category: .strongSignal,
+                direction: .long,
+                predictedProbability: 0.75,
+                status: i < 12 ? .hitTP1 : .hitSL,
+                netReturnPercent: i < 12 ? 2.0 : -1.0,
+                rMultiple: i < 12 ? 2.0 : -1.0,
+                strategyIds: ["ict_fvg"],
+                hadMacroCatalyst: false,
+                resolvedAtEpochSeconds: 1_760_000_000 + Double(i) * 3_600,
+                lifecycleStatus: .resolved,
+                isLegacyImmediateFill: false
+            ))
+        }
+        let coord = MarketScannerCoordinator(settings: settings, store: store)
+        coord.recomputeCalibration()
+        let weights = coord.computeAdaptiveStrategyWeights()
+        let expectedShrunk = 0.5 + (12.0 + 10.0) / (15.0 + 20.0)
+        XCTAssertEqual(weights["ict_fvg"] ?? 0, expectedShrunk, accuracy: 1e-6)
+    }
 }

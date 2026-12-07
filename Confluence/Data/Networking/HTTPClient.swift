@@ -81,8 +81,13 @@ public actor URLSessionHTTPClient: HTTPTransport {
                 }
 
                 let serverDate = lowerHeaders["date"].flatMap(Self.parseHTTPDate)
-                if let sDate = serverDate {
-                    latestClockSkewSeconds = sDate.timeIntervalSince(Date())
+                if let sDate = serverDate,
+                   let validSkew = Self.validatedClockSkew(
+                       serverDate: sDate,
+                       localNow: Date(),
+                       host: http.url?.host ?? request.url?.host
+                   ) {
+                    latestClockSkewSeconds = validSkew
                 }
 
                 if http.statusCode == 429 || http.statusCode == 503 {
@@ -145,6 +150,41 @@ public actor URLSessionHTTPClient: HTTPTransport {
             }
         }
         throw lastError
+    }
+
+    /// Trusted exchange and market-data hosts whose HTTP `Date` headers are authoritative for candle-close clock skew.
+    /// Excludes news RSS feeds, AI providers, and generic CDNs whose cached headers can skew candle gating.
+    public static func isTrustedMarketClockHost(_ host: String?) -> Bool {
+        guard let raw = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+            return false
+        }
+        let trustedSuffixes = [
+            "binance.vision",
+            "binance.com",
+            "okx.com",
+            "bybit.com",
+            "kraken.com",
+            "biquote.io",
+            "finance.yahoo.com",
+            "twelvedata.com"
+        ]
+        return trustedSuffixes.contains { suffix in
+            raw == suffix || raw.hasSuffix(".\(suffix)")
+        }
+    }
+
+    /// Returns a validated clock skew (`serverDate - localNow`) strictly from trusted market-data hosts
+    /// and within ±300 seconds, ignoring stale CDN headers or non-exchange endpoints.
+    public static func validatedClockSkew(
+        serverDate: Date,
+        localNow: Date,
+        host: String?,
+        maxAbsSkewSeconds: TimeInterval = 300.0
+    ) -> TimeInterval? {
+        guard isTrustedMarketClockHost(host) else { return nil }
+        let skew = serverDate.timeIntervalSince(localNow)
+        guard skew.isFinite, abs(skew) <= maxAbsSkewSeconds else { return nil }
+        return skew
     }
 
     private static func parseHTTPDate(_ header: String) -> Date? {
