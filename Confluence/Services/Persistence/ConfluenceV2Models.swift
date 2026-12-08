@@ -1365,6 +1365,50 @@ public final class TrackedSignalJournalEntry {
     }
 }
 
+// MARK: - v2.1 Purely Additive 14th SwiftData Table ("I Took This Trade")
+
+/// Purely additive SwiftData model recording whether the user took a signal/journal trade.
+/// Zero mutations to v1.0–v2.0 tables so existing sideloaded SQLite stores migrate seamlessly.
+@Model
+public final class TakenTradeRecord {
+    @Attribute(.unique) public var canonicalKey: String
+    public var isTaken: Bool
+    public var takenAt: Date
+    public var note: String?
+
+    public init(
+        canonicalKey: String,
+        isTaken: Bool = true,
+        takenAt: Date = Date(),
+        note: String? = nil
+    ) {
+        self.canonicalKey = canonicalKey
+        self.isTaken = isTaken
+        self.takenAt = takenAt
+        self.note = note
+    }
+}
+
+public struct TakenTradeSnapshot: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { canonicalKey }
+    public let canonicalKey: String
+    public let isTaken: Bool
+    public let takenAtEpochSeconds: TimeInterval
+    public let note: String?
+
+    public init(
+        canonicalKey: String,
+        isTaken: Bool = true,
+        takenAtEpochSeconds: TimeInterval = Date().timeIntervalSince1970,
+        note: String? = nil
+    ) {
+        self.canonicalKey = canonicalKey
+        self.isTaken = isTaken
+        self.takenAtEpochSeconds = takenAtEpochSeconds
+        self.note = note
+    }
+}
+
 
 
 

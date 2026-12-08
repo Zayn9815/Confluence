@@ -241,15 +241,20 @@ final class Phase2ExportsAndChartsTests: XCTestCase {
             forensics: forensics
         )
 
-        let csv = BackupArchiveService.buildTrackedJournalCSV(entries: [trade])
+        let csv = BackupArchiveService.buildTrackedJournalCSV(
+            entries: [trade],
+            takenCanonicalKeys: ["BTC/USDT|1h|strong_signals|long|1760003600"]
+        )
         let parsedRows = parseRFC4180CSV(csv)
         XCTAssertEqual(parsedRows.count, 2, "Expected header + 1 data row (preserving embedded newline inside quoted field)")
         guard parsedRows.count == 2 else { return }
 
         let header = parsedRows[0]
         let row = parsedRows[1]
-        XCTAssertEqual(header.count, 45)
-        XCTAssertEqual(row.count, 45)
+        XCTAssertEqual(header.count, 46)
+        XCTAssertEqual(row.count, 46)
+        XCTAssertEqual(header[45], "user_took_trade")
+        XCTAssertEqual(row[45], "true")
 
         let expectedFirst24 = [
             "id", "section", "symbol", "market", "timeframe", "direction", "status", "score",

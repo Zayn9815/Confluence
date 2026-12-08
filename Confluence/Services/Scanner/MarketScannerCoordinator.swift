@@ -138,6 +138,8 @@ public final class MarketScannerCoordinator {
     public var profileWinRateComparison: ProfileWinRateComparison = WinRateBreakdown.byActiveProfile(records: [], activeProfileKey: "")
     public var cryptoOrderFlowEdgeDelta: CryptoOrderFlowEdgeDelta = WinRateBreakdown.cryptoOrderFlowEdgeDelta(records: [])
     public var traderPsychologyReport: TraderPsychologyCoachReport = PsychologyReportBuilder.buildBehavioralAudit(outcomes: [], activeProfile: ActiveStrategyProfile())
+    public var takenTradeKeys: Set<String> = []
+    public var takenTradeStats: TakenTradeStats = TakenTradeStats()
     private var cachedClosedCandlesBySymbol: [String: [Candle]] = [:] {
         didSet { signalsMutationVersion &+= 1 }
     }
@@ -738,8 +740,68 @@ public final class MarketScannerCoordinator {
         let tracked = journalCoordinator.allEntries
         let csv = tracked.isEmpty
             ? BackupArchiveService.buildJournalCSV(entries: journalEntries)
-            : BackupArchiveService.buildTrackedJournalCSV(entries: tracked)
+            : BackupArchiveService.buildTrackedJournalCSV(entries: tracked, takenCanonicalKeys: takenTradeKeys)
         return BackupArchiveService.writeCSVToTemporaryFile(content: csv, filename: "Confluence_Trade_Journal.csv")
+    }
+
+    public func reloadTakenTrades() {
+        let records = store.fetchTakenTrades().filter(\.isTaken)
+        self.takenTradeKeys = Set(records.map(\.canonicalKey))
+        self.takenTradeStats = TakenTradeStats.compute(
+            entries: journalCoordinator.allEntries,
+            takenKeys: self.takenTradeKeys
+        )
+    }
+
+    public func isTradeTaken(for signal: TradeSignal) -> Bool {
+        let canonical = CanonicalSignalKey.make(for: signal)
+        return takenTradeKeys.contains(canonical) || takenTradeKeys.contains(signal.fingerprint)
+    }
+
+    public func isTradeTaken(for entry: TrackedJournalTrade) -> Bool {
+        TakenTradeStats.isTaken(entry, takenKeys: takenTradeKeys)
+    }
+
+    public func toggleTradeTaken(for signal: TradeSignal) {
+        let canonical = CanonicalSignalKey.make(for: signal)
+        let currentlyTaken = isTradeTaken(for: signal)
+        if currentlyTaken {
+            store.setTakenTrade(canonicalKey: canonical, isTaken: false)
+            store.setTakenTrade(canonicalKey: signal.fingerprint, isTaken: false)
+            takenTradeKeys.remove(canonical)
+            takenTradeKeys.remove(signal.fingerprint)
+        } else {
+            store.setTakenTrade(canonicalKey: canonical, isTaken: true)
+            takenTradeKeys.insert(canonical)
+        }
+        takenTradeStats = TakenTradeStats.compute(
+            entries: journalCoordinator.allEntries,
+            takenKeys: takenTradeKeys
+        )
+    }
+
+    public func toggleTradeTaken(for entry: TrackedJournalTrade) {
+        let canonical = entry.forensics?.canonicalKey ?? CanonicalSignalKey.make(
+            symbol: entry.symbol,
+            timeframe: entry.timeframe,
+            section: entry.section,
+            direction: entry.direction,
+            barOpenEpochSeconds: entry.signalBarTimestamp
+        )
+        let currentlyTaken = isTradeTaken(for: entry)
+        if currentlyTaken {
+            store.setTakenTrade(canonicalKey: canonical, isTaken: false)
+            store.setTakenTrade(canonicalKey: entry.id, isTaken: false)
+            takenTradeKeys.remove(canonical)
+            takenTradeKeys.remove(entry.id)
+        } else {
+            store.setTakenTrade(canonicalKey: canonical, isTaken: true)
+            takenTradeKeys.insert(canonical)
+        }
+        takenTradeStats = TakenTradeStats.compute(
+            entries: journalCoordinator.allEntries,
+            takenKeys: takenTradeKeys
+        )
     }
 
     /// Recomputes Calibration KPIs (fixed headline + active custom filter), slice-aware Platt calibrator,
@@ -911,6 +973,7 @@ public final class MarketScannerCoordinator {
             entryTimeframe: settings.payload.entryTimeframe
         )
         recomputeJournalSummary()
+        reloadTakenTrades()
     }
 
     /// Shared Empirical-Bayes strategy weight calculator (`Beta(10, 10)` prior, `n >= 15`, clamped to `[0.75, 1.30]`)

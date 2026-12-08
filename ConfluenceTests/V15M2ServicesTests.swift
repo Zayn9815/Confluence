@@ -1689,6 +1689,38 @@ final class V15M2ServicesTests: XCTestCase {
         trapCoord.journalCoordinator.onStatsChanged?()
         XCTAssertEqual(trapCoord.trapLogs.first?.postTrapOutcome, .invalidated, "onStatsChanged must reload trapLogs from store")
     }
+
+    @MainActor
+    func testTakenTradeRecordAdditivePersistenceAndBackupV2BackwardCompatibility() throws {
+        let store1 = ConfluenceDataStore(inMemory: true)
+        let settings = AppSettingsStore()
+        let key = "BTC/USDT|1h|strong_signals|long|1760003600"
+
+        // 1. Toggle taken ON -> persists in additive TakenTradeRecord
+        store1.setTakenTrade(canonicalKey: key, isTaken: true)
+        XCTAssertEqual(store1.fetchTakenTrades().map(\.canonicalKey), [key])
+
+        // 2. Round-trip backup export & restore preserves takenTrades
+        let archive = BackupArchiveService.buildArchive(settings: settings.payload, store: store1, appVersion: "2.1.0")
+        XCTAssertEqual(archive.takenTrades.count, 1)
+        let encoded = try BackupArchiveService.encodeRedactedArchiveData(archive)
+
+        let store2 = ConfluenceDataStore(inMemory: true)
+        _ = try BackupArchiveService.restoreArchive(
+            from: encoded,
+            mode: .replace,
+            settingsStore: settings,
+            dataStore: store2
+        )
+        XCTAssertEqual(store2.fetchTakenTrades().map(\.canonicalKey), [key])
+
+        // 3. Legacy v2 JSON omitting `takenTrades` still decodes cleanly with empty array
+        var rawObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        rawObj.removeValue(forKey: "takenTrades")
+        let legacyV2Data = try JSONSerialization.data(withJSONObject: rawObj)
+        let decodedLegacy = try BackupArchiveService.decodeAndValidateArchive(from: legacyV2Data)
+        XCTAssertTrue(decodedLegacy.takenTrades.isEmpty)
+    }
 }
 
 

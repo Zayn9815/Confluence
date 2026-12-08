@@ -77,7 +77,8 @@ public final class ConfluenceDataStore {
             DemoWalletRecord.self,
             DemoPositionRecord.self,
             DemoWalletTransactionRecord.self,
-            TrackedSignalJournalEntry.self
+            TrackedSignalJournalEntry.self,
+            TakenTradeRecord.self
         ])
 
         let config: ModelConfiguration
@@ -1154,8 +1155,58 @@ public final class ConfluenceDataStore {
         if let rows = try? context.fetch(FetchDescriptor<TrackedSignalJournalEntry>()) {
             for r in rows { context.delete(r) }
         }
+        if let rows = try? context.fetch(FetchDescriptor<TakenTradeRecord>()) {
+            for r in rows { context.delete(r) }
+        }
         try? context.save()
         clearDiskCaches()
+    }
+
+    // MARK: - Taken Trades ("I Took This Trade")
+
+    public func fetchTakenTrades() -> [TakenTradeSnapshot] {
+        let desc = FetchDescriptor<TakenTradeRecord>(
+            sortBy: [SortDescriptor(\.takenAt, order: .reverse)]
+        )
+        guard let rows = try? context.fetch(desc) else { return [] }
+        return rows.map {
+            TakenTradeSnapshot(
+                canonicalKey: $0.canonicalKey,
+                isTaken: $0.isTaken,
+                takenAtEpochSeconds: $0.takenAt.timeIntervalSince1970,
+                note: $0.note
+            )
+        }
+    }
+
+    public func setTakenTrade(
+        canonicalKey: String,
+        isTaken: Bool,
+        takenAt: Date = Date(),
+        note: String? = nil
+    ) {
+        let key = canonicalKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        let desc = FetchDescriptor<TakenTradeRecord>(predicate: #Predicate { $0.canonicalKey == key })
+        if let existing = try? context.fetch(desc).first {
+            if isTaken {
+                existing.isTaken = true
+                existing.takenAt = takenAt
+                if let note { existing.note = note }
+            } else {
+                context.delete(existing)
+            }
+        } else if isTaken {
+            context.insert(TakenTradeRecord(canonicalKey: key, isTaken: true, takenAt: takenAt, note: note))
+        }
+        try? context.save()
+    }
+
+    public func clearTakenTrades() {
+        if let rows = try? context.fetch(FetchDescriptor<TakenTradeRecord>()) {
+            for r in rows { context.delete(r) }
+        }
+        try? context.save()
     }
 
     public func clearDiskCaches() {

@@ -22,6 +22,7 @@ public struct ConfluenceBackupArchive: Codable, Sendable {
     public let journalEntries: [JournalEntrySnapshot]
     public let trackedJournalEntries: [TrackedJournalTrade]
     public let trapLogs: [TrapLogSnapshot]
+    public let takenTrades: [TakenTradeSnapshot]
     /// Last opened TradingView chart URL (never includes raw auth cookies).
     public let tvLastChartURL: String?
 
@@ -37,6 +38,7 @@ public struct ConfluenceBackupArchive: Codable, Sendable {
         journalEntries: [JournalEntrySnapshot],
         trackedJournalEntries: [TrackedJournalTrade] = [],
         trapLogs: [TrapLogSnapshot] = [],
+        takenTrades: [TakenTradeSnapshot] = [],
         tvLastChartURL: String? = nil
     ) {
         self.schemaVersion = schemaVersion
@@ -50,12 +52,13 @@ public struct ConfluenceBackupArchive: Codable, Sendable {
         self.journalEntries = journalEntries
         self.trackedJournalEntries = trackedJournalEntries
         self.trapLogs = trapLogs
+        self.takenTrades = takenTrades
         self.tvLastChartURL = tvLastChartURL
     }
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion, exportedAtISO8601, appBundleId, appVersion
-        case settings, signals, outcomes, tradeLedger, journalEntries, trackedJournalEntries, trapLogs, tvLastChartURL
+        case settings, signals, outcomes, tradeLedger, journalEntries, trackedJournalEntries, trapLogs, takenTrades, tvLastChartURL
     }
 
     public init(from decoder: Decoder) throws {
@@ -71,6 +74,7 @@ public struct ConfluenceBackupArchive: Codable, Sendable {
         journalEntries = (try? c.decodeIfPresent([JournalEntrySnapshot].self, forKey: .journalEntries)) ?? []
         trackedJournalEntries = (try? c.decodeIfPresent([TrackedJournalTrade].self, forKey: .trackedJournalEntries)) ?? []
         trapLogs = (try? c.decodeIfPresent([TrapLogSnapshot].self, forKey: .trapLogs)) ?? []
+        takenTrades = (try? c.decodeIfPresent([TakenTradeSnapshot].self, forKey: .takenTrades)) ?? []
         tvLastChartURL = try? c.decodeIfPresent(String.self, forKey: .tvLastChartURL)
         // Legacy backups containing a "demoWallet" key decode cleanly with that key safely ignored.
     }
@@ -139,6 +143,7 @@ public enum BackupArchiveService {
             journalEntries: store.fetchJournalEntries(limit: 500),
             trackedJournalEntries: store.loadTrackedJournalEntries(),
             trapLogs: store.fetchTrapLogs(limit: 300),
+            takenTrades: store.fetchTakenTrades(),
             tvLastChartURL: savedTVURL
         )
     }
@@ -285,6 +290,14 @@ public enum BackupArchiveService {
         for trapLog in archive.trapLogs {
             dataStore.upsertTrapLogSnapshot(trapLog)
         }
+        for taken in archive.takenTrades where taken.isTaken {
+            dataStore.setTakenTrade(
+                canonicalKey: taken.canonicalKey,
+                isTaken: true,
+                takenAt: Date(timeIntervalSince1970: taken.takenAtEpochSeconds),
+                note: taken.note
+            )
+        }
 
         return BackupImportSummary(
             signalsImported: archive.signals.count,
@@ -372,7 +385,10 @@ public enum BackupArchiveService {
         return lines.joined(separator: "\r\n")
     }
 
-    public static func buildTrackedJournalCSV(entries: [TrackedJournalTrade]) -> String {
+    public static func buildTrackedJournalCSV(
+        entries: [TrackedJournalTrade],
+        takenCanonicalKeys: Set<String> = []
+    ) -> String {
         let iso = ISO8601DateFormatter()
         let baseHeaders = [
             "id", "section", "symbol", "market", "timeframe", "direction", "status", "score",
@@ -401,7 +417,8 @@ public enum BackupArchiveService {
             "bars_held",
             "exit_trigger_type",
             "exit_candle_ohlc",
-            "exit_reason"
+            "exit_reason",
+            "user_took_trade"
         ]
         var lines: [String] = [(baseHeaders + forensicHeaders).joined(separator: ",")]
         for j in entries {
@@ -424,6 +441,7 @@ public enum BackupArchiveService {
                 case (nil, nil): return ""
                 }
             }()
+            let userTook = TakenTradeStats.isTaken(j, takenKeys: takenCanonicalKeys)
 
             let row: [String] = [
                 // Columns 1–24 (strictly unchanged)
@@ -472,7 +490,9 @@ public enum BackupArchiveService {
                 String(f.barsHeld),
                 f.exitTriggerType ?? "",
                 exitCandleText,
-                f.exitReason ?? ""
+                f.exitReason ?? "",
+                // Column 46 (v2.1 personal taken-trade flag)
+                userTook ? "true" : "false"
             ]
             lines.append(row.map(csvEscape).joined(separator: ","))
         }

@@ -887,7 +887,11 @@ public struct SignalsTabView: View {
                                             postNewsWhipsawMinutes: postNewsMins,
                                             groupedTimeframeOptions: tfOptions,
                                             referenceNowEpochSeconds: now,
-                                            initialIsInvalid: entry.validityStatus.isInvalid
+                                            initialIsInvalid: entry.validityStatus.isInvalid,
+                                            isTakenByUser: coordinator.isTradeTaken(for: sig),
+                                            onToggleTaken: {
+                                                coordinator.toggleTradeTaken(for: sig)
+                                            }
                                         )
                                         .id(sig.fingerprint)
                                         .overlay(

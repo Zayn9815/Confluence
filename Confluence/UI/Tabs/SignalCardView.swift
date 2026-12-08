@@ -537,6 +537,8 @@ public struct SignalCardView: View {
     let postNewsWhipsawMinutes: Int
     let groupedTimeframeOptions: [SignalTimeframeOption]
     let referenceNowEpochSeconds: TimeInterval?
+    let isTakenByUser: Bool
+    let onToggleTaken: (() -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -581,7 +583,9 @@ public struct SignalCardView: View {
         postNewsWhipsawMinutes: Int = 5,
         groupedTimeframeOptions: [SignalTimeframeOption] = [],
         referenceNowEpochSeconds: TimeInterval? = nil,
-        initialIsInvalid: Bool? = nil
+        initialIsInvalid: Bool? = nil,
+        isTakenByUser: Bool = false,
+        onToggleTaken: (() -> Void)? = nil
     ) {
         self.signal = signal
         self.outcome = outcome
@@ -616,6 +620,8 @@ public struct SignalCardView: View {
         self.postNewsWhipsawMinutes = postNewsWhipsawMinutes
         self.groupedTimeframeOptions = groupedTimeframeOptions
         self.referenceNowEpochSeconds = referenceNowEpochSeconds
+        self.isTakenByUser = isTakenByUser
+        self.onToggleTaken = onToggleTaken
         _isCardInvalid = State(initialValue: initialIsInvalid ?? false)
     }
 
@@ -1136,6 +1142,27 @@ public struct SignalCardView: View {
             .fixedSize(horizontal: true, vertical: false)
         }
         .buttonStyle(.plain)
+
+        if let onToggleTaken, activeLevels != nil {
+            Button {
+                onToggleTaken()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: isTakenByUser ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 10.5, weight: .bold))
+                    Text(isTakenByUser ? "Took" : "I took")
+                        .font(.system(size: 11, weight: .bold))
+                }
+                .foregroundStyle(isTakenByUser ? palette.onAccentInk : palette.primaryInk)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(isTakenByUser ? palette.longEmerald : palette.elevatedSurface, in: Capsule())
+                .overlay(Capsule().strokeBorder(isTakenByUser ? Color.clear : palette.border, lineWidth: 0.7))
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isTakenByUser ? "Marked as trade taken. Tap to unmark." : "Mark that I took this trade.")
+        }
 
         if let onOpenRiskTicket, activeLevels != nil {
             Button {

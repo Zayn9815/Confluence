@@ -654,4 +654,61 @@ final class Phase1ExecutionIntegrityTests: XCTestCase {
         XCTAssertEqual(shockRow?.netRSaved ?? 0, -4.0, accuracy: 1e-6)
         XCTAssertEqual(shockRow?.verdictLabel, "Costing Edge")
     }
+
+    func testTakenTradeStatsComputesPersonalMetricsAndSoftTakenOnlyStreakAdvisory() {
+        let base: TimeInterval = 1_760_000_000
+        func makeTrade(id: String, status: JournalTradeStatus, r: Double, closedOffset: TimeInterval) -> TrackedJournalTrade {
+            TrackedJournalTrade(
+                id: id,
+                symbol: "BTC/USDT",
+                assetClass: .crypto,
+                timeframe: .h1,
+                direction: .long,
+                section: .strongSignals,
+                status: status,
+                score: 82,
+                signalBarTimestamp: base + closedOffset - 3_600,
+                entryZoneLow: 99.5,
+                entryZoneHigh: 100.5,
+                entryPrice: 100,
+                fillPrice: 100,
+                stopLoss: 98,
+                target1: 104,
+                target2: 106,
+                isTP2Enabled: false,
+                currentPrice: status == .loss ? 98 : 104,
+                realizedR: r,
+                isWinLocked: status == .winTP1,
+                createdAt: base + closedOffset - 3_600,
+                filledAt: base + closedOffset - 3_600,
+                closedAt: base + closedOffset
+            )
+        }
+        // Taken: +2.0R win, -1.0R loss, -1.0R loss -> WR 33.3%, AvgR 0.0, Peak +2.0 -> Trough 0.0 => Drawdown 2.0R, 2 consecutive losses
+        // Untaken: 3 consecutive losses that MUST NOT affect TakenTradeStats or streak advisory!
+        let trades = [
+            makeTrade(id: "taken-1", status: .winTP1, r: 2.0, closedOffset: 3_600),
+            makeTrade(id: "untaken-1", status: .loss, r: -1.0, closedOffset: 7_200),
+            makeTrade(id: "taken-2", status: .loss, r: -1.0, closedOffset: 10_800),
+            makeTrade(id: "untaken-2", status: .loss, r: -1.0, closedOffset: 14_400),
+            makeTrade(id: "taken-3", status: .loss, r: -1.0, closedOffset: 18_000),
+            makeTrade(id: "untaken-3", status: .loss, r: -1.0, closedOffset: 21_600)
+        ]
+
+        let stats = TakenTradeStats.compute(entries: trades, takenKeys: ["taken-1", "taken-2", "taken-3"])
+        XCTAssertEqual(stats.totalTaken, 3)
+        XCTAssertEqual(stats.resolvedTaken, 3)
+        XCTAssertEqual(stats.wins, 1)
+        XCTAssertEqual(stats.losses, 2)
+        XCTAssertEqual(stats.winRate, 1.0 / 3.0, accuracy: 1e-6)
+        XCTAssertEqual(stats.avgR, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(stats.maxDrawdownR, 2.0, accuracy: 1e-6)
+        XCTAssertEqual(stats.consecutiveTakenLosses, 2, "Only taken losses count toward streak")
+        XCTAssertNotNil(stats.softStreakAdvisory)
+
+        // When user only took the winner, untaken losses must produce ZERO streak advisory
+        let winOnlyStats = TakenTradeStats.compute(entries: trades, takenKeys: ["taken-1"])
+        XCTAssertEqual(winOnlyStats.consecutiveTakenLosses, 0)
+        XCTAssertNil(winOnlyStats.softStreakAdvisory)
+    }
 }
