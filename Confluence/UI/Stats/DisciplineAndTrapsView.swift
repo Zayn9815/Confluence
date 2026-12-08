@@ -138,7 +138,7 @@ public struct DisciplineAndTrapsView: View {
                 Text(String(format: "Avg %+.2fR", stat.averageR))
                     .font(.caption2.weight(.semibold).monospacedDigit())
                     .foregroundStyle(stat.averageR >= 0 ? palette.longEmerald : palette.shortCrimson)
-                if let ci = stat.wilsonCI {
+                if let ci = stat.winRateCI {
                     Text("95% CI \(ci.percentRangeLabel)")
                         .font(.system(size: 9.5).monospacedDigit())
                         .foregroundStyle(palette.tertiaryInk)
