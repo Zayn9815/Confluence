@@ -140,6 +140,7 @@ public final class MarketScannerCoordinator {
     public var traderPsychologyReport: TraderPsychologyCoachReport = PsychologyReportBuilder.buildBehavioralAudit(outcomes: [], activeProfile: ActiveStrategyProfile())
     public var takenTradeKeys: Set<String> = []
     public var takenTradeStats: TakenTradeStats = TakenTradeStats()
+    public var backfireAICritiqueByFingerprint: [String: String] = [:]
     private var cachedClosedCandlesBySymbol: [String: [Candle]] = [:] {
         didSet { signalsMutationVersion &+= 1 }
     }
@@ -802,6 +803,47 @@ public final class MarketScannerCoordinator {
             entries: journalCoordinator.allEntries,
             takenKeys: takenTradeKeys
         )
+    }
+
+    public var canRequestBackfireAICritique: Bool {
+        guard settings.payload.geminiEnabled else { return false }
+        let limit = settings.payload.geminiDailyCallLimit
+        return limit > 0 && AIDailyUsageTracker.currentCount() < limit
+    }
+
+    /// Lazily requests a display-only blunt AI counter-case when the user expands "Why This Could Backfire".
+    /// Strictly read-only — never mutates signal category, score, levels, or gates, and strictly honors the shared daily cap.
+    public func requestBackfireAICritique(for signal: TradeSignal) async -> String? {
+        if let existing = backfireAICritiqueByFingerprint[signal.fingerprint], !existing.isEmpty {
+            return existing
+        }
+        if let alreadyJudged = signal.aiJudgment?.invalidationCheck.trimmingCharacters(in: .whitespacesAndNewlines),
+           !alreadyJudged.isEmpty {
+            backfireAICritiqueByFingerprint[signal.fingerprint] = alreadyJudged
+            return alreadyJudged
+        }
+        guard canRequestBackfireAICritique else { return nil }
+        let provider = settings.payload.aiProvider
+        guard let rawKey = await KeychainStore.shared.read(provider.keychainKey) else { return nil }
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return nil }
+        let client = aiClient(for: provider)
+        let dailyLimit = settings.payload.geminiDailyCallLimit
+        let modelID = settings.payload.aiModelID
+        guard let judgment = try? await client.judgeSignal(
+            signal,
+            apiKey: key,
+            dailyLimit: dailyLimit,
+            modelID: modelID
+        ) else {
+            self.geminiDailyCallsUsed = AIDailyUsageTracker.currentCount()
+            return nil
+        }
+        self.geminiDailyCallsUsed = AIDailyUsageTracker.currentCount()
+        let text = judgment.invalidationCheck.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        backfireAICritiqueByFingerprint[signal.fingerprint] = text
+        return text
     }
 
     /// Recomputes Calibration KPIs (fixed headline + active custom filter), slice-aware Platt calibrator,

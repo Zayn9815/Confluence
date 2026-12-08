@@ -891,6 +891,11 @@ public struct SignalsTabView: View {
                                             isTakenByUser: coordinator.isTradeTaken(for: sig),
                                             onToggleTaken: {
                                                 coordinator.toggleTradeTaken(for: sig)
+                                            },
+                                            backfireAICritiqueText: coordinator.backfireAICritiqueByFingerprint[sig.fingerprint],
+                                            canRequestAICritique: coordinator.canRequestBackfireAICritique,
+                                            onRequestAICritique: {
+                                                await coordinator.requestBackfireAICritique(for: sig)
                                             }
                                         )
                                         .id(sig.fingerprint)

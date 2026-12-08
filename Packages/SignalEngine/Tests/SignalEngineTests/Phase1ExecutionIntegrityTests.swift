@@ -711,4 +711,68 @@ final class Phase1ExecutionIntegrityTests: XCTestCase {
         XCTAssertEqual(winOnlyStats.consecutiveTakenLosses, 0)
         XCTAssertNil(winOnlyStats.softStreakAdvisory)
     }
+
+    func testSignalBackfireAnalyzerExtractsRealRiskWarningsWithoutMutatingGates() {
+        let psych = PsychologyReport(
+            signalCategory: .strongSignal,
+            proDirection: .long,
+            retailCrowdDirection: .short,
+            provenanceBadge: "OKX Funding",
+            whatHappened: "Aligned structure",
+            beginnerPsychology: "Chasing",
+            proPsychology: "Accumulating",
+            behavioralBadges: [],
+            evidence: [],
+            macroPositioningDirection: .short,
+            macroPositioningLabel: "Weekly COT net short",
+            macroAlignsWithSetup: false
+        )
+        let levels = TradeLevels(
+            entryLow: 99.5, entryHigh: 100.5, entryMid: 100.0,
+            stopLoss: 97.2, tp1: 106.0, tp2: 109.0,
+            riskPercent: 2.8, reward1Percent: 6.0, reward2Percent: 9.0,
+            riskRewardRatio: 2.14, tp2RiskRewardRatio: 3.21, isTP2Enabled: false
+        )
+        let sig = TradeSignal(
+            id: "bf-1",
+            fingerprint: "bf-1",
+            symbol: "BTC/USDT",
+            displayName: "Bitcoin",
+            marketClass: .crypto,
+            timeframe: .h1,
+            htfTimeframe: .h4,
+            category: .strongSignal,
+            direction: .long,
+            tier: .highConviction,
+            confidencePercent: 79,
+            regime: .highVol,
+            riskState: .nearLimit,
+            killzone: .offSession,
+            htfBias: .short,
+            generatedAtEpochSeconds: 1_760_000_000,
+            barCloseEpochSeconds: 1_760_000_000,
+            levels: levels,
+            alignedStrategies: [],
+            rejectionReasons: [],
+            psychologyReport: psych,
+            preNewsBadge: "US CPI in 25m",
+            dataProvider: "Binance Vision"
+        )
+        let report = SignalBackfireAnalyzer.build(
+            for: sig,
+            aiCounterCaseOverride: "Overhead daily supply sits directly below TP1."
+        )
+        let ids = Set(report.warnings.map(\.id))
+        XCTAssertTrue(ids.contains("counter_htf"))
+        XCTAssertTrue(ids.contains("high_vol_regime"))
+        XCTAssertTrue(ids.contains("thin_session"))
+        XCTAssertTrue(ids.contains("macro_divergence"))
+        XCTAssertTrue(ids.contains("pre_news"))
+        XCTAssertTrue(ids.contains("wide_stop"))
+        XCTAssertTrue(ids.contains("risk_state"))
+        XCTAssertEqual(report.aiCounterCase, "Overhead daily supply sits directly below TP1.")
+        // Strictly display-only: signal category and score remain untouched
+        XCTAssertEqual(sig.category, .strongSignal)
+        XCTAssertEqual(sig.confidencePercent, 79)
+    }
 }

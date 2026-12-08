@@ -539,12 +539,18 @@ public struct SignalCardView: View {
     let referenceNowEpochSeconds: TimeInterval?
     let isTakenByUser: Bool
     let onToggleTaken: (() -> Void)?
+    let backfireAICritiqueText: String?
+    let canRequestAICritique: Bool
+    let onRequestAICritique: (() async -> String?)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var expandedTab: SignalCardDetailTab = .overview
     @State private var showStrategyDetails = false
     @State private var showScoreExplanation = false
+    @State private var isBackfireExpanded = false
+    @State private var isLoadingAICritique = false
+    @State private var localAICritiqueText: String? = nil
     @State private var arrivalTriggerCount = 0
     @State private var didCopy = false
     @State private var isCardInvalid: Bool
@@ -585,7 +591,10 @@ public struct SignalCardView: View {
         referenceNowEpochSeconds: TimeInterval? = nil,
         initialIsInvalid: Bool? = nil,
         isTakenByUser: Bool = false,
-        onToggleTaken: (() -> Void)? = nil
+        onToggleTaken: (() -> Void)? = nil,
+        backfireAICritiqueText: String? = nil,
+        canRequestAICritique: Bool = false,
+        onRequestAICritique: (() async -> String?)? = nil
     ) {
         self.signal = signal
         self.outcome = outcome
@@ -622,6 +631,9 @@ public struct SignalCardView: View {
         self.referenceNowEpochSeconds = referenceNowEpochSeconds
         self.isTakenByUser = isTakenByUser
         self.onToggleTaken = onToggleTaken
+        self.backfireAICritiqueText = backfireAICritiqueText
+        self.canRequestAICritique = canRequestAICritique
+        self.onRequestAICritique = onRequestAICritique
         _isCardInvalid = State(initialValue: initialIsInvalid ?? false)
     }
 
@@ -724,6 +736,11 @@ public struct SignalCardView: View {
 
                 // Pinned Quick Action Row (Chart, Size, Copy, Crypto Order Flow, Details toggle)
                 pinnedQuickActionRow(decimals: dec)
+
+                // Collapsed-by-default Display-Only "Why This Could Backfire" Critique (passing signals only; never touches gates)
+                if signal.category == .strongSignal {
+                    backfireCritiqueDisclosure
+                }
 
                 // Expanded 3-Tab Segmented Drawer (Overview | Score | Context)
                 if isExpanded {
@@ -1865,5 +1882,141 @@ public struct SignalNarrativeBox: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(accentColor.opacity(0.28), lineWidth: 0.75)
         )
+    }
+
+    // MARK: - Display-Only "Why This Could Backfire" Critique (Collapsed by Default, Never Touches Gates)
+
+    private var backfireCritiqueDisclosure: some View {
+        let report = SignalBackfireAnalyzer.build(
+            for: signal,
+            correlationWarnings: correlationWarnings,
+            aiCounterCaseOverride: localAICritiqueText ?? backfireAICritiqueText
+        )
+        let riskCount = report.warnings.count
+        let headerAccent: Color = riskCount > 0 ? palette.trapAmber : palette.secondaryInk
+
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                if reduceMotion {
+                    isBackfireExpanded.toggle()
+                } else {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        isBackfireExpanded.toggle()
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.shield")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(headerAccent)
+                    Text("Why This Could Backfire")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(palette.secondaryInk)
+                    Spacer()
+                    Text(riskCount > 0 ? "\(riskCount) risk\(riskCount == 1 ? "" : "s")" : "Clean check")
+                        .font(.system(size: 9.5, weight: .bold).monospacedDigit())
+                        .foregroundStyle(headerAccent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(headerAccent.opacity(0.14), in: Capsule())
+                    Image(systemName: isBackfireExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(palette.tertiaryInk)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(palette.elevatedSurface.opacity(0.75), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(palette.border.opacity(0.7), lineWidth: 0.6)
+                )
+            }
+            .buttonStyle(.plain)
+
+            if isBackfireExpanded {
+                VStack(alignment: .leading, spacing: 6) {
+                    if report.warnings.isEmpty {
+                        Text("No elevated deterministic risk flags detected on this bar. Standard stop-loss discipline still applies.")
+                            .font(.caption2)
+                            .foregroundStyle(palette.secondaryInk)
+                    } else {
+                        ForEach(report.warnings) { w in
+                            let tone: Color = {
+                                switch w.severity {
+                                case .high: return palette.shortCrimson
+                                case .medium: return palette.trapAmber
+                                case .info: return palette.secondaryInk
+                                }
+                            }()
+                            HStack(alignment: .top, spacing: 6) {
+                                Circle()
+                                    .fill(tone)
+                                    .frame(width: 5, height: 5)
+                                    .padding(.top, 5)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(w.title)
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(palette.primaryInk)
+                                    Text(w.detail)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(palette.secondaryInk)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                    }
+
+                    if let aiText = report.aiCounterCase, !aiText.isEmpty {
+                        Divider().overlay(palette.border.opacity(0.4))
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(palette.champagneGold)
+                                .padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("AI Counter-Case (Display-Only)")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .foregroundStyle(palette.champagneGold)
+                                Text(aiText)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(palette.primaryInk)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    } else if canRequestAICritique, let onRequestAICritique {
+                        Divider().overlay(palette.border.opacity(0.4))
+                        Button {
+                            guard !isLoadingAICritique else { return }
+                            isLoadingAICritique = true
+                            Task { @MainActor in
+                                let fetched = await onRequestAICritique()
+                                if let fetched, !fetched.isEmpty {
+                                    localAICritiqueText = fetched
+                                }
+                                isLoadingAICritique = false
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                if isLoadingAICritique {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .tint(palette.champagneGold)
+                                } else {
+                                    Image(systemName: "sparkles")
+                                        .font(.system(size: 10, weight: .bold))
+                                }
+                                Text(isLoadingAICritique ? "Asking AI Counter-Case..." : "Ask AI Counter-Case (within daily cap)")
+                                    .font(.caption2.weight(.bold))
+                            }
+                            .foregroundStyle(palette.champagneGold)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(palette.elevatedSurface.opacity(0.55), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
     }
 }
