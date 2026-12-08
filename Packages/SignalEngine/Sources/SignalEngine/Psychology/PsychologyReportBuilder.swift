@@ -384,7 +384,7 @@ public enum PsychologyReportBuilder {
 
         var timeline: [ChronologicalTrade] = []
         var seenTradeKeys: Set<String> = []
-        for rec in outcomes where rec.isResolved {
+        for rec in outcomes where rec.isResolved && rec.signalCategory == .strongSignal {
             seenTradeKeys.insert(rec.signalId)
             if let tf = rec.timeframe, let barClose = rec.entryBarCloseEpochSeconds {
                 let barOpen = Int((barClose - tf.seconds).rounded())
@@ -399,7 +399,7 @@ public enum PsychologyReportBuilder {
                 rMultiple: rec.rMultiple
             ))
         }
-        for entry in journalEntries where entry.status.isCountedWin || entry.status.isCountedLoss {
+        for entry in journalEntries where entry.section == .strongSignals && (entry.status.isCountedWin || entry.status.isCountedLoss) {
             let barKey = "\(entry.symbol)|\(entry.timeframe.rawValue)|\(Int(entry.signalBarTimestamp.rounded()))"
             guard !seenTradeKeys.contains(entry.id), !seenTradeKeys.contains(barKey) else { continue }
             seenTradeKeys.insert(entry.id)

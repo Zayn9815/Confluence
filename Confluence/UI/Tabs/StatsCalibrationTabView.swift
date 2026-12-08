@@ -2,8 +2,9 @@ import SwiftUI
 import SignalEngine
 
 public enum StatsSubTab: String, CaseIterable, Identifiable {
-    case calibration = "Calibration"
     case journal = "Journal"
+    case calibration = "Calibration"
+    case discipline = "Discipline"
     public var id: String { rawValue }
 }
 
@@ -56,6 +57,8 @@ public struct StatsCalibrationTabView: View {
 
                 if activeTab == .journal {
                     TradeJournalView(coordinator: coordinator, palette: palette)
+                } else if activeTab == .discipline {
+                    DisciplineAndTrapsView(coordinator: coordinator, palette: palette)
                 } else {
                     ScrollView {
                         VStack(spacing: 14) {

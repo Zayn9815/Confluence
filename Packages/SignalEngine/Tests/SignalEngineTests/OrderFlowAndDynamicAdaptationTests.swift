@@ -393,6 +393,34 @@ final class OrderFlowAndDynamicAdaptationTests: XCTestCase {
         XCTAssertEqual(edge.aligned.totalResolved, 1)
         XCTAssertEqual(edge.conflicting.totalResolved, 2)
         XCTAssertEqual(edge.avgRDeltaAlignedVsConflicting ?? 0, 3.5, accuracy: 1e-6)
+
+        // Weak & Trap outcomes MUST NOT pollute buildBehavioralAudit (Strong Signals only)
+        let weakOnlyOutcomes: [SignalOutcomeRecord] = [
+            SignalOutcomeRecord(
+                signalId: "w1", symbol: "BTC/USDT", marketClass: .crypto, direction: .long,
+                predictedConfidencePercent: 60, status: .hitSL, rMultiple: -1.0,
+                resolvedAtEpochSeconds: base + 100, signalCategory: .weakSignal,
+                activeStrategyProfileKey: "ict_bos", orderFlowStatus: "conflicting"
+            ),
+            SignalOutcomeRecord(
+                signalId: "w2", symbol: "BTC/USDT", marketClass: .crypto, direction: .long,
+                predictedConfidencePercent: 62, status: .hitSL, rMultiple: -1.0,
+                resolvedAtEpochSeconds: base + 200, signalCategory: .trapAlert,
+                activeStrategyProfileKey: "candle_displacement", orderFlowStatus: "conflicting"
+            ),
+            SignalOutcomeRecord(
+                signalId: "w3", symbol: "BTC/USDT", marketClass: .crypto, direction: .long,
+                predictedConfidencePercent: 64, status: .hitSL, rMultiple: -1.0,
+                resolvedAtEpochSeconds: base + 300, signalCategory: .weakSignal,
+                activeStrategyProfileKey: "momentum_ema_pullback", orderFlowStatus: "conflicting"
+            )
+        ]
+        let weakAudit = PsychologyReportBuilder.buildBehavioralAudit(
+            outcomes: weakOnlyOutcomes,
+            activeProfile: multiProfile
+        )
+        XCTAssertFalse(weakAudit.filterHoppingDetected, "Weak & Trap outcomes must not trigger filter-hopping")
+        XCTAssertEqual(weakAudit.conflictingOrderFlowTrades, 0, "Weak & Trap outcomes must not count in Order Flow conflict audit")
     }
 
     // MARK: - Helpers
