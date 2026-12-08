@@ -11,7 +11,7 @@ public struct StatsCalibrationTabView: View {
     @Bindable var coordinator: MarketScannerCoordinator
     let palette: ConfluencePalette
 
-    @State private var activeTab: StatsSubTab = .calibration
+    @State private var activeTab: StatsSubTab = .journal
 
     public init(coordinator: MarketScannerCoordinator, palette: ConfluencePalette) {
         self.coordinator = coordinator

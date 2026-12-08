@@ -149,6 +149,35 @@ public struct TradeJournalView: View {
     @State private var statusFilter: JournalFilterTab = .all
     @State private var orderFlowPayload: OrderFlowSheetPayload? = nil
     @State private var preparedCSVURL: URL? = nil
+    @State private var replayContextItem: JournalReplaySheetItem? = nil
+
+    public struct SectionForensicsSummary: Equatable, Sendable {
+        public let sampleCount: Int
+        public let avgMFER: Double
+        public let avgMAER: Double
+        public let avgBarsHeld: Double
+
+        public static func compute(from entries: [TrackedJournalTrade]) -> SectionForensicsSummary {
+            let withForensics = entries.compactMap(\.forensics).filter {
+                $0.mfeR != nil || $0.maeR != nil || $0.barsHeld != nil
+            }
+            guard !withForensics.isEmpty else {
+                return SectionForensicsSummary(sampleCount: 0, avgMFER: 0, avgMAER: 0, avgBarsHeld: 0)
+            }
+            let mfes = withForensics.compactMap(\.mfeR)
+            let maes = withForensics.compactMap(\.maeR)
+            let bars = withForensics.compactMap(\.barsHeld).map(Double.init)
+            let avgMFE = mfes.isEmpty ? 0 : mfes.reduce(0, +) / Double(mfes.count)
+            let avgMAE = maes.isEmpty ? 0 : maes.reduce(0, +) / Double(maes.count)
+            let avgBars = bars.isEmpty ? 0 : bars.reduce(0, +) / Double(bars.count)
+            return SectionForensicsSummary(
+                sampleCount: withForensics.count,
+                avgMFER: avgMFE,
+                avgMAER: avgMAE,
+                avgBarsHeld: avgBars
+            )
+        }
+    }
 
     public init(coordinator: MarketScannerCoordinator, palette: ConfluencePalette) {
         self.coordinator = coordinator
@@ -173,6 +202,7 @@ public struct TradeJournalView: View {
 
     public var body: some View {
         let stat = coordinator.journalCoordinator.stat(for: selectedSection)
+        let forensicsKPI = SectionForensicsSummary.compute(from: sectionEntries)
         let use24h = coordinator.settings.payload.use24HourTime
         let useUTC = coordinator.settings.payload.useUTCTimeZone
 
@@ -211,20 +241,32 @@ public struct TradeJournalView: View {
                     }
                 }
 
-                // 2. Section Summary Strip (Live, Pending, Win Rate, Avg R)
-                HStack(spacing: 8) {
-                    summaryCell("LIVE", "\(stat.liveCount)", palette.champagneGold)
-                    summaryCell("PENDING", "\(stat.pendingCount)", palette.secondaryInk)
-                    summaryCell(
-                        "WIN RATE",
-                        stat.totalResolved > 0 ? String(format: "%.1f%%", stat.winRate * 100.0) : "—",
-                        stat.totalResolved > 0 ? (stat.winRate >= 0.5 ? palette.longEmerald : palette.shortCrimson) : palette.tertiaryInk
-                    )
-                    summaryCell(
-                        "AVG R",
-                        stat.totalResolved > 0 ? String(format: "%+.2fR", stat.averageR) : "—",
-                        stat.totalResolved > 0 ? (stat.averageR >= 0 ? palette.longEmerald : palette.shortCrimson) : palette.tertiaryInk
-                    )
+                // 2. Section Summary Strip (Live, Pending, Win Rate, Avg R + Section-Filtered Forensics)
+                VStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        summaryCell("LIVE", "\(stat.liveCount)", palette.champagneGold)
+                        summaryCell("PENDING", "\(stat.pendingCount)", palette.secondaryInk)
+                        summaryCell(
+                            "WIN RATE",
+                            stat.totalResolved > 0 ? String(format: "%.1f%%", stat.winRate * 100.0) : "—",
+                            stat.totalResolved > 0 ? (stat.winRate >= 0.5 ? palette.longEmerald : palette.shortCrimson) : palette.tertiaryInk
+                        )
+                        summaryCell(
+                            "AVG R",
+                            stat.totalResolved > 0 ? String(format: "%+.2fR", stat.averageR) : "—",
+                            stat.totalResolved > 0 ? (stat.averageR >= 0 ? palette.longEmerald : palette.shortCrimson) : palette.tertiaryInk
+                        )
+                    }
+
+                    if forensicsKPI.sampleCount > 0 {
+                        Divider().overlay(palette.border.opacity(0.45))
+                        HStack(spacing: 8) {
+                            summaryCell("AVG MFE", String(format: "%+.2fR", forensicsKPI.avgMFER), palette.longEmerald)
+                            summaryCell("AVG MAE", String(format: "%+.2fR", forensicsKPI.avgMAER), palette.shortCrimson)
+                            summaryCell("AVG HOLD", String(format: "%.1f bars", forensicsKPI.avgBarsHeld), palette.secondaryInk)
+                            summaryCell("FORENSICS", "n=\(forensicsKPI.sampleCount)", palette.tertiaryInk)
+                        }
+                    }
                 }
                 .padding(10)
                 .institutionalCard(palette: palette)
@@ -319,6 +361,13 @@ public struct TradeJournalView: View {
                 palette: palette,
                 use24HourTime: use24h,
                 useUTCTimeZone: useUTC
+            )
+        }
+        .sheet(item: $replayContextItem) { item in
+            FullScreenChartSheet(
+                replayContext: item.context,
+                palette: palette,
+                coordinator: coordinator
             )
         }
     }
@@ -429,21 +478,37 @@ public struct TradeJournalView: View {
                 palette: palette
             )
 
-            // Footer Timestamp
-            HStack {
-                Text("Captured \(TimeDisplayFormatter.formatDateTime(epochSeconds: entry.createdAt, use24Hour: use24h, useUTC: useUTC))")
-                    .font(.system(size: 10).monospacedDigit())
-                    .foregroundStyle(palette.tertiaryInk)
-                Spacer()
-                if let closedAt = entry.closedAt {
-                    Text("Closed \(TimeDisplayFormatter.formatShortTime(epochSeconds: closedAt, use24Hour: use24h, useUTC: useUTC))")
+            // Footer Timestamp + 1-Tap Chart / Replay Action
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Captured \(TimeDisplayFormatter.formatDateTime(epochSeconds: entry.createdAt, use24Hour: use24h, useUTC: useUTC))")
                         .font(.system(size: 10).monospacedDigit())
                         .foregroundStyle(palette.tertiaryInk)
-                } else if entry.isWinLocked {
-                    Text("WIN LOCKED · Runner")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .foregroundStyle(palette.longEmerald)
+                    if let closedAt = entry.closedAt {
+                        Text("Closed \(TimeDisplayFormatter.formatShortTime(epochSeconds: closedAt, use24Hour: use24h, useUTC: useUTC))")
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundStyle(palette.tertiaryInk)
+                    } else if entry.isWinLocked {
+                        Text("WIN LOCKED · Full TP1 R")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(palette.longEmerald)
+                    }
                 }
+                Spacer(minLength: 4)
+                Button {
+                    Task { @MainActor in
+                        let ctx = await coordinator.loadTradeReplayContext(for: entry)
+                        replayContextItem = JournalReplaySheetItem(context: ctx)
+                    }
+                } label: {
+                    Label(entry.status.isOpen ? "Chart" : "Replay", systemImage: entry.status.isOpen ? "chart.xyaxis.line" : "play.rectangle.fill")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(palette.champagneGold)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(palette.champagneGold.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
             }
         }
         .padding(12)
@@ -459,4 +524,9 @@ public struct TradeJournalView: View {
         case .expired: return palette.tertiaryInk
         }
     }
+}
+
+private struct JournalReplaySheetItem: Identifiable {
+    let id = UUID()
+    let context: TradeReplayContext
 }

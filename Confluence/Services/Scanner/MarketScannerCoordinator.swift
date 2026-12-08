@@ -2707,6 +2707,67 @@ public final class MarketScannerCoordinator {
         )
     }
 
+    /// Builds a `TradeReplayContext` directly from a `TrackedJournalTrade` so users can open
+    /// Chart / Replay straight from any Journal card.
+    public func loadTradeReplayContext(for entry: TrackedJournalTrade) async -> TradeReplayContext {
+        let riskDist = max(abs(entry.anchorEntryPrice - entry.stopLoss), 1e-9)
+        let riskPct = entry.anchorEntryPrice > 0 ? (riskDist / entry.anchorEntryPrice) * 100.0 : 0
+        let reward1Dist = abs(entry.target1 - entry.anchorEntryPrice)
+        let reward2Dist = abs(entry.target2 - entry.anchorEntryPrice)
+        let levels = TradeLevels(
+            entryLow: entry.entryZoneLow,
+            entryHigh: entry.entryZoneHigh,
+            entryMid: entry.anchorEntryPrice,
+            stopLoss: entry.stopLoss,
+            tp1: entry.target1,
+            tp2: entry.target2,
+            riskPercent: riskPct,
+            reward1Percent: entry.anchorEntryPrice > 0 ? (reward1Dist / entry.anchorEntryPrice) * 100.0 : 0,
+            reward2Percent: entry.anchorEntryPrice > 0 ? (reward2Dist / entry.anchorEntryPrice) * 100.0 : 0,
+            riskRewardRatio: reward1Dist / riskDist,
+            tp2RiskRewardRatio: reward2Dist / riskDist,
+            isTP2Enabled: entry.hasDistinctTP2
+        )
+        let ledgerStatus: TradeLedgerStatus = {
+            switch entry.status {
+            case .pending: return .pending
+            case .live: return .open
+            case .winTrackingTP2, .winTP1: return .tp1Win
+            case .winTP2: return .tp2Win
+            case .loss: return .slLoss
+            case .expired: return .expired
+            }
+        }()
+        let category: SignalCategory = {
+            switch entry.section {
+            case .strongSignals: return .strongSignal
+            case .weakAndFiltered: return .weakSignal
+            case .trapAlerts: return .trapAlert
+            }
+        }()
+        let displayName = WatchlistDefaults.descriptor(for: entry.symbol)?.displayName ?? entry.symbol
+        let matchedSignal = signals.first(where: { $0.fingerprint == entry.id })
+        let item = StrategyTradeItem(
+            fingerprint: entry.id,
+            symbol: entry.symbol,
+            displayName: displayName,
+            marketClass: entry.assetClass,
+            timeframe: entry.timeframe,
+            direction: entry.direction,
+            category: category,
+            confidencePercent: entry.score,
+            levels: levels,
+            status: ledgerStatus,
+            netRMultiple: entry.realizedR ?? entry.liveRMultiple,
+            dataProvider: entry.forensics?.dataProvider ?? "Confluence",
+            entryEpochSeconds: entry.filledAt ?? entry.signalBarTimestamp,
+            exitEpochSeconds: entry.closedAt,
+            alignedStrategyIDs: entry.matchedStrategyIDs,
+            sourceSignal: matchedSignal
+        )
+        return await loadTradeReplayContext(for: item)
+    }
+
     // MARK: - Live In-Chart Timeframe Switcher (Automatic Routing)
 
     public func fetchChartCandles(

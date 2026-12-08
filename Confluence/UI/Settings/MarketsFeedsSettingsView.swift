@@ -249,12 +249,29 @@ private struct BrokerPriceOffsetsCalibrationView: View {
         coordinator.lastKnownPrice(for: selectedSymbol)
     }
 
+    public static func calibratableInstruments(watchlistSymbols: [String]) -> [(symbol: String, label: String)] {
+        var seen: Set<String> = []
+        var items: [(symbol: String, label: String)] = []
+        for raw in watchlistSymbols {
+            let sym = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            guard !sym.isEmpty, seen.insert(sym).inserted else { continue }
+            let desc = WatchlistDefaults.descriptor(for: sym)
+            let marketName = desc?.marketClass.displayName ?? (sym.hasSuffix("/USDT") ? "Crypto" : "Custom")
+            items.append((sym, "\(sym) (\(marketName))"))
+        }
+        for asset in WatchlistDefaults.assets where seen.insert(asset.symbol).inserted {
+            items.append((asset.symbol, "\(asset.symbol) (\(asset.marketClass.displayName))"))
+        }
+        return items
+    }
+
     var body: some View {
+        let instruments = Self.calibratableInstruments(watchlistSymbols: coordinator.settings.payload.watchlistSymbols)
         Form {
             Section {
                 Picker("Instrument", selection: $selectedSymbol) {
-                    ForEach(WatchlistDefaults.assets, id: \.symbol) { asset in
-                        Text("\(asset.symbol) (\(asset.marketClass.displayName))").tag(asset.symbol)
+                    ForEach(instruments, id: \.symbol) { item in
+                        Text(item.label).tag(item.symbol)
                     }
                 }
 

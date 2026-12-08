@@ -328,4 +328,87 @@ final class JournalScheduleStatsTests: XCTestCase {
         let bucket60 = coord.strengthBuckets.first { $0.id == "60_69" }
         XCTAssertEqual(bucket60?.summaryText, "No trades yet")
     }
+
+    @MainActor
+    func testWave2Commit8CustomBrokerOffsetsSectionForensicsAndJournalReplayContext() async {
+        // 1. Custom watchlist symbols appear in BrokerPriceOffsetsView picker without duplicating defaults
+        let instruments = BrokerPriceOffsetsView.calibratableInstruments(
+            watchlistSymbols: ["PEPE/USDT", "TSLA", "BTC/USDT", "pepe/usdt"]
+        )
+        let symbols = instruments.map(\.symbol)
+        XCTAssertTrue(symbols.contains("PEPE/USDT"))
+        XCTAssertTrue(symbols.contains("TSLA"))
+        XCTAssertTrue(symbols.contains("BTC/USDT"))
+        XCTAssertEqual(symbols.filter { $0 == "PEPE/USDT" }.count, 1)
+        XCTAssertEqual(symbols.filter { $0 == "BTC/USDT" }.count, 1)
+
+        // 2. Section-filtered Forensics KPIs compute averages strictly from the passed section entries
+        let now: TimeInterval = 1_776_200_000
+        let t1 = TrackedJournalTrade(
+            id: "f-1",
+            symbol: "BTC/USDT",
+            assetClass: .crypto,
+            timeframe: .h1,
+            direction: .long,
+            section: .strongSignals,
+            status: .winTP1,
+            score: 84,
+            signalBarTimestamp: now - 7_200,
+            entryZoneLow: 99.5,
+            entryZoneHigh: 100.5,
+            entryPrice: 100.0,
+            fillPrice: 100.0,
+            stopLoss: 98.0,
+            target1: 104.0,
+            target2: 106.0,
+            isTP2Enabled: false,
+            currentPrice: 104.0,
+            realizedR: 1.96,
+            isWinLocked: true,
+            createdAt: now - 7_200,
+            filledAt: now - 7_200,
+            closedAt: now - 3_600,
+            forensics: JournalForensicsPayload(dataProvider: "Binance Vision", mfeR: 2.4, maeR: -0.4, barsHeld: 3)
+        )
+        let t2 = TrackedJournalTrade(
+            id: "f-2",
+            symbol: "ETH/USDT",
+            assetClass: .crypto,
+            timeframe: .h1,
+            direction: .short,
+            section: .strongSignals,
+            status: .loss,
+            score: 76,
+            signalBarTimestamp: now - 10_800,
+            entryZoneLow: 2990,
+            entryZoneHigh: 3010,
+            entryPrice: 3000,
+            fillPrice: 3000,
+            stopLoss: 3060,
+            target1: 2880,
+            target2: 2820,
+            isTP2Enabled: false,
+            currentPrice: 3060,
+            realizedR: -1.04,
+            isWinLocked: false,
+            createdAt: now - 10_800,
+            filledAt: now - 10_800,
+            closedAt: now - 7_200,
+            forensics: JournalForensicsPayload(dataProvider: "Binance Vision", mfeR: 0.6, maeR: -1.0, barsHeld: 5)
+        )
+        let kpi = TradeJournalView.SectionForensicsSummary.compute(from: [t1, t2])
+        XCTAssertEqual(kpi.sampleCount, 2)
+        XCTAssertEqual(kpi.avgMFER, 1.5, accuracy: 1e-6)
+        XCTAssertEqual(kpi.avgMAER, -0.7, accuracy: 1e-6)
+        XCTAssertEqual(kpi.avgBarsHeld, 4.0, accuracy: 1e-6)
+
+        // 3. Journal replay context maps TrackedJournalTrade cleanly into TradeReplayContext
+        let store = ConfluenceDataStore(inMemory: true)
+        let coord = MarketScannerCoordinator(settings: AppSettingsStore(), store: store)
+        let ctx = await coord.loadTradeReplayContext(for: t1)
+        XCTAssertEqual(ctx.trade.symbol, "BTC/USDT")
+        XCTAssertEqual(ctx.trade.status, .tp1Win)
+        XCTAssertEqual(ctx.trade.levels.stopLoss, 98.0, accuracy: 1e-6)
+        XCTAssertEqual(ctx.trade.levels.tp1, 104.0, accuracy: 1e-6)
+    }
 }

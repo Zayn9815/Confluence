@@ -908,7 +908,20 @@ public struct SignalsTabView: View {
                     }
                     .onAppear {
                         feedValidityTick = Date()
+                        coordinator.livePriceService.acquire(
+                            owner: "signals_ticker",
+                            symbols: heroAssets.map(\.symbol)
+                        )
                         handlePendingDeepLink(coordinator.pendingDeepLink, proxy: proxy)
+                    }
+                    .onDisappear {
+                        coordinator.livePriceService.release(owner: "signals_ticker")
+                    }
+                    .onChange(of: coordinator.settings.payload.watchlistSymbols) { _, _ in
+                        coordinator.livePriceService.acquire(
+                            owner: "signals_ticker",
+                            symbols: heroAssets.map(\.symbol)
+                        )
                     }
                     .onChange(of: coordinator.pendingDeepLink) { _, link in
                         handlePendingDeepLink(link, proxy: proxy)
