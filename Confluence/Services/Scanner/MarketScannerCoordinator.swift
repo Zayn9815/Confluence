@@ -782,13 +782,7 @@ public final class MarketScannerCoordinator {
     }
 
     public func toggleTradeTaken(for entry: TrackedJournalTrade) {
-        let canonical = entry.forensics?.canonicalKey ?? CanonicalSignalKey.make(
-            symbol: entry.symbol,
-            timeframe: entry.timeframe,
-            section: entry.section,
-            direction: entry.direction,
-            barOpenEpochSeconds: entry.signalBarTimestamp
-        )
+        let canonical = entry.forensics?.canonicalKey ?? CanonicalSignalKey.make(for: entry)
         let currentlyTaken = isTradeTaken(for: entry)
         if currentlyTaken {
             store.setTakenTrade(canonicalKey: canonical, isTaken: false)

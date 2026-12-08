@@ -54,13 +54,7 @@ public struct TakenTradeStats: Codable, Sendable, Equatable {
         if let fk = entry.forensics?.canonicalKey, !fk.isEmpty, takenKeys.contains(fk) {
             return true
         }
-        let canonical = CanonicalSignalKey.make(
-            symbol: entry.symbol,
-            timeframe: entry.timeframe,
-            section: entry.section,
-            direction: entry.direction,
-            barOpenEpochSeconds: entry.signalBarTimestamp
-        )
+        let canonical = CanonicalSignalKey.make(for: entry)
         return takenKeys.contains(canonical)
     }
 
