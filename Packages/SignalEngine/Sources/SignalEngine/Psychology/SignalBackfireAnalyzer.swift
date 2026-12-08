@@ -70,7 +70,7 @@ public enum SignalBackfireAnalyzer {
         if signal.killzone == .offSession || signal.killzone == .usLunch {
             warnings.append(SignalBackfireWarning(
                 id: "thin_session",
-                title: "Thinner Session Liquidity (\(signal.killzone.displayLabel))",
+                title: "Thinner Session Liquidity (\(signal.killzone.displayName))",
                 detail: "Lower participation outside primary London/NY killzones increases fakeout and spread risk.",
                 severity: .medium
             ))
@@ -103,25 +103,32 @@ public enum SignalBackfireAnalyzer {
         }
 
         if signal.marketClass == .crypto {
-            if let note = signal.orderFlowSummary?.warningNote, !note.isEmpty {
+            let summary = signal.orderFlowSummary
+            if summary?.confirmedWallBlocksTP1 == true {
                 warnings.append(SignalBackfireWarning(
                     id: "orderflow_caution",
-                    title: "Crypto Order Flow Caution",
-                    detail: note,
+                    title: "Confirmed Liquidity Wall Ahead of TP1",
+                    detail: "A confirmed resting order-book wall sits between entry and TP1, raising front-run/rejection risk.",
                     severity: .high
                 ))
-            } else if signal.orderFlowStatus == "conflicting" {
+            } else if signal.orderFlowStatus == "conflicting" || summary?.alignment == "conflicting" {
+                let tags = [summary?.divergenceTag, summary?.absorptionTag]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                let detail = tags.isEmpty
+                    ? "Short-term book/CVD flow leans against setup direction."
+                    : "Short-term book/CVD flow leans against setup direction (\(tags.joined(separator: ", ")))."
                 warnings.append(SignalBackfireWarning(
                     id: "orderflow_conflict",
                     title: "Opposing Order Flow",
-                    detail: "Short-term book/CVD flow leans against setup direction.",
+                    detail: detail,
                     severity: .high
                 ))
             }
         }
 
         if !correlationWarnings.isEmpty {
-            let peers = correlationWarnings.prefix(3).map(\.peerSymbol).joined(separator: ", ")
+            let peers = correlationWarnings.prefix(3).map(\.otherSymbol).joined(separator: ", ")
             warnings.append(SignalBackfireWarning(
                 id: "correlated_exposure",
                 title: "Correlated Exposure Overlap",

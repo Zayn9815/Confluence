@@ -397,21 +397,24 @@ final class OrderFlowAndDynamicAdaptationTests: XCTestCase {
         // Weak & Trap outcomes MUST NOT pollute buildBehavioralAudit (Strong Signals only)
         let weakOnlyOutcomes: [SignalOutcomeRecord] = [
             SignalOutcomeRecord(
-                signalId: "w1", symbol: "BTC/USDT", marketClass: .crypto, direction: .long,
-                predictedConfidencePercent: 60, status: .hitSL, rMultiple: -1.0,
-                resolvedAtEpochSeconds: base + 100, signalCategory: .weakSignal,
+                signalId: "w1", symbol: "BTC/USDT", marketClass: .crypto, category: .weakSignal,
+                direction: .long, predictedProbability: 0.60, status: .hitSL,
+                netReturnPercent: -1.0, rMultiple: -1.0, strategyIds: ["ict_bos"],
+                hadMacroCatalyst: false, resolvedAtEpochSeconds: base + 100,
                 activeStrategyProfileKey: "ict_bos", orderFlowStatus: "conflicting"
             ),
             SignalOutcomeRecord(
-                signalId: "w2", symbol: "BTC/USDT", marketClass: .crypto, direction: .long,
-                predictedConfidencePercent: 62, status: .hitSL, rMultiple: -1.0,
-                resolvedAtEpochSeconds: base + 200, signalCategory: .trapAlert,
+                signalId: "w2", symbol: "BTC/USDT", marketClass: .crypto, category: .trapAlert,
+                direction: .long, predictedProbability: 0.62, status: .hitSL,
+                netReturnPercent: -1.0, rMultiple: -1.0, strategyIds: ["candle_displacement"],
+                hadMacroCatalyst: false, resolvedAtEpochSeconds: base + 200,
                 activeStrategyProfileKey: "candle_displacement", orderFlowStatus: "conflicting"
             ),
             SignalOutcomeRecord(
-                signalId: "w3", symbol: "BTC/USDT", marketClass: .crypto, direction: .long,
-                predictedConfidencePercent: 64, status: .hitSL, rMultiple: -1.0,
-                resolvedAtEpochSeconds: base + 300, signalCategory: .weakSignal,
+                signalId: "w3", symbol: "BTC/USDT", marketClass: .crypto, category: .weakSignal,
+                direction: .long, predictedProbability: 0.64, status: .hitSL,
+                netReturnPercent: -1.0, rMultiple: -1.0, strategyIds: ["momentum_ema_pullback"],
+                hadMacroCatalyst: false, resolvedAtEpochSeconds: base + 300,
                 activeStrategyProfileKey: "momentum_ema_pullback", orderFlowStatus: "conflicting"
             )
         ]
