@@ -253,7 +253,10 @@ final class Step2MasterUpgradeTests: XCTestCase {
         // t=0: first seen -> not yet confirmed
         XCTAssertTrue(tracker.update(bids: normalBids, asks: normalAsks, now: base).isEmpty)
 
-        // t=4: brief 1-tick median flicker drops wall -> retained inside 1.5s flicker grace TTL
+        // t=3.5: still present -> refreshes lastSeen to 3.5 while keeping original t=0 firstSeen
+        XCTAssertTrue(tracker.update(bids: normalBids, asks: normalAsks, now: base + 3.5).isEmpty)
+
+        // t=4.0: brief 1-tick median flicker drops wall (0.5s since lastSeen <= 1.5s grace TTL)
         let flickeredBids = [
             OrderBookLevel(price: 100.00, quantity: 10),
             OrderBookLevel(price: 99.90, quantity: 10),
@@ -261,8 +264,8 @@ final class Step2MasterUpgradeTests: XCTestCase {
         ]
         XCTAssertTrue(tracker.update(bids: flickeredBids, asks: normalAsks, now: base + 4.0).isEmpty)
 
-        // t=5: wall reappears within 1.5s grace -> keeps original t=0 firstSeen
-        XCTAssertTrue(tracker.update(bids: normalBids, asks: normalAsks, now: base + 5.0).isEmpty)
+        // t=4.8: wall reappears within 1.5s grace (4.8 - 3.5 = 1.3s <= 1.5s) -> keeps original t=0 firstSeen
+        XCTAssertTrue(tracker.update(bids: normalBids, asks: normalAsks, now: base + 4.8).isEmpty)
 
         // t=6.2: wall confirmed at the LARGEST level's price (99.700, not 99.705)
         let confirmed = tracker.update(bids: normalBids, asks: normalAsks, now: base + 6.2)
@@ -293,20 +296,32 @@ final class Step2MasterUpgradeTests: XCTestCase {
     func testNewsTradeAnalyzerForwardsCryptoOrderFlowSnapshot() {
         let base: TimeInterval = 1_760_000_000
         let btc = WatchlistDefaults.descriptor(for: "BTC/USDT")!
-        let bars: [Candle] = (0..<60).map { i in
-            let p = 60_000.0 + Double(i) * 40.0
-            return Candle(
-                openTimeEpochSeconds: base + Double(i) * 3_600,
-                closeTimeEpochSeconds: base + Double(i + 1) * 3_600,
-                open: p,
-                high: p + 80.0,
-                low: p - 30.0,
-                close: p + 50.0,
-                volume: 500.0,
-                isClosed: true
+        var bars: [Candle] = []
+        var price = 60_000.0
+        let stepPrice = 80.0
+        for i in 0..<90 {
+            let mod = i % 10
+            let delta = (mod == 4 || mod == 5) ? -stepPrice * 0.65 : stepPrice
+            let o = price
+            let c = max(1.0, price + delta)
+            let h = max(o, c) + stepPrice * 0.45
+            let l = min(o, c) - stepPrice * 0.35
+            bars.append(
+                Candle(
+                    openTimeEpochSeconds: base + Double(i) * 3_600,
+                    closeTimeEpochSeconds: base + Double(i + 1) * 3_600,
+                    open: o,
+                    high: h,
+                    low: l,
+                    close: c,
+                    volume: 500.0 + Double(i % 7) * 40.0,
+                    isClosed: true
+                )
             )
+            price = c
         }
-        let now = base + 61 * 3_600
+        let lastClose = bars.last!.close
+        let now = base + 90 * 3_600 + 30.0
         let summary = NewsMarketSummary(
             title: "Soft CPI Boosts Bitcoin",
             source: "Test",
@@ -322,29 +337,35 @@ final class Step2MasterUpgradeTests: XCTestCase {
             isPreReleasePending: false,
             isWhipsawGuardActive: false
         )
+        let buyTrades = (0..<20).map { i in
+            OrderFlowTrade(
+                price: lastClose + Double(i) * 0.5,
+                quantity: 12.0,
+                isBuyerMaker: false, // aggressive market BUY
+                timestampEpochSeconds: now - Double(20 - i)
+            )
+        }
         let ofSnap = OrderFlowSnapshot(
             timestampEpochSeconds: now,
             venue: "OKX",
-            isLiveWebSocket: false,
-            midPrice: 62_400,
-            bestBid: 62_395,
-            bestAsk: 62_405,
-            spreadBps: 1.6,
+            isLiveWebSocket: true,
+            midPrice: lastClose,
+            bestBid: lastClose - 2.0,
+            bestAsk: lastClose + 2.0,
+            spreadBps: 0.6,
             bids: [
-                OrderBookLevel(price: 62_395, quantity: 250),
-                OrderBookLevel(price: 62_380, quantity: 200),
-                OrderBookLevel(price: 62_360, quantity: 180)
+                OrderBookLevel(price: lastClose - 2.0, quantity: 250),
+                OrderBookLevel(price: lastClose - 10.0, quantity: 200),
+                OrderBookLevel(price: lastClose - 25.0, quantity: 180)
             ],
             asks: [
-                OrderBookLevel(price: 62_405, quantity: 40),
-                OrderBookLevel(price: 62_420, quantity: 35),
-                OrderBookLevel(price: 62_440, quantity: 30)
+                OrderBookLevel(price: lastClose + 2.0, quantity: 30),
+                OrderBookLevel(price: lastClose + 10.0, quantity: 25),
+                OrderBookLevel(price: lastClose + 25.0, quantity: 20)
             ],
-            recentTrades: [
-                OrderFlowTrade(price: 62_405, quantity: 120, isBuyerMaker: false, timestampEpochSeconds: now - 5)
-            ],
+            recentTrades: buyTrades,
             recentLiquidations: [],
-            confirmedWallPrices: []
+            confirmedWallPrices: [lastClose - 2.0]
         )
         var config = EngineConfig()
         config.isOrderFlowEnabled = true
@@ -362,5 +383,6 @@ final class Step2MasterUpgradeTests: XCTestCase {
         )
         XCTAssertNotNil(eval.signal)
         XCTAssertNotEqual(eval.signal?.orderFlowStatus, "off", "Crypto News-to-Trade evaluation must receive and score OrderFlowSnapshot when enabled")
+        XCTAssertNotEqual(eval.signal?.orderFlowStatus, "unavailable", "Live OrderFlowSnapshot must be evaluated, not dropped as unavailable")
     }
 }
