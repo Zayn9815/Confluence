@@ -237,7 +237,7 @@ public struct MarketsFeedsSettingsView: View {
     }
 }
 
-private struct BrokerPriceOffsetsCalibrationView: View {
+struct BrokerPriceOffsetsCalibrationView: View {
     @Bindable var coordinator: MarketScannerCoordinator
     let palette: ConfluencePalette
 
@@ -249,7 +249,7 @@ private struct BrokerPriceOffsetsCalibrationView: View {
         coordinator.lastKnownPrice(for: selectedSymbol)
     }
 
-    public static func calibratableInstruments(watchlistSymbols: [String]) -> [(symbol: String, label: String)] {
+    static func calibratableInstruments(watchlistSymbols: [String]) -> [(symbol: String, label: String)] {
         var seen: Set<String> = []
         var items: [(symbol: String, label: String)] = []
         for raw in watchlistSymbols {

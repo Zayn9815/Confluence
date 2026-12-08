@@ -159,14 +159,14 @@ public struct TradeJournalView: View {
 
         public static func compute(from entries: [TrackedJournalTrade]) -> SectionForensicsSummary {
             let withForensics = entries.compactMap(\.forensics).filter {
-                $0.mfeR != nil || $0.maeR != nil || $0.barsHeld != nil
+                $0.mfeR != nil || $0.maeR != nil || $0.barsHeld > 0
             }
             guard !withForensics.isEmpty else {
                 return SectionForensicsSummary(sampleCount: 0, avgMFER: 0, avgMAER: 0, avgBarsHeld: 0)
             }
             let mfes = withForensics.compactMap(\.mfeR)
             let maes = withForensics.compactMap(\.maeR)
-            let bars = withForensics.compactMap(\.barsHeld).map(Double.init)
+            let bars = withForensics.filter { $0.barsHeld > 0 }.map { Double($0.barsHeld) }
             let avgMFE = mfes.isEmpty ? 0 : mfes.reduce(0, +) / Double(mfes.count)
             let avgMAE = maes.isEmpty ? 0 : maes.reduce(0, +) / Double(maes.count)
             let avgBars = bars.isEmpty ? 0 : bars.reduce(0, +) / Double(bars.count)

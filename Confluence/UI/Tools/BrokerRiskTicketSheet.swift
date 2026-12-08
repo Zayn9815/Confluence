@@ -62,10 +62,10 @@ public struct BrokerRiskTicketPayload: Equatable, Sendable {
             return String(format: "%.3f", res.primaryQuantity)
         }()
         let unit = calc?.primaryUnitLabel ?? "lots"
-        let ccy = accountCurrency.symbol
+        let ccy = accountCurrency.symbolPrefix
         let riskAmt = calc.map { "\(ccy)\(String(format: "%.2f", $0.riskAmountAccount)) (\(String(format: "%.2f", riskPercent))%)" }
             ?? "\(String(format: "%.2f", riskPercent))% risk"
-        let rewardAmt = calc.map { "+\(ccy)\(String(format: "%.2f", $0.reward1AmountAccount))" } ?? "—"
+        let rewardAmt = calc?.estimatedReward1Account.map { "+\(ccy)\(String(format: "%.2f", $0))" } ?? "—"
         let rrLabel = String(format: "1:%.2f", activeLevels.riskRewardRatio)
         let dirLabel = signal.direction.rawValue.uppercased()
 

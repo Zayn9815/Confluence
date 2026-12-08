@@ -331,8 +331,8 @@ final class JournalScheduleStatsTests: XCTestCase {
 
     @MainActor
     func testWave2Commit8CustomBrokerOffsetsSectionForensicsAndJournalReplayContext() async {
-        // 1. Custom watchlist symbols appear in BrokerPriceOffsetsView picker without duplicating defaults
-        let instruments = BrokerPriceOffsetsView.calibratableInstruments(
+        // 1. Custom watchlist symbols appear in BrokerPriceOffsetsCalibrationView picker without duplicating defaults
+        let instruments = BrokerPriceOffsetsCalibrationView.calibratableInstruments(
             watchlistSymbols: ["PEPE/USDT", "TSLA", "BTC/USDT", "pepe/usdt"]
         )
         let symbols = instruments.map(\.symbol)
