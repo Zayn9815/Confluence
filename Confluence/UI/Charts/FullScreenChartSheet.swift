@@ -413,6 +413,9 @@ public struct FullScreenChartSheet: View {
 
     private var effectiveLevels: TradeLevels? {
         guard shouldShowSignalLevels else { return nil }
+        if !isReplayMode, let settings = coordinator?.settings {
+            return settings.displayLevels(for: levels, symbol: symbol)
+        }
         return levels
     }
 

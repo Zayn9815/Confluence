@@ -72,6 +72,54 @@ private final class SwiftTVInertiaController {
     }
 }
 
+// MARK: - Cached Sorted Series + Causal EMA 20/50/200 (Precomputed Outside `body`)
+
+public struct NativeChartSeriesCache: Sendable, Equatable {
+    public let bars: [Candle]
+    public let ema20: [Double?]
+    public let ema50: [Double?]
+    public let ema200: [Double?]
+
+    public static func computeEMA(values: [Double], period: Int) -> [Double?] {
+        let n = values.count
+        guard n > 0, period > 0 else { return [] }
+        var out = [Double?](repeating: nil, count: n)
+        guard n >= period else { return out }
+        let k = 2.0 / Double(period + 1)
+        var sum = 0.0
+        for i in 0..<period {
+            sum += values[i]
+        }
+        var prev = sum / Double(period)
+        out[period - 1] = prev
+        if period < n {
+            for i in period..<n {
+                prev = values[i] * k + prev * (1.0 - k)
+                out[i] = prev
+            }
+        }
+        return out
+    }
+
+    public static func build(candles: [Candle], formingCandle: Candle?) -> NativeChartSeriesCache {
+        var sorted = candles.sorted { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }
+        if let forming = formingCandle {
+            if let last = sorted.last, abs(last.openTimeEpochSeconds - forming.openTimeEpochSeconds) < 1.0 {
+                sorted[sorted.count - 1] = forming
+            } else if (sorted.last?.openTimeEpochSeconds ?? -1) < forming.openTimeEpochSeconds {
+                sorted.append(forming)
+            }
+        }
+        let closes = sorted.map(\.close)
+        return NativeChartSeriesCache(
+            bars: sorted,
+            ema20: computeEMA(values: closes, period: 20),
+            ema50: computeEMA(values: closes, period: 50),
+            ema200: computeEMA(values: closes, period: 200)
+        )
+    }
+}
+
 // MARK: - Precomputed Multi-Pane Frame Data
 
 private struct PreparedMultiPaneSlice {
@@ -79,21 +127,24 @@ private struct PreparedMultiPaneSlice {
     let visibleBars: [Candle]
     let ma20: [Double?]
     let ma50: [Double?]
+    let ma200: [Double?]
     let volMA5: [Double?]
     let volMA10: [Double?]
     let maxVolume: Double
 
     static func build(
-        allBars: [Candle],
+        cache: NativeChartSeriesCache,
         range: Range<Int>,
         computeVolume: Bool
     ) -> PreparedMultiPaneSlice {
+        let allBars = cache.bars
         guard !range.isEmpty, range.lowerBound >= 0, range.upperBound <= allBars.count else {
             return PreparedMultiPaneSlice(
                 startIndex: 0,
                 visibleBars: [],
                 ma20: [],
                 ma50: [],
+                ma200: [],
                 volMA5: [],
                 volMA10: [],
                 maxVolume: 0
@@ -124,8 +175,9 @@ private struct PreparedMultiPaneSlice {
             return out
         }
 
-        let ma20 = sliceSMA(period: 20, valueAt: \.close)
-        let ma50 = sliceSMA(period: 50, valueAt: \.close)
+        let ma20 = cache.ema20.count == allBars.count ? Array(cache.ema20[startIndex..<endIndex]) : []
+        let ma50 = cache.ema50.count == allBars.count ? Array(cache.ema50[startIndex..<endIndex]) : []
+        let ma200 = cache.ema200.count == allBars.count ? Array(cache.ema200[startIndex..<endIndex]) : []
         let volMA5 = computeVolume ? sliceSMA(period: 5) { max(0.0, $0.volume ?? 0.0) } : []
         let volMA10 = computeVolume ? sliceSMA(period: 10) { max(0.0, $0.volume ?? 0.0) } : []
 
@@ -140,6 +192,7 @@ private struct PreparedMultiPaneSlice {
             visibleBars: visible,
             ma20: ma20,
             ma50: ma50,
+            ma200: ma200,
             volMA5: volMA5,
             volMA10: volMA10,
             maxVolume: maxVol
@@ -248,6 +301,7 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
     @State private var inspectedBarIndex: Int? = nil
     @State private var isCrosshairActive: Bool = false
     @State private var inertia = SwiftTVInertiaController()
+    @State private var seriesCache: NativeChartSeriesCache
 
     private static let posixLocale = Locale(identifier: "en_US_POSIX")
     private static let gregorianCalendar = Calendar(identifier: .gregorian)
@@ -290,9 +344,10 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
         self.onInspectStrategy = onInspectStrategy
         self.onCrosshairChange = onCrosshairChange
 
-        let initialCount = candles.count + (formingCandle != nil ? 1 : 0)
-        _viewport = State(initialValue: NativeChartHorizontalViewport.initial(totalBars: initialCount))
-        _hasInitializedViewport = State(initialValue: initialCount > 0)
+        let cache = NativeChartSeriesCache.build(candles: candles, formingCandle: formingCandle)
+        _seriesCache = State(initialValue: cache)
+        _viewport = State(initialValue: NativeChartHorizontalViewport.initial(totalBars: cache.bars.count))
+        _hasInitializedViewport = State(initialValue: !cache.bars.isEmpty)
     }
 
     /// True ONLY when the series carries genuine non-zero exchange volume (always false for OTC Forex/Metals).
@@ -305,15 +360,7 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
     }
 
     private var allBars: [Candle] {
-        var bars = candles.sorted { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }
-        if let forming = formingCandle {
-            if let last = bars.last, abs(last.openTimeEpochSeconds - forming.openTimeEpochSeconds) < 1.0 {
-                bars[bars.count - 1] = forming
-            } else if (bars.last?.openTimeEpochSeconds ?? -1) < forming.openTimeEpochSeconds {
-                bars.append(forming)
-            }
-        }
-        return bars
+        seriesCache.bars
     }
 
     private func formatAxisTime(_ epoch: TimeInterval) -> String {
@@ -370,7 +417,7 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
         let visibleRange = activeViewport.visibleBarRange(totalBars: total)
         let showVolumePane = Self.hasVolumeData(bars: bars, marketClass: overlayModel.marketClass)
         let prepared = PreparedMultiPaneSlice.build(
-            allBars: bars,
+            cache: seriesCache,
             range: visibleRange,
             computeVolume: showVolumePane
         )
@@ -551,6 +598,12 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
             }
         }
         .background(palette.canvas)
+        .onChange(of: candles) { _, newCandles in
+            seriesCache = NativeChartSeriesCache.build(candles: newCandles, formingCandle: formingCandle)
+        }
+        .onChange(of: formingCandle) { _, newForming in
+            seriesCache = NativeChartSeriesCache.build(candles: candles, formingCandle: newForming)
+        }
         .onChange(of: bars.count) { _, newCount in
             if !hasInitializedViewport && newCount > 0 {
                 viewport = NativeChartHorizontalViewport.initial(totalBars: newCount)
@@ -1048,6 +1101,54 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
     ) -> [Int: (badge: Int, color: Color)] {
         let isSpotlightActive = (focusedStrategyEvidence != nil)
         let baseZoneOpacityScale = isSpotlightActive ? 0.35 : 1.0
+
+        // Shaded Entry Zone + Proportional R:R Risk/Reward Boxes (rendered strictly behind candles)
+        if let ep = overlayModel.entryPrice, ep.isFinite {
+            let boxStartX: CGFloat = {
+                if let entryTS = overlayModel.entryTimestamp,
+                   let idx = resolveBarIndex(forEpoch: entryTS, in: frame.bars) {
+                    return max(0, min(frame.plotWidth - 24, frame.xForBar(idx)))
+                }
+                return max(0, frame.plotWidth * 0.62)
+            }()
+            let boxWidth = max(12, frame.plotWidth - boxStartX)
+
+            if let sl = overlayModel.stopLoss, sl.isFinite,
+               max(ep, sl) >= frame.lowBound, min(ep, sl) <= frame.highBound {
+                let y1 = max(0, min(frame.pricePlotHeight, frame.yFor(ep)))
+                let y2 = max(0, min(frame.pricePlotHeight, frame.yFor(sl)))
+                let riskRect = CGRect(x: boxStartX, y: min(y1, y2), width: boxWidth, height: max(2, abs(y2 - y1)))
+                context.fill(Path(riskRect), with: .color(palette.chart.stopLoss.color.opacity(0.10 * baseZoneOpacityScale)))
+            }
+
+            if let tp1 = overlayModel.takeProfit1, tp1.isFinite,
+               max(ep, tp1) >= frame.lowBound, min(ep, tp1) <= frame.highBound {
+                let y1 = max(0, min(frame.pricePlotHeight, frame.yFor(ep)))
+                let y2 = max(0, min(frame.pricePlotHeight, frame.yFor(tp1)))
+                let rewardRect = CGRect(x: boxStartX, y: min(y1, y2), width: boxWidth, height: max(2, abs(y2 - y1)))
+                context.fill(Path(rewardRect), with: .color(palette.chart.tp1.color.opacity(0.10 * baseZoneOpacityScale)))
+            }
+
+            if overlayModel.isTP2Enabled,
+               let tp1 = overlayModel.takeProfit1, tp1.isFinite,
+               let tp2 = overlayModel.takeProfit2, tp2.isFinite,
+               max(tp1, tp2) >= frame.lowBound, min(tp1, tp2) <= frame.highBound {
+                let y1 = max(0, min(frame.pricePlotHeight, frame.yFor(tp1)))
+                let y2 = max(0, min(frame.pricePlotHeight, frame.yFor(tp2)))
+                let tp2Rect = CGRect(x: boxStartX, y: min(y1, y2), width: boxWidth, height: max(2, abs(y2 - y1)))
+                context.fill(Path(tp2Rect), with: .color(palette.chart.tp2.color.opacity(0.06 * baseZoneOpacityScale)))
+            }
+        }
+
+        if let eLow = overlayModel.entryLow, let eHigh = overlayModel.entryHigh,
+           eLow.isFinite, eHigh.isFinite, eHigh > eLow,
+           eHigh >= frame.lowBound, eLow <= frame.highBound {
+            let yTop = max(0, min(frame.pricePlotHeight, frame.yFor(eHigh)))
+            let yBot = max(0, min(frame.pricePlotHeight, frame.yFor(eLow)))
+            let ezRect = CGRect(x: 0, y: min(yTop, yBot), width: frame.plotWidth, height: max(2, abs(yBot - yTop)))
+            context.fill(Path(ezRect), with: .color(palette.chart.entry.color.opacity(0.14 * baseZoneOpacityScale)))
+        }
+
         for zone in overlayModel.zones.prefix(3) {
             guard zone.top >= frame.lowBound && zone.bottom <= frame.highBound else { continue }
             let yTop = max(0, min(frame.pricePlotHeight, frame.yFor(zone.top)))
@@ -1213,6 +1314,7 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
             }
             drawPriceCurve(frame.prepared.ma20, color: palette.chart.ema20.color)
             drawPriceCurve(frame.prepared.ma50, color: palette.chart.ema50.color)
+            drawPriceCurve(frame.prepared.ma200, color: palette.chart.ema200.color)
         }
 
         if frame.showVolumePane && showMovingAverages && frame.prepared.maxVolume > 0 {

@@ -394,8 +394,12 @@ public final class AppSettingsStore {
 
     /// Returns display-adjusted TradeLevels (adding broker offset strictly for UI/Copy; never mutates stored signal/outcome).
     public func displayLevels(for signal: TradeSignal) -> TradeLevels? {
-        guard let lv = signal.levels else { return nil }
-        guard payload.showBrokerAdjustedLevels, let delta = payload.brokerPriceOffsets[signal.symbol]?.offset, abs(delta) > 1e-12 else {
+        displayLevels(for: signal.levels, symbol: signal.symbol)
+    }
+
+    public func displayLevels(for levels: TradeLevels?, symbol: String) -> TradeLevels? {
+        guard let lv = levels else { return nil }
+        guard payload.showBrokerAdjustedLevels, let delta = payload.brokerPriceOffsets[symbol]?.offset, abs(delta) > 1e-12 else {
             return lv
         }
         return TradeLevels(

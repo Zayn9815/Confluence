@@ -121,4 +121,68 @@ final class V15M3ChartTests: XCTestCase {
         ]
         XCTAssertTrue(SwiftTradingViewAdapterView.hasVolumeData(bars: cryptoBars, marketClass: .crypto))
     }
+
+    @MainActor
+    func testNativeChartSeriesCacheComputesEMA2050200AndBrokerOffsetDisplayLevels() throws {
+        let base: TimeInterval = 1_760_000_000
+        let step: TimeInterval = 3_600
+        // 220 bars in reverse order to verify deterministic sorting + EMA 20/50/200 alignment
+        let bars: [Candle] = (0..<220).reversed().map { i in
+            let close = 100.0 + Double(i) * 0.5
+            return Candle(
+                openTimeEpochSeconds: base + Double(i) * step,
+                closeTimeEpochSeconds: base + Double(i + 1) * step,
+                open: close - 0.2,
+                high: close + 0.4,
+                low: close - 0.4,
+                close: close,
+                volume: 100.0,
+                isClosed: true
+            )
+        }
+        let forming = Candle(
+            openTimeEpochSeconds: base + 220 * step,
+            closeTimeEpochSeconds: base + 221 * step,
+            open: 210.0, high: 212.0, low: 209.5, close: 211.5,
+            volume: 20.0, isClosed: false
+        )
+        let cache = NativeChartSeriesCache.build(candles: bars, formingCandle: forming)
+        XCTAssertEqual(cache.bars.count, 221)
+        XCTAssertEqual(cache.bars.first?.openTimeEpochSeconds, base)
+        XCTAssertEqual(cache.bars.last?.close, 211.5)
+        XCTAssertNil(cache.ema20[18])
+        XCTAssertNotNil(cache.ema20[19])
+        XCTAssertNil(cache.ema50[48])
+        XCTAssertNotNil(cache.ema50[49])
+        XCTAssertNil(cache.ema200[198])
+        XCTAssertNotNil(cache.ema200[199])
+        // In a steady uptrend, EMA20 > EMA50 > EMA200 on the latest bar
+        let last20 = try XCTUnwrap(cache.ema20.last ?? nil)
+        let last50 = try XCTUnwrap(cache.ema50.last ?? nil)
+        let last200 = try XCTUnwrap(cache.ema200.last ?? nil)
+        XCTAssertGreaterThan(last20, last50)
+        XCTAssertGreaterThan(last50, last200)
+
+        // Broker offset display levels applied cleanly when enabled and bypassed when disabled
+        let suiteName = "com.bilal.confluence.test.commit10.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settings = AppSettingsStore(defaults: defaults)
+        settings.setBrokerOffset(-2.5, for: "XAU/USD")
+        let rawLevels = TradeLevels(
+            entryLow: 2500, entryHigh: 2504, entryMid: 2502,
+            stopLoss: 2490, tp1: 2526, tp2: 2540,
+            riskPercent: 0.48, reward1Percent: 0.96, reward2Percent: 1.52,
+            riskRewardRatio: 2.0, tp2RiskRewardRatio: 3.16, isTP2Enabled: false
+        )
+        settings.payload.showBrokerAdjustedLevels = true
+        let adj = try XCTUnwrap(settings.displayLevels(for: rawLevels, symbol: "XAU/USD"))
+        XCTAssertEqual(adj.entryMid, 2499.5, accuracy: 1e-6)
+        XCTAssertEqual(adj.stopLoss, 2487.5, accuracy: 1e-6)
+        XCTAssertEqual(adj.tp1, 2523.5, accuracy: 1e-6)
+
+        settings.payload.showBrokerAdjustedLevels = false
+        let unadj = try XCTUnwrap(settings.displayLevels(for: rawLevels, symbol: "XAU/USD"))
+        XCTAssertEqual(unadj.entryMid, 2502.0, accuracy: 1e-6)
+    }
 }
