@@ -924,6 +924,10 @@ public struct EngineConfig: Codable, Sendable, Equatable {
     public var enabledStrategies: Set<StrategyID>
     /// Crypto-only live Order Flow & Absorption module (automatically skipped on Forex/TradFi & historical replays).
     public var isOrderFlowEnabled: Bool
+    /// Optional Chop Regime Freeze (vetoes Strong Signals during `.meanReverting` chop). Defaults OFF.
+    public var enableChopFreeze: Bool
+    /// Optional Volatility Shock Cooldown (vetoes Strong Signals during `.highVol` ATR expansion shocks). Defaults OFF.
+    public var enableShockCooldown: Bool
 
     public init(
         htfTimeframe: Timeframe = .h4,
@@ -946,7 +950,9 @@ public struct EngineConfig: Codable, Sendable, Equatable {
         signalCooldownSeconds: TimeInterval = 3_600,
         historicalReliabilityWeights: [String: Double] = [:],
         enabledStrategies: Set<StrategyID> = StrategyID.allSet,
-        isOrderFlowEnabled: Bool = false
+        isOrderFlowEnabled: Bool = false,
+        enableChopFreeze: Bool = false,
+        enableShockCooldown: Bool = false
     ) {
         self.htfTimeframe = htfTimeframe
         self.entryTimeframe = entryTimeframe
@@ -969,6 +975,8 @@ public struct EngineConfig: Codable, Sendable, Equatable {
         self.historicalReliabilityWeights = historicalReliabilityWeights
         self.enabledStrategies = enabledStrategies
         self.isOrderFlowEnabled = isOrderFlowEnabled
+        self.enableChopFreeze = enableChopFreeze
+        self.enableShockCooldown = enableShockCooldown
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -993,6 +1001,8 @@ public struct EngineConfig: Codable, Sendable, Equatable {
         case historicalReliabilityWeights
         case enabledStrategies
         case isOrderFlowEnabled
+        case enableChopFreeze
+        case enableShockCooldown
     }
 
     public init(from decoder: Decoder) throws {
@@ -1024,6 +1034,8 @@ public struct EngineConfig: Codable, Sendable, Equatable {
             enabledStrategies = defaults.enabledStrategies
         }
         isOrderFlowEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .isOrderFlowEnabled)) ?? defaults.isOrderFlowEnabled
+        enableChopFreeze = (try? c.decodeIfPresent(Bool.self, forKey: .enableChopFreeze)) ?? false
+        enableShockCooldown = (try? c.decodeIfPresent(Bool.self, forKey: .enableShockCooldown)) ?? false
     }
 
     /// Canonical active strategy profile threaded across scoring, AI Judge, calibration & psychology.

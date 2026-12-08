@@ -166,6 +166,30 @@ public struct SignalRulesSettingsView: View {
                         ConfluenceInfoButton(.oneSignalPerCorrelatedCluster)
                     }
                 }
+                Toggle(isOn: Binding(
+                    get: { coordinator.settings.payload.enableChopFreeze },
+                    set: { newValue in
+                        coordinator.settings.payload.enableChopFreeze = newValue
+                        coordinator.reevaluateCachedSignalsForActiveStrategyProfile()
+                    }
+                )) {
+                    HStack(spacing: 6) {
+                        Text(SettingHelpKey.chopFreeze.copy.label)
+                        ConfluenceInfoButton(.chopFreeze)
+                    }
+                }
+                Toggle(isOn: Binding(
+                    get: { coordinator.settings.payload.enableShockCooldown },
+                    set: { newValue in
+                        coordinator.settings.payload.enableShockCooldown = newValue
+                        coordinator.reevaluateCachedSignalsForActiveStrategyProfile()
+                    }
+                )) {
+                    HStack(spacing: 6) {
+                        Text(SettingHelpKey.shockCooldown.copy.label)
+                        ConfluenceInfoButton(.shockCooldown)
+                    }
+                }
 
                 if isAdvanced {
                     HStack(spacing: 6) {

@@ -130,6 +130,8 @@ public struct PersistedSettingsPayload: Codable, Sendable {
     public var showWeakFilteredSignals: Bool = false
     public var autoSuppressCrisisAlerts: Bool = true
     public var oneSignalPerCorrelatedCluster: Bool = false
+    public var enableChopFreeze: Bool = false
+    public var enableShockCooldown: Bool = false
 
     // Position Sizing Defaults (USD native + manual conversion rate for non-USD accounts)
     public var defaultAccountBalance: Double = 10_000.0
@@ -177,7 +179,7 @@ public struct PersistedSettingsPayload: Codable, Sendable {
         case maxStopLossPercentCryptoStocks, maxStopLossPercentFXMetalsIndices
         case levelCalculationMode, fixedStopLossPercent, fixedTP1Percent, fixedTP2Percent
         case enableTP2Target, minimumAlignedStrategies, enabledStrategies, isOrderFlowEnabled
-        case showWeakFilteredSignals, autoSuppressCrisisAlerts, oneSignalPerCorrelatedCluster
+        case showWeakFilteredSignals, autoSuppressCrisisAlerts, oneSignalPerCorrelatedCluster, enableChopFreeze, enableShockCooldown
         case defaultAccountBalance, defaultRiskPercent, defaultAccountCurrency
         case manualUSDToAccountRate, customContractSpecs
         case calibrationWinDefinition, calibrationCategoryScope
@@ -301,6 +303,8 @@ public struct PersistedSettingsPayload: Codable, Sendable {
         showWeakFilteredSignals = (try? c.decodeIfPresent(Bool.self, forKey: .showWeakFilteredSignals)) ?? d.showWeakFilteredSignals
         autoSuppressCrisisAlerts = (try? c.decodeIfPresent(Bool.self, forKey: .autoSuppressCrisisAlerts)) ?? d.autoSuppressCrisisAlerts
         oneSignalPerCorrelatedCluster = (try? c.decodeIfPresent(Bool.self, forKey: .oneSignalPerCorrelatedCluster)) ?? d.oneSignalPerCorrelatedCluster
+        enableChopFreeze = (try? c.decodeIfPresent(Bool.self, forKey: .enableChopFreeze)) ?? false
+        enableShockCooldown = (try? c.decodeIfPresent(Bool.self, forKey: .enableShockCooldown)) ?? false
 
         defaultAccountBalance = (try? c.decodeIfPresent(Double.self, forKey: .defaultAccountBalance)) ?? d.defaultAccountBalance
         defaultRiskPercent = (try? c.decodeIfPresent(Double.self, forKey: .defaultRiskPercent)) ?? d.defaultRiskPercent
@@ -488,7 +492,9 @@ public final class AppSettingsStore {
             signalCooldownSeconds: 3_600,
             historicalReliabilityWeights: reliabilityWeights,
             enabledStrategies: payload.enabledStrategies,
-            isOrderFlowEnabled: payload.isOrderFlowEnabled
+            isOrderFlowEnabled: payload.isOrderFlowEnabled,
+            enableChopFreeze: payload.enableChopFreeze,
+            enableShockCooldown: payload.enableShockCooldown
         )
     }
 

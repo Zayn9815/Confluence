@@ -24,6 +24,7 @@ public struct DisciplineAndTrapsView: View {
     public var body: some View {
         let report = coordinator.traderPsychologyReport
         let profileComp = coordinator.profileWinRateComparison
+        let ruleScorecard = RuleCostScorecard.build(from: coordinator.journalCoordinator.allEntries)
         let use24h = coordinator.settings.payload.use24HourTime
         let useUTC = coordinator.settings.payload.useUTCTimeZone
 
@@ -35,7 +36,10 @@ public struct DisciplineAndTrapsView: View {
                 // 2. Active Strategy Profile vs Overall Comparison
                 profileComparisonCard(comparison: profileComp)
 
-                // 3. Active Behavioral Traps Monitor
+                // 3. Rule-Cost Shadow Lab (proves whether each filter saves or costs R)
+                ruleCostShadowLabCard(scorecard: ruleScorecard)
+
+                // 4. Active Behavioral Traps Monitor
                 activeTrapsCard(use24h: use24h, useUTC: useUTC)
             }
             .padding(14)
@@ -149,6 +153,65 @@ public struct DisciplineAndTrapsView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func ruleCostShadowLabCard(scorecard: RuleCostScorecard) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("RULE-COST SHADOW LAB")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(palette.secondaryInk)
+                    Text("Shadow-tracks blocked setups to prove which filters save vs. cost R")
+                        .font(.caption2)
+                        .foregroundStyle(palette.tertiaryInk)
+                }
+                Spacer()
+                if scorecard.totalShadowEvaluated > 0 {
+                    Text(String(format: "%+.2fR", scorecard.totalNetRSaved))
+                        .font(.subheadline.weight(.bold).monospacedDigit())
+                        .foregroundStyle(scorecard.totalNetRSaved >= 0 ? palette.longEmerald : palette.shortCrimson)
+                }
+            }
+
+            if scorecard.rows.isEmpty {
+                Text("No filtered setups have resolved yet. Confluence automatically tracks Weak & Filtered setups in the background to grade every rule honestly.")
+                    .font(.caption)
+                    .foregroundStyle(palette.secondaryInk)
+            } else {
+                ForEach(scorecard.rows.prefix(8)) { row in
+                    let tone: Color = {
+                        if row.blockedResolved < 5 { return palette.secondaryInk }
+                        if row.netRSaved >= 0.5 { return palette.longEmerald }
+                        if row.netRSaved <= -0.5 { return palette.shortCrimson }
+                        return palette.champagneGold
+                    }()
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(row.rule.displayName)
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(palette.primaryInk)
+                            Text("Blocked \(row.blockedTotal) · \(row.blockedLosers)L / \(row.blockedWinners)W resolved")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(palette.secondaryInk)
+                        }
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text(row.blockedResolved > 0 ? String(format: "%+.2fR", row.netRSaved) : "—")
+                                .font(.caption.weight(.bold).monospacedDigit())
+                                .foregroundStyle(tone)
+                            Text(row.verdictLabel)
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(tone)
+                        }
+                    }
+                    .padding(9)
+                    .background(palette.elevatedSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+            }
+        }
+        .padding(14)
+        .institutionalCard(palette: palette)
     }
 
     private func activeTrapsCard(use24h: Bool, useUTC: Bool) -> some View {

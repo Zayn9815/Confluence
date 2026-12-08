@@ -582,4 +582,76 @@ final class Phase1ExecutionIntegrityTests: XCTestCase {
         XCTAssertGreaterThan(aaplReport.barsEvaluated, 0)
         XCTAssertGreaterThanOrEqual(aaplReport.strongSignalsEmitted + btcReport.strongSignalsEmitted + eurReport.strongSignalsEmitted, 1)
     }
+
+    func testOptInChopAndShockGatesDefaultOffAndRuleCostScorecardMeasuresEdge() {
+        // 1. New skeptic gates MUST default to OFF
+        let defaultCfg = EngineConfig()
+        XCTAssertFalse(defaultCfg.enableChopFreeze)
+        XCTAssertFalse(defaultCfg.enableShockCooldown)
+
+        // 2. VetoRuleID inference maps deterministic filter strings accurately
+        XCTAssertEqual(VetoRuleID.infer(fromReason: "Chop freeze active (mean-reverting range regime)"), .chopFreeze)
+        XCTAssertEqual(VetoRuleID.infer(fromReason: "Volatility shock cooldown active (elevated ATR expansion)"), .shockCooldown)
+        XCTAssertEqual(VetoRuleID.infer(fromReason: "Order Flow conflict veto: Strong opposing flow"), .orderFlowConflict)
+        XCTAssertEqual(VetoRuleID.infer(fromReason: "Pre-News Volatility Shield active (CPI in 8m)"), .preNewsWindow)
+
+        // 3. RuleCostScorecard measures positive netRSaved when blocking net losers, negative when blocking net winners
+        let now: TimeInterval = 1_760_000_000
+        func makeShadow(id: String, reason: String, status: JournalTradeStatus, r: Double) -> TrackedJournalTrade {
+            TrackedJournalTrade(
+                id: id,
+                symbol: "BTC/USDT",
+                assetClass: .crypto,
+                timeframe: .h1,
+                direction: .long,
+                section: .weakAndFiltered,
+                status: status,
+                score: 76,
+                signalBarTimestamp: now - 7_200,
+                entryZoneLow: 99.5,
+                entryZoneHigh: 100.5,
+                entryPrice: 100,
+                fillPrice: 100,
+                stopLoss: 98,
+                target1: 104,
+                target2: 106,
+                isTP2Enabled: false,
+                currentPrice: status == .loss ? 98 : 104,
+                realizedR: r,
+                isWinLocked: status == .winTP1,
+                createdAt: now - 7_200,
+                filledAt: now - 7_200,
+                closedAt: now - 3_600,
+                filterReason: reason
+            )
+        }
+        let entries: [TrackedJournalTrade] = [
+            // Chop freeze blocked 4 losers (-1R each) & 1 winner (+2R) -> saved +2.0R ("Saving Edge")
+            makeShadow(id: "c1", reason: "Chop freeze active (mean-reverting range regime)", status: .loss, r: -1.0),
+            makeShadow(id: "c2", reason: "Chop freeze active (mean-reverting range regime)", status: .loss, r: -1.0),
+            makeShadow(id: "c3", reason: "Chop freeze active (mean-reverting range regime)", status: .loss, r: -1.0),
+            makeShadow(id: "c4", reason: "Chop freeze active (mean-reverting range regime)", status: .loss, r: -1.0),
+            makeShadow(id: "c5", reason: "Chop freeze active (mean-reverting range regime)", status: .winTP1, r: 2.0),
+            // Shock cooldown blocked 3 winners (+2R each) & 2 losers (-1R each) -> cost -4.0R ("Costing Edge")
+            makeShadow(id: "s1", reason: "Volatility shock cooldown active (elevated ATR expansion)", status: .winTP1, r: 2.0),
+            makeShadow(id: "s2", reason: "Volatility shock cooldown active (elevated ATR expansion)", status: .winTP1, r: 2.0),
+            makeShadow(id: "s3", reason: "Volatility shock cooldown active (elevated ATR expansion)", status: .winTP1, r: 2.0),
+            makeShadow(id: "s4", reason: "Volatility shock cooldown active (elevated ATR expansion)", status: .loss, r: -1.0),
+            makeShadow(id: "s5", reason: "Volatility shock cooldown active (elevated ATR expansion)", status: .loss, r: -1.0)
+        ]
+
+        let scorecard = RuleCostScorecard.build(from: entries)
+        XCTAssertEqual(scorecard.totalShadowEvaluated, 10)
+        let chopRow = scorecard.rows.first { $0.rule == .chopFreeze }
+        let shockRow = scorecard.rows.first { $0.rule == .shockCooldown }
+        XCTAssertEqual(chopRow?.blockedLosers, 4)
+        XCTAssertEqual(chopRow?.blockedWinners, 1)
+        XCTAssertEqual(chopRow?.netRSaved ?? 0, 2.0, accuracy: 1e-6)
+        XCTAssertEqual(chopRow?.verdictLabel, "Saving Edge")
+
+        XCTAssertEqual(shockRow?.blockedWinners, 3)
+        XCTAssertEqual(shockRow?.blockedLosers, 2)
+        XCTAssertEqual(shockRow?.netRSaved ?? 0, -4.0, accuracy: 1e-6)
+        XCTAssertEqual(shockRow?.verdictLabel, "Costing Edge")
+    }
 }

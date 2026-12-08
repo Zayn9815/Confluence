@@ -434,6 +434,13 @@ public enum ConfluenceScorer {
         if regimeAssessment.regime == .crisis {
             rejectionReasons.append("Crisis regime active (risk_state=reduce; hard circuit-breaker veto)")
         }
+        // Opt-In Skeptic Regime Freezes (default OFF so existing signal cadence stays untouched unless opted in)
+        if config.enableChopFreeze && regimeAssessment.regime == .meanReverting {
+            rejectionReasons.append("Chop freeze active (mean-reverting range regime)")
+        }
+        if config.enableShockCooldown && regimeAssessment.regime == .highVol {
+            rejectionReasons.append("Volatility shock cooldown active (elevated ATR expansion)")
+        }
         // Crypto Order-Flow Strong Conflict Hard Veto (only when Order Flow is ON and strong conflict confirmed)
         let isOrderFlowHardVeto = config.isOrderFlowEnabled
             && asset.marketClass == .crypto

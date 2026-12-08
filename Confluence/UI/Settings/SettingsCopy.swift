@@ -63,6 +63,8 @@ public enum SettingHelpKey: String, CaseIterable, Sendable, Identifiable {
     case enableTarget2
     case showWeakFilteredSignals
     case oneSignalPerCorrelatedCluster
+    case chopFreeze
+    case shockCooldown
     case levelCalculationMode
     case maxStopLossCap
     case strategySelection
@@ -296,6 +298,18 @@ public enum SettingHelpKey: String, CaseIterable, Sendable, Identifiable {
                 label: "Limit overlapping correlated pairs",
                 subtitle: "Keep only the strongest setup among markets that move together.",
                 helpText: "Prevents taking multiple simultaneous setups on tightly correlated pairs (such as BTC and ETH, or S&P 500 and Nasdaq) by surfacing only the top-scoring setup per cluster."
+            )
+        case .chopFreeze:
+            return SettingCopy(
+                label: "Pause during choppy sideways markets",
+                subtitle: "Optional filter that holds back breakout setups during range-bound chop.",
+                helpText: "Defaults off. When enabled, setups formed during mean-reverting range conditions are routed to Weak & Filtered and tracked in the Rule-Cost Shadow Lab so you can verify whether the filter saves or costs edge."
+            )
+        case .shockCooldown:
+            return SettingCopy(
+                label: "Pause during sudden volatility spikes",
+                subtitle: "Optional cooldown that holds back setups during abnormal price swings.",
+                helpText: "Defaults off. When enabled, setups formed during high-volatility expansion spikes are routed to Weak & Filtered and tracked in the Rule-Cost Shadow Lab."
             )
         case .levelCalculationMode:
             return SettingCopy(
