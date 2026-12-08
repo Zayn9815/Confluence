@@ -524,6 +524,7 @@ public struct SignalCardView: View {
     let onDelete: (() -> Void)?
     let onToggleBrokerAdjusted: (() -> Void)?
     let onOpenPositionSizer: (() -> Void)?
+    let onOpenRiskTicket: (() -> Void)?
     let onOpenOrderFlow: ((ChartOrderFlowSummary) -> Void)?
     let onOpenGlossaryTerm: ((String) -> Void)?
     let onOpenChart: () -> Void
@@ -569,6 +570,7 @@ public struct SignalCardView: View {
         onDelete: (() -> Void)? = nil,
         onToggleBrokerAdjusted: (() -> Void)? = nil,
         onOpenPositionSizer: (() -> Void)? = nil,
+        onOpenRiskTicket: (() -> Void)? = nil,
         onOpenOrderFlow: ((ChartOrderFlowSummary) -> Void)? = nil,
         onOpenGlossaryTerm: ((String) -> Void)? = nil,
         onOpenChart: @escaping () -> Void,
@@ -603,6 +605,7 @@ public struct SignalCardView: View {
         self.onDelete = onDelete
         self.onToggleBrokerAdjusted = onToggleBrokerAdjusted
         self.onOpenPositionSizer = onOpenPositionSizer
+        self.onOpenRiskTicket = onOpenRiskTicket
         self.onOpenOrderFlow = onOpenOrderFlow
         self.onOpenGlossaryTerm = onOpenGlossaryTerm
         self.onOpenChart = onOpenChart
@@ -1133,6 +1136,26 @@ public struct SignalCardView: View {
             .fixedSize(horizontal: true, vertical: false)
         }
         .buttonStyle(.plain)
+
+        if let onOpenRiskTicket, activeLevels != nil {
+            Button {
+                onOpenRiskTicket()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "ticket")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text("MT5")
+                        .font(.system(size: 11, weight: .bold))
+                }
+                .foregroundStyle(palette.primaryInk)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(palette.elevatedSurface, in: Capsule())
+                .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.7))
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            .buttonStyle(.plain)
+        }
 
         if let onOpenPositionSizer, activeLevels != nil {
             Button {

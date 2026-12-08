@@ -515,6 +515,7 @@ public struct SignalsTabView: View {
     @State private var chartSignal: TradeSignal?
     @State private var quickChartAsset: AssetDescriptor?
     @State private var sizerSignal: TradeSignal?
+    @State private var riskTicketSignal: TradeSignal?
     @State private var orderFlowPayload: OrderFlowSheetPayload?
     @State private var glossaryQuery: GlossarySheetQuery?
     /// Single coarse 30s tick for feed validity ordering & macro ticker freshness (zero per-card 1s timers).
@@ -857,6 +858,9 @@ public struct SignalsTabView: View {
                                             onOpenPositionSizer: {
                                                 sizerSignal = sig
                                             },
+                                            onOpenRiskTicket: {
+                                                riskTicketSignal = sig
+                                            },
                                             onOpenOrderFlow: { summary in
                                                 let lv = adjLevels ?? sig.levels
                                                 orderFlowPayload = OrderFlowSheetPayload(
@@ -1010,6 +1014,22 @@ public struct SignalsTabView: View {
                         activeLevels: lv,
                         coordinator: coordinator,
                         palette: palette
+                    )
+                }
+            }
+            .sheet(item: $riskTicketSignal) { sig in
+                if let lv = coordinator.settings.displayLevels(for: sig) ?? sig.levels {
+                    let isAdj = coordinator.settings.payload.showBrokerAdjustedLevels
+                        && coordinator.settings.brokerOffset(for: sig.symbol) != nil
+                    BrokerRiskTicketSheet(
+                        signal: sig,
+                        activeLevels: lv,
+                        isBrokerAdjusted: isAdj,
+                        coordinator: coordinator,
+                        palette: palette,
+                        onOpenFullSizer: {
+                            sizerSignal = sig
+                        }
                     )
                 }
             }

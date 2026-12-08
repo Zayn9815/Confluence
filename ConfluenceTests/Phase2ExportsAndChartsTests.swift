@@ -104,6 +104,78 @@ final class Phase2ExportsAndChartsTests: XCTestCase {
         XCTAssertTrue(js.contains("confluenceBridge"))
     }
 
+    func testBrokerRiskTicketPayloadComputesLotsAndFormatsCopyableFields() {
+        let levels = TradeLevels(
+            entryLow: 2499.0,
+            entryHigh: 2501.0,
+            entryMid: 2500.0,
+            stopLoss: 2490.0,
+            tp1: 2520.0,
+            tp2: 2535.0,
+            riskPercent: 0.40,
+            reward1Percent: 0.80,
+            reward2Percent: 1.40,
+            riskRewardRatio: 2.0,
+            tp2RiskRewardRatio: 3.5,
+            isTP2Enabled: false
+        )
+        let psych = PsychologyReport(
+            signalCategory: .strongSignal,
+            proDirection: .long,
+            retailCrowdDirection: .short,
+            provenanceBadge: "Price Action",
+            whatHappened: "Aligned structure",
+            beginnerPsychology: "Chasing",
+            proPsychology: "Accumulating",
+            behavioralBadges: [],
+            evidence: []
+        )
+        let sig = TradeSignal(
+            id: "ticket-1",
+            fingerprint: "ticket-1",
+            symbol: "XAU/USD",
+            displayName: "Gold",
+            marketClass: .metals,
+            timeframe: .h1,
+            htfTimeframe: .h4,
+            category: .strongSignal,
+            direction: .long,
+            tier: .aPlusInstitutional,
+            confidencePercent: 85,
+            regime: .trending,
+            riskState: .safe,
+            killzone: .newYork,
+            htfBias: .long,
+            generatedAtEpochSeconds: 1_760_000_000,
+            barCloseEpochSeconds: 1_760_000_000,
+            levels: levels,
+            alignedStrategies: [],
+            rejectionReasons: [],
+            psychologyReport: psych,
+            dataProvider: "Yahoo Finance"
+        )
+        let ticket = BrokerRiskTicketPayload.build(
+            signal: sig,
+            activeLevels: levels,
+            accountBalance: 10_000,
+            riskPercent: 1.0,
+            accountCurrency: .usd,
+            usdToAccountRate: 1.0,
+            contractSpec: InstrumentContractSpec(contractSize: 100.0, pointValue: 1.0),
+            isBrokerAdjusted: true
+        )
+        XCTAssertEqual(ticket.symbol, "XAU/USD")
+        XCTAssertEqual(ticket.directionLabel, "LONG")
+        XCTAssertEqual(ticket.lotSizeValueText, "0.100")
+        XCTAssertEqual(ticket.entryText, "2500.00")
+        XCTAssertEqual(ticket.stopLossText, "2490.00")
+        XCTAssertEqual(ticket.tp1Text, "2520.00")
+        XCTAssertNil(ticket.tp2Text, "TP2 must be omitted when isTP2Enabled == false")
+        XCTAssertTrue(ticket.fullTicketText.contains("[Broker-Adjusted]"))
+        XCTAssertTrue(ticket.fullTicketText.contains("SL: 2490.00"))
+        XCTAssertTrue(ticket.fullTicketText.contains("TP1: 2520.00"))
+    }
+
     // MARK: - 2.3 45-Column Tracked Journal CSV & RFC-4180 Quoting
 
     func testTrackedJournalCSVHas45ColumnsPreservesFirst24AndQuotesRFC4180() {
