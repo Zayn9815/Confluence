@@ -10,6 +10,8 @@ public struct WinRateBreakdownView: View {
     public let strengthBuckets: [StrengthBucketStat]
     public let palette: ConfluencePalette
 
+    @Environment(\.designTheme) private var theme
+
     public init(
         journalSectionStats: [JournalSectionStat] = [],
         originStats: [OriginWinRateStat],
@@ -23,17 +25,17 @@ public struct WinRateBreakdownView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
             // 1. 3-Bucket Comparison (Strong Signals / Weak & Filtered / Trap Alerts)
-            VStack(alignment: .leading, spacing: 9) {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
                 HStack {
-                    Text("3-Bucket Performance Comparison")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(palette.primaryInk)
+                    Text("3-Bucket Performance")
+                        .font(DesignTokens.Typography.primaryLabel)
+                        .foregroundStyle(theme.textPrimary)
                     Spacer()
                     Text("95% Wilson CI")
-                        .font(.caption2)
-                        .foregroundStyle(palette.tertiaryInk)
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(theme.textTertiary)
                 }
 
                 if !journalSectionStats.isEmpty {
@@ -46,47 +48,50 @@ public struct WinRateBreakdownView: View {
                     }
                 }
             }
-            .padding(14)
-            .institutionalCard(palette: palette)
+            .padding(DesignTokens.Spacing.md)
+            .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
 
             // 2. Score Strength Bucket Breakdown
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
                 HStack {
-                    Text("Win Rate by Score Strength")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(palette.primaryInk)
+                    Text("Win Rate by Score")
+                        .font(DesignTokens.Typography.primaryLabel)
+                        .foregroundStyle(theme.textPrimary)
                     Spacer()
                     Text("95% Wilson CI")
-                        .font(.caption2)
-                        .foregroundStyle(palette.tertiaryInk)
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(theme.textTertiary)
                 }
 
                 ForEach(strengthBuckets) { bucket in
                     HStack {
                         Text("Score \(bucket.label)")
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(palette.primaryInk)
+                            .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                            .foregroundStyle(theme.textPrimary)
                         Spacer()
                         if bucket.totalResolved == 0 {
                             Text("No trades yet")
-                                .font(.caption2)
-                                .foregroundStyle(palette.tertiaryInk)
+                                .font(DesignTokens.Typography.caption)
+                                .foregroundStyle(theme.textTertiary)
                         } else {
-                            let color = bucket.winRate >= 0.5 ? palette.longEmerald : palette.shortCrimson
+                            let color = bucket.winRate >= 0.5 ? theme.positive : theme.negative
                             let pct = String(format: "%.1f%%", bucket.winRate * 100.0)
                             let ciText = bucket.winRateCI.map { " \($0.percentRangeLabel)" } ?? ""
                             Text("\(pct)\(ciText) · n=\(bucket.totalResolved)")
-                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .font(DesignTokens.Typography.compactValue.weight(.semibold))
                                 .foregroundStyle(color)
                         }
                     }
-                    .padding(.vertical, 6)
-                    .padding(.horizontal, 10)
-                    .background(palette.elevatedSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .padding(.vertical, DesignTokens.Spacing.xs)
+                    .padding(.horizontal, DesignTokens.Spacing.sm)
+                    .background(
+                        theme.surfaceElevated,
+                        in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
+                    )
                 }
             }
-            .padding(14)
-            .institutionalCard(palette: palette)
+            .padding(DesignTokens.Spacing.md)
+            .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
         }
     }
 
@@ -94,98 +99,102 @@ public struct WinRateBreakdownView: View {
         let accent: Color = {
             switch stat.section {
             case .strongSignals:
-                return stat.totalResolved > 0 ? (stat.winRate >= 0.5 ? palette.longEmerald : palette.shortCrimson) : palette.champagneGold
+                return stat.totalResolved > 0 ? (stat.winRate >= 0.5 ? theme.positive : theme.negative) : theme.accent
             case .weakAndFiltered:
-                return palette.secondaryInk
+                return theme.textSecondary
             case .trapAlerts:
-                return palette.trapAmber
+                return theme.warning
             }
         }()
 
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
             HStack(alignment: .firstTextBaseline) {
-                HStack(spacing: 6) {
+                HStack(spacing: DesignTokens.Spacing.xs) {
                     Circle()
                         .fill(accent)
                         .frame(width: 7, height: 7)
+                        .accessibilityHidden(true)
                     Text(stat.title)
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(palette.primaryInk)
+                        .font(DesignTokens.Typography.secondary.weight(.semibold))
+                        .foregroundStyle(theme.textPrimary)
                 }
                 Spacer()
-                if stat.totalResolved > 0 {
-                    Text(String(format: "%.1f%%", stat.winRate * 100.0))
-                        .font(.headline.weight(.bold).monospacedDigit())
-                        .foregroundStyle(accent)
-                } else {
-                    Text("—")
-                        .font(.headline.weight(.bold).monospacedDigit())
-                        .foregroundStyle(palette.tertiaryInk)
-                }
+                Text(stat.totalResolved > 0 ? String(format: "%.1f%%", stat.winRate * 100.0) : "—")
+                    .font(DesignTokens.Typography.primaryValue)
+                    .foregroundStyle(stat.totalResolved > 0 ? accent : theme.textTertiary)
             }
 
-            HStack(spacing: 8) {
-                bucketMiniMetric("W / L", "\(stat.wins)W / \(stat.losses)L", palette.primaryInk)
-                bucketMiniMetric("LIVE / PEND", "\(stat.liveCount) / \(stat.pendingCount)", stat.liveCount > 0 ? palette.champagneGold : palette.secondaryInk)
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                bucketMiniMetric("W / L", "\(stat.wins)W / \(stat.losses)L", theme.textPrimary)
+                bucketMiniMetric("Live / Pend", "\(stat.liveCount) / \(stat.pendingCount)", stat.liveCount > 0 ? theme.accent : theme.textSecondary)
                 bucketMiniMetric(
-                    "AVG R",
+                    "Avg R",
                     stat.totalResolved > 0 ? String(format: "%+.2fR", stat.averageR) : "—",
-                    stat.totalResolved > 0 ? (stat.averageR >= 0 ? palette.longEmerald : palette.shortCrimson) : palette.tertiaryInk
+                    stat.totalResolved > 0 ? (stat.averageR >= 0 ? theme.positive : theme.negative) : theme.textTertiary
                 )
                 bucketMiniMetric(
                     "95% CI",
                     stat.winRateCI?.percentRangeLabel ?? "n=\(stat.totalResolved)",
-                    palette.secondaryInk
+                    theme.textSecondary
                 )
             }
         }
-        .padding(11)
-        .background(palette.elevatedSurface.opacity(0.68), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .padding(DesignTokens.Spacing.sm)
+        .background(
+            theme.surfaceElevated,
+            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
+        )
     }
 
     private func originFallbackCard(_ stat: OriginWinRateStat) -> some View {
         let accent: Color = {
-            if stat.totalResolved == 0 { return palette.secondaryInk }
+            if stat.totalResolved == 0 { return theme.textSecondary }
             switch stat.group {
-            case .strongSignals: return stat.winRate >= 0.5 ? palette.longEmerald : palette.shortCrimson
-            case .weakAndFiltered: return palette.secondaryInk
-            case .trapAlerts: return palette.trapAmber
+            case .strongSignals: return stat.winRate >= 0.5 ? theme.positive : theme.negative
+            case .weakAndFiltered: return theme.textSecondary
+            case .trapAlerts: return theme.warning
             }
         }()
 
-        return HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
+        return HStack(spacing: DesignTokens.Spacing.sm) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(stat.title)
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(palette.primaryInk)
-                Text(stat.countsSummaryText)
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(palette.secondaryInk)
-                if let ci = stat.winRateCI {
-                    Text("95% CI \(ci.percentRangeLabel)")
-                        .font(.system(size: 10).monospacedDigit())
-                        .foregroundStyle(palette.tertiaryInk)
-                }
+                    .font(DesignTokens.Typography.secondary.weight(.semibold))
+                    .foregroundStyle(theme.textPrimary)
+                Text("\(stat.wins)W / \(stat.losses)L · n=\(stat.totalResolved)")
+                    .font(DesignTokens.Typography.compactValue)
+                    .foregroundStyle(theme.textSecondary)
             }
             Spacer()
-            Text(stat.totalResolved > 0 ? String(format: "%.1f%%", stat.winRate * 100.0) : "—")
-                .font(.title3.weight(.bold).monospacedDigit())
-                .foregroundStyle(accent)
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(stat.totalResolved > 0 ? String(format: "%.1f%%", stat.winRate * 100.0) : "—")
+                    .font(DesignTokens.Typography.primaryValue)
+                    .foregroundStyle(accent)
+                if let ci = stat.winRateCI {
+                    Text(ci.percentRangeLabel)
+                        .font(DesignTokens.Typography.compactValue)
+                        .foregroundStyle(theme.textTertiary)
+                }
+            }
         }
-        .padding(11)
-        .background(palette.elevatedSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(DesignTokens.Spacing.sm)
+        .background(
+            theme.surfaceElevated,
+            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
+        )
     }
 
     private func bucketMiniMetric(_ label: String, _ value: String, _ color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
+        VStack(alignment: .leading, spacing: 2) {
             Text(label)
-                .font(.system(size: 8.5, weight: .bold))
-                .foregroundStyle(palette.tertiaryInk)
+                .font(DesignTokens.Typography.caption)
+                .foregroundStyle(theme.textTertiary)
+                .lineLimit(1)
             Text(value)
-                .font(.caption2.weight(.semibold).monospacedDigit())
+                .font(DesignTokens.Typography.compactValue.weight(.semibold))
                 .foregroundStyle(color)
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .minimumScaleFactor(0.75)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
