@@ -6,13 +6,15 @@ public struct SettingsTabView: View {
     @Bindable var coordinator: MarketScannerCoordinator
     let palette: ConfluencePalette
 
+    @Environment(\.designTheme) private var theme
+
     public init(coordinator: MarketScannerCoordinator, palette: ConfluencePalette) {
         self.coordinator = coordinator
         self.palette = palette
     }
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.5.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.0"
     }
 
     private var themeSummary: String {
@@ -32,33 +34,36 @@ public struct SettingsTabView: View {
                     } label: {
                         settingsRow(
                             icon: "paintbrush.fill",
-                            color: palette.champagneGold,
+                            color: theme.accent,
                             title: "Appearance & Feedback",
                             subtitle: themeSummary
                         )
                     }
+                    .listRowBackground(theme.surface)
 
                     NavigationLink {
                         AlertsSettingsView(coordinator: coordinator, palette: palette)
                     } label: {
                         settingsRow(
                             icon: "bell.badge.fill",
-                            color: palette.shortCrimson,
+                            color: theme.negative,
                             title: "Alerts",
                             subtitle: "\(coordinator.notificationStatusDescription) · \(coordinator.unreadNotificationCount) unread"
                         )
                     }
+                    .listRowBackground(theme.surface)
 
                     NavigationLink {
                         MarketsFeedsSettingsView(coordinator: coordinator, palette: palette)
                     } label: {
                         settingsRow(
                             icon: "antenna.radiowaves.left.and.right",
-                            color: palette.secondaryInk,
+                            color: theme.textSecondary,
                             title: "Markets & Data",
                             subtitle: "\(coordinator.settings.payload.enabledMarkets.count) markets · Automatic feeds"
                         )
                     }
+                    .listRowBackground(theme.surface)
 
                     NavigationLink {
                         SignalRulesSettingsView(coordinator: coordinator, palette: palette)
@@ -66,49 +71,53 @@ public struct SettingsTabView: View {
                         let aiBadge = coordinator.settings.payload.geminiEnabled ? coordinator.settings.payload.aiProvider.shortLabel : "Native"
                         settingsRow(
                             icon: "waveform.path.ecg",
-                            color: palette.longEmerald,
+                            color: theme.positive,
                             title: "Signal Rules & AI",
                             subtitle: "Strength ≥\(Int(coordinator.settings.payload.minimumConfidencePercent.rounded())) · 1:\(String(format: "%.1f", coordinator.settings.payload.minimumRiskReward)) · \(aiBadge)"
                         )
                     }
+                    .listRowBackground(theme.surface)
 
                     NavigationLink {
                         DataDiagnosticsAboutSettingsView(coordinator: coordinator, palette: palette)
                     } label: {
                         settingsRow(
                             icon: "stethoscope",
-                            color: palette.trapAmber,
+                            color: theme.warning,
                             title: "Data, Diagnostics & About",
                             subtitle: "v\(appVersion) · \(coordinator.diagnosticLog.errorOnlyCount) errors · \(coordinator.crashLogStore.entries.count) crashes"
                         )
                     }
+                    .listRowBackground(theme.surface)
                 } header: {
                     Text("Configuration")
                 }
 
                 Section {
                     Toggle(isOn: $coordinator.settings.payload.showAdvancedSettings) {
-                        HStack(alignment: .center, spacing: 6) {
+                        HStack(alignment: .center, spacing: DesignTokens.Spacing.xs) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(SettingHelpKey.showAdvancedSettings.copy.label)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(palette.primaryInk)
+                                    .font(DesignTokens.Typography.secondary.weight(.semibold))
+                                    .foregroundStyle(theme.textPrimary)
                                 Text(SettingHelpKey.showAdvancedSettings.copy.subtitle)
-                                    .font(.caption2)
-                                    .foregroundStyle(palette.secondaryInk)
+                                    .font(DesignTokens.Typography.caption)
+                                    .foregroundStyle(theme.textSecondary)
                             }
-                            Spacer(minLength: 4)
+                            Spacer(minLength: DesignTokens.Spacing.xxs)
                             ConfluenceInfoButton(.showAdvancedSettings)
                         }
                     }
-                    .tint(palette.champagneGold)
+                    .tint(theme.accent)
+                    .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                    .listRowBackground(theme.surface)
                 }
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
-            .background(ObsidianSovereignBackdropView(palette: palette))
+            .background(theme.canvas.ignoresSafeArea())
             .navigationTitle("Settings")
-            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     NotificationBellButton(
@@ -123,26 +132,28 @@ public struct SettingsTabView: View {
     }
 
     private func settingsRow(icon: String, color: Color, title: String, subtitle: String) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: DesignTokens.Spacing.sm) {
             ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(color.opacity(0.18))
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.micro, style: .continuous)
+                    .fill(color.opacity(0.16))
                     .frame(width: 32, height: 32)
                 Image(systemName: icon)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(DesignTokens.Typography.secondary.weight(.semibold))
                     .foregroundStyle(color)
             }
+            .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(palette.primaryInk)
+                    .font(DesignTokens.Typography.secondary.weight(.semibold))
+                    .foregroundStyle(theme.textPrimary)
+                    .lineLimit(1)
                 Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(palette.secondaryInk)
+                    .font(DesignTokens.Typography.compactValue)
+                    .foregroundStyle(theme.textSecondary)
                     .lineLimit(1)
             }
         }
-        .padding(.vertical, 3)
+        .frame(minHeight: DesignTokens.Spacing.minHitTarget)
     }
 }
