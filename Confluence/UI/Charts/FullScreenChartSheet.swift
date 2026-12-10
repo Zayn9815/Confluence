@@ -975,7 +975,7 @@ public struct FullScreenChartSheet: View {
     }
 
     private var chartControlsBar: some View {
-        let chartTFs: [Timeframe] = (signal?.timeframe.isScalpingTimeframe == true || session.timeframe.isScalpingTimeframe)
+        let chartTFs: [Timeframe] = (sourceSignal?.timeframe.isScalpingTimeframe == true || session.timeframe.isScalpingTimeframe)
             ? Timeframe.scalpChartTimeframes
             : Timeframe.allCases
         return HStack(spacing: 6) {
