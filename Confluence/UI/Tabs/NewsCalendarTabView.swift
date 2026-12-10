@@ -11,9 +11,13 @@ public struct NewsCalendarTabView: View {
     @Bindable var coordinator: MarketScannerCoordinator
     let palette: ConfluencePalette
 
+    @Environment(\.designTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     @State private var subTab: NewsSubTab = .calendar
     @State private var impactFilter: MacroImportance = .medium
     @State private var selectedCurrency: String = "ALL"
+    @State private var searchQuery: String = ""
     @State private var selectedAnalysisTarget: NewsAnalysisTarget?
     @State private var highlightScrollTask: Task<Void, Never>?
 
@@ -24,154 +28,61 @@ public struct NewsCalendarTabView: View {
         self.palette = palette
     }
 
+    private var trimmedQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
     private var filteredCalendar: [EconomicEvent] {
-        coordinator.calendarEvents.filter { ev in
-            ev.importance >= impactFilter &&
-            (selectedCurrency == "ALL" || ev.currency == selectedCurrency)
+        let q = trimmedQuery
+        return coordinator.calendarEvents.filter { ev in
+            guard ev.importance >= impactFilter else { return false }
+            guard selectedCurrency == "ALL" || ev.currency == selectedCurrency else { return false }
+            guard !q.isEmpty else { return true }
+            return ev.name.lowercased().contains(q)
+                || ev.currency.lowercased().contains(q)
+                || ev.countryCode.lowercased().contains(q)
+        }
+    }
+
+    private var filteredNews: [BreakingNewsItem] {
+        let q = trimmedQuery
+        guard !q.isEmpty else { return coordinator.breakingNews }
+        return coordinator.breakingNews.filter { item in
+            item.title.lowercased().contains(q)
+                || item.source.lowercased().contains(q)
+                || item.affectedAssets.contains(where: { $0.lowercased().contains(q) })
         }
     }
 
     public var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                Picker("News Section", selection: $subTab) {
-                    ForEach(NewsSubTab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-
-                if subTab == .calendar {
-                    calendarContent
-                } else {
-                    breakingRadarContent
-                }
-            }
-            .background(ObsidianSovereignBackdropView(palette: palette))
-            .navigationTitle("News & Macro")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        Task { await coordinator.scanAllMarkets() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .disabled(coordinator.isScanning)
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    NotificationBellButton(
-                        unreadCount: coordinator.unreadNotificationCount,
-                        palette: palette
-                    ) {
-                        coordinator.isNotificationInboxPresented = true
-                    }
-                }
-            }
-            .onChange(of: coordinator.highlightedNewsEventID, initial: true) { _, eventID in
-                guard eventID != nil else { return }
-                subTab = .calendar
-                selectedCurrency = "ALL"
-                impactFilter = .low
-            }
-            .sheet(item: $selectedAnalysisTarget) { target in
-                NewsTradeAnalysisSheet(target: target, coordinator: coordinator, palette: palette)
-            }
-        }
-    }
-
-    private func scrollToHighlightedEvent(_ eventID: String?, proxy: ScrollViewProxy) {
-        guard let eventID, !eventID.isEmpty else { return }
-        subTab = .calendar
-        selectedCurrency = "ALL"
-        impactFilter = .low
-        highlightScrollTask?.cancel()
-        highlightScrollTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(140))
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeInOut(duration: 0.3)) {
-                proxy.scrollTo(eventID, anchor: .top)
-            }
-            try? await Task.sleep(for: .seconds(2.5))
-            guard !Task.isCancelled else { return }
-            if coordinator.highlightedNewsEventID == eventID {
-                coordinator.highlightedNewsEventID = nil
-            }
-        }
-    }
-
-    private var calendarContent: some View {
-        VStack(spacing: 8) {
-            // Filters
-            HStack(spacing: 8) {
-                Menu {
-                    Button("High Only") { impactFilter = .high }
-                    Button("Medium + High") { impactFilter = .medium }
-                    Button("All Impact") { impactFilter = .low }
-                } label: {
-                    Label(impactFilter == .high ? "High Impact" : (impactFilter == .medium ? "Med + High" : "All"), systemImage: "line.3.horizontal.decrease.circle")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(palette.primaryInk)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(palette.surface, in: Capsule())
-                        .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.75))
-                }
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(currencies, id: \.self) { ccy in
-                            Button {
-                                selectedCurrency = ccy
-                            } label: {
-                                Text(ccy == "ALL" ? "All / Gold & Crypto" : ccy)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(selectedCurrency == ccy ? palette.onAccentInk : palette.secondaryInk)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(Capsule().fill(selectedCurrency == ccy ? palette.champagneGold : palette.surface))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, 14)
-
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(spacing: 10) {
-                        // Source & Pre-News queue status banner
-                        HStack {
-                            Text("Feed: \(coordinator.calendarSourceLabel)")
-                                .font(.caption2)
-                                .foregroundStyle(palette.tertiaryInk)
-                            Spacer()
-                            Text("\(coordinator.scheduledPreNewsCount) pre-news alerts queued")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(palette.champagneGold)
-                        }
-                        .padding(.horizontal, 4)
-
-                        if filteredCalendar.isEmpty {
-                            emptyCard(
-                                icon: "calendar.badge.clock",
-                                title: "No Macro Events Loaded",
-                                body: "Tap refresh to fetch live scheduled economic releases from biquote.io (with cached Forex Factory fallback)."
-                            )
-                        } else {
-                            let nowEpoch = Date().timeIntervalSince1970
-                            ForEach(filteredCalendar) { ev in
-                                calendarEventCard(ev, nowEpoch: nowEpoch)
-                                    .id(ev.id)
+                    VStack(spacing: DesignTokens.Spacing.md) {
+                        // Native Segmented Section Switcher
+                        Picker("News Section", selection: $subTab) {
+                            ForEach(NewsSubTab.allCases) { tab in
+                                Text(tab.rawValue).tag(tab)
                             }
                         }
+                        .pickerStyle(.segmented)
+
+                        // Scan Error + Retry Banner
+                        if let err = coordinator.lastScanError, !coordinator.isScanning {
+                            scanErrorBanner(message: err)
+                        }
+
+                        if subTab == .calendar {
+                            calendarSection
+                        } else {
+                            breakingRadarSection
+                        }
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 16)
+                    .padding(.horizontal, DesignTokens.Spacing.md)
+                    .padding(.top, DesignTokens.Spacing.xs)
+                    .padding(.bottom, DesignTokens.Spacing.lg)
                 }
+                .background(theme.canvas.ignoresSafeArea())
                 .refreshable {
                     await coordinator.scanAllMarkets()
                 }
@@ -182,285 +93,589 @@ public struct NewsCalendarTabView: View {
                     scrollToHighlightedEvent(eventID, proxy: proxy)
                 }
             }
+            .navigationTitle("News & Macro")
+            .navigationBarTitleDisplayMode(.large)
+            .searchable(
+                text: $searchQuery,
+                placement: .navigationBarDrawer(displayMode: .automatic),
+                prompt: "Search events, currencies, or headlines"
+            )
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Task { await coordinator.scanAllMarkets() }
+                    } label: {
+                        if coordinator.isScanning {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                    }
+                    .disabled(coordinator.isScanning)
+                    .accessibilityLabel(coordinator.isScanning ? "Refreshing news and macro feed" : "Refresh news and macro feed")
+                }
+
+                ToolbarItem(placement: .topBarTrailing) {
+                    NotificationBellButton(
+                        unreadCount: coordinator.unreadNotificationCount,
+                        palette: palette
+                    ) {
+                        coordinator.isNotificationInboxPresented = true
+                    }
+                }
+            }
+            .sheet(item: $selectedAnalysisTarget) { target in
+                NewsTradeAnalysisSheet(target: target, coordinator: coordinator, palette: palette)
+                    .environment(\.designTheme, theme)
+                    .environment(\.confluencePalette, palette)
+            }
         }
     }
 
-    private func calendarEventCard(_ ev: EconomicEvent, nowEpoch: TimeInterval) -> some View {
-        let surprise = MacroSurpriseEngine.evaluateSurprise(event: ev, nowEpochSeconds: nowEpoch)
-        let impactColor: Color = {
-            switch ev.importance {
-            case .high: return palette.shortCrimson
-            case .medium: return palette.trapAmber
-            case .low: return palette.tertiaryInk
-            }
-        }()
+    // MARK: - Deep-Link Highlight Helper
 
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Circle().fill(impactColor).frame(width: 7, height: 7)
-                        Text("\(ev.countryCode) · \(ev.currency)")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(palette.secondaryInk)
-                        Text(ev.importance.rawValue.uppercased())
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(impactColor)
-                        if ev.hasRevision {
-                            Text("REVISED")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(palette.champagneGold)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(palette.champagneGold.opacity(0.14), in: Capsule())
-                        }
-                    }
-                    Text(ev.name)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(palette.primaryInk)
-                }
-                Spacer()
-                VStack(alignment: .trailing, spacing: 2) {
-                    if ev.isExactClock {
-                        Text(
-                            TimeDisplayFormatter.formatDateTime(
-                                epochSeconds: ev.scheduledEpochSeconds,
-                                use24Hour: coordinator.settings.payload.use24HourTime,
-                                useUTC: coordinator.settings.payload.useUTCTimeZone
-                            )
+    private func scrollToHighlightedEvent(_ eventID: String?, proxy: ScrollViewProxy) {
+        guard let eventID, !eventID.isEmpty else { return }
+        subTab = .calendar
+        selectedCurrency = "ALL"
+        impactFilter = .low
+        searchQuery = ""
+        highlightScrollTask?.cancel()
+        highlightScrollTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(140))
+            guard !Task.isCancelled else { return }
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) {
+                proxy.scrollTo(eventID, anchor: .top)
+            }
+            try? await Task.sleep(for: .seconds(2.5))
+            guard !Task.isCancelled else { return }
+            if coordinator.highlightedNewsEventID == eventID {
+                coordinator.highlightedNewsEventID = nil
+            }
+        }
+    }
+
+    // MARK: - 1. Economic Calendar Section
+
+    private var calendarSection: some View {
+        VStack(spacing: DesignTokens.Spacing.sm) {
+            // Impact Menu + Currency Filter Chips (all ≥ 44pt height)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: DesignTokens.Spacing.xs) {
+                    Menu {
+                        Button("High Only") { impactFilter = .high }
+                        Button("Medium + High") { impactFilter = .medium }
+                        Button("All Impact") { impactFilter = .low }
+                    } label: {
+                        Label(
+                            impactFilter == .high ? "High Impact" : (impactFilter == .medium ? "Med + High" : "All Impact"),
+                            systemImage: "line.3.horizontal.decrease.circle"
                         )
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(palette.secondaryInk)
-                        if !ev.isPublished && ev.scheduledEpochSeconds > nowEpoch {
-                            let mins = Int(ceil((ev.scheduledEpochSeconds - nowEpoch) / 60.0))
-                            Text(mins < 120 ? "in \(mins)m" : "in \(mins / 60)h \(mins % 60)m")
-                                .font(.caption2.weight(.bold).monospacedDigit())
-                                .foregroundStyle(palette.champagneGold)
+                        .font(DesignTokens.Typography.caption.weight(.semibold))
+                        .foregroundStyle(impactFilter != .low ? theme.accent : theme.textSecondary)
+                        .lineLimit(1)
+                        .padding(.horizontal, DesignTokens.Spacing.sm)
+                        .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                        .background(theme.surface, in: Capsule())
+                    }
+                    .accessibilityLabel("Filter by event impact")
+
+                    ForEach(currencies, id: \.self) { ccy in
+                        let isActive = (selectedCurrency == ccy)
+                        Button {
+                            if reduceMotion {
+                                selectedCurrency = ccy
+                            } else {
+                                withAnimation(DesignTokens.Motion.quick) {
+                                    selectedCurrency = ccy
+                                }
+                            }
+                        } label: {
+                            Text(ccy == "ALL" ? "All" : ccy)
+                                .font(DesignTokens.Typography.caption.weight(.semibold))
+                                .foregroundStyle(isActive ? theme.onAccent : theme.textSecondary)
+                                .lineLimit(1)
+                                .padding(.horizontal, DesignTokens.Spacing.sm)
+                                .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                                .background(isActive ? theme.accent : theme.surface, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(isActive ? .isSelected : [])
+                    }
+                }
+            }
+
+            // Source & Pre-News Queue Metadata Strip
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                Text("Feed: \(coordinator.calendarSourceLabel)")
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(theme.textTertiary)
+                    .lineLimit(1)
+                Spacer(minLength: DesignTokens.Spacing.xs)
+                Text("\(coordinator.scheduledPreNewsCount) pre-news alerts")
+                    .font(DesignTokens.Typography.compactValue)
+                    .foregroundStyle(theme.accent)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, DesignTokens.Spacing.xxs)
+
+            // Calendar List / Loading / Empty
+            LazyVStack(spacing: DesignTokens.Spacing.sm) {
+                if coordinator.isScanning && coordinator.calendarEvents.isEmpty {
+                    ForEach(0..<3, id: \.self) { _ in
+                        skeletonCard
+                    }
+                } else if filteredCalendar.isEmpty {
+                    if !coordinator.calendarEvents.isEmpty {
+                        emptyStateCard(
+                            icon: "line.3.horizontal.decrease.circle",
+                            title: "No Matching Macro Events",
+                            message: "Adjust your impact, currency, or search filter to view scheduled releases.",
+                            actionTitle: "Reset Filters"
+                        ) {
+                            impactFilter = .low
+                            selectedCurrency = "ALL"
+                            searchQuery = ""
                         }
                     } else {
-                        // Strict rule: non-exact timeMode displays date only & suppresses countdown
-                        Text(ev.scheduledDate.formatted(date: .abbreviated, time: .omitted))
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(palette.tertiaryInk)
-                        Text(ev.timeMode.rawValue.uppercased())
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(palette.tertiaryInk)
-                    }
-                }
-            }
-
-            // Actual / Forecast / Previous numeric strip (nil stays "—", NEVER 0)
-            HStack(spacing: 8) {
-                macroValCell("ACTUAL", formatMacroNumber(ev.actual, unit: ev.unit, multiplier: ev.multiplier), accent: ev.isPublished ? palette.primaryInk : palette.tertiaryInk)
-                macroValCell("FORECAST", formatMacroNumber(ev.forecast, unit: ev.unit, multiplier: ev.multiplier), accent: palette.secondaryInk)
-                macroValCell("PREVIOUS", formatMacroNumber(ev.revisedPrevious ?? ev.previous, unit: ev.unit, multiplier: ev.multiplier), accent: palette.tertiaryInk)
-            }
-
-            if let surp = surprise {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(surp.summaryLine)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(palette.champagneGold)
-                        Spacer()
-                        Text(String(format: "%+.1f%%", surp.surprisePercent))
-                            .font(.caption2.weight(.bold).monospacedDigit())
-                            .foregroundStyle(surp.currencyStance == .hawkish ? palette.longEmerald : (surp.currencyStance == .dovish ? palette.shortCrimson : palette.secondaryInk))
-                    }
-                    if surp.isInPostNewsWhipsawWindow {
-                        Label("Whipsaw Caution: first 5 minutes post-release — wait for closed confirmation bar.", systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption2)
-                            .foregroundStyle(palette.trapAmber)
-                    }
-                }
-                .padding(8)
-                .background(palette.elevatedSurface.opacity(0.75), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            } else if !ev.supportsActualRelease {
-                Text("Schedule fallback (Forex Factory): powers Pre-News Shield; actual prints require biquote.io.")
-                    .font(.system(size: 10))
-                    .foregroundStyle(palette.tertiaryInk)
-            }
-
-            HStack {
-                Label("Analyze Market Direction & Trade Setup", systemImage: "scope")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(palette.champagneGold)
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(palette.tertiaryInk)
-            }
-            .padding(.top, 2)
-        }
-        .padding(12)
-        .institutionalCard(
-            palette: palette,
-            accentBorder: coordinator.highlightedNewsEventID == ev.id ? palette.champagneGold : nil
-        )
-        .contentShape(Rectangle())
-        .onTapGesture {
-            selectedAnalysisTarget = .event(ev)
-        }
-    }
-
-    private var breakingRadarContent: some View {
-        ScrollView {
-            LazyVStack(spacing: 10) {
-                // Crypto Fear & Greed Gauge (strictly Crypto-only)
-                if coordinator.settings.payload.enabledMarkets.contains(.crypto),
-                   let fg = coordinator.fearGreed {
-                    HStack(spacing: 12) {
-                        ZStack {
-                            Circle()
-                                .stroke(palette.border, lineWidth: 4)
-                            Circle()
-                                .trim(from: 0, to: CGFloat(max(0, min(100, fg.value))) / 100.0)
-                                .stroke(fg.value >= 60 ? palette.longEmerald : (fg.value <= 40 ? palette.shortCrimson : palette.champagneGold), style: StrokeStyle(lineWidth: 4, lineCap: .round))
-                                .rotationEffect(.degrees(-90))
-                            Text("\(fg.value)")
-                                .font(.caption.weight(.bold).monospacedDigit())
-                                .foregroundStyle(palette.primaryInk)
+                        emptyStateCard(
+                            icon: "calendar.badge.clock",
+                            title: "No Macro Events Loaded",
+                            message: "Run a live scan to fetch scheduled economic releases from biquote.io with cached Forex Factory fallback.",
+                            actionTitle: "Run Live Scan"
+                        ) {
+                            Task { await coordinator.scanAllMarkets() }
                         }
-                        .frame(width: 44, height: 44)
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text("Crypto Fear & Greed Index")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(palette.secondaryInk)
-                                Text("CRYPTO ONLY")
-                                    .font(.system(size: 8, weight: .bold))
-                                    .foregroundStyle(palette.champagneGold)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 2)
-                                    .background(palette.champagneGold.opacity(0.14), in: Capsule())
-                            }
-                            Text(fg.classification)
-                                .font(.subheadline.weight(.bold))
-                                .foregroundStyle(palette.primaryInk)
-                            Text("Source: \(fg.source)")
-                                .font(.caption2)
-                                .foregroundStyle(palette.tertiaryInk)
-                        }
-                        Spacer()
                     }
-                    .padding(12)
-                    .institutionalCard(palette: palette)
-                }
-
-                if coordinator.breakingNews.isEmpty {
-                    emptyCard(
-                        icon: "newspaper",
-                        title: "No Breaking Headlines Loaded",
-                        body: "Pull to refresh or run a scan to load live headlines from cryptocurrency.cv, biquote.io, RSS wires, and optional Finnhub."
-                    )
                 } else {
-                    ForEach(coordinator.breakingNews) { item in
-                        newsCard(item)
+                    let nowEpoch = Date().timeIntervalSince1970
+                    ForEach(filteredCalendar) { ev in
+                        calendarEventCard(ev, nowEpoch: nowEpoch)
+                            .id(ev.id)
                     }
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.bottom, 16)
-        }
-        .refreshable {
-            await coordinator.scanAllMarkets()
         }
     }
 
-    private func newsCard(_ item: BreakingNewsItem) -> some View {
-        let sentColor: Color = {
-            switch item.sentiment {
-            case .bullish: return palette.longEmerald
-            case .bearish: return palette.shortCrimson
-            case .volatileNeutral: return palette.trapAmber
+    /// Decluttered Calendar Event Card (≤ 3 data points: Event + Impact, Time/Countdown, Actual/Forecast/Previous).
+    /// Full surprise analysis, pair direction, and trade setup open in `NewsTradeAnalysisSheet`.
+    private func calendarEventCard(_ ev: EconomicEvent, nowEpoch: TimeInterval) -> some View {
+        let surprise = MacroSurpriseEngine.evaluateSurprise(event: ev, nowEpochSeconds: nowEpoch)
+        let isHighlighted = (coordinator.highlightedNewsEventID == ev.id)
+        let impactVisual: (icon: String, color: Color) = {
+            switch ev.importance {
+            case .high: return ("exclamationmark.circle.fill", theme.negative)
+            case .medium: return ("minus.circle.fill", theme.warning)
+            case .low: return ("circle.fill", theme.textTertiary)
             }
         }()
 
-        return VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Text(item.sentiment.rawValue.uppercased())
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(sentColor)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(sentColor.opacity(0.14), in: Capsule())
+        return Button {
+            selectedAnalysisTarget = .event(ev)
+        } label: {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+                // Data Point 1 (Identity + Impact) & Data Point 2 (Exact Time / Countdown)
+                HStack(alignment: .top, spacing: DesignTokens.Spacing.sm) {
+                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                        HStack(spacing: DesignTokens.Spacing.xs) {
+                            Label("\(ev.currency) · \(ev.importance.rawValue.uppercased())", systemImage: impactVisual.icon)
+                                .font(DesignTokens.Typography.caption.weight(.semibold))
+                                .foregroundStyle(impactVisual.color)
+                                .lineLimit(1)
 
-                Text(item.source)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(palette.secondaryInk)
+                            if ev.hasRevision {
+                                Text("Revised")
+                                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                                    .foregroundStyle(theme.accent)
+                                    .padding(.horizontal, DesignTokens.Spacing.xs)
+                                    .padding(.vertical, 2)
+                                    .background(theme.accentSubtle, in: Capsule())
+                            }
+                        }
 
-                Spacer()
+                        Text(ev.name)
+                            .font(DesignTokens.Typography.primaryLabel)
+                            .foregroundStyle(theme.textPrimary)
+                            .multilineTextAlignment(.leading)
+                            .lineLimit(2)
+                    }
 
-                Text(
-                    TimeDisplayFormatter.formatShortTime(
-                        epochSeconds: item.publishedEpochSeconds,
-                        use24Hour: coordinator.settings.payload.use24HourTime,
-                        useUTC: coordinator.settings.payload.useUTCTimeZone
-                    )
-                )
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(palette.tertiaryInk)
-            }
+                    Spacer(minLength: DesignTokens.Spacing.xs)
 
-            Text(item.title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(palette.primaryInk)
-                .multilineTextAlignment(.leading)
+                    VStack(alignment: .trailing, spacing: 2) {
+                        if ev.isExactClock {
+                            Text(
+                                TimeDisplayFormatter.formatDateTime(
+                                    epochSeconds: ev.scheduledEpochSeconds,
+                                    use24Hour: coordinator.settings.payload.use24HourTime,
+                                    useUTC: coordinator.settings.payload.useUTCTimeZone
+                                )
+                            )
+                            .font(DesignTokens.Typography.compactValue)
+                            .foregroundStyle(theme.textSecondary)
+                            .lineLimit(1)
 
-            if !item.affectedAssets.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 5) {
-                        ForEach(item.affectedAssets, id: \.self) { sym in
-                            Text(sym)
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(palette.secondaryInk)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(palette.elevatedSurface, in: Capsule())
+                            if !ev.isPublished && ev.scheduledEpochSeconds > nowEpoch {
+                                let mins = Int(ceil((ev.scheduledEpochSeconds - nowEpoch) / 60.0))
+                                Text(mins < 120 ? "in \(mins)m" : "in \(mins / 60)h \(mins % 60)m")
+                                    .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                                    .foregroundStyle(theme.accent)
+                                    .lineLimit(1)
+                            }
+                        } else {
+                            // Strict invariant: non-exact timeMode shows date only & suppresses countdown
+                            Text(ev.scheduledDate.formatted(date: .abbreviated, time: .omitted))
+                                .font(DesignTokens.Typography.compactValue)
+                                .foregroundStyle(theme.textTertiary)
+                                .lineLimit(1)
+                            Text(ev.timeMode.rawValue.uppercased())
+                                .font(DesignTokens.Typography.caption)
+                                .foregroundStyle(theme.textTertiary)
+                                .lineLimit(1)
                         }
                     }
                 }
-            }
 
-            if let note = item.aiImpactNote {
-                Text(note)
-                    .font(.caption2)
-                    .foregroundStyle(palette.champagneGold)
-            }
+                // Data Point 3: Actual / Forecast / Previous Numeric Strip (nil stays "—", NEVER 0)
+                HStack(spacing: DesignTokens.Spacing.xs) {
+                    macroValueColumn(
+                        title: "Actual",
+                        value: formatMacroNumber(ev.actual, unit: ev.unit, multiplier: ev.multiplier),
+                        color: ev.isPublished ? theme.textPrimary : theme.textTertiary
+                    )
+                    Divider()
+                        .frame(height: 28)
+                        .overlay(theme.hairline)
+                    macroValueColumn(
+                        title: "Forecast",
+                        value: formatMacroNumber(ev.forecast, unit: ev.unit, multiplier: ev.multiplier),
+                        color: theme.textSecondary
+                    )
+                    Divider()
+                        .frame(height: 28)
+                        .overlay(theme.hairline)
+                    macroValueColumn(
+                        title: "Previous",
+                        value: formatMacroNumber(ev.revisedPrevious ?? ev.previous, unit: ev.unit, multiplier: ev.multiplier),
+                        color: theme.textTertiary
+                    )
+                }
+                .padding(.horizontal, DesignTokens.Spacing.sm)
+                .padding(.vertical, DesignTokens.Spacing.sm)
+                .background(
+                    theme.surfaceElevated,
+                    in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
+                )
 
-            HStack {
-                Label("Analyze Direction & News+Math Setup", systemImage: "scope")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(palette.champagneGold)
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(palette.tertiaryInk)
+                // Active 5-minute post-news whipsaw safety warning (only when live)
+                if let surp = surprise, surp.isInPostNewsWhipsawWindow {
+                    Label("Whipsaw window active — wait for closed confirmation bar", systemImage: "exclamationmark.triangle.fill")
+                        .font(DesignTokens.Typography.caption.weight(.semibold))
+                        .foregroundStyle(theme.warning)
+                        .lineLimit(2)
+                }
             }
-            .padding(.top, 2)
+            .padding(DesignTokens.Spacing.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
+            .overlay {
+                if isHighlighted {
+                    RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                        .strokeBorder(theme.accent, lineWidth: 2.0)
+                }
+            }
         }
-        .padding(12)
-        .institutionalCard(palette: palette)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            selectedAnalysisTarget = .article(item)
-        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("Opens macro direction and trade analysis")
     }
 
-    private func macroValCell(_ title: String, _ value: String, accent: Color) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+    private func macroValueColumn(title: String, value: String, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
             Text(title)
-                .font(.system(size: 9, weight: .bold))
-                .foregroundStyle(palette.tertiaryInk)
+                .font(DesignTokens.Typography.caption)
+                .foregroundStyle(theme.textSecondary)
+                .lineLimit(1)
             Text(value)
-                .font(.caption.weight(.bold).monospacedDigit())
-                .foregroundStyle(accent)
+                .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                .foregroundStyle(color)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(7)
-        .background(palette.elevatedSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
+
+    // MARK: - 2. Breaking Radar Section
+
+    private var breakingRadarSection: some View {
+        LazyVStack(spacing: DesignTokens.Spacing.sm) {
+            // Crypto Fear & Greed Card (strictly Crypto-only)
+            if coordinator.settings.payload.enabledMarkets.contains(.crypto),
+               let fg = coordinator.fearGreed {
+                fearGreedCard(fg)
+            }
+
+            if coordinator.isScanning && coordinator.breakingNews.isEmpty {
+                ForEach(0..<3, id: \.self) { _ in
+                    skeletonCard
+                }
+            } else if filteredNews.isEmpty {
+                if !coordinator.breakingNews.isEmpty {
+                    emptyStateCard(
+                        icon: "magnifyingglass",
+                        title: "No Matching Headlines",
+                        message: "No headlines matched \"\(searchQuery)\". Clear search to view all live news.",
+                        actionTitle: "Clear Search"
+                    ) {
+                        searchQuery = ""
+                    }
+                } else {
+                    emptyStateCard(
+                        icon: "newspaper",
+                        title: "No Breaking Headlines Loaded",
+                        message: "Run a live scan or pull to refresh to load headlines from live market wires.",
+                        actionTitle: "Run Live Scan"
+                    ) {
+                        Task { await coordinator.scanAllMarkets() }
+                    }
+                }
+            } else {
+                ForEach(filteredNews) { item in
+                    newsCard(item)
+                }
+            }
+        }
+    }
+
+    private func fearGreedCard(_ fg: FearGreedSnapshot) -> some View {
+        let gaugeColor: Color = fg.value >= 60 ? theme.positive : (fg.value <= 40 ? theme.negative : theme.accent)
+        return HStack(spacing: DesignTokens.Spacing.sm) {
+            ZStack {
+                Circle()
+                    .stroke(theme.hairline, lineWidth: 4)
+                Circle()
+                    .trim(from: 0, to: CGFloat(max(0, min(100, fg.value))) / 100.0)
+                    .stroke(gaugeColor, style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                Text("\(fg.value)")
+                    .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                    .foregroundStyle(theme.textPrimary)
+            }
+            .frame(width: 44, height: 44)
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Crypto Fear & Greed")
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(theme.textSecondary)
+                Text(fg.classification)
+                    .font(DesignTokens.Typography.primaryLabel)
+                    .foregroundStyle(theme.textPrimary)
+            }
+
+            Spacer(minLength: DesignTokens.Spacing.xs)
+
+            Text("Crypto Only")
+                .font(DesignTokens.Typography.caption.weight(.semibold))
+                .foregroundStyle(theme.accent)
+                .padding(.horizontal, DesignTokens.Spacing.xs)
+                .padding(.vertical, DesignTokens.Spacing.xxs)
+                .background(theme.accentSubtle, in: Capsule())
+        }
+        .padding(DesignTokens.Spacing.md)
+        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Crypto Fear and Greed Index, \(fg.value), \(fg.classification)")
+    }
+
+    /// Decluttered Breaking News Card (≤ 3 data points: Sentiment + Source, Headline, Time + Primary Asset).
+    /// Full affected assets, AI impact note, and News+Math setup open in `NewsTradeAnalysisSheet`.
+    private func newsCard(_ item: BreakingNewsItem) -> some View {
+        let sentimentVisual: (icon: String, color: Color) = {
+            switch item.sentiment {
+            case .bullish: return ("arrow.up.right", theme.positive)
+            case .bearish: return ("arrow.down.right", theme.negative)
+            case .volatileNeutral: return ("bolt.fill", theme.warning)
+            }
+        }()
+        let timeText = TimeDisplayFormatter.formatShortTime(
+            epochSeconds: item.publishedEpochSeconds,
+            use24Hour: coordinator.settings.payload.use24HourTime,
+            useUTC: coordinator.settings.payload.useUTCTimeZone
+        )
+
+        return Button {
+            selectedAnalysisTarget = .article(item)
+        } label: {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                // Data Point 1: Sentiment + Source | Time
+                HStack(spacing: DesignTokens.Spacing.xs) {
+                    Label(item.sentiment.rawValue.uppercased(), systemImage: sentimentVisual.icon)
+                        .font(DesignTokens.Typography.caption.weight(.semibold))
+                        .foregroundStyle(sentimentVisual.color)
+                        .padding(.horizontal, DesignTokens.Spacing.xs)
+                        .padding(.vertical, DesignTokens.Spacing.xxs)
+                        .background(sentimentVisual.color.opacity(0.14), in: Capsule())
+                        .lineLimit(1)
+
+                    Text(item.source)
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(theme.textSecondary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: DesignTokens.Spacing.xs)
+
+                    Text(timeText)
+                        .font(DesignTokens.Typography.compactValue)
+                        .foregroundStyle(theme.textTertiary)
+                        .lineLimit(1)
+                }
+
+                // Data Point 2: Headline
+                Text(item.title)
+                    .font(DesignTokens.Typography.primaryLabel)
+                    .foregroundStyle(theme.textPrimary)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(3)
+
+                // Data Point 3: Compact Affected Asset Tag(s) + Disclosure Chevron
+                HStack(spacing: DesignTokens.Spacing.xs) {
+                    if !item.affectedAssets.isEmpty {
+                        ForEach(item.affectedAssets.prefix(2), id: \.self) { sym in
+                            Text(sym)
+                                .font(DesignTokens.Typography.compactValue)
+                                .foregroundStyle(theme.textSecondary)
+                                .padding(.horizontal, DesignTokens.Spacing.xs)
+                                .padding(.vertical, DesignTokens.Spacing.xxs)
+                                .background(theme.surfaceElevated, in: Capsule())
+                        }
+                        if item.affectedAssets.count > 2 {
+                            Text("+\(item.affectedAssets.count - 2)")
+                                .font(DesignTokens.Typography.compactValue)
+                                .foregroundStyle(theme.textTertiary)
+                        }
+                    } else {
+                        Text("Tap for trade impact analysis")
+                            .font(DesignTokens.Typography.caption)
+                            .foregroundStyle(theme.textSecondary)
+                    }
+
+                    Spacer(minLength: DesignTokens.Spacing.xs)
+
+                    Image(systemName: "chevron.right")
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(theme.textTertiary)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(DesignTokens.Spacing.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("Opens breaking news trade analysis")
+    }
+
+    // MARK: - Shared States (Error, Loading Skeleton, Empty)
+
+    private func scanErrorBanner(message: String) -> some View {
+        HStack(spacing: DesignTokens.Spacing.sm) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(DesignTokens.Typography.body)
+                .foregroundStyle(theme.negative)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Last Feed Refresh Failed")
+                    .font(DesignTokens.Typography.secondary.weight(.semibold))
+                    .foregroundStyle(theme.textPrimary)
+                Text(message)
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(theme.textSecondary)
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: DesignTokens.Spacing.xs)
+
+            Button {
+                Task { await coordinator.scanAllMarkets() }
+            } label: {
+                Text("Retry Scan")
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                    .foregroundStyle(theme.onAccent)
+                    .padding(.horizontal, DesignTokens.Spacing.sm)
+                    .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                    .background(theme.accent, in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(DesignTokens.Spacing.sm)
+        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.inner)
+    }
+
+    private var skeletonCard: some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+            HStack {
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.micro, style: .continuous)
+                    .fill(theme.surfaceElevated)
+                    .frame(width: 110, height: 16)
+                Spacer()
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.micro, style: .continuous)
+                    .fill(theme.surfaceElevated)
+                    .frame(width: 64, height: 16)
+            }
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.micro, style: .continuous)
+                .fill(theme.surfaceElevated)
+                .frame(height: 20)
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
+                .fill(theme.surfaceElevated)
+                .frame(height: 48)
+        }
+        .padding(DesignTokens.Spacing.md)
+        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
+        .nativeShimmer()
+    }
+
+    private func emptyStateCard(
+        icon: String,
+        title: String,
+        message: String,
+        actionTitle: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        VStack(spacing: DesignTokens.Spacing.sm) {
+            Image(systemName: icon)
+                .font(.title)
+                .foregroundStyle(theme.accent)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(DesignTokens.Typography.sectionTitle)
+                .foregroundStyle(theme.textPrimary)
+                .multilineTextAlignment(.center)
+            Text(message)
+                .font(DesignTokens.Typography.secondary)
+                .foregroundStyle(theme.textSecondary)
+                .multilineTextAlignment(.center)
+            Button(action: action) {
+                Text(actionTitle)
+                    .font(DesignTokens.Typography.secondary.weight(.semibold))
+                    .foregroundStyle(theme.onAccent)
+                    .padding(.horizontal, DesignTokens.Spacing.lg)
+                    .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                    .background(theme.accent, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .padding(.top, DesignTokens.Spacing.xxs)
+        }
+        .padding(DesignTokens.Spacing.xl)
+        .frame(maxWidth: .infinity)
+        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
+    }
+
+    // MARK: - Null-Safe Macro Number Formatter (nil -> "—", NEVER 0)
 
     private func formatMacroNumber(_ val: Double?, unit: String?, multiplier: String?) -> String {
         guard let val else { return "—" }
@@ -475,18 +690,5 @@ public struct NewsCalendarTabView: View {
             return String(format: "%.0f%@", val, suffix)
         }
         return String(format: "%.2f%@", val, suffix)
-    }
-
-    private func emptyCard(icon: String, title: String, body: String) -> some View {
-        VStack(spacing: 10) {
-            Image(systemName: icon)
-                .font(.title2)
-                .foregroundStyle(palette.champagneGold)
-            Text(title).font(.headline).foregroundStyle(palette.primaryInk)
-            Text(body).font(.caption).foregroundStyle(palette.secondaryInk).multilineTextAlignment(.center)
-        }
-        .padding(24)
-        .frame(maxWidth: .infinity)
-        .institutionalCard(palette: palette)
     }
 }
