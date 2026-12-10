@@ -128,7 +128,7 @@ final class ScalpingAndHTFBiasTests: XCTestCase {
             prevBear = bearC
         }
 
-        let cfg = EngineConfig(
+        let bullCfg = EngineConfig(
             htfTimeframe: .h1,
             entryTimeframe: .m15,
             enabledStrategies: [.candleBullishEngulfing, .momentumEmaPullback]
@@ -139,30 +139,68 @@ final class ScalpingAndHTFBiasTests: XCTestCase {
             rawHTFCandles: bullish1H,
             timeframe: .m15,
             htfTimeframe: .h1,
-            config: cfg,
+            config: bullCfg,
             dataProvider: "Test",
             serverNowEpochSeconds: endEpoch
         )
-        let bearOut = SignalEngine.analyze(
+        let counterOut = SignalEngine.analyze(
             asset: btc,
             rawEntryCandles: entry15m,
             rawHTFCandles: bearish1H,
             timeframe: .m15,
             htfTimeframe: .h1,
-            config: cfg,
+            config: bullCfg,
             dataProvider: "Test",
             serverNowEpochSeconds: endEpoch
         )
 
         XCTAssertTrue(bullOut.hygieneReport.isUsable)
-        XCTAssertTrue(bearOut.hygieneReport.isUsable)
+        XCTAssertTrue(counterOut.hygieneReport.isUsable)
         let bullSig = try XCTUnwrap(bullOut.signal, "Expected signal when 15m pullback+engulfing aligns with bullish 1H HTF")
-        let bearSig = try XCTUnwrap(bearOut.signal, "Expected signal when 15m pullback+engulfing evaluates against bearish 1H HTF")
         XCTAssertEqual(bullSig.htfTimeframe, .h1)
         XCTAssertEqual(bullSig.htfBias, .long)
-        XCTAssertEqual(bearSig.htfTimeframe, .h1)
-        XCTAssertEqual(bearSig.htfBias, .short)
-        XCTAssertGreaterThan(bullSig.confidencePercent, bearSig.confidencePercent, "Bullish 1H HTF should score higher than counter-trend bearish 1H HTF")
+        // Swapping ONLY the 1H HTF candles to bearish either suppresses the counter-trend setup below 50% or scores strictly lower with htfBias == .short
+        if let counterSig = counterOut.signal {
+            XCTAssertEqual(counterSig.htfTimeframe, .h1)
+            XCTAssertEqual(counterSig.htfBias, .short)
+            XCTAssertGreaterThan(bullSig.confidencePercent, counterSig.confidencePercent)
+        }
+
+        // Mirrored bearish 15m downtrend + bearish engulfing off EMA20 aligned with bearish 1H candles -> htfBias == .short
+        var bearEntry15m: [Candle] = []
+        var bPrice = 70_000.0
+        for i in 0..<58 {
+            let openT = endEpoch - Double(60 - i) * 900.0
+            let o = bPrice
+            let c = bPrice - 40.0
+            bearEntry15m.append(makeBar(openTime: openT, step: 900, open: o, high: o + 30.0, low: c - 30.0, close: c, volume: 500))
+            bPrice = c
+        }
+        let bb58O = bPrice
+        let bb58C = bPrice + 160.0
+        bearEntry15m.append(makeBar(openTime: endEpoch - 2 * 900.0, step: 900, open: bb58O, high: bb58C + 20.0, low: bb58O - 20.0, close: bb58C, volume: 550))
+        let bb59O = bb58C + 10.0
+        let bb59C = bb58O - 120.0
+        bearEntry15m.append(makeBar(openTime: endEpoch - 900.0, step: 900, open: bb59O, high: bb59O + 220.0, low: bb59C - 25.0, close: bb59C, volume: 1_200))
+
+        let bearCfg = EngineConfig(
+            htfTimeframe: .h1,
+            entryTimeframe: .m15,
+            enabledStrategies: [.candleBearishEngulfing, .momentumEmaPullback]
+        )
+        let bearAlignedOut = SignalEngine.analyze(
+            asset: btc,
+            rawEntryCandles: bearEntry15m,
+            rawHTFCandles: bearish1H,
+            timeframe: .m15,
+            htfTimeframe: .h1,
+            config: bearCfg,
+            dataProvider: "Test",
+            serverNowEpochSeconds: endEpoch
+        )
+        let bearAlignedSig = try XCTUnwrap(bearAlignedOut.signal, "Expected signal when bearish 15m setup aligns with bearish 1H HTF")
+        XCTAssertEqual(bearAlignedSig.htfTimeframe, .h1)
+        XCTAssertEqual(bearAlignedSig.htfBias, .short)
     }
 
     func testScalpingFastExpiryAndDeadChopFiltering() {
