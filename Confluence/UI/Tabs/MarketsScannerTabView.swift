@@ -163,7 +163,7 @@ public struct MarketsScannerTabView: View {
                 .padding(.top, DesignTokens.Spacing.xs)
                 .padding(.bottom, DesignTokens.Spacing.lg)
             }
-            .background(theme.canvas.ignoresSafeArea())
+            .themedCanvasBackground()
             .refreshable {
                 await coordinator.scanAllMarkets()
             }

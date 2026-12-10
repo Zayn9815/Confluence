@@ -288,7 +288,7 @@ public struct StatsCalibrationTabView: View {
                     }
                 }
             }
-            .background(theme.canvas.ignoresSafeArea())
+            .themedCanvasBackground()
             .navigationTitle(activeTab == .journal ? "Signal Journal" : "Calibration Stats")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {

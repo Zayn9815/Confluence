@@ -659,7 +659,7 @@ public struct SignalCardView: View {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
                 HStack(alignment: .center, spacing: DesignTokens.Spacing.xs) {
                     Text(signal.symbol)
-                        .font(DesignTokens.Typography.sectionTitle)
+                        .font(theme.sectionTitleFont)
                         .foregroundStyle(theme.textPrimary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)

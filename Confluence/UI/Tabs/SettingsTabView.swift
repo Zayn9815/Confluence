@@ -115,7 +115,7 @@ public struct SettingsTabView: View {
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
-            .background(theme.canvas.ignoresSafeArea())
+            .themedCanvasBackground()
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {

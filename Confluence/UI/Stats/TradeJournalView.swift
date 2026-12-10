@@ -303,7 +303,7 @@ public struct TradeJournalView: View {
             .padding(.top, DesignTokens.Spacing.xs)
             .padding(.bottom, DesignTokens.Spacing.lg)
         }
-        .background(theme.canvas.ignoresSafeArea())
+        .themedCanvasBackground()
         .onAppear {
             coordinator.acquireActivePositionsLiveFeed()
         }
