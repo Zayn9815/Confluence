@@ -38,7 +38,8 @@ public struct ConfluenceRootView: View {
             colorScheme: effectiveColorScheme,
             pureBlackOLED: coordinator.settings.payload.usePureBlackAMOLED,
             colorBlindSafe: coordinator.settings.payload.useColorBlindSafePalette,
-            increaseContrast: colorSchemeContrast == .increased
+            increaseContrast: colorSchemeContrast == .increased,
+            themePreset: coordinator.settings.payload.terminalThemePreset
         )
     }
 

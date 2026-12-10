@@ -367,25 +367,25 @@ public struct ConfluencePalette: Sendable {
             ? (isLight ? 0x9A6700 : 0xE69F00)
             : (isLight ? 0xA14B08 : 0xF5B942)
 
-        // Preset accent color (WCAG AA light gold #85600E >= 5.3:1 on white)
+        // Preset accent color (balanced for iOS 27 Liquid Glass, WCAG AA verified)
         let accentHex: UInt32
         switch themePreset {
         case .opalLiquidGlass:
-            accentHex = isLight ? 0x4652DF : 0x60A5FA
+            accentHex = isLight ? 0x4652DF : 0x7AA2FF
         case .prismAurora:
-            accentHex = isLight ? 0x4652DF : 0x38BDF8
+            accentHex = isLight ? 0x4652DF : 0x5CC8FF
         case .champagneObsidian:
             accentHex = isLight ? 0x85600E : 0xE6BE68
         case .emeraldDesk:
-            accentHex = isLight ? 0x0F766E : 0x2DD4BF
+            accentHex = isLight ? 0x0F766E : 0x34D399
         case .midnightCobalt:
             accentHex = isLight ? 0x1D4ED8 : 0x60A5FA
         case .ivoryInstitutional:
-            accentHex = isLight ? 0x85600E : 0xF5D68E
+            accentHex = isLight ? 0x85600E : 0xE6C47A
         }
 
         let mutedSlateHex: UInt32 = themePreset.isLiquidGlassModern
-            ? (isLight ? 0x0284C7 : 0x38BDF8)
+            ? (isLight ? 0x0284C7 : 0x5CC8FF)
             : (isLight ? 0x475569 : 0x94A3B8)
         let longColor = Color(hex: longHex)
         let shortColor = Color(hex: shortHex)
@@ -394,12 +394,13 @@ public struct ConfluencePalette: Sendable {
         let mutedSlate = Color(hex: mutedSlateHex)
 
         // Adaptive ink on filled accent / destructive pills (WCAG 2.1 AA >= 4.5:1 across dark/light & Okabe-Ito)
-        let onAccentInk: Color = isLight ? .white : (themePreset.isLiquidGlassModern ? Color(hex: 0x060812) : Color(hex: 0x06080D))
+        let onAccentInk: Color = isLight ? .white : Color(hex: 0x06080D)
         let onDestructiveInk: Color = isLight ? .white : Color(hex: 0x06080D)
 
-        // Surface hierarchy by light / OLED / preset
+        // Surface hierarchy by light / OLED / preset (clear canvas -> card -> elevated tonal separation)
         let canvasHex: UInt32
         let surfaceHex: UInt32
+        let chartSurfaceHex: UInt32
         let elevatedHex: UInt32
         let modalHex: UInt32
         let primaryInkHex: UInt32
@@ -411,121 +412,126 @@ public struct ConfluencePalette: Sendable {
             case .opalLiquidGlass, .prismAurora:
                 canvasHex = 0xF4F7FC
                 surfaceHex = 0xFFFFFF
-                elevatedHex = increaseContrast ? 0xDCE6F5 : 0xECF2FA
+                elevatedHex = increaseContrast ? 0xDCE6F5 : 0xE8EFFA
                 modalHex = 0xFFFFFF
             case .ivoryInstitutional:
                 canvasHex = 0xF5F2EB
                 surfaceHex = 0xFFFDF9
-                elevatedHex = increaseContrast ? 0xE2DDD0 : 0xECE8DE
+                elevatedHex = increaseContrast ? 0xDFD9C9 : 0xEAE4D7
                 modalHex = 0xFFFDF9
             case .emeraldDesk:
                 canvasHex = 0xF1F6F4
                 surfaceHex = 0xFFFFFF
-                elevatedHex = increaseContrast ? 0xD9E8E2 : 0xE6F0EC
+                elevatedHex = increaseContrast ? 0xD5E6DF : 0xE3EFEA
                 modalHex = 0xFFFFFF
             case .midnightCobalt:
                 canvasHex = 0xF1F4FA
                 surfaceHex = 0xFFFFFF
-                elevatedHex = increaseContrast ? 0xD8E2F2 : 0xE7EDF8
+                elevatedHex = increaseContrast ? 0xD5E0F2 : 0xE3EAF6
                 modalHex = 0xFFFFFF
             case .champagneObsidian:
                 canvasHex = 0xF6F3EC
-                surfaceHex = 0xFFFDF9
-                elevatedHex = increaseContrast ? 0xE4DFD4 : 0xEFECE4
-                modalHex = 0xFFFDF9
+                surfaceHex = 0xFFFFFF
+                elevatedHex = increaseContrast ? 0xE1DBD0 : 0xECE7DC
+                modalHex = 0xFFFFFF
             }
+            chartSurfaceHex = surfaceHex
             primaryInkHex = 0x0B1120
             secondaryInkHex = increaseContrast ? 0x1F2937 : 0x475569
-            // WCAG 2.1 AA Light tertiaryInk (#526075 >= 5.5:1 on #F4F7FC & #ECF2FA)
+            // WCAG 2.1 AA Light tertiaryInk (#526075 >= 5.5:1 on light canvases)
             tertiaryInkHex = increaseContrast ? 0x374151 : 0x526075
         } else if isOLED {
             canvasHex = 0x000000
-            surfaceHex = 0x090C11
-            elevatedHex = 0x121721
-            modalHex = 0x07090D
-            primaryInkHex = 0xF8F5EE
+            surfaceHex = 0x0E1117
+            chartSurfaceHex = 0x0E1117
+            elevatedHex = 0x181E28
+            modalHex = 0x090C11
+            primaryInkHex = 0xF8FAFC
             secondaryInkHex = increaseContrast ? 0xCBD5E1 : 0xA8B3C5
-            // WCAG 2.1 AA Dark tertiaryInk (#8490A4 >= 5.6:1 on #090C11 & #000000)
+            // WCAG 2.1 AA Dark tertiaryInk
             tertiaryInkHex = increaseContrast ? 0xA8B5C9 : 0x8490A4
         } else {
             switch themePreset {
-            case .opalLiquidGlass, .prismAurora:
+            case .opalLiquidGlass:
+                canvasHex = 0x070A14
+                surfaceHex = 0x12182B
+                chartSurfaceHex = 0x12182B
+                elevatedHex = 0x1C2540
+                modalHex = 0x0D1222
+            case .prismAurora:
                 canvasHex = 0x060812
-                surfaceHex = 0x101628
-                elevatedHex = 0x1A2340
-                modalHex = 0x0B1020
+                surfaceHex = 0x11182C
+                chartSurfaceHex = 0x11182C
+                elevatedHex = 0x1B2542
+                modalHex = 0x0C1120
             case .champagneObsidian:
                 canvasHex = 0x040507
-                surfaceHex = 0x0B0E14
-                elevatedHex = 0x141923
-                modalHex = 0x090C12
+                surfaceHex = 0x0F131B
+                chartSurfaceHex = 0x0B0E14
+                elevatedHex = 0x181F2C
+                modalHex = 0x0B0E15
             case .emeraldDesk:
-                canvasHex = 0x050E0B
-                surfaceHex = 0x0B1714
-                elevatedHex = 0x13241F
-                modalHex = 0x081310
+                canvasHex = 0x050D0B
+                surfaceHex = 0x0F1D19
+                chartSurfaceHex = 0x0F1D19
+                elevatedHex = 0x182C26
+                modalHex = 0x0A1512
             case .midnightCobalt:
                 canvasHex = 0x060A14
-                surfaceHex = 0x0D1525
-                elevatedHex = 0x152036
-                modalHex = 0x0A1120
+                surfaceHex = 0x101A2E
+                chartSurfaceHex = 0x101A2E
+                elevatedHex = 0x1A2844
+                modalHex = 0x0B1222
             case .ivoryInstitutional:
-                canvasHex = 0x0E0D0A
-                surfaceHex = 0x171511
-                elevatedHex = 0x221F19
-                modalHex = 0x14120E
+                canvasHex = 0x0D0C0A
+                surfaceHex = 0x181612
+                chartSurfaceHex = 0x181612
+                elevatedHex = 0x24201A
+                modalHex = 0x13110E
             }
-            primaryInkHex = themePreset.isLiquidGlassModern ? 0xF8FAFC : 0xF8F5EE
+            primaryInkHex = 0xF8FAFC
             secondaryInkHex = increaseContrast ? 0xCBD5E1 : 0xABB5C4
-            // WCAG 2.1 AA Dark tertiaryInk (#8490A4 >= 5.1:1 on #0B0E14 / #040507)
+            // WCAG 2.1 AA Dark tertiaryInk
             tertiaryInkHex = increaseContrast ? 0xA8B5C9 : 0x8490A4
         }
 
-        let borderColor: Color
-        if themePreset.isLiquidGlassModern {
-            borderColor = isLight
-                ? (increaseContrast ? Color(hex: 0x64748B) : Color.white.opacity(0.85))
-                : (increaseContrast ? Color(hex: 0x94A3B8, opacity: 0.55) : Color.white.opacity(0.18))
-        } else {
-            borderColor = isLight
-                ? (increaseContrast ? Color(hex: 0x64748B) : Color(hex: 0x85600E, opacity: 0.14))
-                : (increaseContrast ? Color(hex: 0x94A3B8, opacity: 0.45) : Color(hex: 0xE6BE68, opacity: 0.18))
-        }
+        // Subtle neutral hairlines (never harsh colored borders)
+        let borderColor: Color = isLight
+            ? Color.black.opacity(increaseContrast ? 0.22 : 0.08)
+            : Color.white.opacity(increaseContrast ? 0.24 : 0.09)
         let hairlineColor: Color = isLight
-            ? Color.black.opacity(increaseContrast ? 0.16 : 0.08)
-            : Color.white.opacity(increaseContrast ? 0.20 : 0.10)
+            ? Color.black.opacity(increaseContrast ? 0.18 : 0.07)
+            : Color.white.opacity(increaseContrast ? 0.22 : 0.08)
 
         let glassTintAlpha: Double
         let glassBorderAlpha: Double
         switch glassIntensity {
         case .off:
             glassTintAlpha = 1.0
-            glassBorderAlpha = isLight ? 0.14 : 0.22
+            glassBorderAlpha = isLight ? 0.12 : 0.16
         case .subtle:
             glassTintAlpha = isLight ? 0.80 : 0.78
-            glassBorderAlpha = isLight ? 0.14 : 0.22
+            glassBorderAlpha = isLight ? 0.12 : 0.16
         case .standard:
             glassTintAlpha = isLight ? 0.68 : 0.66
-            glassBorderAlpha = isLight ? 0.22 : 0.28
+            glassBorderAlpha = isLight ? 0.14 : 0.18
         case .immersive:
             glassTintAlpha = isLight ? 0.52 : 0.56
-            glassBorderAlpha = isLight ? 0.28 : 0.34
+            glassBorderAlpha = isLight ? 0.16 : 0.20
         }
 
         let glassTint = Color(hex: surfaceHex, opacity: glassTintAlpha)
-        let glassBorder: Color = themePreset.isLiquidGlassModern
-            ? Color.white.opacity(isLight ? 0.90 : 0.24)
-            : (isLight
-                ? Color(hex: 0x85600E, opacity: increaseContrast ? 0.34 : glassBorderAlpha)
-                : Color(hex: 0xE6BE68, opacity: increaseContrast ? 0.42 : glassBorderAlpha))
+        let glassBorder: Color = isLight
+            ? Color.black.opacity(increaseContrast ? 0.24 : glassBorderAlpha)
+            : Color.white.opacity(increaseContrast ? 0.28 : glassBorderAlpha)
         let glassOpaqueFallback = Color(hex: elevatedHex)
 
         let chartPalette = ConfluenceChartPalette(
             background: ConfluenceRGB(hex: canvasHex),
-            surface: ConfluenceRGB(hex: surfaceHex),
+            surface: ConfluenceRGB(hex: chartSurfaceHex),
             grid: ConfluenceRGB(hex: isLight ? 0xCBD5E1 : 0x2A3244, alpha: isLight ? 0.55 : 0.35),
             axisText: ConfluenceRGB(hex: secondaryInkHex),
-            border: ConfluenceRGB(hex: isLight ? 0x94A3B8 : 0xE6BE68, alpha: isLight ? 0.45 : 0.24),
+            border: ConfluenceRGB(hex: isLight ? 0x94A3B8 : 0x334155, alpha: isLight ? 0.45 : 0.35),
             bullCandle: ConfluenceRGB(hex: longHex),
             bearCandle: ConfluenceRGB(hex: shortHex),
             entry: ConfluenceRGB(hex: accentHex),
@@ -546,7 +552,7 @@ public struct ConfluencePalette: Sendable {
             modalSurface: Color(hex: modalHex),
             border: borderColor,
             hairlineDivider: hairlineColor,
-            cardShadow: isLight ? Color.black.opacity(0.06) : Color(hex: 0xE6BE68, opacity: 0.08),
+            cardShadow: isLight ? Color.black.opacity(0.05) : Color.clear,
             primaryInk: Color(hex: primaryInkHex),
             secondaryInk: Color(hex: secondaryInkHex),
             tertiaryInk: Color(hex: tertiaryInkHex),

@@ -36,8 +36,8 @@ public enum DesignTokens {
         /// 24 pt — empty-state and hero breathing room.
         public static let xxl: CGFloat = 24
 
-        /// 32 pt — slim visible height for pills, filter chips, and compact action buttons.
-        public static let controlVisualHeight: CGFloat = 32
+        /// 30 pt — sleek visible height for pills, filter chips, and compact action buttons.
+        public static let controlVisualHeight: CGFloat = 30
         /// 44 pt — minimum Apple HIG invisible interactive hit target.
         public static let minHitTarget: CGFloat = 44
     }
@@ -65,22 +65,22 @@ public enum DesignTokens {
 
     // MARK: - 3-Level Dynamic-Type-Safe Typography (Compact Terminal Scale)
 
-    /// Strict 3-level typographic hierarchy stepped down one semantic notch for crisp terminal density.
+    /// Strict 3-level typographic hierarchy tuned for crisp iPhone terminal density so badges never truncate.
     /// Never hardcode pixel sizes; apply `.monospacedDigit()` on all live numbers.
     public enum Typography {
         // Level 1: Hero / Title
-        public static let heroTitle: Font = .title3.weight(.semibold)
-        public static let sectionTitle: Font = .headline.weight(.semibold)
+        public static let heroTitle: Font = .headline.weight(.semibold)
+        public static let sectionTitle: Font = .subheadline.weight(.semibold)
 
         // Level 2: Primary Body / Value
-        public static let body: Font = .subheadline
-        public static let primaryLabel: Font = .subheadline.weight(.semibold)
-        public static let primaryValue: Font = .subheadline.weight(.semibold).monospacedDigit()
+        public static let body: Font = .footnote
+        public static let primaryLabel: Font = .footnote.weight(.semibold)
+        public static let primaryValue: Font = .footnote.weight(.semibold).monospacedDigit()
 
         // Level 3: Secondary Caption / Label
-        public static let secondary: Font = .footnote
-        public static let caption: Font = .caption
-        public static let compactValue: Font = .caption.weight(.medium).monospacedDigit()
+        public static let secondary: Font = .caption
+        public static let caption: Font = .caption2
+        public static let compactValue: Font = .caption2.weight(.medium).monospacedDigit()
     }
 
     // MARK: - Motion
@@ -93,11 +93,11 @@ public enum DesignTokens {
     }
 }
 
-// MARK: - DesignTheme (Semantic Dark-First Surfaces + Single Accent)
+// MARK: - DesignTheme (All 6 Upgraded Presets · Semantic Surfaces + Balanced Accent)
 
 /// Resolved, immutable color tokens for Confluence's Content Layer and functional semantics.
-/// Adapts automatically to Dark Mode (default institutional dark), OLED Pure Black,
-/// Light Mode, Increase Contrast, and Okabe-Ito Color-Blind Safe mode.
+/// Supports all 6 `TerminalThemePreset`s across Dark Mode, OLED Pure Black, Light Mode,
+/// Increase Contrast, and Okabe-Ito Color-Blind Safe mode.
 public struct DesignTheme: Sendable, Equatable {
 
     // Content-Layer Semantic Surfaces (solid, zero fake blur)
@@ -111,7 +111,7 @@ public struct DesignTheme: Sendable, Equatable {
     public let textSecondary: Color
     public let textTertiary: Color
 
-    // Single Brand Accent (Champagne Gold)
+    // Single Balanced Brand Accent (resolved per TerminalThemePreset)
     public let accent: Color
     public let accentSubtle: Color
     public let onAccent: Color
@@ -123,6 +123,7 @@ public struct DesignTheme: Sendable, Equatable {
     public let onStatusFill: Color
 
     // Metadata
+    public let themePreset: TerminalThemePreset
     public let isLight: Bool
     public let isPureBlackOLED: Bool
     public let increaseContrast: Bool
@@ -131,45 +132,103 @@ public struct DesignTheme: Sendable, Equatable {
         colorScheme: ColorScheme,
         pureBlackOLED: Bool = false,
         colorBlindSafe: Bool = false,
-        increaseContrast: Bool = false
+        increaseContrast: Bool = false,
+        themePreset: TerminalThemePreset = .champagneObsidian
     ) -> DesignTheme {
         let isLight = (colorScheme == .light)
         let isOLED = (!isLight && pureBlackOLED)
 
-        // 1. Semantic Surfaces (calm tonal steps, zero neon borders)
+        // 1. Semantic Surfaces per preset (deep canvas -> distinct card surface -> elevated inner control)
         let canvas: Color
         let surface: Color
         let surfaceElevated: Color
         let hairline: Color
 
         if isLight {
-            canvas = Color(.systemGroupedBackground)
-            surface = Color(.secondarySystemGroupedBackground)
-            surfaceElevated = Color(.tertiarySystemGroupedBackground)
-            hairline = Color(.separator).opacity(increaseContrast ? 0.65 : 0.35)
+            switch themePreset {
+            case .opalLiquidGlass, .prismAurora:
+                canvas = Color(hex: 0xF4F7FC)
+                surface = Color(hex: 0xFFFFFF)
+                surfaceElevated = Color(hex: increaseContrast ? 0xDCE6F5 : 0xE8EFFA)
+            case .ivoryInstitutional:
+                canvas = Color(hex: 0xF5F2EB)
+                surface = Color(hex: 0xFFFDF9)
+                surfaceElevated = Color(hex: increaseContrast ? 0xDFD9C9 : 0xEAE4D7)
+            case .emeraldDesk:
+                canvas = Color(hex: 0xF1F6F4)
+                surface = Color(hex: 0xFFFFFF)
+                surfaceElevated = Color(hex: increaseContrast ? 0xD5E6DF : 0xE3EFEA)
+            case .midnightCobalt:
+                canvas = Color(hex: 0xF1F4FA)
+                surface = Color(hex: 0xFFFFFF)
+                surfaceElevated = Color(hex: increaseContrast ? 0xD5E0F2 : 0xE3EAF6)
+            case .champagneObsidian:
+                canvas = Color(hex: 0xF6F3EC)
+                surface = Color(hex: 0xFFFFFF)
+                surfaceElevated = Color(hex: increaseContrast ? 0xE1DBD0 : 0xECE7DC)
+            }
+            hairline = Color.black.opacity(increaseContrast ? 0.20 : 0.07)
         } else if isOLED {
             canvas = Color(hex: 0x000000)
-            surface = Color(hex: 0x0D1015)
-            surfaceElevated = Color(hex: 0x161B24)
-            hairline = Color.white.opacity(increaseContrast ? 0.28 : 0.10)
+            surface = Color(hex: 0x0E1117)
+            surfaceElevated = Color(hex: 0x181E28)
+            hairline = Color.white.opacity(increaseContrast ? 0.26 : 0.10)
         } else {
-            canvas = Color(hex: 0x090B0F)
-            surface = Color(hex: 0x12161E)
-            surfaceElevated = Color(hex: 0x1B212D)
-            hairline = Color.white.opacity(increaseContrast ? 0.26 : 0.09)
+            switch themePreset {
+            case .opalLiquidGlass:
+                canvas = Color(hex: 0x070A14)
+                surface = Color(hex: 0x12182B)
+                surfaceElevated = Color(hex: 0x1C2540)
+            case .prismAurora:
+                canvas = Color(hex: 0x060812)
+                surface = Color(hex: 0x11182C)
+                surfaceElevated = Color(hex: 0x1B2542)
+            case .champagneObsidian:
+                canvas = Color(hex: 0x040507)
+                surface = Color(hex: 0x0F131B)
+                surfaceElevated = Color(hex: 0x181F2C)
+            case .emeraldDesk:
+                canvas = Color(hex: 0x050D0B)
+                surface = Color(hex: 0x0F1D19)
+                surfaceElevated = Color(hex: 0x182C26)
+            case .midnightCobalt:
+                canvas = Color(hex: 0x060A14)
+                surface = Color(hex: 0x101A2E)
+                surfaceElevated = Color(hex: 0x1A2844)
+            case .ivoryInstitutional:
+                canvas = Color(hex: 0x0D0C0A)
+                surface = Color(hex: 0x181612)
+                surfaceElevated = Color(hex: 0x24201A)
+            }
+            hairline = Color.white.opacity(increaseContrast ? 0.24 : 0.08)
         }
 
-        // 2. Semantic Inks (WCAG AA >= 4.5:1 verified against surfaces)
+        // 2. Semantic Inks (WCAG AA >= 4.5:1 across Dark, Light, Increase Contrast & Liquid Glass slider)
         let textPrimary: Color = .primary
         let textSecondary: Color = increaseContrast ? .primary.opacity(0.85) : .secondary
         let textTertiary: Color = isLight
             ? Color(hex: increaseContrast ? 0x374151 : 0x526075)
             : Color(hex: increaseContrast ? 0xA8B5C9 : 0x8490A4)
 
-        // 3. Single Brand Accent: Champagne Gold (WCAG AA dark & light)
-        let accent = isLight ? Color(hex: 0x8A6310) : Color(hex: 0xE6BE68)
-        let accentSubtle = accent.opacity(isLight ? 0.12 : 0.16)
-        let onAccent: Color = isLight ? .white : Color(hex: 0x090B0F)
+        // 3. Balanced Brand Accent per Theme Preset (WCAG AA dark & light)
+        let accentHex: UInt32
+        switch themePreset {
+        case .opalLiquidGlass:
+            accentHex = isLight ? 0x4652DF : 0x7AA2FF
+        case .prismAurora:
+            accentHex = isLight ? 0x4652DF : 0x5CC8FF
+        case .champagneObsidian:
+            accentHex = isLight ? 0x85600E : 0xE6BE68
+        case .emeraldDesk:
+            accentHex = isLight ? 0x0F766E : 0x34D399
+        case .midnightCobalt:
+            accentHex = isLight ? 0x1D4ED8 : 0x60A5FA
+        case .ivoryInstitutional:
+            accentHex = isLight ? 0x85600E : 0xE6C47A
+        }
+        let accent = Color(hex: accentHex)
+        let accentSubtle = accent.opacity(isLight ? 0.12 : 0.15)
+        let onAccent: Color = isLight ? .white : Color(hex: 0x06080D)
 
         // 4. Functional Status Colors (Okabe-Ito color-blind safe option)
         let positive: Color = colorBlindSafe
@@ -181,7 +240,7 @@ public struct DesignTheme: Sendable, Equatable {
         let warning: Color = colorBlindSafe
             ? (isLight ? Color(hex: 0x9A6700) : Color(hex: 0xE69F00))
             : (isLight ? Color(hex: 0xA14B08) : Color(hex: 0xF5B942))
-        let onStatusFill: Color = isLight ? .white : Color(hex: 0x090B0F)
+        let onStatusFill: Color = isLight ? .white : Color(hex: 0x06080D)
 
         return DesignTheme(
             canvas: canvas,
@@ -198,6 +257,7 @@ public struct DesignTheme: Sendable, Equatable {
             negative: negative,
             warning: warning,
             onStatusFill: onStatusFill,
+            themePreset: themePreset,
             isLight: isLight,
             isPureBlackOLED: isOLED,
             increaseContrast: increaseContrast
@@ -218,7 +278,7 @@ public extension EnvironmentValues {
     }
 }
 
-// MARK: - Layer 1: Content-Layer Surface Modifiers (Solid / Semantic, Zero Glass)
+// MARK: - Layer 1: Content-Layer Surface Modifiers (Solid / Semantic, Subtle Hairline, Zero Glass)
 
 public struct ContentCardSurfaceModifier: ViewModifier {
     @Environment(\.designTheme) private var theme
@@ -233,13 +293,10 @@ public struct ContentCardSurfaceModifier: ViewModifier {
 
     public func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let strokeWidth: CGFloat = (theme.increaseContrast || theme.isPureBlackOLED) ? 0.75 : 0.5
         content
             .background(elevated ? theme.surfaceElevated : theme.surface, in: shape)
-            .overlay {
-                if theme.increaseContrast || theme.isPureBlackOLED {
-                    shape.strokeBorder(theme.hairline, lineWidth: 0.75)
-                }
-            }
+            .overlay(shape.strokeBorder(theme.hairline, lineWidth: strokeWidth))
     }
 }
 
