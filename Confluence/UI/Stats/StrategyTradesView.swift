@@ -190,7 +190,6 @@ public struct StrategyTradesView: View {
                     .padding(.horizontal, 14)
                     .padding(.top, 4)
                 }
-                .contentMargins(.bottom, 108, for: .scrollContent)
                 .background(palette.canvas)
             }
         }

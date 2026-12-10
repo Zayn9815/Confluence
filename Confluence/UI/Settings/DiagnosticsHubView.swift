@@ -82,7 +82,6 @@ public struct DiagnosticsHubView: View {
                 .padding(.top, 10)
                 .padding(.bottom, 16)
             }
-            .contentMargins(.bottom, 108, for: .scrollContent)
         }
         .navigationTitle("Logs & Analysis")
         .navigationBarTitleDisplayMode(.inline)

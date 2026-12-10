@@ -157,7 +157,6 @@ public struct AlertsSettingsView: View {
         }
         .scrollContentBackground(.hidden)
         .background(palette.canvas)
-        .contentMargins(.bottom, 108, for: .scrollContent)
         .navigationTitle("Alerts")
         .navigationBarTitleDisplayMode(.inline)
         .task {
@@ -250,7 +249,6 @@ private struct MarketAlertRuleDetailView: View {
         }
         .scrollContentBackground(.hidden)
         .background(palette.canvas)
-        .contentMargins(.bottom, 108, for: .scrollContent)
         .navigationTitle("\(market.displayName) Alerts")
         .navigationBarTitleDisplayMode(.inline)
     }

@@ -172,7 +172,6 @@ public struct NewsCalendarTabView: View {
                     .padding(.horizontal, 14)
                     .padding(.bottom, 16)
                 }
-                .contentMargins(.bottom, 108, for: .scrollContent)
                 .refreshable {
                     await coordinator.scanAllMarkets()
                 }
@@ -364,7 +363,6 @@ public struct NewsCalendarTabView: View {
             .padding(.horizontal, 14)
             .padding(.bottom, 16)
         }
-        .contentMargins(.bottom, 108, for: .scrollContent)
         .refreshable {
             await coordinator.scanAllMarkets()
         }

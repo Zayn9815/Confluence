@@ -549,7 +549,6 @@ public struct SignalRulesSettingsView: View {
         }
         .scrollContentBackground(.hidden)
         .background(palette.canvas)
-        .contentMargins(.bottom, 108, for: .scrollContent)
         .navigationTitle("Signal Rules & AI")
         .navigationBarTitleDisplayMode(.inline)
         .task {

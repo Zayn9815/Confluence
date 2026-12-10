@@ -53,7 +53,6 @@ public struct GlossaryView: View {
         }
         .scrollContentBackground(.hidden)
         .background(palette.canvas)
-        .contentMargins(.bottom, 108, for: .scrollContent)
         .searchable(text: $searchText, prompt: "Search terms (FVG, Wilson CI, OFI, Journal...)")
         .navigationTitle("Quant & Trading Glossary")
         .navigationBarTitleDisplayMode(.inline)

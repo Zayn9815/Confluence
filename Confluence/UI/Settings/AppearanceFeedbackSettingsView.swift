@@ -180,7 +180,6 @@ public struct AppearanceFeedbackSettingsView: View {
         }
         .scrollContentBackground(.hidden)
         .background(palette.canvas)
-        .contentMargins(.bottom, 108, for: .scrollContent)
         .navigationTitle("Appearance & Feedback")
         .navigationBarTitleDisplayMode(.inline)
     }

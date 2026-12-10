@@ -107,7 +107,6 @@ public struct SettingsTabView: View {
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(ObsidianSovereignBackdropView(palette: palette))
-            .contentMargins(.bottom, 108, for: .scrollContent)
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
