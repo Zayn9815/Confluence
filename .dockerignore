@@ -1,0 +1,12 @@
+.git
+.github
+.build
+Confluence
+ConfluenceTests
+Specs
+scripts
+*.xcodeproj
+*.xcworkspace
+*.ipa
+*.md
+!TelegramBot/README.md
