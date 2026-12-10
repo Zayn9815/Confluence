@@ -183,10 +183,10 @@ public struct OnboardingFlowView: View {
                     .disabled(!acceptedDisclosure)
                 }
             }
-            .padding(.horizontal, 24)
-            .padding(.bottom, 24)
+            .padding(.horizontal, DesignTokens.Spacing.xxl)
+            .padding(.bottom, DesignTokens.Spacing.xxl)
         }
-        .background(ObsidianSovereignBackdropView(palette: palette))
+        .themedCanvasBackground()
         .interactiveDismissDisabled(true)
     }
 

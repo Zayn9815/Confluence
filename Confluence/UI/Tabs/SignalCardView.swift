@@ -559,7 +559,7 @@ public struct SignalCardView: View {
         .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
         .overlay {
             if isSelecting && isSelected {
-                RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                RoundedRectangle(cornerRadius: theme.cardRadius, style: .continuous)
                     .strokeBorder(theme.negative, lineWidth: 1.5)
             }
         }
@@ -656,56 +656,74 @@ public struct SignalCardView: View {
 
     private var heroIdentityRow: some View {
         let content = Group {
-            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
-                HStack(alignment: .center, spacing: DesignTokens.Spacing.xs) {
-                    Text(signal.symbol)
-                        .font(theme.sectionTitleFont)
-                        .foregroundStyle(theme.textPrimary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
+            HStack(alignment: .center, spacing: DesignTokens.Spacing.xs) {
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(directionColor)
+                    .frame(width: 3, height: 34)
+                    .accessibilityHidden(true)
 
-                    Label(signal.direction.rawValue.uppercased(), systemImage: directionIcon)
-                        .font(DesignTokens.Typography.caption.weight(.semibold))
-                        .foregroundStyle(directionColor)
-                        .padding(.horizontal, DesignTokens.Spacing.xs)
-                        .padding(.vertical, DesignTokens.Spacing.xxs)
-                        .background(directionColor.opacity(0.14), in: Capsule())
-                        .fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                    HStack(alignment: .center, spacing: DesignTokens.Spacing.xs) {
+                        Text(signal.symbol)
+                            .font(theme.heroTitleFont)
+                            .foregroundStyle(theme.textPrimary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
 
-                    if groupedTimeframeOptions.count <= 1 {
-                        Text(signal.timeframe.displayLabel)
-                            .font(DesignTokens.Typography.compactValue)
-                            .foregroundStyle(theme.textSecondary)
+                        Label(signal.direction.rawValue.uppercased(), systemImage: directionIcon)
+                            .font(DesignTokens.Typography.caption.weight(.bold))
+                            .foregroundStyle(directionColor)
                             .padding(.horizontal, DesignTokens.Spacing.xs)
-                            .padding(.vertical, DesignTokens.Spacing.xxs)
-                            .background(theme.surfaceElevated, in: Capsule())
+                            .padding(.vertical, 3)
+                            .background(directionColor.opacity(0.14), in: Capsule())
+                            .overlay(Capsule().strokeBorder(directionColor.opacity(0.28), lineWidth: 0.5))
                             .fixedSize(horizontal: true, vertical: false)
-                    }
-                }
 
-                // Data Point 1: Live Price (isolated leaf view)
-                SignalLivePriceLeafView(
-                    symbol: signal.symbol,
-                    marketClass: signal.marketClass,
-                    referencePrice: activeLevels?.entryMid ?? signal.recentCandles.last.map { $0.close + effectivePriceOffset },
-                    priceOffset: effectivePriceOffset,
-                    livePriceService: livePriceService
-                )
+                        if groupedTimeframeOptions.count <= 1 {
+                            Text(signal.timeframe.displayLabel)
+                                .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                                .foregroundStyle(theme.textSecondary)
+                                .padding(.horizontal, DesignTokens.Spacing.xs)
+                                .padding(.vertical, 3)
+                                .background(theme.surfaceElevated, in: Capsule())
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
+
+                    // Data Point 1: Live Price (isolated leaf view)
+                    SignalLivePriceLeafView(
+                        symbol: signal.symbol,
+                        marketClass: signal.marketClass,
+                        referencePrice: activeLevels?.entryMid ?? signal.recentCandles.last.map { $0.close + effectivePriceOffset },
+                        priceOffset: effectivePriceOffset,
+                        livePriceService: livePriceService
+                    )
+                }
             }
 
             Spacer(minLength: DesignTokens.Spacing.xs)
 
-            // Data Point 2: Confluence Score
+            // Data Point 2: Confluence Score Readout Badge
             VStack(alignment: .trailing, spacing: 2) {
                 Text("\(Int(signal.confidencePercent.rounded()))")
-                    .font(DesignTokens.Typography.heroTitle.monospacedDigit())
+                    .font(.system(.title3, design: theme.headerFontDesign, weight: .bold).monospacedDigit())
                     .foregroundStyle(scoreColor)
                     .lineLimit(1)
                 Text(signal.tier.displayName)
-                    .font(DesignTokens.Typography.caption)
+                    .font(DesignTokens.Typography.caption.weight(.medium))
                     .foregroundStyle(theme.textSecondary)
                     .lineLimit(1)
             }
+            .padding(.horizontal, DesignTokens.Spacing.xs)
+            .padding(.vertical, DesignTokens.Spacing.xxs)
+            .background(
+                scoreColor.opacity(theme.isLight ? 0.08 : 0.12),
+                in: RoundedRectangle(cornerRadius: theme.controlRadius, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: theme.controlRadius, style: .continuous)
+                    .strokeBorder(scoreColor.opacity(0.24), lineWidth: 0.6)
+            )
             .accessibilityElement(children: .combine)
             .accessibilityLabel("Confluence score \(Int(signal.confidencePercent.rounded())) out of 100, \(signal.tier.displayName)")
         }
@@ -751,13 +769,14 @@ public struct SignalCardView: View {
         let slText = PriceFormatHelper.format(levels.stopLoss, decimals: decimals)
         let tp1Text = PriceFormatHelper.format(levels.tp1, decimals: decimals)
         let rrText = "1:\(String(format: "%.1f", levels.riskRewardRatio))"
+        let stripShape = RoundedRectangle(cornerRadius: theme.controlRadius, style: .continuous)
 
         return HStack(spacing: DesignTokens.Spacing.xs) {
-            levelMetricColumn(label: "Entry", value: entryText, valueColor: theme.textPrimary)
+            levelMetricColumn(label: "ENTRY", value: entryText, valueColor: theme.textPrimary)
             Divider()
                 .frame(height: 24)
                 .overlay(theme.hairline)
-            levelMetricColumn(label: "Stop", value: slText, valueColor: theme.negative)
+            levelMetricColumn(label: "STOP", value: slText, valueColor: theme.negative)
             Divider()
                 .frame(height: 24)
                 .overlay(theme.hairline)
@@ -765,10 +784,8 @@ public struct SignalCardView: View {
         }
         .padding(.horizontal, DesignTokens.Spacing.sm)
         .padding(.vertical, DesignTokens.Spacing.sm)
-        .background(
-            theme.surfaceElevated,
-            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
-        )
+        .background(theme.surfaceElevated, in: stripShape)
+        .overlay(stripShape.strokeBorder(theme.hairline, lineWidth: 0.6))
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Entry \(entryText), Stop loss \(slText), Target 1 \(tp1Text), risk reward \(rrText)")
     }
@@ -776,14 +793,16 @@ public struct SignalCardView: View {
     private func levelMetricColumn(label: String, value: String, valueColor: Color) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(label)
-                .font(DesignTokens.Typography.caption)
-                .foregroundStyle(theme.textSecondary)
+                .font(DesignTokens.Typography.caption.weight(.semibold))
+                .tracking(0.3)
+                .foregroundStyle(theme.textTertiary)
                 .lineLimit(1)
+                .minimumScaleFactor(0.85)
             Text(value)
-                .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                .font(DesignTokens.Typography.primaryValue)
                 .foregroundStyle(valueColor)
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .minimumScaleFactor(0.78)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -798,7 +817,7 @@ public struct SignalCardView: View {
                 Label("Chart", systemImage: "chart.xyaxis.line")
                     .font(DesignTokens.Typography.secondary.weight(.semibold))
                     .foregroundStyle(theme.accent)
-                    .compactButtonChrome(fill: theme.accentSubtle, expandWidth: true)
+                    .compactButtonChrome(fill: theme.accentSubtle, cornerRadius: theme.controlRadius, expandWidth: true)
             }
             .buttonStyle(.plain)
 
@@ -808,7 +827,7 @@ public struct SignalCardView: View {
                 Label("Details", systemImage: "doc.text.magnifyingglass")
                     .font(DesignTokens.Typography.secondary.weight(.semibold))
                     .foregroundStyle(theme.textPrimary)
-                    .compactButtonChrome(fill: theme.surfaceElevated, expandWidth: true)
+                    .compactButtonChrome(fill: theme.surfaceElevated, cornerRadius: theme.controlRadius, expandWidth: true)
             }
             .buttonStyle(.plain)
         }

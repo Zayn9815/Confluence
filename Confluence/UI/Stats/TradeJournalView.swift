@@ -367,20 +367,26 @@ public struct TradeJournalView: View {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
                 // Data Point 1: Symbol + Direction + Status
                 HStack(spacing: DesignTokens.Spacing.xs) {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(dirColor)
+                        .frame(width: 3, height: 22)
+                        .accessibilityHidden(true)
+
                     Text(entry.symbol)
-                        .font(DesignTokens.Typography.primaryLabel)
+                        .font(theme.sectionTitleFont)
                         .foregroundStyle(theme.textPrimary)
                         .lineLimit(1)
 
                     Label(entry.direction.rawValue.uppercased(), systemImage: dirIcon)
-                        .font(DesignTokens.Typography.caption.weight(.semibold))
+                        .font(DesignTokens.Typography.caption.weight(.bold))
                         .foregroundStyle(dirColor)
                         .padding(.horizontal, DesignTokens.Spacing.xs)
                         .padding(.vertical, 2)
                         .background(dirColor.opacity(0.14), in: Capsule())
+                        .overlay(Capsule().strokeBorder(dirColor.opacity(0.28), lineWidth: 0.5))
 
                     Text(entry.timeframe.displayLabel)
-                        .font(DesignTokens.Typography.compactValue)
+                        .font(DesignTokens.Typography.compactValue.weight(.semibold))
                         .foregroundStyle(theme.textSecondary)
 
                     Spacer(minLength: DesignTokens.Spacing.xs)
@@ -391,6 +397,7 @@ public struct TradeJournalView: View {
                         .padding(.horizontal, DesignTokens.Spacing.xs)
                         .padding(.vertical, DesignTokens.Spacing.xxs)
                         .background(statusTone.opacity(0.14), in: Capsule())
+                        .overlay(Capsule().strokeBorder(statusTone.opacity(0.28), lineWidth: 0.5))
                 }
 
                 // Data Point 2: Isolated Live Metrics & Progress Track
@@ -447,9 +454,10 @@ public struct TradeJournalView: View {
 
     private func summaryCell(_ title: String, _ value: String, _ accent: Color) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(DesignTokens.Typography.caption)
-                .foregroundStyle(theme.textSecondary)
+            Text(title.uppercased())
+                .font(DesignTokens.Typography.caption.weight(.bold))
+                .tracking(0.3)
+                .foregroundStyle(theme.textTertiary)
                 .lineLimit(1)
             Text(value)
                 .font(DesignTokens.Typography.primaryValue)

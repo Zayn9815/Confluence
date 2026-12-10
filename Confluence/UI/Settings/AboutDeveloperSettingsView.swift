@@ -85,7 +85,7 @@ public struct AboutDeveloperSettingsView: View {
             }
         }
         .scrollContentBackground(.hidden)
-        .background(palette.canvas)
+        .themedCanvasBackground()
         .navigationTitle("About & Developer")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showLicensesSheet) {
@@ -115,7 +115,7 @@ private struct OpenSourceAttributionSheet: View {
                 }
             }
             .scrollContentBackground(.hidden)
-            .background(palette.canvas)
+            .themedCanvasBackground()
             .navigationTitle("Licenses & Attribution")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

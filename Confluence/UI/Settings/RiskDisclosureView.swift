@@ -39,9 +39,9 @@ public struct RiskDisclosureView: View {
                     body: "Raw Confluence Scores (0–100) are weighted multi-strategy scores, not win probabilities, until at least 100 resolved filled signals activate walk-forward Platt scaling. Passive outcomes enforce closed-candle anti-repainting, entry-zone fill windows, fill-bar SL-only checks, and pessimistic same-bar SL-first resolution."
                 )
             }
-            .padding(14)
+            .padding(DesignTokens.Spacing.md)
         }
-        .background(palette.canvas)
+        .themedCanvasBackground()
         .navigationTitle("Risk Disclosure")
         .navigationBarTitleDisplayMode(.inline)
     }

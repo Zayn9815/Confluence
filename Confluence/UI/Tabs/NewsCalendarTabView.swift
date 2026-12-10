@@ -273,11 +273,16 @@ public struct NewsCalendarTabView: View {
         } label: {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
                 // Data Point 1 (Identity + Impact) & Data Point 2 (Exact Time / Countdown)
-                HStack(alignment: .top, spacing: DesignTokens.Spacing.sm) {
+                HStack(alignment: .top, spacing: DesignTokens.Spacing.xs) {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(impactVisual.color)
+                        .frame(width: 3, height: 34)
+                        .accessibilityHidden(true)
+
                     VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
                         HStack(spacing: DesignTokens.Spacing.xs) {
                             Label("\(ev.currency) · \(ev.importance.rawValue.uppercased())", systemImage: impactVisual.icon)
-                                .font(DesignTokens.Typography.caption.weight(.semibold))
+                                .font(DesignTokens.Typography.caption.weight(.bold))
                                 .foregroundStyle(impactVisual.color)
                                 .lineLimit(1)
 
@@ -292,7 +297,7 @@ public struct NewsCalendarTabView: View {
                         }
 
                         Text(ev.name)
-                            .font(DesignTokens.Typography.primaryLabel)
+                            .font(theme.sectionTitleFont)
                             .foregroundStyle(theme.textPrimary)
                             .multilineTextAlignment(.leading)
                             .lineLimit(2)
@@ -318,6 +323,9 @@ public struct NewsCalendarTabView: View {
                                 Text(mins < 120 ? "in \(mins)m" : "in \(mins / 60)h \(mins % 60)m")
                                     .font(DesignTokens.Typography.compactValue.weight(.semibold))
                                     .foregroundStyle(theme.accent)
+                                    .padding(.horizontal, DesignTokens.Spacing.xs)
+                                    .padding(.vertical, 2)
+                                    .background(theme.accentSubtle, in: Capsule())
                                     .lineLimit(1)
                             }
                         } else {
@@ -335,9 +343,10 @@ public struct NewsCalendarTabView: View {
                 }
 
                 // Data Point 3: Actual / Forecast / Previous Numeric Strip (nil stays "—", NEVER 0)
+                let stripShape = RoundedRectangle(cornerRadius: theme.controlRadius, style: .continuous)
                 HStack(spacing: DesignTokens.Spacing.xs) {
                     macroValueColumn(
-                        title: "Actual",
+                        title: "ACTUAL",
                         value: formatMacroNumber(ev.actual, unit: ev.unit, multiplier: ev.multiplier),
                         color: ev.isPublished ? theme.textPrimary : theme.textTertiary
                     )
@@ -345,7 +354,7 @@ public struct NewsCalendarTabView: View {
                         .frame(height: 28)
                         .overlay(theme.hairline)
                     macroValueColumn(
-                        title: "Forecast",
+                        title: "FORECAST",
                         value: formatMacroNumber(ev.forecast, unit: ev.unit, multiplier: ev.multiplier),
                         color: theme.textSecondary
                     )
@@ -353,17 +362,15 @@ public struct NewsCalendarTabView: View {
                         .frame(height: 28)
                         .overlay(theme.hairline)
                     macroValueColumn(
-                        title: "Previous",
+                        title: "PREVIOUS",
                         value: formatMacroNumber(ev.revisedPrevious ?? ev.previous, unit: ev.unit, multiplier: ev.multiplier),
                         color: theme.textTertiary
                     )
                 }
                 .padding(.horizontal, DesignTokens.Spacing.sm)
                 .padding(.vertical, DesignTokens.Spacing.sm)
-                .background(
-                    theme.surfaceElevated,
-                    in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
-                )
+                .background(theme.surfaceElevated, in: stripShape)
+                .overlay(stripShape.strokeBorder(theme.hairline, lineWidth: 0.5))
 
                 // Active 5-minute post-news whipsaw safety warning (only when live)
                 if let surp = surprise, surp.isInPostNewsWhipsawWindow {
@@ -378,7 +385,7 @@ public struct NewsCalendarTabView: View {
             .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
             .overlay {
                 if isHighlighted {
-                    RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                    RoundedRectangle(cornerRadius: theme.cardRadius, style: .continuous)
                         .strokeBorder(theme.accent, lineWidth: 2.0)
                 }
             }

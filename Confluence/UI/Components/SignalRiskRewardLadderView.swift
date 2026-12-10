@@ -175,26 +175,26 @@ public struct SignalRiskRewardLadderView: View {
                 }
             } else {
                 // Slim collapsed rail legend (SL -> Entry -> T1 -> T2)
-                HStack(spacing: 4) {
+                HStack(spacing: DesignTokens.Spacing.xxs) {
                     Text("SL")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.caption2.weight(.bold))
                         .foregroundStyle(palette.shortCrimson)
                     Spacer()
                     Text("Entry")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.caption2.weight(.bold))
                         .foregroundStyle(palette.champagneGold)
                     Spacer()
                     Text(levels.isTP2Enabled ? "T1 → T2" : "T1")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.caption2.weight(.bold))
                         .foregroundStyle(palette.longEmerald)
                 }
             }
         }
-        .padding(.horizontal, showFullAnchors ? 10 : 8)
-        .padding(.vertical, showFullAnchors ? 8 : 6)
-        .background(palette.elevatedSurface.opacity(0.65), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .padding(.horizontal, showFullAnchors ? DesignTokens.Spacing.md : DesignTokens.Spacing.xs)
+        .padding(.vertical, showFullAnchors ? DesignTokens.Spacing.xs : DesignTokens.Spacing.xxs)
+        .background(palette.elevatedSurface.opacity(0.75), in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
                 .strokeBorder(palette.border, lineWidth: 0.5)
         )
         .accessibilityElement(children: .ignore)

@@ -5,6 +5,7 @@ import UIKit
 /// with light haptic feedback and instant persistence via `AppSettingsStore`.
 public struct ThemeModeToggleButton: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.designTheme) private var theme
     public let isDark: Bool
     public let hapticsEnabled: Bool
     public let palette: ConfluencePalette
@@ -31,15 +32,15 @@ public struct ThemeModeToggleButton: View {
             if reduceMotion {
                 action()
             } else {
-                withAnimation(.easeInOut(duration: 0.22)) {
+                withAnimation(DesignTokens.Motion.standard) {
                     action()
                 }
             }
         } label: {
             Image(systemName: isDark ? "sun.max.fill" : "moon.fill")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(isDark ? palette.champagneGold : palette.primaryInk)
-                .frame(width: 30, height: 30)
+                .font(.body.weight(.semibold))
+                .foregroundStyle(isDark ? theme.accent : theme.textPrimary)
+                .minimumHitTarget()
                 .contentTransition(.symbolEffect(.replace))
         }
         .buttonStyle(.plain)

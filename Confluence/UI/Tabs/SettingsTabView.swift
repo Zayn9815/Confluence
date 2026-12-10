@@ -18,11 +18,12 @@ public struct SettingsTabView: View {
     }
 
     private var themeSummary: String {
+        let preset = coordinator.settings.payload.terminalThemePreset.displayName
         let mode = coordinator.settings.payload.appearanceMode.rawValue
         if coordinator.settings.payload.appearanceMode != .light && coordinator.settings.payload.usePureBlackAMOLED {
-            return "\(mode) (Pure Black) · \(coordinator.settings.payload.cardDensity.rawValue)"
+            return "\(preset) · \(mode) OLED"
         }
-        return "\(mode) · \(coordinator.settings.payload.cardDensity.rawValue)"
+        return "\(preset) · \(mode)"
     }
 
     public var body: some View {

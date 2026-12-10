@@ -197,6 +197,36 @@ public struct DesignTheme: Sendable, Equatable {
                 accent = Color(hex: 0x6D28D9)
                 canvasWashPrimary = Color(hex: 0xDDD6FE, opacity: 0.58)
                 canvasWashSecondary = Color(hex: 0xCFFAFE, opacity: 0.32)
+            case .swissMonochrome:
+                canvas = Color(hex: 0xF2F2F4)
+                surface = Color(hex: 0xFFFFFF)
+                surfaceElevated = Color(hex: increaseContrast ? 0xD4D4D8 : 0xE4E4E7)
+                textPrimary = Color(hex: 0x111113)
+                textSecondary = Color(hex: increaseContrast ? 0x27272A : 0x3F3F46)
+                textTertiary = Color(hex: increaseContrast ? 0x3F3F46 : 0x52525B)
+                accent = Color(hex: 0x18181B)
+                canvasWashPrimary = Color(hex: 0xE4E4E7, opacity: 0.55)
+                canvasWashSecondary = Color(hex: 0xF4F4F5, opacity: 0.25)
+            case .carbonEmber:
+                canvas = Color(hex: 0xF4EFE9)
+                surface = Color(hex: 0xFDFBF8)
+                surfaceElevated = Color(hex: increaseContrast ? 0xDCD0C4 : 0xE9DFD4)
+                textPrimary = Color(hex: 0x1C1510)
+                textSecondary = Color(hex: increaseContrast ? 0x382B22 : 0x524236)
+                textTertiary = Color(hex: increaseContrast ? 0x4A3A2E : 0x675447)
+                accent = Color(hex: 0xC2410C)
+                canvasWashPrimary = Color(hex: 0xFED7AA, opacity: 0.45)
+                canvasWashSecondary = Color(hex: 0xFFEDD5, opacity: 0.24)
+            case .arcticTeal:
+                canvas = Color(hex: 0xE8F4F6)
+                surface = Color(hex: 0xF7FCFD)
+                surfaceElevated = Color(hex: increaseContrast ? 0xC2E1E8 : 0xD5EAEF)
+                textPrimary = Color(hex: 0x091D24)
+                textSecondary = Color(hex: increaseContrast ? 0x1C3A45 : 0x2E515E)
+                textTertiary = Color(hex: increaseContrast ? 0x2A4C59 : 0x406673)
+                accent = Color(hex: 0x0F766E)
+                canvasWashPrimary = Color(hex: 0xA5F3FC, opacity: 0.44)
+                canvasWashSecondary = Color(hex: 0xCCFBF1, opacity: 0.24)
             case .champagneObsidian:
                 canvas = Color(hex: 0xEFE8DC)
                 surface = Color(hex: 0xFAF6EE)
@@ -260,6 +290,36 @@ public struct DesignTheme: Sendable, Equatable {
                 accent = Color(hex: 0x38BDF8)
                 canvasWashPrimary = Color(hex: 0x7C3AED, opacity: 0.20)
                 canvasWashSecondary = Color(hex: 0x06B6D4, opacity: 0.10)
+            case .swissMonochrome:
+                canvas = isOLED ? Color(hex: 0x000000) : Color(hex: 0x09090B)
+                surface = isOLED ? Color(hex: 0x101013) : Color(hex: 0x141417)
+                surfaceElevated = isOLED ? Color(hex: 0x1B1B20) : Color(hex: 0x202026)
+                textPrimary = Color(hex: 0xFAFAFA)
+                textSecondary = Color(hex: increaseContrast ? 0xD4D4D8 : 0xB8B8C0)
+                textTertiary = Color(hex: increaseContrast ? 0xA1A1AA : 0x8C8C96)
+                accent = Color(hex: 0xE4E4E7)
+                canvasWashPrimary = Color(hex: 0x52525B, opacity: 0.14)
+                canvasWashSecondary = Color(hex: 0x27272A, opacity: 0.06)
+            case .carbonEmber:
+                canvas = isOLED ? Color(hex: 0x000000) : Color(hex: 0x0E0C0B)
+                surface = isOLED ? Color(hex: 0x151210) : Color(hex: 0x191614)
+                surfaceElevated = isOLED ? Color(hex: 0x221D1A) : Color(hex: 0x26211E)
+                textPrimary = Color(hex: 0xFAF7F4)
+                textSecondary = Color(hex: increaseContrast ? 0xDDD3CA : 0xC4B8AE)
+                textTertiary = Color(hex: increaseContrast ? 0xB6A89D : 0x9C8E83)
+                accent = Color(hex: 0xFB923C)
+                canvasWashPrimary = Color(hex: 0xEA580C, opacity: 0.18)
+                canvasWashSecondary = Color(hex: 0xF97316, opacity: 0.07)
+            case .arcticTeal:
+                canvas = isOLED ? Color(hex: 0x000000) : Color(hex: 0x050E12)
+                surface = isOLED ? Color(hex: 0x0A171D) : Color(hex: 0x0C1C23)
+                surfaceElevated = isOLED ? Color(hex: 0x11252E) : Color(hex: 0x142B35)
+                textPrimary = Color(hex: 0xF0FDFA)
+                textSecondary = Color(hex: increaseContrast ? 0xC6E3E8 : 0xA9CCD3)
+                textTertiary = Color(hex: increaseContrast ? 0x9BC3CC : 0x80A8B2)
+                accent = Color(hex: 0x2DD4BF)
+                canvasWashPrimary = Color(hex: 0x0D9488, opacity: 0.20)
+                canvasWashSecondary = Color(hex: 0x06B6D4, opacity: 0.09)
             case .champagneObsidian:
                 canvas = isOLED ? Color(hex: 0x000000) : Color(hex: 0x070605)
                 surface = isOLED ? Color(hex: 0x110F0C) : Color(hex: 0x14120F)
@@ -332,6 +392,36 @@ public struct DesignTheme: Sendable, Equatable {
             cardBorderWidth = increaseContrast ? 1.0 : 0.75
             cardShadow = isLight ? Color(hex: 0x4C1D95, opacity: 0.06) : Color.clear
             cardShadowRadius = isLight ? 6 : 0
+        case .swissMonochrome:
+            // Minimalist Swiss Grid precision — crisp hairlines, zero drop-shadow clutter
+            cardRadius = 12
+            innerRadius = 8
+            controlRadius = 8
+            headerFontDesign = .default
+            cardBorder = isLight ? Color.black.opacity(increaseContrast ? 0.28 : 0.11) : Color.white.opacity(increaseContrast ? 0.30 : 0.13)
+            cardBorderWidth = increaseContrast ? 1.0 : 0.75
+            cardShadow = .clear
+            cardShadowRadius = 0
+        case .carbonEmber:
+            // Warm smoked-carbon instrument terminal
+            cardRadius = 14
+            innerRadius = 10
+            controlRadius = 8
+            headerFontDesign = .monospaced
+            cardBorder = isLight ? accent.opacity(increaseContrast ? 0.32 : 0.18) : accent.opacity(increaseContrast ? 0.38 : 0.22)
+            cardBorderWidth = increaseContrast ? 1.0 : 0.75
+            cardShadow = isLight ? Color(hex: 0x7C2D12, opacity: 0.06) : Color.clear
+            cardShadowRadius = isLight ? 6 : 0
+        case .arcticTeal:
+            // Nordic glacial clarity with smooth iOS 27 curvature
+            cardRadius = 18
+            innerRadius = 12
+            controlRadius = 10
+            headerFontDesign = .rounded
+            cardBorder = isLight ? accent.opacity(increaseContrast ? 0.30 : 0.16) : accent.opacity(increaseContrast ? 0.36 : 0.20)
+            cardBorderWidth = increaseContrast ? 1.0 : 0.7
+            cardShadow = isLight ? Color(hex: 0x0F766E, opacity: 0.07) : Color.black.opacity(0.18)
+            cardShadowRadius = isLight ? 7 : 5
         case .champagneObsidian:
             cardRadius = 16
             innerRadius = 12
@@ -445,10 +535,12 @@ public struct ContentCardSurfaceModifier: ViewModifier {
 
     let elevated: Bool
     let cornerRadius: CGFloat
+    let accentBorder: Color?
 
-    public init(elevated: Bool = false, cornerRadius: CGFloat = DesignTokens.Radius.card) {
+    public init(elevated: Bool = false, cornerRadius: CGFloat = DesignTokens.Radius.card, accentBorder: Color? = nil) {
         self.elevated = elevated
         self.cornerRadius = cornerRadius
+        self.accentBorder = accentBorder
     }
 
     private var resolvedRadius: CGFloat {
@@ -460,14 +552,37 @@ public struct ContentCardSurfaceModifier: ViewModifier {
 
     public func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: resolvedRadius, style: .continuous)
+        let borderColor = accentBorder ?? theme.cardBorder
+        let borderWidth = accentBorder != nil ? max(1.0, theme.cardBorderWidth) : theme.cardBorderWidth
+
         content
             .background(elevated ? theme.surfaceElevated : theme.surface, in: shape)
-            .overlay(shape.strokeBorder(theme.cardBorder, lineWidth: theme.cardBorderWidth))
+            .overlay {
+                if !elevated && !theme.isPureBlackOLED {
+                    shape
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [
+                                    theme.isLight ? Color.white.opacity(0.75) : Color.white.opacity(0.10),
+                                    borderColor
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: borderWidth
+                        )
+                        .allowsHitTesting(false)
+                } else {
+                    shape
+                        .strokeBorder(borderColor, lineWidth: borderWidth)
+                        .allowsHitTesting(false)
+                }
+            }
             .shadow(
                 color: elevated ? .clear : theme.cardShadow,
                 radius: elevated ? 0 : theme.cardShadowRadius,
                 x: 0,
-                y: elevated ? 0 : 3
+                y: elevated ? 0 : 2
             )
     }
 }
@@ -598,12 +713,13 @@ public struct LiquidGlassControlModifier<S: InsettableShape>: ViewModifier {
 // MARK: - View Conveniences
 
 public extension View {
-    /// Solid semantic Content-Layer card surface (zero glass, theme-adapted concentric corners & border personality).
+    /// Solid semantic Content-Layer card surface (zero glass, theme-adapted concentric corners & specular hairline).
     func contentCardSurface(
         elevated: Bool = false,
-        cornerRadius: CGFloat = DesignTokens.Radius.card
+        cornerRadius: CGFloat = DesignTokens.Radius.card,
+        accentBorder: Color? = nil
     ) -> some View {
-        modifier(ContentCardSurfaceModifier(elevated: elevated, cornerRadius: cornerRadius))
+        modifier(ContentCardSurfaceModifier(elevated: elevated, cornerRadius: cornerRadius, accentBorder: accentBorder))
     }
 
     /// Lightweight static top-edge tonal canvas wash tuned per theme (collapses to solid canvas on OLED / Reduce Transparency).

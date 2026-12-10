@@ -27,10 +27,13 @@ public struct ConfluenceLiquidGlassSurface: ViewModifier {
         } else {
             #if compiler(>=6.2)
             if #available(iOS 26.0, *) {
-                content
-                    .background(palette.glassTint, in: shape)
-                    .glassEffect(.regular, in: shape)
-                    .overlay(shape.strokeBorder(effectiveBorder, lineWidth: 0.75))
+                if let borderColorOverride {
+                    content
+                        .glassEffect(.regular.tint(borderColorOverride.opacity(0.14)), in: shape)
+                } else {
+                    content
+                        .glassEffect(.regular, in: shape)
+                }
             } else {
                 translucentMaterialSurface(content, shape: shape)
             }

@@ -73,12 +73,14 @@ public struct StatsCalibrationTabView: View {
                                 )
                                 kpiCard(
                                     title: "Closed Trades",
+                                    icon: "checkmark.seal",
                                     value: "\(headline.resolvedSignals)",
                                     sub: "\(headline.tp1Hits + headline.tp2Hits)W / \(headline.slHits)L · \(headline.openCount) Open",
                                     accent: theme.textPrimary
                                 )
                                 kpiCard(
                                     title: "Avg Realized R:R",
+                                    icon: "arrow.up.right.square",
                                     value: headline.resolvedSignals > 0 ? String(format: "%+.2fR", headline.expectancyR) : "—",
                                     sub: "Net of cost bps · Filled Strong",
                                     accent: headline.resolvedSignals > 0
@@ -87,6 +89,7 @@ public struct StatsCalibrationTabView: View {
                                 )
                                 kpiCard(
                                     title: "Brier Score",
+                                    icon: "gauge.with.dots.needle.67percent",
                                     value: headline.resolvedSignals > 0 ? String(format: "%.3f", headline.brierScore) : "—",
                                     sub: headline.isCalibrationActive
                                         ? "Platt active (n=\(headline.calibrationSampleCount))"
@@ -206,37 +209,51 @@ public struct StatsCalibrationTabView: View {
                                                     palette: palette
                                                 )
                                             } label: {
-                                                HStack(spacing: DesignTokens.Spacing.sm) {
-                                                    VStack(alignment: .leading, spacing: 2) {
-                                                        Text(prettyName)
-                                                            .font(DesignTokens.Typography.secondary.weight(.semibold))
-                                                            .foregroundStyle(theme.textPrimary)
-                                                            .lineLimit(1)
-                                                        let ciText = item.winRateCI.map { " · CI \($0.percentRangeLabel)" } ?? ""
-                                                        Text("\(item.wins)/\(item.totalResolved) wins (n=\(item.totalResolved))\(ciText)")
-                                                            .font(DesignTokens.Typography.compactValue)
+                                                let rateColor = item.winRate >= 0.5 ? theme.positive : theme.negative
+                                                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                                                    HStack(spacing: DesignTokens.Spacing.sm) {
+                                                        VStack(alignment: .leading, spacing: 2) {
+                                                            Text(prettyName)
+                                                                .font(DesignTokens.Typography.secondary.weight(.semibold))
+                                                                .foregroundStyle(theme.textPrimary)
+                                                                .lineLimit(1)
+                                                            let ciText = item.winRateCI.map { " · CI \($0.percentRangeLabel)" } ?? ""
+                                                            Text("\(item.wins)/\(item.totalResolved) wins (n=\(item.totalResolved))\(ciText)")
+                                                                .font(DesignTokens.Typography.compactValue)
+                                                                .foregroundStyle(theme.textTertiary)
+                                                                .lineLimit(1)
+                                                        }
+                                                        Spacer(minLength: DesignTokens.Spacing.xs)
+                                                        VStack(alignment: .trailing, spacing: 2) {
+                                                            Text(String(format: "%.1f%%", item.winRate * 100.0))
+                                                                .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                                                                .foregroundStyle(rateColor)
+                                                            Text(String(format: "%+.2fR", item.expectancyR))
+                                                                .font(DesignTokens.Typography.compactValue)
+                                                                .foregroundStyle(item.expectancyR >= 0 ? theme.accent : theme.negative)
+                                                        }
+                                                        Image(systemName: "chevron.right")
+                                                            .font(DesignTokens.Typography.caption)
                                                             .foregroundStyle(theme.textTertiary)
-                                                            .lineLimit(1)
+                                                            .accessibilityHidden(true)
                                                     }
-                                                    Spacer(minLength: DesignTokens.Spacing.xs)
-                                                    VStack(alignment: .trailing, spacing: 2) {
-                                                        Text(String(format: "%.1f%%", item.winRate * 100.0))
-                                                            .font(DesignTokens.Typography.compactValue.weight(.semibold))
-                                                            .foregroundStyle(item.winRate >= 0.5 ? theme.positive : theme.negative)
-                                                        Text(String(format: "%+.2fR", item.expectancyR))
-                                                            .font(DesignTokens.Typography.compactValue)
-                                                            .foregroundStyle(item.expectancyR >= 0 ? theme.accent : theme.negative)
-                                                    }
-                                                    Image(systemName: "chevron.right")
-                                                        .font(DesignTokens.Typography.caption)
-                                                        .foregroundStyle(theme.textTertiary)
+
+                                                    ProgressView(value: min(max(item.winRate, 0), 1))
+                                                        .progressViewStyle(.linear)
+                                                        .tint(rateColor)
+                                                        .scaleEffect(x: 1, y: 0.65, anchor: .center)
                                                         .accessibilityHidden(true)
                                                 }
                                                 .padding(.horizontal, DesignTokens.Spacing.sm)
+                                                .padding(.vertical, DesignTokens.Spacing.xs)
                                                 .frame(minHeight: DesignTokens.Spacing.minHitTarget)
                                                 .background(
                                                     theme.surfaceElevated,
-                                                    in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
+                                                    in: RoundedRectangle(cornerRadius: theme.controlRadius, style: .continuous)
+                                                )
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: theme.controlRadius, style: .continuous)
+                                                        .strokeBorder(theme.hairline, lineWidth: 0.5)
                                                 )
                                             }
                                             .buttonStyle(.plain)
@@ -255,25 +272,34 @@ public struct StatsCalibrationTabView: View {
 
                                 ForEach(MarketClass.allCases, id: \.self) { market in
                                     let mStat = headline.marketStats[market]
-                                    HStack {
-                                        Text(market.displayName)
-                                            .font(DesignTokens.Typography.secondary.weight(.semibold))
-                                            .foregroundStyle(theme.textPrimary)
-                                        Spacer()
-                                        if let stat = mStat {
-                                            VStack(alignment: .trailing, spacing: 2) {
-                                                Text(String(format: "%.1f%%", stat.winRate * 100.0))
-                                                    .font(DesignTokens.Typography.compactValue.weight(.semibold))
-                                                    .foregroundStyle(stat.winRate >= 0.5 ? theme.positive : theme.negative)
-                                                let ciText = stat.winRateCI.map { "\($0.percentRangeLabel) · " } ?? ""
-                                                Text("\(ciText)n=\(stat.resolvedCount)")
-                                                    .font(DesignTokens.Typography.compactValue)
+                                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                                        HStack {
+                                            Text(market.displayName)
+                                                .font(DesignTokens.Typography.secondary.weight(.semibold))
+                                                .foregroundStyle(theme.textPrimary)
+                                            Spacer()
+                                            if let stat = mStat {
+                                                VStack(alignment: .trailing, spacing: 2) {
+                                                    Text(String(format: "%.1f%%", stat.winRate * 100.0))
+                                                        .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                                                        .foregroundStyle(stat.winRate >= 0.5 ? theme.positive : theme.negative)
+                                                    let ciText = stat.winRateCI.map { "\($0.percentRangeLabel) · " } ?? ""
+                                                    Text("\(ciText)n=\(stat.resolvedCount)")
+                                                        .font(DesignTokens.Typography.compactValue)
+                                                        .foregroundStyle(theme.textTertiary)
+                                                }
+                                            } else {
+                                                Text("Awaiting outcomes")
+                                                    .font(DesignTokens.Typography.caption)
                                                     .foregroundStyle(theme.textTertiary)
                                             }
-                                        } else {
-                                            Text("Awaiting outcomes")
-                                                .font(DesignTokens.Typography.caption)
-                                                .foregroundStyle(theme.textTertiary)
+                                        }
+                                        if let stat = mStat {
+                                            ProgressView(value: min(max(stat.winRate, 0), 1))
+                                                .progressViewStyle(.linear)
+                                                .tint(stat.winRate >= 0.5 ? theme.positive : theme.negative)
+                                                .scaleEffect(x: 1, y: 0.65, anchor: .center)
+                                                .accessibilityHidden(true)
                                         }
                                     }
                                     .padding(.vertical, DesignTokens.Spacing.xxs)
@@ -375,46 +401,78 @@ public struct StatsCalibrationTabView: View {
     }
 
     private func headlineWinRateKPICard(summary: CalibrationSummary, accent: Color) -> some View {
-        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
-            Text("Win Rate")
-                .font(DesignTokens.Typography.caption.weight(.semibold))
-                .foregroundStyle(theme.textSecondary)
-            Text(summary.resolvedSignals > 0 ? String(format: "%.1f%%", summary.winRate * 100.0) : "—")
-                .font(DesignTokens.Typography.heroTitle.monospacedDigit())
-                .foregroundStyle(accent)
-            if let ci = summary.winRateCI {
-                Text("95% CI \(ci.percentRangeLabel)")
-                    .font(DesignTokens.Typography.compactValue)
-                    .foregroundStyle(theme.textSecondary)
-                    .lineLimit(1)
-            } else {
-                Text("Awaiting filled trades")
-                    .font(DesignTokens.Typography.caption)
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+            HStack(spacing: DesignTokens.Spacing.xxs) {
+                Text("WIN RATE")
+                    .font(DesignTokens.Typography.caption.weight(.bold))
+                    .tracking(0.4)
                     .foregroundStyle(theme.textTertiary)
                     .lineLimit(1)
+                Spacer(minLength: 0)
+                Image(systemName: "chart.line.uptrend.xyaxis")
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                    .foregroundStyle(accent)
+                    .accessibilityHidden(true)
             }
-            Text("Strong · TP1/TP2 · Filled")
-                .font(DesignTokens.Typography.caption.weight(.semibold))
-                .foregroundStyle(theme.accent)
+
+            Text(summary.resolvedSignals > 0 ? String(format: "%.1f%%", summary.winRate * 100.0) : "—")
+                .font(.system(.title2, design: theme.headerFontDesign, weight: .bold).monospacedDigit())
+                .foregroundStyle(accent)
                 .lineLimit(1)
+                .minimumScaleFactor(0.8)
+
+            VStack(alignment: .leading, spacing: 2) {
+                if let ci = summary.winRateCI {
+                    Text("95% CI \(ci.percentRangeLabel)")
+                        .font(DesignTokens.Typography.compactValue)
+                        .foregroundStyle(theme.textSecondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                } else {
+                    Text("Awaiting filled trades")
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(theme.textTertiary)
+                        .lineLimit(1)
+                }
+                Text("Strong · TP1/TP2 · Filled")
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                    .foregroundStyle(theme.accent)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
         }
         .padding(DesignTokens.Spacing.md)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
+        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card, accentBorder: accent.opacity(0.28))
     }
 
-    private func kpiCard(title: String, value: String, sub: String, accent: Color) -> some View {
-        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
-            Text(title)
-                .font(DesignTokens.Typography.caption.weight(.semibold))
-                .foregroundStyle(theme.textSecondary)
+    private func kpiCard(title: String, icon: String, value: String, sub: String, accent: Color) -> some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+            HStack(spacing: DesignTokens.Spacing.xxs) {
+                Text(title.uppercased())
+                    .font(DesignTokens.Typography.caption.weight(.bold))
+                    .tracking(0.4)
+                    .foregroundStyle(theme.textTertiary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+                Spacer(minLength: 0)
+                Image(systemName: icon)
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                    .foregroundStyle(accent)
+                    .accessibilityHidden(true)
+            }
+
             Text(value)
-                .font(DesignTokens.Typography.heroTitle.monospacedDigit())
+                .font(.system(.title2, design: theme.headerFontDesign, weight: .bold).monospacedDigit())
                 .foregroundStyle(accent)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+
             Text(sub)
                 .font(DesignTokens.Typography.compactValue)
                 .foregroundStyle(theme.textSecondary)
                 .lineLimit(2)
+                .minimumScaleFactor(0.85)
         }
         .padding(DesignTokens.Spacing.md)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)

@@ -81,10 +81,10 @@ public struct NotificationInboxSheet: View {
                     }
                     .listStyle(.insetGrouped)
                     .scrollContentBackground(.hidden)
-                    .background(palette.canvas)
+                    .themedCanvasBackground()
                 }
             }
-            .background(palette.canvas.ignoresSafeArea())
+            .themedCanvasBackground()
             .navigationTitle("Notifications")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

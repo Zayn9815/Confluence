@@ -64,30 +64,38 @@ public struct WinRateBreakdownView: View {
                 }
 
                 ForEach(strengthBuckets) { bucket in
-                    HStack {
-                        Text("Score \(bucket.label)")
-                            .font(DesignTokens.Typography.compactValue.weight(.semibold))
-                            .foregroundStyle(theme.textPrimary)
-                        Spacer()
-                        if bucket.totalResolved == 0 {
-                            Text("No trades yet")
-                                .font(DesignTokens.Typography.caption)
-                                .foregroundStyle(theme.textTertiary)
-                        } else {
-                            let color = bucket.winRate >= 0.5 ? theme.positive : theme.negative
-                            let pct = String(format: "%.1f%%", bucket.winRate * 100.0)
-                            let ciText = bucket.winRateCI.map { " \($0.percentRangeLabel)" } ?? ""
-                            Text("\(pct)\(ciText) · n=\(bucket.totalResolved)")
+                    let bucketShape = RoundedRectangle(cornerRadius: theme.controlRadius, style: .continuous)
+                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                        HStack {
+                            Text("Score \(bucket.label)")
                                 .font(DesignTokens.Typography.compactValue.weight(.semibold))
-                                .foregroundStyle(color)
+                                .foregroundStyle(theme.textPrimary)
+                            Spacer()
+                            if bucket.totalResolved == 0 {
+                                Text("No trades yet")
+                                    .font(DesignTokens.Typography.caption)
+                                    .foregroundStyle(theme.textTertiary)
+                            } else {
+                                let color = bucket.winRate >= 0.5 ? theme.positive : theme.negative
+                                let pct = String(format: "%.1f%%", bucket.winRate * 100.0)
+                                let ciText = bucket.winRateCI.map { " \($0.percentRangeLabel)" } ?? ""
+                                Text("\(pct)\(ciText) · n=\(bucket.totalResolved)")
+                                    .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                                    .foregroundStyle(color)
+                            }
+                        }
+                        if bucket.totalResolved > 0 {
+                            ProgressView(value: min(max(bucket.winRate, 0), 1))
+                                .progressViewStyle(.linear)
+                                .tint(bucket.winRate >= 0.5 ? theme.positive : theme.negative)
+                                .scaleEffect(x: 1, y: 0.65, anchor: .center)
+                                .accessibilityHidden(true)
                         }
                     }
                     .padding(.vertical, DesignTokens.Spacing.xs)
                     .padding(.horizontal, DesignTokens.Spacing.sm)
-                    .background(
-                        theme.surfaceElevated,
-                        in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
-                    )
+                    .background(theme.surfaceElevated, in: bucketShape)
+                    .overlay(bucketShape.strokeBorder(theme.hairline, lineWidth: 0.5))
                 }
             }
             .padding(DesignTokens.Spacing.md)

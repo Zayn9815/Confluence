@@ -167,10 +167,9 @@ public struct StrategyTradesView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.horizontal, DesignTokens.Spacing.md)
+                .padding(.vertical, DesignTokens.Spacing.xs)
             }
-            .background(palette.canvas)
 
             if filteredTrades.isEmpty {
                 ContentUnavailableView(
@@ -179,21 +178,20 @@ public struct StrategyTradesView: View {
                     description: Text("No recorded setups match \(scopeFilter.summarySubtitle) in this filter for \(displayName).")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(palette.canvas)
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 10) {
+                    LazyVStack(spacing: DesignTokens.Spacing.sm) {
                         ForEach(filteredTrades) { trade in
                             tradeCard(trade)
                         }
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.top, 4)
+                    .padding(.horizontal, DesignTokens.Spacing.md)
+                    .padding(.top, DesignTokens.Spacing.xxs)
+                    .padding(.bottom, DesignTokens.Spacing.lg)
                 }
-                .background(palette.canvas)
             }
         }
-        .background(palette.canvas.ignoresSafeArea())
+        .themedCanvasBackground()
         .navigationTitle(displayName)
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: replaySheetBinding) { wrapper in

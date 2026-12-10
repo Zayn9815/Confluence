@@ -156,7 +156,7 @@ public struct AlertsSettingsView: View {
             }
         }
         .scrollContentBackground(.hidden)
-        .background(palette.canvas)
+        .themedCanvasBackground()
         .navigationTitle("Alerts")
         .navigationBarTitleDisplayMode(.inline)
         .task {
@@ -248,7 +248,7 @@ private struct MarketAlertRuleDetailView: View {
             }
         }
         .scrollContentBackground(.hidden)
-        .background(palette.canvas)
+        .themedCanvasBackground()
         .navigationTitle("\(market.displayName) Alerts")
         .navigationBarTitleDisplayMode(.inline)
     }

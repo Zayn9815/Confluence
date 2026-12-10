@@ -50,14 +50,18 @@ private struct MarketsWatchlistRowLeaf: View {
 
                     VStack(alignment: .trailing, spacing: 2) {
                         Text(priceText)
-                            .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                            .font(DesignTokens.Typography.primaryValue)
                             .foregroundStyle(theme.textPrimary)
                             .lineLimit(1)
                         if let pct = changePct {
                             let isUp = pct >= 0
+                            let pctColor = isUp ? theme.positive : theme.negative
                             Text(String(format: "%+.2f%%", pct))
-                                .font(DesignTokens.Typography.compactValue)
-                                .foregroundStyle(isUp ? theme.positive : theme.negative)
+                                .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                                .foregroundStyle(pctColor)
+                                .padding(.horizontal, DesignTokens.Spacing.xs)
+                                .padding(.vertical, 2)
+                                .background(pctColor.opacity(0.12), in: Capsule())
                                 .lineLimit(1)
                         } else {
                             Text("—")
@@ -89,7 +93,11 @@ private struct MarketsWatchlistRowLeaf: View {
         .padding(.vertical, DesignTokens.Spacing.xxs)
         .background(
             theme.surfaceElevated,
-            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
+            in: RoundedRectangle(cornerRadius: theme.controlRadius, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: theme.controlRadius, style: .continuous)
+                .strokeBorder(theme.hairline, lineWidth: 0.5)
         )
     }
 }

@@ -190,9 +190,9 @@ public struct OrderFlowInsightSheet: View {
                     takeawayCallout(info)
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 14)
+                .padding(.vertical, DesignTokens.Spacing.md)
             }
-            .background(palette.canvas)
+            .themedCanvasBackground()
             .navigationTitle("Order Flow · \(payload.symbol)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

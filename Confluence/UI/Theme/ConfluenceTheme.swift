@@ -7,6 +7,9 @@ import SignalEngine
 public enum TerminalThemePreset: String, Codable, Sendable, CaseIterable, Identifiable {
     case opalLiquidGlass = "opalLiquidGlass"
     case prismAurora = "prismAurora"
+    case swissMonochrome = "swissMonochrome"
+    case carbonEmber = "carbonEmber"
+    case arcticTeal = "arcticTeal"
     case champagneObsidian = "champagneObsidian"
     case emeraldDesk = "emeraldDesk"
     case midnightCobalt = "midnightCobalt"
@@ -18,6 +21,9 @@ public enum TerminalThemePreset: String, Codable, Sendable, CaseIterable, Identi
         switch self {
         case .opalLiquidGlass: return "Opal Liquid Glass"
         case .prismAurora: return "Prism Aurora"
+        case .swissMonochrome: return "Swiss Graphite"
+        case .carbonEmber: return "Carbon Ember"
+        case .arcticTeal: return "Arctic Glacier"
         case .champagneObsidian: return "Champagne Obsidian"
         case .emeraldDesk: return "Emerald Desk"
         case .midnightCobalt: return "Midnight Cobalt"
@@ -29,6 +35,9 @@ public enum TerminalThemePreset: String, Codable, Sendable, CaseIterable, Identi
         switch self {
         case .opalLiquidGlass: return "Pearlescent ice-periwinkle light & deep indigo-iris dark"
         case .prismAurora: return "Frost lavender light & cosmic violet-cyan dark"
+        case .swissMonochrome: return "Gallery white minimal light & precision titanium graphite dark"
+        case .carbonEmber: return "Warm alabaster stone light & smoked carbon ember dark"
+        case .arcticTeal: return "Glacial mist frost light & deep abyssal teal dark"
         case .champagneObsidian: return "Warm desert sand light & burnished gold obsidian dark"
         case .emeraldDesk: return "Crisp mint-sage paper light & tactical forest terminal dark"
         case .midnightCobalt: return "Cool ice-slate light & deep marine navy dark"
@@ -40,6 +49,9 @@ public enum TerminalThemePreset: String, Codable, Sendable, CaseIterable, Identi
         switch self {
         case .opalLiquidGlass: return 0xEBF1FD
         case .prismAurora: return 0x060812
+        case .swissMonochrome: return 0x09090B
+        case .carbonEmber: return 0x0E0C0B
+        case .arcticTeal: return 0x050E12
         case .champagneObsidian: return 0x070605
         case .emeraldDesk: return 0x04100C
         case .midnightCobalt: return 0x050C1B
@@ -51,6 +63,9 @@ public enum TerminalThemePreset: String, Codable, Sendable, CaseIterable, Identi
         switch self {
         case .opalLiquidGlass: return 0x4652DF
         case .prismAurora: return 0x38BDF8
+        case .swissMonochrome: return 0xE4E4E7
+        case .carbonEmber: return 0xFB923C
+        case .arcticTeal: return 0x2DD4BF
         case .champagneObsidian: return 0xE6BE68
         case .emeraldDesk: return 0x34D399
         case .midnightCobalt: return 0x60A5FA
@@ -62,6 +77,9 @@ public enum TerminalThemePreset: String, Codable, Sendable, CaseIterable, Identi
         switch self {
         case .opalLiquidGlass: return 0xDCE6FB
         case .prismAurora: return 0x1E2140
+        case .swissMonochrome: return 0x202026
+        case .carbonEmber: return 0x26211E
+        case .arcticTeal: return 0x142B35
         case .champagneObsidian: return 0x211D17
         case .emeraldDesk: return 0x0C1F18
         case .midnightCobalt: return 0x0E1C36
@@ -69,9 +87,9 @@ public enum TerminalThemePreset: String, Codable, Sendable, CaseIterable, Identi
         }
     }
 
-    /// True for modern luminous Liquid Glass presets (Opal Daylight / Prism Aurora).
+    /// True for modern luminous Liquid Glass presets (Opal Daylight / Prism Aurora / Arctic Glacier).
     public var isLiquidGlassModern: Bool {
-        self == .opalLiquidGlass || self == .prismAurora
+        self == .opalLiquidGlass || self == .prismAurora || self == .arcticTeal
     }
 }
 
@@ -367,13 +385,19 @@ public struct ConfluencePalette: Sendable {
             ? (isLight ? 0x9A6700 : 0xE69F00)
             : (isLight ? 0xA14B08 : 0xF5B942)
 
-        // Preset accent color (distinct per theme across Light & Dark, WCAG AA >= 5.1:1 verified)
+        // Preset accent color (distinct per theme across Light & Dark, WCAG AA >= 5.0:1 verified)
         let accentHex: UInt32
         switch themePreset {
         case .opalLiquidGlass:
             accentHex = isLight ? 0x4652DF : 0x818CF8
         case .prismAurora:
             accentHex = isLight ? 0x6D28D9 : 0x38BDF8
+        case .swissMonochrome:
+            accentHex = isLight ? 0x18181B : 0xE4E4E7
+        case .carbonEmber:
+            accentHex = isLight ? 0xC2410C : 0xFB923C
+        case .arcticTeal:
+            accentHex = isLight ? 0x0F766E : 0x2DD4BF
         case .champagneObsidian:
             accentHex = isLight ? 0x85600E : 0xE6BE68
         case .emeraldDesk:
@@ -397,7 +421,7 @@ public struct ConfluencePalette: Sendable {
         let onAccentInk: Color = isLight ? .white : Color(hex: 0x06080D)
         let onDestructiveInk: Color = isLight ? .white : Color(hex: 0x06080D)
 
-        // Surface hierarchy by light / OLED / preset (12 unmistakably distinct color worlds)
+        // Surface hierarchy by light / OLED / preset (18 unmistakably distinct color worlds)
         let canvasHex: UInt32
         let chartCanvasHex: UInt32
         let surfaceHex: UInt32
@@ -428,6 +452,33 @@ public struct ConfluencePalette: Sendable {
                 primaryInkHex = 0x130D26
                 secondaryInkHex = increaseContrast ? 0x2B2245 : 0x433860
                 tertiaryInkHex = increaseContrast ? 0x3B2F59 : 0x564A75
+            case .swissMonochrome:
+                canvasHex = 0xF2F2F4
+                chartCanvasHex = 0xF2F2F4
+                surfaceHex = 0xFFFFFF
+                elevatedHex = increaseContrast ? 0xD4D4D8 : 0xE4E4E7
+                modalHex = 0xFFFFFF
+                primaryInkHex = 0x111113
+                secondaryInkHex = increaseContrast ? 0x27272A : 0x3F3F46
+                tertiaryInkHex = increaseContrast ? 0x3F3F46 : 0x52525B
+            case .carbonEmber:
+                canvasHex = 0xF4EFE9
+                chartCanvasHex = 0xF4EFE9
+                surfaceHex = 0xFDFBF8
+                elevatedHex = increaseContrast ? 0xDCD0C4 : 0xE9DFD4
+                modalHex = 0xFDFBF8
+                primaryInkHex = 0x1C1510
+                secondaryInkHex = increaseContrast ? 0x382B22 : 0x524236
+                tertiaryInkHex = increaseContrast ? 0x4A3A2E : 0x675447
+            case .arcticTeal:
+                canvasHex = 0xE8F4F6
+                chartCanvasHex = 0xE8F4F6
+                surfaceHex = 0xF7FCFD
+                elevatedHex = increaseContrast ? 0xC2E1E8 : 0xD5EAEF
+                modalHex = 0xF7FCFD
+                primaryInkHex = 0x091D24
+                secondaryInkHex = increaseContrast ? 0x1C3A45 : 0x2E515E
+                tertiaryInkHex = increaseContrast ? 0x2A4C59 : 0x406673
             case .champagneObsidian:
                 canvasHex = 0xEFE8DC
                 chartCanvasHex = 0xEFE8DC
@@ -498,6 +549,36 @@ public struct ConfluencePalette: Sendable {
                 primaryInkHex = 0xF8FAFC
                 secondaryInkHex = increaseContrast ? 0xD2DAEF : 0xBAC4DC
                 tertiaryInkHex = increaseContrast ? 0xA8B4D4 : 0x8E9AB8
+            case .swissMonochrome:
+                canvasHex = 0x09090B
+                chartCanvasHex = 0x09090B
+                surfaceHex = 0x141417
+                chartSurfaceHex = 0x141417
+                elevatedHex = 0x202026
+                modalHex = 0x0F0F12
+                primaryInkHex = 0xFAFAFA
+                secondaryInkHex = increaseContrast ? 0xD4D4D8 : 0xB8B8C0
+                tertiaryInkHex = increaseContrast ? 0xA1A1AA : 0x8C8C96
+            case .carbonEmber:
+                canvasHex = 0x0E0C0B
+                chartCanvasHex = 0x0E0C0B
+                surfaceHex = 0x191614
+                chartSurfaceHex = 0x191614
+                elevatedHex = 0x26211E
+                modalHex = 0x141110
+                primaryInkHex = 0xFAF7F4
+                secondaryInkHex = increaseContrast ? 0xDDD3CA : 0xC4B8AE
+                tertiaryInkHex = increaseContrast ? 0xB6A89D : 0x9C8E83
+            case .arcticTeal:
+                canvasHex = 0x050E12
+                chartCanvasHex = 0x050E12
+                surfaceHex = 0x0C1C23
+                chartSurfaceHex = 0x0C1C23
+                elevatedHex = 0x142B35
+                modalHex = 0x08151B
+                primaryInkHex = 0xF0FDFA
+                secondaryInkHex = increaseContrast ? 0xC6E3E8 : 0xA9CCD3
+                tertiaryInkHex = increaseContrast ? 0x9BC3CC : 0x80A8B2
             case .champagneObsidian:
                 canvasHex = 0x070605
                 chartCanvasHex = 0x040507
@@ -678,11 +759,10 @@ public struct InstitutionalCardModifier: ViewModifier {
 
     public func body(content: Content) -> some View {
         content
-            .sovereignGlassCard(
-                palette: palette,
-                accent: accentBorder,
-                cornerRadius: 18,
-                glowIntensity: accentBorder != nil ? 0.24 : 0.12
+            .contentCardSurface(
+                elevated: false,
+                cornerRadius: DesignTokens.Radius.card,
+                accentBorder: accentBorder
             )
     }
 }

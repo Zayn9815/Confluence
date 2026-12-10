@@ -64,25 +64,22 @@ public struct DiagnosticsHubView: View {
     }
 
     public var body: some View {
-        ZStack {
-            ObsidianSovereignBackdropView(palette: palette)
+        ScrollView {
+            VStack(spacing: DesignTokens.Spacing.md) {
+                // 2-Section Primary Switcher
+                twoSectionSwitcher
 
-            ScrollView {
-                VStack(spacing: 14) {
-                    // 2-Section Primary Liquid Glass Switcher
-                    twoSectionSwitcher
-
-                    if activeSection == .tradeForensics {
-                        tradeForensicsSection
-                    } else {
-                        systemLogsSection
-                    }
+                if activeSection == .tradeForensics {
+                    tradeForensicsSection
+                } else {
+                    systemLogsSection
                 }
-                .padding(.horizontal, 14)
-                .padding(.top, 10)
-                .padding(.bottom, 16)
             }
+            .padding(.horizontal, DesignTokens.Spacing.md)
+            .padding(.top, DesignTokens.Spacing.xs)
+            .padding(.bottom, DesignTokens.Spacing.lg)
         }
+        .themedCanvasBackground()
         .navigationTitle("Logs & Analysis")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
@@ -298,36 +295,31 @@ public struct DiagnosticsHubView: View {
     }
 
     private func exportCTAContent(title: String, subtitle: String, icon: String) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: DesignTokens.Spacing.sm) {
             Image(systemName: icon)
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(.white)
+                .font(.body.weight(.semibold))
+                .foregroundStyle(palette.onAccentInk)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(.white)
+                    .font(DesignTokens.Typography.sectionTitle)
+                    .foregroundStyle(palette.onAccentInk)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
                 Text(subtitle)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.88))
+                    .font(DesignTokens.Typography.caption.weight(.medium))
+                    .foregroundStyle(palette.onAccentInk.opacity(0.82))
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
             }
             Spacer(minLength: 2)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, DesignTokens.Spacing.md)
+        .padding(.vertical, DesignTokens.Spacing.sm)
+        .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.minHitTarget, alignment: .leading)
         .background(
-            LinearGradient(
-                colors: [Color(hex: 0x0369A1), Color(hex: 0x4652DF), Color(hex: 0x7C3AED)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            ),
-            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+            palette.champagneGold,
+            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.inner, style: .continuous)
         )
-        .shadow(color: Color(hex: 0x4652DF, opacity: 0.28), radius: 12, y: 5)
     }
 
     private func kpiTile(value: String, label: String, tint: Color) -> some View {

@@ -147,7 +147,7 @@ public struct DataDiagnosticsAboutSettingsView: View {
             }
         }
         .scrollContentBackground(.hidden)
-        .background(palette.canvas)
+        .themedCanvasBackground()
         .navigationTitle("Data, Diagnostics & About")
         .navigationBarTitleDisplayMode(.inline)
         .fileImporter(

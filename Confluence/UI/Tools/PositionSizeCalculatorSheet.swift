@@ -271,7 +271,7 @@ public struct PositionSizeCalculatorSheet: View {
                 }
             }
             .scrollContentBackground(.hidden)
-            .background(palette.canvas)
+            .themedCanvasBackground()
             .navigationTitle("Position Size Calculator")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

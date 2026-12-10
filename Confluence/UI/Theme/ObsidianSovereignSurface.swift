@@ -326,8 +326,6 @@ private struct LiquidGlassAuroraMeshCanvas: View, Equatable {
 /// Luminous Liquid Glass card surface (Opal Daylight / Prism Aurora) with glossy top specular rim,
 /// soft frosted translucency, ambient depth shadow, and legacy Obsidian Sovereign compatibility.
 public struct SovereignGlassCardModifier: ViewModifier {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-
     public let palette: ConfluencePalette
     public let accent: Color?
     public let cornerRadius: CGFloat
@@ -346,188 +344,15 @@ public struct SovereignGlassCardModifier: ViewModifier {
     }
 
     public func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let rimAccent = accent ?? palette.champagneGold
-        let useLiveBlur = !reduceTransparency && palette.glassIntensity == .immersive && !palette.isPureBlackAMOLED
-
-        if palette.themePreset.isLiquidGlassModern {
-            if palette.isLight {
-                // Approved Opal Daylight Liquid Glass: luminous frosted white + specular rim + analytic lift
-                let fillOpacity: Double = {
-                    if reduceTransparency || palette.glassIntensity == .off { return 0.97 }
-                    switch palette.glassIntensity {
-                    case .off: return 0.97
-                    case .subtle: return 0.92
-                    case .standard: return 0.86
-                    case .immersive: return 0.74
-                    }
-                }()
-                content
-                    .background {
-                        ZStack {
-                            if useLiveBlur {
-                                shape.fill(.ultraThinMaterial)
-                            }
-                            shape.fill(Color.white.opacity(fillOpacity))
-                                .shadow(color: Color(hex: 0x3B4B75, opacity: 0.08), radius: 10, x: 0, y: 4)
-                            if let accent {
-                                LinearGradient(
-                                    colors: [accent.opacity(0.06), .clear],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                                .clipShape(shape)
-                            }
-                        }
-                    }
-                    .overlay(
-                        shape.strokeBorder(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(0.96),
-                                    accent?.opacity(0.32) ?? Color(hex: 0xCBD5E1, opacity: 0.42),
-                                    Color.white.opacity(0.75)
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            lineWidth: accent != nil ? 1.15 : 0.95
-                        )
-                    )
-            } else {
-                // Prism Aurora Dark Liquid Glass: translucent refractive card with crisp iridescent edge
-                let fillOpacity: Double = {
-                    if reduceTransparency || palette.glassIntensity == .off { return 0.96 }
-                    if palette.isPureBlackAMOLED { return 0.94 }
-                    switch palette.glassIntensity {
-                    case .off: return 0.96
-                    case .subtle: return 0.90
-                    case .standard: return 0.82
-                    case .immersive: return 0.56
-                    }
-                }()
-                content
-                    .background {
-                        ZStack {
-                            if useLiveBlur {
-                                shape.fill(.ultraThinMaterial)
-                            }
-                            shape.fill(palette.surface.opacity(fillOpacity))
-                                .shadow(color: rimAccent.opacity(min(0.24, max(0.06, glowIntensity))), radius: 10, x: 0, y: 4)
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(0.10),
-                                    rimAccent.opacity(0.05),
-                                    .clear
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                            .clipShape(shape)
-                        }
-                    }
-                    .overlay(
-                        shape.strokeBorder(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(0.45),
-                                    rimAccent.opacity(0.35),
-                                    Color.white.opacity(0.10),
-                                    Color(hex: 0xA855F7, opacity: 0.25)
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            lineWidth: 1.0
-                        )
-                    )
-            }
-        } else if palette.isLight {
-            content
-                .background(
-                    shape
-                        .fill(reduceTransparency ? palette.surface : palette.surface.opacity(0.92))
-                        .shadow(color: Color.black.opacity(0.07), radius: 10, x: 0, y: 4)
-                )
-                .overlay(
-                    shape.strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                rimAccent.opacity(accent != nil ? 0.55 : 0.28),
-                                palette.border,
-                                rimAccent.opacity(accent != nil ? 0.35 : 0.14)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: accent != nil ? 1.0 : 0.75
-                    )
-                )
-        } else {
-            let fillOpacity: Double = {
-                if reduceTransparency || palette.glassIntensity == .off { return 1.0 }
-                if palette.isPureBlackAMOLED { return 0.94 }
-                switch palette.glassIntensity {
-                case .off: return 1.0
-                case .subtle: return 0.92
-                case .standard: return 0.88
-                case .immersive: return 0.78
-                }
-            }()
-            let rimGradient = LinearGradient(
-                stops: [
-                    .init(color: Color(hex: 0xFFF2C6, opacity: accent != nil ? 0.72 : 0.42), location: 0.0),
-                    .init(color: rimAccent.opacity(accent != nil ? 0.65 : 0.34), location: 0.22),
-                    .init(color: Color.white.opacity(0.08), location: 0.52),
-                    .init(color: rimAccent.opacity(accent != nil ? 0.50 : 0.24), location: 0.84),
-                    .init(color: Color(hex: 0xF5D68E, opacity: accent != nil ? 0.68 : 0.36), location: 1.0)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
+        let resolvedCorner: CGFloat = cornerRadius <= DesignTokens.Radius.control
+            ? DesignTokens.Radius.control
+            : (cornerRadius <= DesignTokens.Radius.inner ? DesignTokens.Radius.inner : DesignTokens.Radius.card)
+        content
+            .contentCardSurface(
+                elevated: false,
+                cornerRadius: resolvedCorner,
+                accentBorder: accent?.opacity(0.35)
             )
-
-            content
-                .background {
-                    ZStack {
-                        if useLiveBlur {
-                            shape.fill(.ultraThinMaterial)
-                        }
-                        shape.fill(palette.surface.opacity(fillOpacity))
-                            .shadow(
-                                color: rimAccent.opacity(min(0.45, max(0.0, glowIntensity))),
-                                radius: accent != nil ? 10 : 6,
-                                x: 0,
-                                y: 3
-                            )
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(0.07),
-                                rimAccent.opacity(0.04),
-                                .clear
-                            ],
-                            startPoint: .top,
-                            endPoint: .center
-                        )
-                        .clipShape(shape)
-                    }
-                }
-                .overlay(
-                    shape.strokeBorder(rimGradient, lineWidth: accent != nil ? 1.1 : 0.85)
-                )
-                .overlay(alignment: .top) {
-                    Capsule()
-                        .fill(
-                            LinearGradient(
-                                colors: [.clear, Color(hex: 0xFFF3CC, opacity: 0.55), .clear],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                        )
-                        .frame(height: 1.0)
-                        .padding(.horizontal, cornerRadius * 1.4)
-                        .allowsHitTesting(false)
-                }
-        }
     }
 }
 

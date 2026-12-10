@@ -81,9 +81,9 @@ public struct NewsTradeAnalysisSheet: View {
                     tradeGeneratorSection(currentSummary)
                 }
                 .padding(14)
-                .padding(.bottom, 20)
+                .padding(.bottom, DesignTokens.Spacing.lg)
             }
-            .background(palette.canvas)
+            .themedCanvasBackground()
             .navigationTitle("News & Trade Analysis")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
