@@ -86,25 +86,33 @@ final class ScalpingAndHTFBiasTests: XCTestCase {
         XCTAssertEqual(vol3m[0].volume ?? -1, 50.0, accuracy: 1e-9)
     }
 
-    func testMain1HHTFBiasGenuinelyUses1HCandles() {
+    func testMain1HHTFBiasGenuinelyUses1HCandles() throws {
         let btc = WatchlistDefaults.descriptor(for: "BTC/USDT")!
         let endEpoch: TimeInterval = 1_760_000_400
 
-        // 60 closed 15m entry candles with oscillating uptrend + strong bullish displacement close
+        // 58 bars of steady uptrend (v20 > v50), bar 58 bearish pullback to EMA20, bar 59 bullish engulfing off EMA20
         var entry15m: [Candle] = []
-        var prev15 = 60_000.0
-        for i in 0..<60 {
+        var price = 60_000.0
+        for i in 0..<58 {
             let openT = endEpoch - Double(60 - i) * 900.0
-            let drift = Double(i) * 40.0 + sin(Double(i) * 0.55) * 180.0
-            let o = prev15
-            let c = (i == 59) ? (o + 320.0) : (60_000.0 + drift)
-            let h = max(o, c) + 95.0
-            let l = min(o, c) - 85.0
-            entry15m.append(makeBar(openTime: openT, step: 900, open: o, high: h, low: l, close: c, volume: 400 + Double(i * 15)))
-            prev15 = c
+            let o = price
+            let c = price + 40.0
+            entry15m.append(makeBar(openTime: openT, step: 900, open: o, high: c + 30.0, low: o - 30.0, close: c, volume: 500))
+            price = c
         }
+        // Bar 58 (bearish pullback dipping toward EMA20)
+        let bar58OpenT = endEpoch - 2 * 900.0
+        let b58O = price
+        let b58C = price - 160.0
+        entry15m.append(makeBar(openTime: bar58OpenT, step: 900, open: b58O, high: b58O + 20.0, low: b58C - 20.0, close: b58C, volume: 550))
 
-        // Strongly bullish 1H candles vs strongly bearish 1H candles (with realistic swings)
+        // Bar 59 (bullish engulfing sweeping low <= EMA20 and closing strongly above bar 58 open)
+        let bar59OpenT = endEpoch - 900.0
+        let b59O = b58C - 10.0
+        let b59C = b58O + 120.0
+        entry15m.append(makeBar(openTime: bar59OpenT, step: 900, open: b59O, high: b59C + 25.0, low: b59O - 220.0, close: b59C, volume: 1_200))
+
+        // Strongly bullish 1H candles vs strongly bearish 1H candles
         var bullish1H: [Candle] = []
         var bearish1H: [Candle] = []
         var prevBull = 54_000.0
@@ -123,7 +131,7 @@ final class ScalpingAndHTFBiasTests: XCTestCase {
         let cfg = EngineConfig(
             htfTimeframe: .h1,
             entryTimeframe: .m15,
-            enabledStrategies: Set(StrategyID.allCases)
+            enabledStrategies: [.candleBullishEngulfing, .momentumEmaPullback]
         )
         let bullOut = SignalEngine.analyze(
             asset: btc,
@@ -148,16 +156,13 @@ final class ScalpingAndHTFBiasTests: XCTestCase {
 
         XCTAssertTrue(bullOut.hygieneReport.isUsable)
         XCTAssertTrue(bearOut.hygieneReport.isUsable)
-        let bullSig = try? XCTUnwrap(bullOut.signal, "Expected signal when 15m uptrend aligns with bullish 1H HTF")
-        XCTAssertEqual(bullSig?.htfTimeframe, .h1)
-        XCTAssertEqual(bullSig?.htfBias, .long)
-        if let bearSig = bearOut.signal {
-            XCTAssertEqual(bearSig.htfTimeframe, .h1)
-            XCTAssertEqual(bearSig.htfBias, .short)
-            if let bConf = bullSig?.confidencePercent {
-                XCTAssertGreaterThan(bConf, bearSig.confidencePercent, "Bullish 1H HTF should score higher than counter-trend bearish 1H HTF")
-            }
-        }
+        let bullSig = try XCTUnwrap(bullOut.signal, "Expected signal when 15m pullback+engulfing aligns with bullish 1H HTF")
+        let bearSig = try XCTUnwrap(bearOut.signal, "Expected signal when 15m pullback+engulfing evaluates against bearish 1H HTF")
+        XCTAssertEqual(bullSig.htfTimeframe, .h1)
+        XCTAssertEqual(bullSig.htfBias, .long)
+        XCTAssertEqual(bearSig.htfTimeframe, .h1)
+        XCTAssertEqual(bearSig.htfBias, .short)
+        XCTAssertGreaterThan(bullSig.confidencePercent, bearSig.confidencePercent, "Bullish 1H HTF should score higher than counter-trend bearish 1H HTF")
     }
 
     func testScalpingFastExpiryAndDeadChopFiltering() {
