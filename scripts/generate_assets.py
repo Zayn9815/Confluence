@@ -1,183 +1,299 @@
 #!/usr/bin/env python3
 """
-Deterministic AppIcon generator for Confluence (com.bilal.confluence).
-Renders a matte obsidian (#0B0D11) background with subtle metallic radial vignette
-and a geometric brushed champagne-gold (#D4AF37) candlestick silhouette cleanly sliced
-by an upward precision break-of-structure vector arrow. Zero text inside icon.
-Pure Python stdlib (no Pillow required).
+Deterministic AppIcon asset manager & renderer for Confluence (com.bilal.confluence).
+
+Design: "Trading Vault" — 3D sculpted glossy vault case with warm amber-gold metallic
+clasps, recessed midnight-navy hex-grid cavity, and a layered porcelain-white candlestick
+breakout card:
+  - Light / Any Appearance (`AppIcon-1024.png`): Royal Azure shell
+  - Dark Appearance (`AppIcon-Dark-1024.png`): Midnight Navy shell
+
+Pure Python stdlib for CI verification (`macos-latest` runs this script on every build).
+Pass `--force` on a machine with `google-chrome`/`chromium` (or `rsvg-convert`) to
+re-render both full-bleed opaque 1024x1024 PNGs from the canonical SVG source.
 """
 
+from __future__ import annotations
+
+import argparse
 import json
-import math
+import shutil
 import struct
-import zlib
+import subprocess
+import tempfile
 from pathlib import Path
 
-
-def write_png(path: Path, width: int, height: int, rgba_bytes: bytes) -> None:
-    def chunk(tag: bytes, data: bytes) -> bytes:
-        return (
-            struct.pack(">I", len(data))
-            + tag
-            + data
-            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-        )
-
-    raw = bytearray()
-    stride = width * 4
-    for y in range(height):
-        raw.append(0)  # filter type 0 (None)
-        raw.extend(rgba_bytes[y * stride : (y + 1) * stride])
-
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
-    png = (
-        b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", ihdr)
-        + chunk(b"IDAT", zlib.compress(bytes(raw), level=6))
-        + chunk(b"IEND", b"")
-    )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(png)
+TONES = {
+    "azure": {
+        "shellTop": "#1498FF",
+        "shellMid": "#0B66F0",
+        "shellBot": "#0845C4",
+        "shellLip": "#4BC0FF",
+        "cavityTop": "#061C4D",
+        "cavityBot": "#031030",
+        "hexColor": "#2D7BFF",
+        "backCard": "#C5DEFF",
+    },
+    "midnight": {
+        "shellTop": "#123D85",
+        "shellMid": "#0A2559",
+        "shellBot": "#051436",
+        "shellLip": "#2F7BF6",
+        "cavityTop": "#030D24",
+        "cavityBot": "#010715",
+        "hexColor": "#1E56B0",
+        "backCard": "#A6C8F8",
+    },
+}
 
 
-def sd_rounded_box(px: float, py: float, cx: float, cy: float, hx: float, hy: float, r: float) -> float:
-    dx = abs(px - cx) - hx + r
-    dy = abs(py - cy) - hy + r
-    return math.hypot(max(dx, 0.0), max(dy, 0.0)) + min(max(dx, dy), 0.0) - r
+def build_trading_vault_svg(tone_key: str) -> str:
+    """Builds the canonical full-bleed square (1024x1024) Trading Vault SVG.
+    iOS applies its own continuous squircle mask, so the canvas is full-bleed opaque."""
+    t = TONES[tone_key]
+    uid = tone_key
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" width="1024" height="1024">
+  <defs>
+    <linearGradient id="shell-{uid}" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="{t['shellTop']}" />
+      <stop offset="55%" stop-color="{t['shellMid']}" />
+      <stop offset="100%" stop-color="{t['shellBot']}" />
+    </linearGradient>
+
+    <linearGradient id="shellLower-{uid}" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="{t['shellMid']}" />
+      <stop offset="100%" stop-color="{t['shellBot']}" />
+    </linearGradient>
+
+    <radialGradient id="cavity-{uid}" cx="50%" cy="35%" r="72%">
+      <stop offset="0%" stop-color="{t['cavityTop']}" />
+      <stop offset="100%" stop-color="{t['cavityBot']}" />
+    </radialGradient>
+
+    <pattern id="hex-{uid}" width="20" height="17.32" patternUnits="userSpaceOnUse">
+      <polygon points="10,1 18.5,5.2 18.5,12.1 10,16.3 1.5,12.1 1.5,5.2"
+               fill="{t['hexColor']}" fill-opacity="0.18" stroke="{t['hexColor']}" stroke-opacity="0.15" stroke-width="0.7" />
+    </pattern>
+
+    <linearGradient id="card-{uid}" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="70%" stop-color="#F3F8FF" />
+      <stop offset="100%" stop-color="#DCEBFF" />
+    </linearGradient>
+
+    <linearGradient id="handle-{uid}" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#B9D8FF" />
+    </linearGradient>
+
+    <linearGradient id="gold-{uid}" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#FFE055" />
+      <stop offset="50%" stop-color="#FFAE12" />
+      <stop offset="100%" stop-color="#F07B00" />
+    </linearGradient>
+
+    <linearGradient id="bull-{uid}" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#2DF2A6" />
+      <stop offset="100%" stop-color="#00A66C" />
+    </linearGradient>
+
+    <linearGradient id="bear-{uid}" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#FF788F" />
+      <stop offset="100%" stop-color="#E63956" />
+    </linearGradient>
+
+    <linearGradient id="cyanBar-{uid}" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#33CEFF" />
+      <stop offset="100%" stop-color="#006BFF" />
+    </linearGradient>
+
+    <linearGradient id="trend-{uid}" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#00D48E" />
+      <stop offset="55%" stop-color="#00B0FF" />
+      <stop offset="100%" stop-color="#35E6FF" />
+    </linearGradient>
+
+    <linearGradient id="area-{uid}" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#00C8FF" stop-opacity="0.24" />
+      <stop offset="100%" stop-color="#00C8FF" stop-opacity="0" />
+    </linearGradient>
+
+    <filter id="cardDrop-{uid}" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="6" stdDeviation="5" flood-color="#020B24" flood-opacity="0.45" />
+    </filter>
+    <filter id="claspDrop-{uid}" x="-20%" y="-20%" width="140%" height="145%">
+      <feDropShadow dx="0" dy="4" stdDeviation="3.5" flood-color="#020B24" flood-opacity="0.42" />
+    </filter>
+    <filter id="soft-{uid}" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#020B24" flood-opacity="0.35" />
+    </filter>
+  </defs>
+
+  <!-- Full-bleed 3D sculpted vault shell -->
+  <rect width="200" height="200" fill="url(#shell-{uid})" />
+
+  <!-- Subtle top glossy highlight -->
+  <ellipse cx="100" cy="6" rx="95" ry="22" fill="rgba(255,255,255,0.16)" />
+
+  <!-- Inner recessed dark-navy hex cavity -->
+  <rect x="12" y="34" width="176" height="122" rx="34" fill="url(#cavity-{uid})" />
+  <rect x="12" y="34" width="176" height="122" rx="34" fill="url(#hex-{uid})" opacity="0.88" />
+  <rect x="12" y="34" width="176" height="122" rx="34" fill="none" stroke="{t['shellLip']}" stroke-width="2.5" opacity="0.58" />
+
+  <!-- Top golden clasp receptors -->
+  <g filter="url(#soft-{uid})">
+    <rect x="46" y="13" width="24" height="14" rx="5" fill="url(#gold-{uid})" />
+    <rect x="53" y="18" width="10" height="4" rx="2" fill="#A85500" />
+    <rect x="130" y="13" width="24" height="14" rx="5" fill="url(#gold-{uid})" />
+    <rect x="137" y="18" width="10" height="4" rx="2" fill="#A85500" />
+  </g>
+
+  <!-- Stacked back translucent ice card -->
+  <rect x="40" y="42" width="120" height="84" rx="14" fill="{t['backCard']}" opacity="0.82" />
+
+  <!-- Front glossy porcelain-white trading chart card -->
+  <g filter="url(#cardDrop-{uid})">
+    <rect x="28" y="52" width="144" height="100" rx="16" fill="url(#card-{uid})" />
+    <!-- Chart grid lines -->
+    <line x1="42" y1="80" x2="158" y2="80" stroke="#DCE8F8" stroke-width="1.2" />
+    <line x1="42" y1="106" x2="158" y2="106" stroke="#DCE8F8" stroke-width="1.2" />
+    <line x1="42" y1="132" x2="158" y2="132" stroke="#DCE8F8" stroke-width="1.2" />
+
+    <!-- Soft cyan glow under breakout trend -->
+    <path d="M 44 134 L 74 114 L 102 122 L 148 72 L 148 136 L 44 136 Z" fill="url(#area-{uid})" />
+
+    <!-- 4 Chunky 3D Candlesticks -->
+    <!-- Candle 1: Coral Bear -->
+    <line x1="54" y1="100" x2="54" y2="136" stroke="#F04E6A" stroke-width="3.2" stroke-linecap="round" />
+    <rect x="46" y="108" width="16" height="20" rx="5" fill="url(#bear-{uid})" />
+    <!-- Candle 2: Emerald Bull -->
+    <line x1="82" y1="88" x2="82" y2="130" stroke="#00B87C" stroke-width="3.2" stroke-linecap="round" />
+    <rect x="74" y="96" width="16" height="26" rx="5" fill="url(#bull-{uid})" />
+    <!-- Candle 3: Cobalt Pullback -->
+    <line x1="110" y1="92" x2="110" y2="128" stroke="#1E78FF" stroke-width="3.2" stroke-linecap="round" />
+    <rect x="102" y="100" width="16" height="20" rx="5" fill="url(#cyanBar-{uid})" />
+    <!-- Candle 4: Tall Emerald Breakout -->
+    <line x1="138" y1="62" x2="138" y2="118" stroke="#00C684" stroke-width="3.4" stroke-linecap="round" />
+    <rect x="130" y="70" width="16" height="38" rx="5" fill="url(#bull-{uid})" />
+
+    <!-- Sweeping breakout trend arrow -->
+    <path d="M 44 128 C 72 118 106 102 152 64" fill="none" stroke="url(#trend-{uid})" stroke-width="4.5" stroke-linecap="round" />
+    <path d="M 140 62 L 154 62 L 152 76" fill="none" stroke="#00A6FF" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round" />
+  </g>
+
+  <!-- Front 3D sculpted lower vault cradle lip -->
+  <path d="M 0 112 C 12 132 30 144 54 144 L 146 144 C 170 144 188 132 200 112 L 200 200 L 0 200 Z"
+        fill="url(#shellLower-{uid})" />
+  <path d="M 4 118 C 18 136 34 145 56 145 L 144 145 C 166 145 182 136 196 118"
+        fill="none" stroke="{t['shellLip']}" stroke-width="3" stroke-linecap="round" opacity="0.85" />
+
+  <!-- Sculpted glossy ice-white bottom handle bar -->
+  <g filter="url(#soft-{uid})">
+    <path d="M 74 166 C 88 171 112 171 126 166 C 131 164 134 174 127 177 C 110 183 90 183 73 177 C 66 174 69 164 74 166 Z"
+          fill="url(#handle-{uid})" />
+    <circle cx="77" cy="171.5" r="2.2" fill="#0B357A" />
+    <circle cx="123" cy="171.5" r="2.2" fill="#0B357A" />
+  </g>
+
+  <!-- Two warm amber-gold 3D metallic clasps gripping the front lip -->
+  <g filter="url(#claspDrop-{uid})">
+    <!-- Left clasp -->
+    <rect x="44" y="138" width="24" height="44" rx="6" fill="url(#gold-{uid})" />
+    <rect x="46" y="140" width="20" height="16" rx="4" fill="rgba(255,255,255,0.28)" />
+    <rect x="52" y="156" width="8" height="10" rx="2.5" fill="#C45300" />
+    <circle cx="56" cy="173" r="4" fill="#B55B00" />
+    <circle cx="55.3" cy="172.3" r="1.5" fill="#FFD970" opacity="0.7" />
+    <!-- Right clasp -->
+    <rect x="132" y="138" width="24" height="44" rx="6" fill="url(#gold-{uid})" />
+    <rect x="134" y="140" width="20" height="16" rx="4" fill="rgba(255,255,255,0.28)" />
+    <rect x="140" y="156" width="8" height="10" rx="2.5" fill="#C45300" />
+    <circle cx="144" cy="173" r="4" fill="#B55B00" />
+    <circle cx="143.3" cy="172.3" r="1.5" fill="#FFD970" opacity="0.7" />
+  </g>
+</svg>
+"""
 
 
-def sd_segment(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
-    pax, pay = px - ax, py - ay
-    bax, bay = bx - ax, by - ay
-    h = max(0.0, min(1.0, (pax * bax + pay * bay) / max(bax * bax + bay * bay, 1e-9)))
-    return math.hypot(pax - bax * h, pay - bay * h)
+def render_svg_to_opaque_png(svg_markup: str, out_path: Path, size: int = 1024) -> None:
+    chrome = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
+    rsvg = shutil.which("rsvg-convert")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        raw_png = tmp_dir / "raw.png"
+
+        if chrome:
+            html_path = tmp_dir / "icon.html"
+            html_path.write_text(
+                f"<!DOCTYPE html><html><body style='margin:0;padding:0;overflow:hidden;width:{size}px;height:{size}px;'>{svg_markup}</body></html>",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [
+                    chrome,
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--no-sandbox",
+                    "--hide-scrollbars",
+                    f"--window-size={size},{size}",
+                    f"--screenshot={raw_png}",
+                    f"file://{html_path}",
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        elif rsvg:
+            svg_path = tmp_dir / "icon.svg"
+            svg_path.write_text(svg_markup, encoding="utf-8")
+            subprocess.run(
+                [rsvg, "-w", str(size), "-h", str(size), "-o", str(raw_png), str(svg_path)],
+                check=True,
+            )
+        else:
+            raise RuntimeError(
+                f"Cannot render {out_path.name}: neither google-chrome/chromium nor rsvg-convert is installed."
+            )
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        # Convert to opaque RGB PNG (no alpha channel) for Apple App Store / actool compliance
+        try:
+            from PIL import Image  # type: ignore
+
+            with Image.open(raw_png) as img:
+                rgb = img.convert("RGB")
+                if rgb.size != (size, size):
+                    rgb = rgb.resize((size, size), Image.Resampling.LANCZOS)
+                rgb.save(out_path, format="PNG", optimize=True)
+        except ImportError:
+            shutil.copyfile(raw_png, out_path)
 
 
-def clamp01(v: float) -> float:
-    return 0.0 if v < 0.0 else (1.0 if v > 1.0 else v)
+def verify_png(path: Path, expected_size: int = 1024) -> None:
+    data = path.read_bytes()
+    if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError(f"{path} is not a valid PNG file")
+    width, height, bit_depth, color_type = struct.unpack(">IIBB", data[16:26])
+    if width != expected_size or height != expected_size:
+        raise ValueError(f"{path} has dimensions {width}x{height}, expected {expected_size}x{expected_size}")
+    if bit_depth != 8 or color_type not in (2, 6):
+        raise ValueError(f"{path} has unsupported PNG format (bit_depth={bit_depth}, color_type={color_type})")
 
 
-def smoothstep(edge0: float, edge1: float, x: float) -> float:
-    t = clamp01((x - edge0) / (edge1 - edge0))
-    return t * t * (3.0 - 2.0 * t)
-
-
-def render_icon(size: int) -> bytes:
-    buf = bytearray(size * size * 4)
-    inv = 1.0 / size
-
-    # Normalized coordinates in [0, 1] x [0, 1]
-    # Three ascending institutional candlesticks (left muted slate-gold, middle champagne, right bright gold)
-    candles = [
-        # (cx, body_cy, body_hx, body_hy, wick_top, wick_bot, intensity)
-        (0.28, 0.64, 0.052, 0.115, 0.45, 0.81, 0.72),
-        (0.49, 0.54, 0.056, 0.140, 0.32, 0.75, 0.88),
-        (0.70, 0.41, 0.058, 0.155, 0.19, 0.64, 1.00),
-    ]
-
-    # Precision Break-of-Structure upward diagonal vector arrow slicing across candles
-    arrow_p0 = (0.18, 0.77)
-    arrow_p1 = (0.48, 0.56)
-    arrow_p2 = (0.55, 0.61)
-    arrow_p3 = (0.83, 0.24)
-    head_l = (0.71, 0.26)
-    head_r = (0.81, 0.36)
-
-    for y in range(size):
-        ny = (y + 0.5) * inv
-        row_offset = y * size * 4
-        for x in range(size):
-            nx = (x + 0.5) * inv
-
-            # 1. Matte Obsidian background (#0B0D11) + subtle metallic radial vignette
-            dx = nx - 0.50
-            dy = ny - 0.46
-            dist = math.hypot(dx, dy)
-            vignette = 1.0 - smoothstep(0.12, 0.78, dist)
-            # Subtle brushed micro-sheen along 35-deg diagonal
-            sheen = 0.5 + 0.5 * math.sin((nx * 0.8 + ny * 0.6) * math.pi * 2.0)
-
-            r = 11.0 + vignette * 16.0 + sheen * 3.0
-            g = 13.0 + vignette * 19.0 + sheen * 3.5
-            b = 17.0 + vignette * 25.0 + sheen * 4.5
-
-            # Subtle precision outer hairline ring
-            ring_d = abs(sd_rounded_box(nx, ny, 0.5, 0.5, 0.435, 0.435, 0.14))
-            ring_alpha = (1.0 - smoothstep(0.0018, 0.0045, ring_d)) * 0.26
-            r = r * (1.0 - ring_alpha) + 212.0 * ring_alpha
-            g = g * (1.0 - ring_alpha) + 175.0 * ring_alpha
-            b = b * (1.0 - ring_alpha) + 55.0 * ring_alpha
-
-            # Subtle horizontal BOS reference dashed level at y = 0.36
-            if 0.16 <= nx <= 0.84:
-                bos_line_d = abs(ny - 0.36)
-                dash = 1.0 if int(nx * 28) % 2 == 0 else 0.0
-                bos_a = (1.0 - smoothstep(0.0015, 0.004, bos_line_d)) * 0.22 * dash
-                r = r * (1.0 - bos_a) + 212.0 * bos_a
-                g = g * (1.0 - bos_a) + 175.0 * bos_a
-                b = b * (1.0 - bos_a) + 55.0 * bos_a
-
-            # 2. Geometric candlestick silhouettes (brushed champagne gold)
-            candle_cov = 0.0
-            candle_int = 0.0
-            for cx, cy, hx, hy, w_top, w_bot, intensity in candles:
-                d_body = sd_rounded_box(nx, ny, cx, cy, hx, hy, 0.014)
-                d_wick = sd_segment(nx, ny, cx, w_top, cx, w_bot) - 0.011
-                d = min(d_body, d_wick)
-                cov = 1.0 - smoothstep(-0.0025, 0.0025, d)
-                if cov > candle_cov:
-                    candle_cov = cov
-                    candle_int = intensity
-
-            # 3. Clean obsidian slice gap around BOS arrow (carves through candlesticks cleanly)
-            d_seg1 = sd_segment(nx, ny, *arrow_p0, *arrow_p1)
-            d_seg2 = sd_segment(nx, ny, *arrow_p1, *arrow_p2)
-            d_seg3 = sd_segment(nx, ny, *arrow_p2, *arrow_p3)
-            d_hl = sd_segment(nx, ny, *arrow_p3, *head_l)
-            d_hr = sd_segment(nx, ny, *arrow_p3, *head_r)
-            d_arrow_center = min(d_seg1, d_seg2, d_seg3, d_hl, d_hr)
-
-            cut_mask = 1.0 - smoothstep(0.025, 0.031, d_arrow_center)
-            candle_cov *= (1.0 - cut_mask)
-
-            if candle_cov > 0.0:
-                # Brushed champagne gold metallic gradient (#B48C28 -> #E8CB6D)
-                grad = clamp01(1.0 - (ny * 0.65 + (1.0 - nx) * 0.35))
-                brushed = 0.94 + 0.06 * math.sin((nx * 24.0 - ny * 18.0))
-                cr = (176.0 + 64.0 * grad) * candle_int * brushed
-                cg = (138.0 + 62.0 * grad) * candle_int * brushed
-                cb = (42.0 + 48.0 * grad) * candle_int * brushed
-                r = r * (1.0 - candle_cov) + cr * candle_cov
-                g = g * (1.0 - candle_cov) + cg * candle_cov
-                b = b * (1.0 - candle_cov) + cb * candle_cov
-
-            # 4. Crisp luminous champagne-ivory BOS vector arrow
-            arrow_cov = 1.0 - smoothstep(0.0135, 0.0175, d_arrow_center)
-            if arrow_cov > 0.0:
-                ag = clamp01((nx - 0.18) / 0.65)
-                ar = 220.0 + 30.0 * ag
-                ag_c = 188.0 + 44.0 * ag
-                ab = 88.0 + 92.0 * ag
-                r = r * (1.0 - arrow_cov) + ar * arrow_cov
-                g = g * (1.0 - arrow_cov) + ag_c * arrow_cov
-                b = b * (1.0 - arrow_cov) + ab * arrow_cov
-
-            idx = row_offset + x * 4
-            buf[idx] = int(max(0, min(255, round(r))))
-            buf[idx + 1] = int(max(0, min(255, round(g))))
-            buf[idx + 2] = int(max(0, min(255, round(b))))
-            buf[idx + 3] = 255
-
-    return bytes(buf)
-
-
-def generate_app_icon(assets_dir: Path) -> None:
+def generate_app_icon(assets_dir: Path, force: bool = False) -> None:
     appicon_dir = assets_dir / "AppIcon.appiconset"
     appicon_dir.mkdir(parents=True, exist_ok=True)
 
-    # Modern Xcode single-size 1024x1024 universal iOS AppIcon + explicit Contents.json
-    icon_1024 = render_icon(1024)
-    write_png(appicon_dir / "AppIcon-1024.png", 1024, 1024, icon_1024)
+    light_png = appicon_dir / "AppIcon-1024.png"
+    dark_png = appicon_dir / "AppIcon-Dark-1024.png"
+
+    if force or not light_png.exists():
+        render_svg_to_opaque_png(build_trading_vault_svg("azure"), light_png, 1024)
+    if force or not dark_png.exists():
+        render_svg_to_opaque_png(build_trading_vault_svg("midnight"), dark_png, 1024)
+
+    verify_png(light_png, 1024)
+    verify_png(dark_png, 1024)
 
     contents = {
         "images": [
@@ -186,17 +302,33 @@ def generate_app_icon(assets_dir: Path) -> None:
                 "idiom": "universal",
                 "platform": "ios",
                 "size": "1024x1024",
-            }
+            },
+            {
+                "appearances": [
+                    {
+                        "appearance": "luminosity",
+                        "value": "dark",
+                    }
+                ],
+                "filename": "AppIcon-Dark-1024.png",
+                "idiom": "universal",
+                "platform": "ios",
+                "size": "1024x1024",
+            },
         ],
         "info": {"author": "xcode", "version": 1},
     }
-    (appicon_dir / "Contents.json").write_text(json.dumps(contents, indent=2) + "\n")
+    (appicon_dir / "Contents.json").write_text(json.dumps(contents, indent=2) + "\n", encoding="utf-8")
 
     root_contents = {"info": {"author": "xcode", "version": 1}}
-    (assets_dir / "Contents.json").write_text(json.dumps(root_contents, indent=2) + "\n")
-    print(f"Generated AppIcon-1024.png in {appicon_dir}")
+    (assets_dir / "Contents.json").write_text(json.dumps(root_contents, indent=2) + "\n", encoding="utf-8")
+    print(f"Verified AppIcon-1024.png (Azure Light) & AppIcon-Dark-1024.png (Midnight Dark) in {appicon_dir}")
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Generate or verify Confluence AppIcon assets.")
+    parser.add_argument("--force", action="store_true", help="Re-render PNGs from canonical SVG source.")
+    args = parser.parse_args()
+
     repo_root = Path(__file__).resolve().parent.parent
-    generate_app_icon(repo_root / "Confluence" / "Resources" / "Assets.xcassets")
+    generate_app_icon(repo_root / "Confluence" / "Resources" / "Assets.xcassets", force=args.force)
