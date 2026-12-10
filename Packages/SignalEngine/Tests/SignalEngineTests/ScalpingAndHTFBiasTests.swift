@@ -90,33 +90,48 @@ final class ScalpingAndHTFBiasTests: XCTestCase {
         let btc = WatchlistDefaults.descriptor(for: "BTC/USDT")!
         let endEpoch: TimeInterval = 1_760_000_400
 
-        // 60 closed 15m entry candles with mild bullish drift
+        // 60 closed 15m entry candles with oscillating uptrend + strong bullish displacement close
         var entry15m: [Candle] = []
+        var prev15 = 60_000.0
         for i in 0..<60 {
             let openT = endEpoch - Double(60 - i) * 900.0
-            let base = 60_000.0 + Double(i) * 35.0
-            entry15m.append(makeBar(openTime: openT, step: 900, open: base, high: base + 80, low: base - 50, close: base + 30, volume: 300))
+            let drift = Double(i) * 40.0 + sin(Double(i) * 0.55) * 180.0
+            let o = prev15
+            let c = (i == 59) ? (o + 320.0) : (60_000.0 + drift)
+            let h = max(o, c) + 95.0
+            let l = min(o, c) - 85.0
+            entry15m.append(makeBar(openTime: openT, step: 900, open: o, high: h, low: l, close: c, volume: 400 + Double(i * 15)))
+            prev15 = c
         }
 
-        // Strongly bullish 1H candles vs strongly bearish 1H candles
+        // Strongly bullish 1H candles vs strongly bearish 1H candles (with realistic swings)
         var bullish1H: [Candle] = []
         var bearish1H: [Candle] = []
+        var prevBull = 54_000.0
+        var prevBear = 72_000.0
         for i in 0..<60 {
             let openT = endEpoch - Double(60 - i) * 3_600.0
-            let bullBase = 55_000.0 + Double(i) * 180.0
-            bullish1H.append(makeBar(openTime: openT, step: 3_600, open: bullBase, high: bullBase + 220, low: bullBase - 90, close: bullBase + 160, volume: 900))
+            let bullC = 54_000.0 + Double(i) * 190.0 + sin(Double(i) * 0.5) * 260.0
+            bullish1H.append(makeBar(openTime: openT, step: 3_600, open: prevBull, high: max(prevBull, bullC) + 140, low: min(prevBull, bullC) - 110, close: bullC, volume: 900))
+            prevBull = bullC
 
-            let bearBase = 72_000.0 - Double(i) * 180.0
-            bearish1H.append(makeBar(openTime: openT, step: 3_600, open: bearBase, high: bearBase + 90, low: bearBase - 220, close: bearBase - 160, volume: 900))
+            let bearC = 72_000.0 - Double(i) * 190.0 + sin(Double(i) * 0.5) * 260.0
+            bearish1H.append(makeBar(openTime: openT, step: 3_600, open: prevBear, high: max(prevBear, bearC) + 110, low: min(prevBear, bearC) - 140, close: bearC, volume: 900))
+            prevBear = bearC
         }
 
+        let cfg = EngineConfig(
+            htfTimeframe: .h1,
+            entryTimeframe: .m15,
+            enabledStrategies: Set(StrategyID.allCases)
+        )
         let bullOut = SignalEngine.analyze(
             asset: btc,
             rawEntryCandles: entry15m,
             rawHTFCandles: bullish1H,
             timeframe: .m15,
             htfTimeframe: .h1,
-            config: EngineConfig(htfTimeframe: .h1, entryTimeframe: .m15),
+            config: cfg,
             dataProvider: "Test",
             serverNowEpochSeconds: endEpoch
         )
@@ -126,20 +141,23 @@ final class ScalpingAndHTFBiasTests: XCTestCase {
             rawHTFCandles: bearish1H,
             timeframe: .m15,
             htfTimeframe: .h1,
-            config: EngineConfig(htfTimeframe: .h1, entryTimeframe: .m15),
+            config: cfg,
             dataProvider: "Test",
             serverNowEpochSeconds: endEpoch
         )
 
-        if let bullSig = bullOut.signal {
-            XCTAssertEqual(bullSig.htfTimeframe, .h1)
-            XCTAssertEqual(bullSig.htfBias, .long)
-        }
+        XCTAssertTrue(bullOut.hygieneReport.isUsable)
+        XCTAssertTrue(bearOut.hygieneReport.isUsable)
+        let bullSig = try? XCTUnwrap(bullOut.signal, "Expected signal when 15m uptrend aligns with bullish 1H HTF")
+        XCTAssertEqual(bullSig?.htfTimeframe, .h1)
+        XCTAssertEqual(bullSig?.htfBias, .long)
         if let bearSig = bearOut.signal {
             XCTAssertEqual(bearSig.htfTimeframe, .h1)
             XCTAssertEqual(bearSig.htfBias, .short)
+            if let bConf = bullSig?.confidencePercent {
+                XCTAssertGreaterThan(bConf, bearSig.confidencePercent, "Bullish 1H HTF should score higher than counter-trend bearish 1H HTF")
+            }
         }
-        XCTAssertNotNil(bullOut.signal ?? bearOut.signal, "Engine should evaluate 15m + 1H HTF cleanly")
     }
 
     func testScalpingFastExpiryAndDeadChopFiltering() {
