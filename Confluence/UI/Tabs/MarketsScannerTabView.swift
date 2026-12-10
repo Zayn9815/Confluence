@@ -266,9 +266,8 @@ public struct MarketsScannerTabView: View {
                             .lineLimit(1)
                     }
                     .foregroundStyle(theme.onAccent)
-                    .padding(.horizontal, DesignTokens.Spacing.md)
-                    .frame(minWidth: 112, minHeight: DesignTokens.Spacing.minHitTarget)
-                    .background(theme.accent, in: Capsule())
+                    .frame(minWidth: 96)
+                    .compactPillChrome(fill: theme.accent)
                 }
                 .buttonStyle(.plain)
                 .disabled(coordinator.isScanning || activeCount == 0)
@@ -286,7 +285,7 @@ public struct MarketsScannerTabView: View {
                 .pickerStyle(.segmented)
             }
 
-            // Entry Timeframe Selector (44pt targets)
+            // Entry Timeframe Selector (32pt visible · 44pt invisible hit target)
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
                 Text("Entry Timeframe")
                     .font(DesignTokens.Typography.caption.weight(.semibold))
@@ -302,13 +301,15 @@ public struct MarketsScannerTabView: View {
                             Text(tf.displayLabel)
                                 .font(DesignTokens.Typography.compactValue.weight(isSelected ? .semibold : .medium))
                                 .foregroundStyle(isSelected ? theme.onAccent : theme.textSecondary)
-                                .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.minHitTarget)
+                                .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.controlVisualHeight)
                                 .background {
                                     if isSelected {
                                         RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
                                             .fill(theme.accent)
                                     }
                                 }
+                                .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -616,9 +617,7 @@ public struct MarketsScannerTabView: View {
                 .font(DesignTokens.Typography.caption.weight(.semibold))
                 .foregroundStyle(isActive ? theme.onAccent : theme.textSecondary)
                 .lineLimit(1)
-                .padding(.horizontal, DesignTokens.Spacing.sm)
-                .frame(minHeight: DesignTokens.Spacing.minHitTarget)
-                .background(isActive ? theme.accent : theme.surfaceElevated, in: Capsule())
+                .compactPillChrome(fill: isActive ? theme.accent : theme.surfaceElevated)
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(isActive ? .isSelected : [])

@@ -1188,13 +1188,15 @@ public struct SignalsTabView: View {
                         Text(tf.displayLabel)
                             .font(DesignTokens.Typography.compactValue.weight(isSelected ? .semibold : .medium))
                             .foregroundStyle(isSelected ? theme.onAccent : theme.textSecondary)
-                            .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.minHitTarget)
+                            .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.controlVisualHeight)
                             .background {
                                 if isSelected {
                                     RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
                                         .fill(theme.accent)
                                 }
                             }
+                            .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -1310,9 +1312,7 @@ public struct SignalsTabView: View {
             .font(DesignTokens.Typography.caption.weight(.semibold).monospacedDigit())
             .foregroundStyle(isActive ? theme.onAccent : theme.textSecondary)
             .lineLimit(1)
-            .padding(.horizontal, DesignTokens.Spacing.sm)
-            .frame(minHeight: DesignTokens.Spacing.minHitTarget)
-            .background(isActive ? theme.accent : theme.surface, in: Capsule())
+            .compactPillChrome(fill: isActive ? theme.accent : theme.surface)
     }
 
     // MARK: - 3. Contextual Banners (Error, Macro, Crisis, Exposure)

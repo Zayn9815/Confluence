@@ -223,9 +223,7 @@ public struct TradeJournalView: View {
                                     Text(tab.rawValue)
                                         .font(DesignTokens.Typography.caption.weight(.semibold))
                                         .foregroundStyle(selected ? theme.onAccent : theme.textSecondary)
-                                        .padding(.horizontal, DesignTokens.Spacing.sm)
-                                        .frame(minHeight: DesignTokens.Spacing.minHitTarget)
-                                        .background(selected ? theme.accent : theme.surface, in: Capsule())
+                                        .compactPillChrome(fill: selected ? theme.accent : theme.surface)
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityAddTraits(selected ? .isSelected : [])
@@ -239,9 +237,7 @@ public struct TradeJournalView: View {
                                 Label("Share", systemImage: "square.and.arrow.up")
                                     .font(DesignTokens.Typography.caption.weight(.semibold))
                                     .foregroundStyle(theme.onAccent)
-                                    .padding(.horizontal, DesignTokens.Spacing.sm)
-                                    .frame(minHeight: DesignTokens.Spacing.minHitTarget)
-                                    .background(theme.accent, in: Capsule())
+                                    .compactPillChrome(fill: theme.accent)
                             }
                         } else {
                             Button {
@@ -250,9 +246,7 @@ public struct TradeJournalView: View {
                                 Label("CSV", systemImage: "square.and.arrow.up")
                                     .font(DesignTokens.Typography.caption.weight(.semibold))
                                     .foregroundStyle(theme.textPrimary)
-                                    .padding(.horizontal, DesignTokens.Spacing.sm)
-                                    .frame(minHeight: DesignTokens.Spacing.minHitTarget)
-                                    .background(theme.surface, in: Capsule())
+                                    .compactPillChrome(fill: theme.surface)
                             }
                             .buttonStyle(.plain)
                         }

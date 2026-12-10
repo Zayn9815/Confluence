@@ -18,43 +18,44 @@ import UIKit
 ///   for directional/risk meaning and must always pair with an SF Symbol or text label.
 public enum DesignTokens {
 
-    // MARK: - 4/8pt Spacing Grid
+    // MARK: - 4/8pt Spacing Grid (Compact Terminal Density)
 
     public enum Spacing {
         /// 4 pt — tight inline icon/label gap.
         public static let xxs: CGFloat = 4
         /// 8 pt — compact stack spacing and chip horizontal padding.
         public static let xs: CGFloat = 8
-        /// 12 pt — nested element spacing and inner card padding.
-        public static let sm: CGFloat = 12
-        /// 16 pt — standard screen margin and card padding.
-        public static let md: CGFloat = 16
-        /// 20 pt — comfortable section rhythm.
-        public static let lg: CGFloat = 20
-        /// 24 pt — major group separation.
-        public static let xl: CGFloat = 24
-        /// 32 pt — empty-state and hero breathing room.
-        public static let xxl: CGFloat = 32
+        /// 8 pt — nested element spacing and compact inner padding.
+        public static let sm: CGFloat = 8
+        /// 12 pt — compact screen margin and card padding (more content on 390pt iPhones).
+        public static let md: CGFloat = 12
+        /// 16 pt — comfortable section rhythm.
+        public static let lg: CGFloat = 16
+        /// 20 pt — major group separation.
+        public static let xl: CGFloat = 20
+        /// 24 pt — empty-state and hero breathing room.
+        public static let xxl: CGFloat = 24
 
-        /// 44 pt — minimum Apple HIG interactive hit target.
+        /// 32 pt — slim visible height for pills, filter chips, and compact action buttons.
+        public static let controlVisualHeight: CGFloat = 32
+        /// 44 pt — minimum Apple HIG invisible interactive hit target.
         public static let minHitTarget: CGFloat = 44
     }
 
     // MARK: - Concentric Corner Radii
 
-    /// Concentric curvature tiers tuned for iOS 27's rounder chrome (`outer = inner + padding`).
+    /// Concentric curvature tiers tuned for compact iOS 27 cards (`outer = inner + padding`).
     public enum Radius {
         /// 8 pt — compact inline badges and micro-pills inside controls.
         public static let micro: CGFloat = 8
-        /// 12 pt — inner controls, metric tiles, and buttons nested inside a `card` with 8pt inset
-        ///         (`12 + 8 = 20`) or 12pt inset inside a `sheet` (`16 + 12 = 28`).
-        public static let control: CGFloat = 12
-        /// 16 pt — nested sub-containers inside a `sheet` or prominent card.
-        public static let inner: CGFloat = 16
-        /// 20 pt — primary content-layer cards (`control 12 + 8pt` or `micro 8 + 12pt`).
-        public static let card: CGFloat = 20
-        /// 28 pt — modal sheets and floating clusters (`inner 16 + 12pt` or `control 12 + 16pt`).
-        public static let sheet: CGFloat = 28
+        /// 10 pt — inner controls, metric tiles, and buttons nested inside a compact card.
+        public static let control: CGFloat = 10
+        /// 12 pt — nested sub-containers, timeframe bars, and floating bars.
+        public static let inner: CGFloat = 12
+        /// 16 pt — primary content-layer cards.
+        public static let card: CGFloat = 16
+        /// 24 pt — modal sheets and prominent floating clusters.
+        public static let sheet: CGFloat = 24
 
         /// Computes an exact concentric inner radius (`max(micro, outer - padding)`).
         public static func concentricInner(outer: CGFloat, padding: CGFloat) -> CGFloat {
@@ -62,24 +63,24 @@ public enum DesignTokens {
         }
     }
 
-    // MARK: - 3-Level Dynamic-Type-Safe Typography
+    // MARK: - 3-Level Dynamic-Type-Safe Typography (Compact Terminal Scale)
 
-    /// Strict 3-level typographic hierarchy using semantic SwiftUI text styles.
+    /// Strict 3-level typographic hierarchy stepped down one semantic notch for crisp terminal density.
     /// Never hardcode pixel sizes; apply `.monospacedDigit()` on all live numbers.
     public enum Typography {
         // Level 1: Hero / Title
-        public static let heroTitle: Font = .title2.weight(.semibold)
-        public static let sectionTitle: Font = .title3.weight(.semibold)
+        public static let heroTitle: Font = .title3.weight(.semibold)
+        public static let sectionTitle: Font = .headline.weight(.semibold)
 
         // Level 2: Primary Body / Value
-        public static let body: Font = .body
-        public static let primaryLabel: Font = .headline
-        public static let primaryValue: Font = .body.weight(.semibold).monospacedDigit()
+        public static let body: Font = .subheadline
+        public static let primaryLabel: Font = .subheadline.weight(.semibold)
+        public static let primaryValue: Font = .subheadline.weight(.semibold).monospacedDigit()
 
         // Level 3: Secondary Caption / Label
-        public static let secondary: Font = .subheadline
-        public static let caption: Font = .footnote
-        public static let compactValue: Font = .footnote.weight(.medium).monospacedDigit()
+        public static let secondary: Font = .footnote
+        public static let caption: Font = .caption
+        public static let compactValue: Font = .caption.weight(.medium).monospacedDigit()
     }
 
     // MARK: - Motion
@@ -384,6 +385,32 @@ public extension View {
     func minimumHitTarget() -> some View {
         self
             .frame(minWidth: DesignTokens.Spacing.minHitTarget, minHeight: DesignTokens.Spacing.minHitTarget)
+            .contentShape(Rectangle())
+    }
+
+    /// Renders a slim 32pt visible capsule pill while preserving an invisible 44pt HIG tap target.
+    func compactPillChrome(
+        fill: Color,
+        horizontalPadding: CGFloat = DesignTokens.Spacing.md
+    ) -> some View {
+        self
+            .padding(.horizontal, horizontalPadding)
+            .frame(minHeight: DesignTokens.Spacing.controlVisualHeight)
+            .background(fill, in: Capsule())
+            .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+            .contentShape(Rectangle())
+    }
+
+    /// Renders a slim 32pt visible rounded button while preserving an invisible 44pt HIG tap target.
+    func compactButtonChrome(
+        fill: Color,
+        cornerRadius: CGFloat = DesignTokens.Radius.control,
+        expandWidth: Bool = false
+    ) -> some View {
+        self
+            .frame(maxWidth: expandWidth ? .infinity : nil, minHeight: DesignTokens.Spacing.controlVisualHeight)
+            .background(fill, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .frame(maxWidth: expandWidth ? .infinity : nil, minHeight: DesignTokens.Spacing.minHitTarget)
             .contentShape(Rectangle())
     }
 }

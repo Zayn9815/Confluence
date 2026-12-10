@@ -175,9 +175,7 @@ public struct NewsCalendarTabView: View {
                         .font(DesignTokens.Typography.caption.weight(.semibold))
                         .foregroundStyle(impactFilter != .low ? theme.accent : theme.textSecondary)
                         .lineLimit(1)
-                        .padding(.horizontal, DesignTokens.Spacing.sm)
-                        .frame(minHeight: DesignTokens.Spacing.minHitTarget)
-                        .background(theme.surface, in: Capsule())
+                        .compactPillChrome(fill: theme.surface)
                     }
                     .accessibilityLabel("Filter by event impact")
 
@@ -196,9 +194,7 @@ public struct NewsCalendarTabView: View {
                                 .font(DesignTokens.Typography.caption.weight(.semibold))
                                 .foregroundStyle(isActive ? theme.onAccent : theme.textSecondary)
                                 .lineLimit(1)
-                                .padding(.horizontal, DesignTokens.Spacing.sm)
-                                .frame(minHeight: DesignTokens.Spacing.minHitTarget)
-                                .background(isActive ? theme.accent : theme.surface, in: Capsule())
+                                .compactPillChrome(fill: isActive ? theme.accent : theme.surface)
                         }
                         .buttonStyle(.plain)
                         .accessibilityAddTraits(isActive ? .isSelected : [])

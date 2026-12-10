@@ -735,12 +735,7 @@ public struct SignalCardView: View {
                         Text(option.timeframe.displayLabel)
                             .font(DesignTokens.Typography.compactValue)
                             .foregroundStyle(option.isSelected ? theme.onAccent : theme.textSecondary)
-                            .padding(.horizontal, DesignTokens.Spacing.sm)
-                            .frame(minHeight: DesignTokens.Spacing.minHitTarget)
-                            .background(
-                                option.isSelected ? theme.accent : theme.surfaceElevated,
-                                in: Capsule()
-                            )
+                            .compactPillChrome(fill: option.isSelected ? theme.accent : theme.surfaceElevated)
                     }
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(option.isSelected ? .isSelected : [])
@@ -760,11 +755,11 @@ public struct SignalCardView: View {
         return HStack(spacing: DesignTokens.Spacing.xs) {
             levelMetricColumn(label: "Entry", value: entryText, valueColor: theme.textPrimary)
             Divider()
-                .frame(height: 28)
+                .frame(height: 24)
                 .overlay(theme.hairline)
             levelMetricColumn(label: "Stop", value: slText, valueColor: theme.negative)
             Divider()
-                .frame(height: 28)
+                .frame(height: 24)
                 .overlay(theme.hairline)
             levelMetricColumn(label: "TP1 · \(rrText)", value: tp1Text, valueColor: theme.positive)
         }
@@ -779,7 +774,7 @@ public struct SignalCardView: View {
     }
 
     private func levelMetricColumn(label: String, value: String, valueColor: Color) -> some View {
-        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+        VStack(alignment: .leading, spacing: 2) {
             Text(label)
                 .font(DesignTokens.Typography.caption)
                 .foregroundStyle(theme.textSecondary)
@@ -793,7 +788,7 @@ public struct SignalCardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    // MARK: - Clean 2-Button Action Row (Both ≥ 44pt Hit Targets)
+    // MARK: - Clean 2-Button Action Row (32pt Visible · 44pt Invisible Hit Target)
 
     private var cardActionRow: some View {
         HStack(spacing: DesignTokens.Spacing.xs) {
@@ -803,11 +798,7 @@ public struct SignalCardView: View {
                 Label("Chart", systemImage: "chart.xyaxis.line")
                     .font(DesignTokens.Typography.secondary.weight(.semibold))
                     .foregroundStyle(theme.accent)
-                    .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.minHitTarget)
-                    .background(
-                        theme.accentSubtle,
-                        in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
-                    )
+                    .compactButtonChrome(fill: theme.accentSubtle, expandWidth: true)
             }
             .buttonStyle(.plain)
 
@@ -817,11 +808,7 @@ public struct SignalCardView: View {
                 Label("Details", systemImage: "doc.text.magnifyingglass")
                     .font(DesignTokens.Typography.secondary.weight(.semibold))
                     .foregroundStyle(theme.textPrimary)
-                    .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.minHitTarget)
-                    .background(
-                        theme.surfaceElevated,
-                        in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
-                    )
+                    .compactButtonChrome(fill: theme.surfaceElevated, expandWidth: true)
             }
             .buttonStyle(.plain)
         }
