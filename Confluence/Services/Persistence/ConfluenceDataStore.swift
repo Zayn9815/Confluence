@@ -75,7 +75,8 @@ public final class ConfluenceDataStore {
             DemoWalletRecord.self,
             DemoPositionRecord.self,
             DemoWalletTransactionRecord.self,
-            TrackedSignalJournalEntry.self
+            TrackedSignalJournalEntry.self,
+            TrackedScalpJournalEntry.self
         ])
 
         let config: ModelConfiguration
@@ -1079,6 +1080,108 @@ public final class ConfluenceDataStore {
 
     public func clearTrackedJournalEntries() {
         if let rows = try? context.fetch(FetchDescriptor<TrackedSignalJournalEntry>()) {
+            for r in rows { context.delete(r) }
+            try? context.save()
+        }
+    }
+
+    // MARK: - Isolated Scalp Journal Persistence (v2.1 Purely Additive)
+
+    public func loadScalpJournalEntries() -> [TrackedJournalTrade] {
+        let desc = FetchDescriptor<TrackedScalpJournalEntry>(
+            sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+        )
+        return ((try? context.fetch(desc)) ?? []).map { $0.toTrackedTrade() }
+    }
+
+    @discardableResult
+    public func upsertScalpJournalEntries(
+        _ trades: [TrackedJournalTrade],
+        allowQuarantinedWrite: Bool = false
+    ) -> [String] {
+        guard !trades.isEmpty else { return [] }
+        var violations: [String] = []
+        var accepted: [TrackedJournalTrade] = []
+        accepted.reserveCapacity(trades.count)
+
+        for trade in trades {
+            if !allowQuarantinedWrite && !trade.isLookaheadQuarantined,
+               let violation = SignalJournalEngine.validateTimestampInvariants(trade) {
+                violations.append(violation)
+                continue
+            }
+            accepted.append(trade)
+        }
+        guard !accepted.isEmpty else { return violations }
+
+        if accepted.count <= 25 {
+            var seenInBatch: [String: TrackedScalpJournalEntry] = [:]
+            for trade in accepted {
+                if let cached = seenInBatch[trade.id] {
+                    cached.apply(from: trade)
+                    continue
+                }
+                let targetId = trade.id
+                let desc = FetchDescriptor<TrackedScalpJournalEntry>(
+                    predicate: #Predicate { $0.id == targetId }
+                )
+                if let existing = try? context.fetch(desc).first {
+                    existing.apply(from: trade)
+                    seenInBatch[trade.id] = existing
+                } else {
+                    let row = TrackedScalpJournalEntry(from: trade)
+                    context.insert(row)
+                    seenInBatch[trade.id] = row
+                }
+            }
+        } else {
+            let existingRows = (try? context.fetch(FetchDescriptor<TrackedScalpJournalEntry>())) ?? []
+            var byId: [String: TrackedScalpJournalEntry] = Dictionary(
+                existingRows.map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            for trade in accepted {
+                if let existing = byId[trade.id] {
+                    existing.apply(from: trade)
+                } else {
+                    let row = TrackedScalpJournalEntry(from: trade)
+                    context.insert(row)
+                    byId[trade.id] = row
+                }
+            }
+        }
+        try? context.save()
+        return violations
+    }
+
+    public func pruneClosedScalpJournalEntries(keepingNewest limit: Int = 500) {
+        let safeLimit = max(0, limit)
+        let pendingRaw = JournalTradeStatus.pending.rawValue
+        let liveRaw = JournalTradeStatus.live.rawValue
+        let trackingRaw = JournalTradeStatus.winTrackingTP2.rawValue
+        let closedPredicate = #Predicate<TrackedScalpJournalEntry> {
+            $0.statusRaw != pendingRaw &&
+            $0.statusRaw != liveRaw &&
+            $0.statusRaw != trackingRaw
+        }
+        try? context.save()
+        let total = (try? context.fetchCount(FetchDescriptor<TrackedScalpJournalEntry>(predicate: closedPredicate))) ?? 0
+        let excess = total - safeLimit
+        guard excess > 0 else { return }
+        var desc = FetchDescriptor<TrackedScalpJournalEntry>(
+            predicate: closedPredicate,
+            sortBy: [SortDescriptor(\.createdAt, order: .forward)]
+        )
+        desc.fetchLimit = excess
+        guard let overflow = try? context.fetch(desc), !overflow.isEmpty else { return }
+        for stale in overflow {
+            context.delete(stale)
+        }
+        try? context.save()
+    }
+
+    public func clearScalpJournalEntries() {
+        if let rows = try? context.fetch(FetchDescriptor<TrackedScalpJournalEntry>()) {
             for r in rows { context.delete(r) }
             try? context.save()
         }

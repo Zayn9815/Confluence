@@ -32,6 +32,9 @@ public enum TradeLevelCalculator {
 
         let entryZoneScale: Double
         switch timeframe {
+        case .m1: entryZoneScale = 0.72
+        case .m3: entryZoneScale = 0.78
+        case .m5: entryZoneScale = 0.84
         case .m15: entryZoneScale = 0.90
         case .m30: entryZoneScale = 0.95
         case .h1: entryZoneScale = 1.00
@@ -133,6 +136,15 @@ public enum TradeLevelCalculator {
         let atrBufferMult: Double
         let atrTP2Multiplier: Double
         switch timeframe {
+        case .m1:
+            atrBufferMult = 0.18
+            atrTP2Multiplier = 4.0
+        case .m3:
+            atrBufferMult = 0.20
+            atrTP2Multiplier = 4.5
+        case .m5:
+            atrBufferMult = 0.22
+            atrTP2Multiplier = 5.0
         case .m15:
             atrBufferMult = 0.22
             atrTP2Multiplier = 8.0
@@ -150,13 +162,17 @@ public enum TradeLevelCalculator {
             atrTP2Multiplier = 12.0
         }
 
-        // Friction-aware micro-SL floor: guarantees round-trip friction never exceeds 0.125R
+        // Friction-aware micro-SL floor: guarantees round-trip friction never exceeds 0.125R.
+        // Scalping timeframes also enforce a spread-cushion floor so micro-wicks don't get eaten by spread.
         let frictionStopFloor = entryMid * (marketClass.defaultRoundTripCostBps / 10_000.0) * 8.0
-        let minStopDist = max(safeATR * 0.65, frictionStopFloor)
+        let scalpSpreadFloor: Double = timeframe.isScalpingTimeframe
+            ? entryMid * (max(marketClass.defaultRoundTripCostBps * 3.0, 6.0) / 10_000.0)
+            : 0.0
+        let minStopDist = max(safeATR * 0.65, frictionStopFloor, scalpSpreadFloor)
 
         let stopLoss: Double
         let atrBuffer = safeATR * atrBufferMult
-        let maxAnchorDist = safeATR * 2.0
+        let maxAnchorDist = safeATR * (timeframe.isScalpingTimeframe ? 1.5 : 2.0)
         if direction == .long {
             let recentSwingLow = ict.swings.reversed().first(where: {
                 !$0.isHigh && $0.price.isFinite && $0.price < entryMid && (entryMid - $0.price) <= maxAnchorDist
@@ -190,7 +206,13 @@ public enum TradeLevelCalculator {
         let minTargetDist = riskDistance * minRR + frictionDist
         let maxTP1RR: Double
         let maxTP2RR: Double
-        if timeframe == .m15 || timeframe == .m30 {
+        if timeframe == .m1 || timeframe == .m3 {
+            maxTP1RR = max(minRR, 1.85)
+            maxTP2RR = max(minRR * 1.35, 2.75)
+        } else if timeframe == .m5 {
+            maxTP1RR = max(minRR, 2.00)
+            maxTP2RR = max(minRR * 1.40, 3.00)
+        } else if timeframe == .m15 || timeframe == .m30 {
             maxTP1RR = max(minRR, 2.25)
             maxTP2RR = max(minRR * 1.5, 3.25)
         } else {
@@ -313,6 +335,15 @@ public enum TradeLevelCalculator {
         let atrBufferMult: Double
         let atrTP2Multiplier: Double
         switch timeframe {
+        case .m1:
+            atrBufferMult = 0.18
+            atrTP2Multiplier = 4.0
+        case .m3:
+            atrBufferMult = 0.20
+            atrTP2Multiplier = 4.5
+        case .m5:
+            atrBufferMult = 0.22
+            atrTP2Multiplier = 5.0
         case .m15:
             atrBufferMult = 0.22
             atrTP2Multiplier = 8.0

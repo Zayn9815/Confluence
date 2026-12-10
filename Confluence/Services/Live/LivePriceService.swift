@@ -162,6 +162,8 @@ public actor LivePriceEngine {
     private var activeSymbols: [String] = []
     private var referenceCloseBySymbol: [String: Double] = [:]
     private var lastQuoteBySymbol: [String: LivePriceQuote] = [:]
+    private var lastDispatchedAtBySymbol: [String: TimeInterval] = [:]
+    private static let minStreamDispatchIntervalSeconds: TimeInterval = 0.35
     /// Symbols whose Yahoo WS stream repeatedly failed scale/bad-tick check -> force biquote poll.
     private var forcePollTradFiSymbols: Set<String> = []
     private var yahooBadTickCountBySymbol: [String: Int] = [:]
@@ -739,8 +741,18 @@ public actor LivePriceEngine {
             isStreaming: isStreaming,
             changePercent: changePercent
         )
+        let prevQuote = lastQuoteBySymbol[asset.symbol]
         lastQuoteBySymbol[asset.symbol] = quote
-        await onQuote(quote)
+        let nowDispatch = Date().timeIntervalSince1970
+        let lastDispatched = lastDispatchedAtBySymbol[asset.symbol] ?? 0
+        let significantMove: Bool = {
+            guard let prevPrice = prevQuote?.price, prevPrice > 0 else { return true }
+            return abs(price - prevPrice) / prevPrice >= 0.0025
+        }()
+        if !isStreaming || prevQuote == nil || significantMove || (nowDispatch - lastDispatched) >= Self.minStreamDispatchIntervalSeconds {
+            lastDispatchedAtBySymbol[asset.symbol] = nowDispatch
+            await onQuote(quote)
+        }
     }
 }
 

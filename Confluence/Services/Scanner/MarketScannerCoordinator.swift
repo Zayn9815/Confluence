@@ -166,6 +166,7 @@ public final class MarketScannerCoordinator {
     public let livePriceService: LivePriceService
     public let liveOrderFlowService: LiveOrderFlowService
     public let journalCoordinator: SignalJournalCoordinator
+    public let scalpJournalCoordinator: SignalJournalCoordinator
     public var journalSectionStats: [JournalSectionStat] = WinRateBreakdown.byJournalSection(entries: [])
     public var originWinRates: [OriginWinRateStat] = WinRateBreakdown.byOrigin(records: [])
     public var strengthBuckets: [StrengthBucketStat] = WinRateBreakdown.byStrengthBucket(records: [])
@@ -173,6 +174,19 @@ public final class MarketScannerCoordinator {
     @ObservationIgnored private var autoScanTask: Task<Void, Never>?
     @ObservationIgnored private var activeScanTask: Task<Void, Never>?
     @ObservationIgnored private var scanGeneration: UInt64 = 0
+
+    // Dedicated Scalping Desk state (strictly isolated from Main signals, Main Journal & Main Calibration)
+    public var scalpSignals: [TradeSignal] = []
+    public var isScalpScanning: Bool = false
+    public var scalpScanProgress: String? = nil
+    public var lastScalpScanDate: Date? = nil
+    public var lastScalpScanError: String? = nil
+    public var scalpSectionStats: [JournalSectionStat] = WinRateBreakdown.byJournalSection(entries: [])
+    public var scalpPsychologySummary: ScalpPsychologySummary = ScalpPsychologyAnalyzer.analyze(entries: [])
+    public var requestedStatsSubTab: Int? = nil
+    @ObservationIgnored private var cachedScalpCandlesBySymbol: [String: [Candle]] = [:]
+    @ObservationIgnored private var activeScalpScanTask: Task<Void, Never>?
+    @ObservationIgnored private var scalpScanGeneration: UInt64 = 0
 
     public static let maxCachedBarsPerSymbol = 300
 
@@ -205,7 +219,8 @@ public final class MarketScannerCoordinator {
         self.openRouterClient = OpenAICompatibleJudgeClient(provider: .openrouter, http: client)
         self.livePriceService = LivePriceService(http: client)
         self.liveOrderFlowService = LiveOrderFlowService(adapter: ofAdapter)
-        self.journalCoordinator = SignalJournalCoordinator(store: store)
+        self.journalCoordinator = SignalJournalCoordinator(store: store, scope: .main)
+        self.scalpJournalCoordinator = SignalJournalCoordinator(store: store, scope: .scalp)
         self.liveOrderFlowService.setEnabled(settings.payload.isOrderFlowEnabled)
 
         self.journalCoordinator.onStatsChanged = { [weak self] in
@@ -216,6 +231,16 @@ public final class MarketScannerCoordinator {
         self.journalCoordinator.onDiagnosticWarning = { [weak self] msg in
             guard let self else { return }
             self.diagnosticLog.log(.warn, category: .engine, message: msg)
+        }
+        self.scalpJournalCoordinator.onStatsChanged = { [weak self] in
+            guard let self else { return }
+            self.scalpSectionStats = self.scalpJournalCoordinator.sectionStats
+            self.scalpPsychologySummary = self.scalpJournalCoordinator.scalpPsychology
+            self.acquireActivePositionsLiveFeed()
+        }
+        self.scalpJournalCoordinator.onDiagnosticWarning = { [weak self] msg in
+            guard let self else { return }
+            self.diagnosticLog.log(.warn, category: .engine, message: "[Scalp] \(msg)")
         }
 
         wireNotificationRouter()
@@ -245,6 +270,257 @@ public final class MarketScannerCoordinator {
         lastManualScanStartedAt = Date()
         activeScanTask = Task { [weak self] in
             await self?.scanAllMarkets(isBackground: false)
+        }
+    }
+
+    /// Updates Main Higher-Timeframe Bias (`1H | 4H | 1D`) strictly enforcing `HTF > Entry`.
+    /// Clears cached HTF candles so the engine runs its next structure/bias evaluation genuinely on the new HTF candles.
+    public func handleHTFTimeframeChanged(to newHTF: Timeframe) {
+        let entryTF = settings.payload.entryTimeframe
+        guard Timeframe.mainHTFTimeframes.contains(newHTF),
+              newHTF.seconds > entryTF.seconds,
+              settings.payload.htfTimeframe != newHTF else { return }
+        if isScanning {
+            diagnosticLog.log(.warn, category: .engine, message: "Cancelling in-flight scan due to HTF bias switch -> \(newHTF.displayLabel).")
+        }
+        activeScanTask?.cancel()
+        activeScanTask = nil
+        scanGeneration &+= 1
+        isScanning = false
+        settings.payload.htfTimeframe = newHTF
+        cachedHTFCandlesBySymbol.removeAll(keepingCapacity: true)
+        lastManualScanStartedAt = Date()
+        activeScanTask = Task { [weak self] in
+            await self?.scanAllMarkets(isBackground: false)
+        }
+    }
+
+    /// Updates Dedicated Scalping Desk entry timeframe (`1m | 3m | 5m`), ensuring scalp HTF stays strictly `> Entry`.
+    public func handleScalpEntryTimeframeChanged(to newTF: Timeframe) {
+        guard newTF.isScalpingTimeframe else { return }
+        if settings.payload.scalpEntryTimeframe != newTF {
+            settings.payload.scalpEntryTimeframe = newTF
+        }
+        let safeHTF = Timeframe.effectiveScalpHTF(for: newTF, configured: settings.payload.scalpHTFTimeframe)
+        if settings.payload.scalpHTFTimeframe != safeHTF {
+            settings.payload.scalpHTFTimeframe = safeHTF
+        }
+        cachedScalpCandlesBySymbol.removeAll(keepingCapacity: true)
+    }
+
+    /// Updates Dedicated Scalping Desk HTF Bias (`5m | 15m | 30m | 1H`), strictly preventing `HTF <= Entry`.
+    public func handleScalpHTFTimeframeChanged(to newHTF: Timeframe) {
+        let entryTF = settings.payload.scalpEntryTimeframe
+        guard Timeframe.scalpHTFTimeframes.contains(newHTF),
+              newHTF.seconds > entryTF.seconds else { return }
+        settings.payload.scalpHTFTimeframe = newHTF
+    }
+
+    public func cachedScalpCandles(for symbol: String) -> [Candle] {
+        cachedScalpCandlesBySymbol[symbol] ?? []
+    }
+
+    /// Runs an isolated, high-tempo Scalping Desk scan (`1m | 3m | 5m`) for either the selected Single Pair
+    /// or All Active Pairs. Never mutates Main `signals`, Main `PersistedSignalRecord`, Main Calibration,
+    /// or Main `journalCoordinator`.
+    public func scanScalpMarkets() async {
+        guard !isScalpScanning else { return }
+        guard !settings.payload.enabledStrategies.isEmpty else {
+            lastScalpScanError = Self.noStrategiesEnabledMessage
+            scanBlockedMessage = Self.noStrategiesEnabledMessage
+            return
+        }
+        guard reachability.isOnline else {
+            lastScalpScanError = "Device is offline."
+            return
+        }
+
+        let entryTF = settings.payload.scalpEntryTimeframe.isScalpingTimeframe ? settings.payload.scalpEntryTimeframe : .m1
+        let htfTF = Timeframe.effectiveScalpHTF(for: entryTF, configured: settings.payload.scalpHTFTimeframe)
+        if settings.payload.scalpHTFTimeframe != htfTF {
+            settings.payload.scalpHTFTimeframe = htfTF
+        }
+
+        let targetAssets: [AssetDescriptor]
+        switch settings.payload.scalpScanMode {
+        case .singlePair:
+            if let explicit = WatchlistDefaults.descriptor(for: settings.payload.scalpSelectedSymbol) {
+                targetAssets = [explicit]
+            } else if let firstActive = settings.activeWatchlistAssets.first {
+                settings.payload.scalpSelectedSymbol = firstActive.symbol
+                targetAssets = [firstActive]
+            } else {
+                targetAssets = []
+            }
+        case .allActivePairs:
+            targetAssets = settings.activeWatchlistAssets
+        }
+
+        guard !targetAssets.isEmpty else {
+            lastScalpScanError = "Enable at least one pair in Markets before scanning."
+            return
+        }
+
+        scalpScanGeneration &+= 1
+        let generation = scalpScanGeneration
+        isScalpScanning = true
+        lastScalpScanError = nil
+        scalpScanProgress = "Scanning 0/\(targetAssets.count) (\(entryTF.displayLabel) / \(htfTF.displayLabel))…"
+
+        defer {
+            if generation == scalpScanGeneration {
+                isScalpScanning = false
+                lastScalpScanDate = Date()
+                scalpScanProgress = nil
+            }
+        }
+
+        let scalpConfig = settings.buildScalpEngineConfig()
+        let cryptoPrimary = settings.payload.cryptoPrimaryExchange
+        let tradFiPref = settings.payload.tradFiProviderPreference
+        let positioningOn = settings.payload.positioningFeedsEnabled
+        let calendarSnapshot = calendarEvents
+        let newsSnapshot = breakingNews
+        let fgSnapshot = fearGreed
+        let httpClient = self.http
+        let cRouter = self.cryptoRouter
+        let tRouter = self.tradFiRouter
+        let okxAdapter = self.okxPositioning
+        let cotAdapter = self.cftcCOT
+        let ofAdapter = self.orderFlowAdapter
+        let logHook: ProviderLogHook = { [weak self] sev, cat, msg in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let severity = DiagnosticSeverity(rawValue: sev) ?? .info
+                let category = DiagnosticCategory(rawValue: cat) ?? .feed
+                self.diagnosticLog.log(severity, category: category, message: "[Scalp] \(msg)")
+            }
+        }
+
+        var scannedScalps: [TradeSignal] = []
+        var scannedScalpTraps: [BehavioralTrap] = []
+        var closedCandlesMap: [String: [Candle]] = [:]
+        var regimeMap: [String: MarketRegime] = [:]
+        var providerMap: [String: String] = [:]
+        var errors: [String] = []
+        var completed = 0
+        var nextIdx = 0
+
+        await withTaskGroup(of: AssetScanOutcome.self) { group in
+            @MainActor func enqueueNext() {
+                guard nextIdx < targetAssets.count, !Task.isCancelled, generation == scalpScanGeneration else { return }
+                let asset = targetAssets[nextIdx]
+                nextIdx += 1
+                // Skip slow weekly CFTC COT fetches on TradFi scalps to keep 1m-5m execution scans crisp
+                let assetPositioning = (asset.marketClass == .crypto) ? positioningOn : false
+                group.addTask(priority: .userInitiated) {
+                    await Self.scanSingleAsset(
+                        asset: asset,
+                        entryTF: entryTF,
+                        htfTF: htfTF,
+                        cryptoPrimary: cryptoPrimary,
+                        tradFiPref: tradFiPref,
+                        positioningOn: assetPositioning,
+                        engineConfig: scalpConfig,
+                        calendarEvents: calendarSnapshot,
+                        breakingNews: newsSnapshot,
+                        fearGreed: fgSnapshot,
+                        http: httpClient,
+                        cryptoRouter: cRouter,
+                        tradFiRouter: tRouter,
+                        okxPositioning: okxAdapter,
+                        cftcCOT: cotAdapter,
+                        orderFlowAdapter: ofAdapter,
+                        logHook: logHook
+                    )
+                }
+            }
+
+            let initial = min(Self.maxScanAssetConcurrency, targetAssets.count)
+            for _ in 0..<initial { enqueueNext() }
+
+            while let outcome = await group.next() {
+                if Task.isCancelled || generation != scalpScanGeneration {
+                    group.cancelAll()
+                    break
+                }
+                completed += 1
+                scalpScanProgress = "Scanning \(completed)/\(targetAssets.count) (\(entryTF.displayLabel) / \(htfTF.displayLabel))…"
+
+                switch outcome {
+                case .cancelled:
+                    break
+                case .offline(let asset, let reason):
+                    lastScalpScanError = "Offline while scanning \(asset.symbol): \(reason)"
+                    group.cancelAll()
+                case .failure(let asset, let errText, _):
+                    errors.append("\(asset.symbol): \(errText)")
+                    enqueueNext()
+                case .success(let res):
+                    let sym = res.asset.symbol
+                    closedCandlesMap[sym] = Array(res.sanitizedEntry.candles.suffix(Self.maxCachedBarsPerSymbol))
+                    cachedScalpCandlesBySymbol[sym] = closedCandlesMap[sym]
+                    regimeMap[sym] = res.output.regimeAssessment.regime
+                    providerMap[sym] = res.entryResult.providerName
+                    scannedScalpTraps.append(contentsOf: res.output.activeTraps)
+                    if let sig = res.output.signal {
+                        scannedScalps.append(sig)
+                    }
+                    enqueueNext()
+                }
+            }
+        }
+
+        guard !Task.isCancelled, generation == scalpScanGeneration else { return }
+
+        let resolvedScalps = scalpJournalCoordinator.resolveDirectionConflicts(scannedScalps)
+            .sorted { lhs, rhs in
+                if lhs.category != rhs.category {
+                    let rank: (SignalCategory) -> Int = { cat in
+                        switch cat {
+                        case .strongSignal: return 0
+                        case .trapAlert: return 1
+                        case .weakSignal: return 2
+                        }
+                    }
+                    return rank(lhs.category) < rank(rhs.category)
+                }
+                return lhs.confidencePercent > rhs.confidencePercent
+            }
+
+        self.scalpSignals = resolvedScalps
+        if resolvedScalps.isEmpty && !errors.isEmpty {
+            self.lastScalpScanError = errors.prefix(2).joined(separator: " · ")
+        }
+
+        // Capture & reconcile strictly in the isolated Scalp Journal (never touches Main Journal or Main Calibration!)
+        let liveMap = currentLivePricesMap()
+        await scalpJournalCoordinator.reconcileClosedCandles(
+            candlesBySymbol: closedCandlesMap,
+            candlesTimeframe: entryTF,
+            livePrices: liveMap
+        )
+        _ = scalpJournalCoordinator.captureFromScan(
+            signals: resolvedScalps,
+            traps: scannedScalpTraps,
+            candlesBySymbol: closedCandlesMap,
+            livePrices: liveMap,
+            timeframe: entryTF,
+            activeProfileKey: settings.activeStrategyProfile.profileKey,
+            regimeBySymbol: regimeMap,
+            providerBySymbol: providerMap
+        )
+        self.scalpSectionStats = scalpJournalCoordinator.sectionStats
+        self.scalpPsychologySummary = scalpJournalCoordinator.scalpPsychology
+
+        // Keep live prices subscribed for open scalp trades + scanned single pair (zero extra WebSockets)
+        acquireActivePositionsLiveFeed()
+    }
+
+    public func triggerScalpScan() {
+        activeScalpScanTask?.cancel()
+        activeScalpScanTask = Task { [weak self] in
+            await self?.scanScalpMarkets()
         }
     }
 
@@ -296,6 +572,12 @@ public final class MarketScannerCoordinator {
         }
         cachedHTFCandlesBySymbol.removeAll(keepingCapacity: false)
         cachedOrderFlowBySymbol.removeAll(keepingCapacity: false)
+        let keepScalp = Set(scalpSignals.map(\.symbol)).union(scalpJournalCoordinator.openTrackedSymbols)
+        cachedScalpCandlesBySymbol = cachedScalpCandlesBySymbol.reduce(into: [:]) { acc, pair in
+            if keepScalp.contains(pair.key) {
+                acc[pair.key] = Array(pair.value.suffix(120))
+            }
+        }
         diagnosticLog.log(.info, category: .engine, message: "Memory warning received: trimmed non-visible candle/order-flow caches.")
     }
 
@@ -508,8 +790,9 @@ public final class MarketScannerCoordinator {
 
     public func acquireActivePositionsLiveFeed() {
         let trackedSyms = journalCoordinator.openTrackedSymbols
+        let scalpTrackedSyms = scalpJournalCoordinator.openTrackedSymbols
         let openJournalSyms = journalEntries.filter { $0.outcome == .open }.map(\.symbol)
-        let combined = Array(Set(trackedSyms + openJournalSyms)).sorted()
+        let combined = Array(Set(trackedSyms + scalpTrackedSyms + openJournalSyms)).sorted()
         if combined.isEmpty {
             livePriceService.release(owner: "positions_monitor")
         } else {
@@ -519,10 +802,17 @@ public final class MarketScannerCoordinator {
 
     private func currentLivePricesMap() -> [String: Double] {
         var map: [String: Double] = [:]
-        for sym in Set(signals.map(\.symbol) + journalCoordinator.openTrackedSymbols) {
-            if let q = livePriceService.latest(for: sym), q.price.isFinite, q.price > 0 {
+        let symbols = Set(
+            signals.map(\.symbol)
+            + scalpSignals.map(\.symbol)
+            + journalCoordinator.openTrackedSymbols
+            + scalpJournalCoordinator.openTrackedSymbols
+        )
+        for sym in symbols {
+            if let q = livePriceService.quotes[sym], q.price.isFinite, q.price > 0 {
                 map[sym] = q.price
-            } else if let c = cachedClosedCandlesBySymbol[sym]?.last?.close, c.isFinite, c > 0 {
+            } else if let c = cachedClosedCandlesBySymbol[sym]?.last?.close ?? cachedScalpCandlesBySymbol[sym]?.last?.close,
+                      c.isFinite, c > 0 {
                 map[sym] = c
             }
         }
@@ -531,6 +821,7 @@ public final class MarketScannerCoordinator {
 
     public func handleLivePriceTick(_ quote: LivePriceQuote) {
         journalCoordinator.enqueueLiveQuote(quote)
+        scalpJournalCoordinator.enqueueLiveQuote(quote)
     }
 
     private func wireNotificationRouter() {
@@ -556,6 +847,9 @@ public final class MarketScannerCoordinator {
         self.trapLogs = store.fetchTrapLogs(limit: 300)
         self.journalEntries = store.fetchJournalEntries(limit: 500)
         self.journalCoordinator.loadFromStore()
+        self.scalpJournalCoordinator.loadFromStore()
+        self.scalpSectionStats = scalpJournalCoordinator.sectionStats
+        self.scalpPsychologySummary = scalpJournalCoordinator.scalpPsychology
         recomputeCalibration()
         recomputeCorrelations()
         reloadNotifications()

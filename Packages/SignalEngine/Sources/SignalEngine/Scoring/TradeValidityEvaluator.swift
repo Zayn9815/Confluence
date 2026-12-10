@@ -206,6 +206,9 @@ public enum TradeValidityEvaluator {
     /// - `1D`: 24h (1 bar)
     public static func validityWindowSeconds(for timeframe: Timeframe) -> TimeInterval {
         switch timeframe {
+        case .m1: return 300.0
+        case .m3: return 540.0
+        case .m5: return 900.0
         case .m15: return 2_700.0
         case .m30: return 5_400.0
         case .h1: return 10_800.0

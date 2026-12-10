@@ -38,6 +38,11 @@ public final class JournalLiveTickSlot {
 /// - **Battery-Safe Live Tracking (Zero Duplicate WebSockets):** Consumes `MarketScannerCoordinator`'s existing
 ///   `LivePriceService` ticks, coalesced to `<= 2 Hz`, evaluated off `@MainActor`, updating isolated per-entry
 ///   `JournalLiveTickSlot` objects so only the affected leaf row redraws.
+public enum JournalStorageScope: String, Sendable, Equatable {
+    case main
+    case scalp
+}
+
 @MainActor
 @Observable
 public final class SignalJournalCoordinator {
@@ -48,6 +53,7 @@ public final class SignalJournalCoordinator {
 
     private let store: ConfluenceDataStore
     private let defaults: UserDefaults
+    public let scope: JournalStorageScope
 
     public private(set) var allEntries: [TrackedJournalTrade] = []
     public private(set) var entriesBySection: [JournalSection: [TrackedJournalTrade]] = [
@@ -57,6 +63,7 @@ public final class SignalJournalCoordinator {
     ]
     public private(set) var statusByCanonicalKey: [String: JournalTradeStatus] = [:]
     public private(set) var sectionStats: [JournalSectionStat] = WinRateBreakdown.byJournalSection(entries: [])
+    public private(set) var scalpPsychology: ScalpPsychologySummary = ScalpPsychologyAnalyzer.analyze(entries: [])
     public private(set) var suppressedSignals: [SuppressedSignalEvent] = []
     public private(set) var timestampInvariantViolations: Int = 0
     public private(set) var journalMutationVersion: Int = 0
@@ -86,11 +93,45 @@ public final class SignalJournalCoordinator {
         latestTicksCache
     }
 
-    public init(store: ConfluenceDataStore, defaults: UserDefaults = .standard) {
+    public init(store: ConfluenceDataStore, defaults: UserDefaults = .standard, scope: JournalStorageScope = .main) {
         self.store = store
         self.defaults = defaults
-        runLookaheadQuarantineMigrationIfNeeded()
+        self.scope = scope
+        if scope == .main {
+            runLookaheadQuarantineMigrationIfNeeded()
+        }
         loadFromStore()
+    }
+
+    private func loadScopedEntries() -> [TrackedJournalTrade] {
+        switch scope {
+        case .main: return store.loadTrackedJournalEntries()
+        case .scalp: return store.loadScalpJournalEntries()
+        }
+    }
+
+    @discardableResult
+    private func upsertScopedEntries(_ trades: [TrackedJournalTrade], allowQuarantinedWrite: Bool = false) -> [String] {
+        switch scope {
+        case .main: return store.upsertTrackedJournalEntries(trades, allowQuarantinedWrite: allowQuarantinedWrite)
+        case .scalp: return store.upsertScalpJournalEntries(trades, allowQuarantinedWrite: allowQuarantinedWrite)
+        }
+    }
+
+    private func pruneScopedClosedEntries(keepingNewest limit: Int) {
+        switch scope {
+        case .main: store.pruneClosedJournalEntries(keepingNewest: limit)
+        case .scalp: store.pruneClosedScalpJournalEntries(keepingNewest: limit)
+        }
+    }
+
+    public func clearAllEntries() {
+        switch scope {
+        case .main: store.clearTrackedJournalEntries()
+        case .scalp: store.clearScalpJournalEntries()
+        }
+        applyEntries([])
+        onStatsChanged?()
     }
 
     public var openTrackedSymbols: [String] {
@@ -121,10 +162,11 @@ public final class SignalJournalCoordinator {
     /// any existing `.trapAlerts` row with timestamp inversions or `createdAt - signalBarTimestamp > 2 * tf.seconds`.
     @discardableResult
     public func runLookaheadQuarantineMigrationIfNeeded(force: Bool = false) -> Int {
+        guard scope == .main else { return 0 }
         if !force && defaults.bool(forKey: Self.quarantineMigrationDefaultsKey) {
             return 0
         }
-        let existing = store.loadTrackedJournalEntries()
+        let existing = loadScopedEntries()
         var toQuarantine: [TrackedJournalTrade] = []
         for var entry in existing where !entry.isLookaheadQuarantined {
             if let reason = SignalJournalEngine.detectLookaheadQuarantineReason(entry) {
@@ -137,7 +179,7 @@ public final class SignalJournalCoordinator {
             }
         }
         if !toQuarantine.isEmpty {
-            _ = store.upsertTrackedJournalEntries(toQuarantine, allowQuarantinedWrite: true)
+            _ = upsertScopedEntries(toQuarantine, allowQuarantinedWrite: true)
             onDiagnosticWarning?("Lookahead quarantine migration flagged \(toQuarantine.count) historical journal row(s).")
         }
         if !force {
@@ -147,7 +189,7 @@ public final class SignalJournalCoordinator {
     }
 
     public func loadFromStore() {
-        let loaded = store.loadTrackedJournalEntries()
+        let loaded = loadScopedEntries()
         applyEntries(loaded)
     }
 
@@ -487,9 +529,9 @@ public final class SignalJournalCoordinator {
 
         guard !inserted.isEmpty else { return 0 }
 
-        let violations = store.upsertTrackedJournalEntries(inserted)
+        let violations = upsertScopedEntries(inserted)
         recordTimestampViolations(violations)
-        store.pruneClosedJournalEntries(keepingNewest: Self.maxClosedHistoryCount)
+        pruneScopedClosedEntries(keepingNewest: Self.maxClosedHistoryCount)
         loadFromStore()
         onStatsChanged?()
         return inserted.count - violations.count
@@ -612,19 +654,21 @@ public final class SignalJournalCoordinator {
         }
 
         if !entriesNeedingPersist.isEmpty {
-            let violations = store.upsertTrackedJournalEntries(entriesNeedingPersist)
+            let violations = upsertScopedEntries(entriesNeedingPersist)
             recordTimestampViolations(violations)
-            for (tk, ts) in invalidatedTrapKeys {
-                store.invalidateTrapLog(trapKey: tk, at: ts)
+            if scope == .main {
+                for (tk, ts) in invalidatedTrapKeys {
+                    store.invalidateTrapLog(trapKey: tk, at: ts)
+                }
             }
             if statusChanged {
-                store.pruneClosedJournalEntries(keepingNewest: Self.maxClosedHistoryCount)
+                pruneScopedClosedEntries(keepingNewest: Self.maxClosedHistoryCount)
             }
             lastDiskSyncAt = now
         }
 
         if statusChanged {
-            applyEntries(store.loadTrackedJournalEntries())
+            applyEntries(loadScopedEntries())
             onStatsChanged?()
         }
     }
@@ -668,14 +712,16 @@ public final class SignalJournalCoordinator {
         }
         guard !safeUpdates.isEmpty else { return }
 
-        let violations = store.upsertTrackedJournalEntries(safeUpdates)
+        let violations = upsertScopedEntries(safeUpdates)
         recordTimestampViolations(violations)
-        for trade in safeUpdates where trade.section == .trapAlerts && trade.status == .loss {
-            if let tk = trade.trapKey {
-                store.invalidateTrapLog(trapKey: tk, at: trade.closedAt ?? now)
+        if scope == .main {
+            for trade in safeUpdates where trade.section == .trapAlerts && trade.status == .loss {
+                if let tk = trade.trapKey {
+                    store.invalidateTrapLog(trapKey: tk, at: trade.closedAt ?? now)
+                }
             }
         }
-        store.pruneClosedJournalEntries(keepingNewest: Self.maxClosedHistoryCount)
+        pruneScopedClosedEntries(keepingNewest: Self.maxClosedHistoryCount)
         loadFromStore()
         onStatsChanged?()
     }
@@ -807,6 +853,9 @@ public final class SignalJournalCoordinator {
         }
         self.entriesBySection = grouped
         self.sectionStats = WinRateBreakdown.byJournalSection(entries: sorted)
+        if scope == .scalp {
+            self.scalpPsychology = ScalpPsychologyAnalyzer.analyze(entries: sorted)
+        }
     }
 
     private static func demoteSignalToWeak(_ signal: TradeSignal, reason: String) -> TradeSignal {

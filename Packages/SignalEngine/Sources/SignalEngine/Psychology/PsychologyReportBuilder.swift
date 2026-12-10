@@ -344,6 +344,9 @@ public enum PsychologyReportBuilder {
     /// Timeframe-aware healthy daily signal cadence threshold (used for overtrading / cadence coaching).
     public static func healthyDailyCadenceLimit(for timeframe: Timeframe) -> Int {
         switch timeframe {
+        case .m1: return 25
+        case .m3: return 20
+        case .m5: return 16
         case .m15: return 12
         case .m30: return 8
         case .h1: return 6

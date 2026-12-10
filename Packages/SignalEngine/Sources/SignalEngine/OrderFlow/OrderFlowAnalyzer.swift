@@ -336,6 +336,9 @@ public enum OrderFlowAnalyzer {
     /// Stronger on execution timeframes (`15m`, `30m`, `1H`), smoothly tapered on swing timeframes (`4H`, `1D`).
     public static func timeframeBaseWeight(for timeframe: Timeframe) -> Double {
         switch timeframe {
+        case .m1: return 1.40
+        case .m3: return 1.35
+        case .m5: return 1.30
         case .m15: return 1.25
         case .m30: return 1.125
         case .h1: return 1.00

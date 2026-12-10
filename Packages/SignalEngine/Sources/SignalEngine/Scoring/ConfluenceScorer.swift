@@ -242,6 +242,9 @@ public enum ConfluenceScorer {
         let effectivePositioning = positioning
         let trapFreshnessBars: Int
         switch timeframe {
+        case .m1: trapFreshnessBars = 6
+        case .m3: trapFreshnessBars = 5
+        case .m5: trapFreshnessBars = 5
         case .m15: trapFreshnessBars = 5
         case .m30: trapFreshnessBars = 4
         case .h1: trapFreshnessBars = 4
@@ -455,6 +458,44 @@ public enum ConfluenceScorer {
         if let opposingTrap = actionableTraps.last(where: { $0.direction.institutionalDirection == dominantDirection.opposite }) {
             let priceFmt = ChartPricePrecision.resolve(symbol: asset.symbol, marketClass: asset.marketClass, referencePrice: opposingTrap.level)
             rejectionReasons.append("Opposing unresolved \(opposingTrap.direction.rawValue) active at \(priceFmt.format(opposingTrap.level))")
+        }
+
+        // Dedicated Scalping Desk Execution Gates (strictly 1m / 3m / 5m; Main 15m+ math untouched)
+        if timeframe.isScalpingTimeframe {
+            let roundTripBps = asset.marketClass.defaultRoundTripCostBps
+            let atrBps = (lastBar.close > 0 && momentum.atr14.isFinite)
+                ? (momentum.atr14 / lastBar.close) * 10_000.0
+                : 0.0
+            let minScalpATRBps = max(roundTripBps * 1.4, 3.0)
+            if atrBps < minScalpATRBps {
+                rejectionReasons.append(
+                    "Dead low-volatility scalp tape (ATR \(String(format: "%.1f", atrBps)) bps < \(String(format: "%.1f", minScalpATRBps)) bps spread floor)"
+                )
+            }
+
+            // Causal 8-bar efficiency ratio to filter overlapping micro-range chop
+            let chopWindow = Array(candles.suffix(8))
+            if chopWindow.count >= 6, let firstBar = chopWindow.first, let endBar = chopWindow.last {
+                let netDisplacement = abs(endBar.close - firstBar.open)
+                let totalPath = chopWindow.reduce(0.0) { $0 + max($1.high - $1.low, 0.0) }
+                let efficiencyRatio = totalPath > 1e-12 ? (netDisplacement / totalPath) : 0.0
+                if freshTrap == nil && (efficiencyRatio < 0.14 || (regimeAssessment.regime == .meanReverting && efficiencyRatio < 0.20 && htfBias != dominantDirection)) {
+                    rejectionReasons.append(
+                        "Choppy overlapping micro-range (efficiency \(String(format: "%.2f", efficiencyRatio))) — scalp skipped"
+                    )
+                }
+            }
+
+            // Prevent tiny stops that get instantly eaten by spread + slippage
+            if let lv = levels {
+                let stopBps = lv.riskPercent * 100.0
+                let minStopBps = max(roundTripBps * 2.5, 5.0)
+                if stopBps < minStopBps {
+                    rejectionReasons.append(
+                        "Scalp stop \(String(format: "%.1f", stopBps)) bps too tight for spread (\(String(format: "%.1f", minStopBps)) bps floor)"
+                    )
+                }
+            }
         }
 
         // Determine final SignalCategory & Tier
@@ -783,9 +824,10 @@ public enum ConfluenceScorer {
         for item in techAligned {
             pillarSums[item.pillar, default: 0.0] += item.weight * item.historicalWinRate
         }
-        let cappedICTSum = min(1.55, pillarSums[.structureICT] ?? 0.0)
-        let cappedPriceActionSum = min(1.25, pillarSums[.priceAction] ?? 0.0)
-        let cappedMomentumSum = min(1.35, pillarSums[.momentum] ?? 0.0)
+        let isScalp = timeframe.isScalpingTimeframe
+        let cappedICTSum = min(isScalp ? 1.75 : 1.55, pillarSums[.structureICT] ?? 0.0)
+        let cappedPriceActionSum = min(isScalp ? 1.55 : 1.25, pillarSums[.priceAction] ?? 0.0)
+        let cappedMomentumSum = min(isScalp ? 1.15 : 1.35, pillarSums[.momentum] ?? 0.0)
         let weightedSum = cappedICTSum + cappedPriceActionSum + cappedMomentumSum
         let opposingPenalty = techOpposing.reduce(0.0) { $0 + ($1.weight * 4.5) }
         let distinctTechPillars = Set(techAligned.map(\.pillar)).count
@@ -816,8 +858,12 @@ public enum ConfluenceScorer {
             notes.append("Counter-HTF structure (-9)")
         }
         if killzone.isPrimeLiquidity {
-            techScore += 3.0
-            notes.append("\(killzone.displayName) liquidity (+3)")
+            let kzBonus: Double = isScalp ? 4.0 : 3.0
+            techScore += kzBonus
+            notes.append("\(killzone.displayName) liquidity (+\(Int(kzBonus)))")
+        } else if isScalp && !marketClass.is24x7 && (killzone == .usLunch || killzone == .offSession) && freshTrap == nil {
+            techScore -= 5.0
+            notes.append("Low-liquidity scalp session (-5)")
         }
         if totalApplicableActive > 0 {
             notes.append("Active breadth: \(alignedActiveCount)/\(totalApplicableActive) enabled")
@@ -827,8 +873,8 @@ public enum ConfluenceScorer {
         var psychScore = 0.0
         if let trap = freshTrap {
             if trap.direction.institutionalDirection == dominantDirection {
-                psychScore += 5.0
-                notes.append("\(trap.direction.rawValue) aligned (+5)")
+                psychScore += isScalp ? 6.0 : 5.0
+                notes.append("\(trap.direction.rawValue) aligned (+\(isScalp ? 6 : 5))")
             } else {
                 psychScore -= 10.0
                 notes.append("Opposing \(trap.direction.rawValue) (-10)")
@@ -845,6 +891,18 @@ public enum ConfluenceScorer {
                 } else if pos.proDirection == dominantDirection.opposite {
                     psychScore -= 6.0
                     notes.append("OKX Funding/OI opposing (-6)")
+                }
+            } else if isScalp {
+                // On 1m-5m scalps, slow weekly CFTC COT is scaled down so fast price action & liquidity sweeps lead
+                if pos.proDirection == dominantDirection {
+                    psychScore += 1.5
+                    if pos.retailCrowdDirection == dominantDirection.opposite {
+                        psychScore += 0.5
+                    }
+                    notes.append("Weekly COT backdrop aligned (+1.5)")
+                } else if pos.proDirection == dominantDirection.opposite {
+                    psychScore -= 1.5
+                    notes.append("Weekly COT backdrop opposing (-1.5)")
                 }
             } else {
                 // Weekly CFTC COT informs macro backdrop without overpowering intraday structure
@@ -866,9 +924,10 @@ public enum ConfluenceScorer {
         if orderFlowAssessment.alignment != .unavailable && marketClass == .crypto && isLiveEvaluation && profile.isOrderFlowEnabled {
             orderFlowScoreOut = orderFlowAssessment.compositeScore
             let tfWeight = OrderFlowAnalyzer.timeframeBaseWeight(for: timeframe)
+            let alignedCap = isScalp ? 11.0 : 9.0
             switch orderFlowAssessment.alignment {
             case .aligned:
-                let boost = min(9.0, max(2.0, abs(orderFlowAssessment.compositeScore) * 7.5) * tfWeight)
+                let boost = min(alignedCap, max(2.0, abs(orderFlowAssessment.compositeScore) * 7.5) * tfWeight)
                 psychScore += boost
                 if orderFlowAssessment.absorptionState.isDetected {
                     notes.append("Crypto \(orderFlowAssessment.venue) passive absorption aligned (+\(String(format: "%.1f", boost)))")

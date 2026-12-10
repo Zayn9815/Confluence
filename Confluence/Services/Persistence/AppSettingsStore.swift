@@ -161,6 +161,12 @@ public struct PersistedSettingsPayload: Codable, Sendable {
     public var scanOnOpenEnabled: Bool = true
     public var autoScanIntervalMinutes: Int = ScanSchedulePolicy.defaultIntervalMinutes
 
+    // Section 7 — Dedicated Scalping Desk (strictly isolated from Main scanner)
+    public var scalpEntryTimeframe: Timeframe = .m1
+    public var scalpHTFTimeframe: Timeframe = .m15
+    public var scalpScanMode: ScalpScanMode = .singlePair
+    public var scalpSelectedSymbol: String = "BTC/USDT"
+
     public init() {}
 
     enum CodingKeys: String, CodingKey {
@@ -186,6 +192,7 @@ public struct PersistedSettingsPayload: Codable, Sendable {
         case geminiEnabled, aiProvider, aiModelID, geminiDailyCallLimit, geminiConfirmationThreshold
         case tradFiLiveFeedMode, cryptoLiveFeedMode, defaultChartViewMode, chartEngine, tradingViewPreferDesktop, showTradingViewOption
         case scanOnOpenEnabled, autoScanIntervalMinutes
+        case scalpEntryTimeframe, scalpHTFTimeframe, scalpScanMode, scalpSelectedSymbol
     }
 
     private enum LegacyCodingKeys: String, CodingKey {
@@ -330,6 +337,28 @@ public struct PersistedSettingsPayload: Codable, Sendable {
         showTradingViewOption = (try? c.decodeIfPresent(Bool.self, forKey: .showTradingViewOption)) ?? d.showTradingViewOption
         scanOnOpenEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .scanOnOpenEnabled)) ?? d.scanOnOpenEnabled
         autoScanIntervalMinutes = (try? c.decodeIfPresent(Int.self, forKey: .autoScanIntervalMinutes)) ?? d.autoScanIntervalMinutes
+
+        let decodedScalpEntry = (try? c.decodeIfPresent(Timeframe.self, forKey: .scalpEntryTimeframe)) ?? d.scalpEntryTimeframe
+        scalpEntryTimeframe = decodedScalpEntry.isScalpingTimeframe ? decodedScalpEntry : d.scalpEntryTimeframe
+        let decodedScalpHTF = (try? c.decodeIfPresent(Timeframe.self, forKey: .scalpHTFTimeframe)) ?? d.scalpHTFTimeframe
+        scalpHTFTimeframe = Timeframe.effectiveScalpHTF(for: scalpEntryTimeframe, configured: decodedScalpHTF)
+        scalpScanMode = (try? c.decodeIfPresent(ScalpScanMode.self, forKey: .scalpScanMode)) ?? d.scalpScanMode
+        let decodedScalpSymbol = (try? c.decodeIfPresent(String.self, forKey: .scalpSelectedSymbol)) ?? d.scalpSelectedSymbol
+        scalpSelectedSymbol = decodedScalpSymbol.isEmpty ? d.scalpSelectedSymbol : decodedScalpSymbol
+    }
+}
+
+public enum ScalpScanMode: String, Codable, Sendable, CaseIterable, Identifiable {
+    case singlePair = "single_pair"
+    case allActivePairs = "all_active_pairs"
+
+    public var id: String { rawValue }
+
+    public var displayLabel: String {
+        switch self {
+        case .singlePair: return "Single Pair"
+        case .allActivePairs: return "All Active"
+        }
     }
 }
 
@@ -454,6 +483,8 @@ public final class AppSettingsStore {
             return configured
         }
         switch entry {
+        case .m1, .m3: return .m15
+        case .m5: return .h1
         case .m15: return .h1
         case .m30, .h1: return .h4
         case .h4, .d1: return .d1
@@ -484,6 +515,41 @@ public final class AppSettingsStore {
             suppressAlertsInCrisisRegime: payload.autoSuppressCrisisAlerts,
             aiConfirmationThreshold: payload.geminiConfirmationThreshold,
             signalCooldownSeconds: 3_600,
+            historicalReliabilityWeights: reliabilityWeights,
+            enabledStrategies: payload.enabledStrategies,
+            isOrderFlowEnabled: payload.isOrderFlowEnabled
+        )
+    }
+
+    /// Builds an isolated `EngineConfig` strictly for the Dedicated Scalping Desk (`1m | 3m | 5m`).
+    /// Never alters Main scanner settings or Main calibration/journal pipelines.
+    public func buildScalpEngineConfig(
+        reliabilityWeights: [String: Double] = [:]
+    ) -> EngineConfig {
+        let entry = payload.scalpEntryTimeframe.isScalpingTimeframe ? payload.scalpEntryTimeframe : .m1
+        let effectiveHTF = Timeframe.effectiveScalpHTF(for: entry, configured: payload.scalpHTFTimeframe)
+        let strongFloor = max(70.0, payload.minimumConfidencePercent)
+        // Quick scalp targets honor realistic execution R:R (capped to <= 1.8R floor so scalps aren't blocked by swing 3.0R filters)
+        let scalpMinRR = min(max(1.35, payload.minimumRiskReward), 1.8)
+        return EngineConfig(
+            htfTimeframe: effectiveHTF,
+            entryTimeframe: entry,
+            minimumConfidencePercent: strongFloor,
+            minimumRiskReward: scalpMinRR,
+            maxStopLossPercentCryptoStocks: min(payload.maxStopLossPercentCryptoStocks, 1.25),
+            maxStopLossPercentFXMetalsIndices: min(payload.maxStopLossPercentFXMetalsIndices, 0.75),
+            levelCalculationMode: payload.levelCalculationMode,
+            fixedStopLossPercent: payload.fixedStopLossPercent,
+            fixedTP1Percent: payload.fixedTP1Percent,
+            fixedTP2Percent: payload.fixedTP2Percent,
+            enableTP2Target: payload.enableTP2Target,
+            minimumAlignedStrategies: payload.minimumAlignedStrategies,
+            pauseSignalsDuringPreNewsWindow: payload.pauseSignalsDuringPreNewsWindow,
+            preNewsBlackoutMinutesBefore: 15,
+            postNewsWhipsawMinutesAfter: 5,
+            suppressAlertsInCrisisRegime: payload.autoSuppressCrisisAlerts,
+            aiConfirmationThreshold: payload.geminiConfirmationThreshold,
+            signalCooldownSeconds: 300,
             historicalReliabilityWeights: reliabilityWeights,
             enabledStrategies: payload.enabledStrategies,
             isOrderFlowEnabled: payload.isOrderFlowEnabled

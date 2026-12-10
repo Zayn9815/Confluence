@@ -49,14 +49,65 @@ public enum MarketClass: String, Codable, Sendable, CaseIterable, Hashable {
 }
 
 public enum Timeframe: String, Codable, Sendable, CaseIterable, Hashable {
+    case m1 = "1m"
+    case m3 = "3m"
+    case m5 = "5m"
     case m15 = "15m"
     case m30 = "30m"
     case h1 = "1h"
     case h4 = "4h"
     case d1 = "1d"
 
+    /// Main scanner timeframes (`15m | 30m | 1H | 4H | 1D`) — preserved as `allCases` for strict backwards compatibility.
+    public static let allCases: [Timeframe] = [.m15, .m30, .h1, .h4, .d1]
+
+    /// All supported timeframes including the dedicated Scalping Desk (`1m | 3m | 5m`) and Main scanner.
+    public static let allSupportedTimeframes: [Timeframe] = [.m1, .m3, .m5, .m15, .m30, .h1, .h4, .d1]
+
+    /// Main scanner entry timeframes.
+    public static let mainEntryTimeframes: [Timeframe] = [.m15, .m30, .h1, .h4, .d1]
+
+    /// Main scanner Higher-Timeframe Bias options (`1H | 4H | 1D`).
+    public static let mainHTFTimeframes: [Timeframe] = [.h1, .h4, .d1]
+
+    /// Dedicated Scalping Desk entry timeframes (`1m | 3m | 5m`).
+    public static let scalpEntryTimeframes: [Timeframe] = [.m1, .m3, .m5]
+
+    /// Dedicated Scalping Desk Higher-Timeframe Bias options (`5m | 15m | 30m | 1H`).
+    public static let scalpHTFTimeframes: [Timeframe] = [.m5, .m15, .m30, .h1]
+
+    /// Chart timeframes surfaced when inspecting a scalping setup.
+    public static let scalpChartTimeframes: [Timeframe] = [.m1, .m3, .m5, .m15, .h1]
+
+    /// True strictly for dedicated Scalping Desk timeframes (`1m`, `3m`, `5m`).
+    public var isScalpingTimeframe: Bool {
+        self == .m1 || self == .m3 || self == .m5
+    }
+
+    /// Recommended HTF pairing for scalping entries (`1m → 15m`, `3m → 15m`, `5m → 1H`).
+    public var recommendedScalpHTF: Timeframe {
+        switch self {
+        case .m1, .m3: return .m15
+        case .m5: return .h1
+        case .m15, .m30: return .h1
+        case .h1: return .h4
+        case .h4, .d1: return .d1
+        }
+    }
+
+    /// Resolves a strictly higher scalping HTF (`htf.seconds > entry.seconds`) within `scalpHTFTimeframes`.
+    public static func effectiveScalpHTF(for entry: Timeframe, configured: Timeframe) -> Timeframe {
+        if scalpHTFTimeframes.contains(configured) && configured.seconds > entry.seconds {
+            return configured
+        }
+        return entry.recommendedScalpHTF
+    }
+
     public var minutes: Int {
         switch self {
+        case .m1: return 1
+        case .m3: return 3
+        case .m5: return 5
         case .m15: return 15
         case .m30: return 30
         case .h1: return 60
@@ -67,6 +118,9 @@ public enum Timeframe: String, Codable, Sendable, CaseIterable, Hashable {
 
     public var seconds: TimeInterval {
         switch self {
+        case .m1: return 60
+        case .m3: return 180
+        case .m5: return 300
         case .m15: return 900
         case .m30: return 1_800
         case .h1: return 3_600
@@ -77,6 +131,9 @@ public enum Timeframe: String, Codable, Sendable, CaseIterable, Hashable {
 
     public var displayLabel: String {
         switch self {
+        case .m1: return "1m"
+        case .m3: return "3m"
+        case .m5: return "5m"
         case .m15: return "15m"
         case .m30: return "30m"
         case .h1: return "1H"
@@ -482,7 +539,11 @@ public enum WatchlistDefaults {
         )
     ]
 
+    private static let assetsByUpperSymbol: [String: AssetDescriptor] = Dictionary(
+        uniqueKeysWithValues: assets.map { ($0.symbol.uppercased(), $0) }
+    )
+
     public static func descriptor(for symbol: String) -> AssetDescriptor? {
-        assets.first { $0.symbol.caseInsensitiveCompare(symbol) == .orderedSame }
+        assetsByUpperSymbol[symbol.uppercased()]
     }
 }

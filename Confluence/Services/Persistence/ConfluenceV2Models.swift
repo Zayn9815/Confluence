@@ -1364,6 +1364,183 @@ public final class TrackedSignalJournalEntry {
     }
 }
 
+// MARK: - Purely Additive v2.1 SwiftData @Model Class (Completely Isolated Scalp Journal)
+
+/// Purely additive 14th SwiftData table storing Dedicated Scalping Desk trades (`1m | 3m | 5m`)
+/// completely isolated from `TrackedSignalJournalEntry` (Main Journal) and Main Calibration Stats.
+/// Every persisted property declares an inline default for zero-loss lightweight SwiftData migration.
+@Model
+public final class TrackedScalpJournalEntry {
+    @Attribute(.unique) public var id: String = UUID().uuidString
+    public var symbol: String = ""
+    public var assetClassRaw: String = ""
+    public var timeframeRaw: String = "1m"
+    public var directionRaw: String = ""
+    public var sectionRaw: String = ""
+    public var statusRaw: String = ""
+    public var score: Double = 0
+    public var signalBarTimestamp: Double = 0
+    public var entryZoneLow: Double = 0
+    public var entryZoneHigh: Double = 0
+    public var entryPrice: Double = 0
+    public var fillPrice: Double? = nil
+    public var stopLoss: Double = 0
+    public var target1: Double = 0
+    public var target2: Double = 0
+    public var isTP2Enabled: Bool = true
+    public var currentPrice: Double = 0
+    public var livePnLPercent: Double = 0
+    public var liveRMultiple: Double = 0
+    public var realizedR: Double? = nil
+    public var isWinLocked: Bool = false
+    public var activeStrategyProfileKey: String = ""
+    public var orderFlowStatus: String = "off"
+    public var orderFlowSummaryJSON: Data? = nil
+    public var orderFlowCapturedAt: Date? = nil
+    public var createdAt: Date = Date()
+    public var filledAt: Date? = nil
+    public var tp1HitAt: Date? = nil
+    public var closedAt: Date? = nil
+    public var lastEvaluatedAt: Date = Date()
+    public var filterReason: String? = nil
+    public var matchedStrategyIDsCSV: String = ""
+    public var isLookaheadQuarantined: Bool = false
+    public var forensicsJSON: Data? = nil
+
+    public init(from trade: TrackedJournalTrade) {
+        self.id = trade.id
+        self.symbol = trade.symbol
+        self.assetClassRaw = trade.assetClass.rawValue
+        self.timeframeRaw = trade.timeframe.rawValue
+        self.directionRaw = trade.direction.rawValue
+        self.sectionRaw = trade.section.rawValue
+        self.statusRaw = trade.status.rawValue
+        self.score = trade.score
+        self.signalBarTimestamp = trade.signalBarTimestamp
+        self.entryZoneLow = trade.entryZoneLow
+        self.entryZoneHigh = trade.entryZoneHigh
+        self.entryPrice = trade.entryPrice
+        self.fillPrice = trade.fillPrice
+        self.stopLoss = trade.stopLoss
+        self.target1 = trade.target1
+        self.target2 = trade.target2
+        self.isTP2Enabled = trade.isTP2Enabled
+        self.currentPrice = trade.currentPrice
+        self.livePnLPercent = trade.livePnLPercent
+        self.liveRMultiple = trade.liveRMultiple
+        self.realizedR = trade.realizedR
+        self.isWinLocked = trade.isWinLocked
+        self.activeStrategyProfileKey = trade.activeStrategyProfileKey
+        self.orderFlowStatus = trade.orderFlowStatus
+        self.orderFlowSummaryJSON = trade.orderFlowSummary.flatMap { try? JSONEncoder().encode($0) }
+        self.orderFlowCapturedAt = trade.orderFlowCapturedAt.map { Date(timeIntervalSince1970: $0) }
+        self.createdAt = Date(timeIntervalSince1970: trade.createdAt)
+        self.filledAt = trade.filledAt.map { Date(timeIntervalSince1970: $0) }
+        self.tp1HitAt = trade.tp1HitAt.map { Date(timeIntervalSince1970: $0) }
+        self.closedAt = trade.closedAt.map { Date(timeIntervalSince1970: $0) }
+        self.lastEvaluatedAt = Date(timeIntervalSince1970: trade.lastEvaluatedAt)
+        self.filterReason = trade.filterReason
+        self.matchedStrategyIDsCSV = trade.matchedStrategyIDs.joined(separator: ",")
+        self.isLookaheadQuarantined = trade.isLookaheadQuarantined
+        self.forensicsJSON = try? JSONEncoder().encode(trade.resolvedForensicsPayload())
+    }
+
+    public func apply(from trade: TrackedJournalTrade) {
+        self.symbol = trade.symbol
+        self.assetClassRaw = trade.assetClass.rawValue
+        self.timeframeRaw = trade.timeframe.rawValue
+        self.directionRaw = trade.direction.rawValue
+        self.sectionRaw = trade.section.rawValue
+        self.statusRaw = trade.status.rawValue
+        self.score = trade.score
+        self.signalBarTimestamp = trade.signalBarTimestamp
+        self.entryZoneLow = trade.entryZoneLow
+        self.entryZoneHigh = trade.entryZoneHigh
+        self.entryPrice = trade.entryPrice
+        self.fillPrice = trade.fillPrice
+        self.stopLoss = trade.stopLoss
+        self.target1 = trade.target1
+        self.target2 = trade.target2
+        self.isTP2Enabled = trade.isTP2Enabled
+        self.currentPrice = trade.currentPrice
+        self.livePnLPercent = trade.livePnLPercent
+        self.liveRMultiple = trade.liveRMultiple
+        self.realizedR = trade.realizedR
+        self.isWinLocked = trade.isWinLocked
+        self.activeStrategyProfileKey = trade.activeStrategyProfileKey
+        self.orderFlowStatus = trade.orderFlowStatus
+        if let summary = trade.orderFlowSummary, let data = try? JSONEncoder().encode(summary) {
+            self.orderFlowSummaryJSON = data
+        }
+        self.orderFlowCapturedAt = trade.orderFlowCapturedAt.map { Date(timeIntervalSince1970: $0) }
+        self.filledAt = trade.filledAt.map { Date(timeIntervalSince1970: $0) }
+        self.tp1HitAt = trade.tp1HitAt.map { Date(timeIntervalSince1970: $0) }
+        self.closedAt = trade.closedAt.map { Date(timeIntervalSince1970: $0) }
+        self.lastEvaluatedAt = Date(timeIntervalSince1970: trade.lastEvaluatedAt)
+        self.filterReason = trade.filterReason
+        self.matchedStrategyIDsCSV = trade.matchedStrategyIDs.joined(separator: ",")
+        self.isLookaheadQuarantined = trade.isLookaheadQuarantined
+        if let encodedForensics = try? JSONEncoder().encode(trade.resolvedForensicsPayload()) {
+            self.forensicsJSON = encodedForensics
+        }
+    }
+
+    public func toTrackedTrade() -> TrackedJournalTrade {
+        let decodedOF: ChartOrderFlowSummary? = orderFlowSummaryJSON.flatMap {
+            try? JSONDecoder().decode(ChartOrderFlowSummary.self, from: $0)
+        }
+        let decodedForensics: JournalForensicsPayload? = forensicsJSON.flatMap {
+            try? JSONDecoder().decode(JournalForensicsPayload.self, from: $0)
+        }
+        let strategyIDs = matchedStrategyIDsCSV
+            .split(separator: ",")
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return TrackedJournalTrade(
+            id: id,
+            symbol: symbol,
+            assetClass: MarketClass(rawValue: assetClassRaw) ?? .crypto,
+            timeframe: Timeframe(rawValue: timeframeRaw) ?? .m1,
+            direction: TradeDirection(rawValue: directionRaw) ?? .long,
+            section: JournalSection(rawValue: sectionRaw) ?? .strongSignals,
+            status: JournalTradeStatus(rawValue: statusRaw) ?? .pending,
+            score: score,
+            signalBarTimestamp: signalBarTimestamp,
+            entryZoneLow: entryZoneLow,
+            entryZoneHigh: entryZoneHigh,
+            entryPrice: entryPrice,
+            fillPrice: fillPrice,
+            stopLoss: stopLoss,
+            target1: target1,
+            target2: target2,
+            isTP2Enabled: isTP2Enabled,
+            currentPrice: currentPrice,
+            livePnLPercent: livePnLPercent,
+            liveRMultiple: liveRMultiple,
+            realizedR: realizedR,
+            isWinLocked: isWinLocked,
+            activeStrategyProfileKey: activeStrategyProfileKey,
+            orderFlowStatus: orderFlowStatus,
+            orderFlowSummary: decodedOF,
+            orderFlowCapturedAt: orderFlowCapturedAt?.timeIntervalSince1970,
+            createdAt: createdAt.timeIntervalSince1970,
+            filledAt: filledAt?.timeIntervalSince1970,
+            tp1HitAt: tp1HitAt?.timeIntervalSince1970,
+            closedAt: closedAt?.timeIntervalSince1970,
+            lastEvaluatedAt: lastEvaluatedAt.timeIntervalSince1970,
+            filterReason: filterReason,
+            matchedStrategyIDs: strategyIDs,
+            isLookaheadQuarantined: isLookaheadQuarantined,
+            quarantineReason: decodedForensics?.quarantineReason,
+            canonicalKey: decodedForensics?.canonicalKey,
+            trapKey: decodedForensics?.trapKey,
+            fillSlippageR: decodedForensics?.fillSlippageR,
+            forensics: decodedForensics
+        )
+    }
+}
+
+
 
 
 

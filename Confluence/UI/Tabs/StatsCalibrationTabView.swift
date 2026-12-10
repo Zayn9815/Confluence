@@ -4,6 +4,7 @@ import SignalEngine
 public enum StatsSubTab: String, CaseIterable, Identifiable {
     case calibration = "Calibration"
     case journal = "Journal"
+    case scalpJournal = "Scalp"
     public var id: String { rawValue }
 }
 
@@ -53,10 +54,12 @@ public struct StatsCalibrationTabView: View {
                 .padding(.vertical, DesignTokens.Spacing.xs)
 
                 if activeTab == .journal {
-                    TradeJournalView(coordinator: coordinator, palette: palette)
+                    TradeJournalView(coordinator: coordinator, palette: palette, scope: .main)
+                } else if activeTab == .scalpJournal {
+                    TradeJournalView(coordinator: coordinator, palette: palette, scope: .scalp)
                 } else {
                     ScrollView {
-                        VStack(spacing: DesignTokens.Spacing.md) {
+                        LazyVStack(spacing: DesignTokens.Spacing.md) {
                             // 1. Fixed 2x2 Headline KPI Grid (Win Rate + Wilson 95% CI, Closed Trades, Avg R, Brier Score)
                             LazyVGrid(
                                 columns: [
@@ -315,8 +318,17 @@ public struct StatsCalibrationTabView: View {
                 }
             }
             .themedCanvasBackground()
-            .navigationTitle(activeTab == .journal ? "Signal Journal" : "Calibration Stats")
+            .navigationTitle(activeTab == .scalpJournal ? "Scalp Journal" : (activeTab == .journal ? "Signal Journal" : "Calibration Stats"))
             .navigationBarTitleDisplayMode(.large)
+            .onChange(of: coordinator.requestedStatsSubTab, initial: true) { _, target in
+                guard let target else { return }
+                switch target {
+                case 2: activeTab = .scalpJournal
+                case 1: activeTab = .journal
+                default: activeTab = .calibration
+                }
+                coordinator.requestedStatsSubTab = nil
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     NavigationLink {

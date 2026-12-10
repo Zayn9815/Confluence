@@ -58,7 +58,7 @@ public struct NewsCalendarTabView: View {
         NavigationStack {
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(spacing: DesignTokens.Spacing.md) {
+                    LazyVStack(spacing: DesignTokens.Spacing.md) {
                         // Native Segmented Section Switcher
                         Picker("News Section", selection: $subTab) {
                             ForEach(NewsSubTab.allCases) { tab in

@@ -975,10 +975,13 @@ public struct FullScreenChartSheet: View {
     }
 
     private var chartControlsBar: some View {
-        HStack(spacing: 6) {
-            // Timeframe pills (15m | 30m | 1H | 4H | 1D)
+        let chartTFs: [Timeframe] = (signal?.timeframe.isScalpingTimeframe == true || session.timeframe.isScalpingTimeframe)
+            ? Timeframe.scalpChartTimeframes
+            : Timeframe.allCases
+        return HStack(spacing: 6) {
+            // Timeframe pills (Scalp: 1m|3m|5m|15m|1H, Main: 15m|30m|1H|4H|1D)
             HStack(spacing: 4) {
-                ForEach(Timeframe.allCases, id: \.self) { tf in
+                ForEach(chartTFs, id: \.self) { tf in
                     let isSelected = (session.timeframe == tf)
                     Button {
                         guard session.timeframe != tf else { return }

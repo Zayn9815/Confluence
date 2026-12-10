@@ -18,6 +18,9 @@ public enum PositioningAnalyzer {
         }
         let lookbackBars: Int
         switch timeframe {
+        case .m1: lookbackBars = 12
+        case .m3: lookbackBars = 10
+        case .m5: lookbackBars = 9
         case .m15: lookbackBars = 8
         case .m30: lookbackBars = 7
         case .h1: lookbackBars = 6

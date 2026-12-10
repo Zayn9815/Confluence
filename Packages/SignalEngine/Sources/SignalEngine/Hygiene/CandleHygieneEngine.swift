@@ -194,7 +194,8 @@ public enum CandleHygieneEngine {
         }
         let isOpenNow = sessionStatus.isOpen
         let lastClose = sorted.last?.closeTimeEpochSeconds
-        let staleThreshold = max(timeframe.seconds * 2.5, 3_600)
+        let staleFloor: TimeInterval = timeframe.isScalpingTimeframe ? 600.0 : 3_600.0
+        let staleThreshold = max(timeframe.seconds * 2.5, staleFloor)
         let age = lastClose.map { serverNowEpochSeconds - $0 } ?? .infinity
         let wasOpenAtThresholdStart: Bool = {
             let probeEpoch = serverNowEpochSeconds - staleThreshold
@@ -351,6 +352,65 @@ public enum CandleHygieneEngine {
                     close: last.close,
                     volume: totalVolume,
                     isClosed: isClosed
+                )
+            )
+        }
+        return result
+    }
+
+    /// Causally aggregates closed 1m candles into exact UTC-aligned 3m candles (`:00, :03, :06, ...`).
+    /// Drops any incomplete forming 3m bucket whose `bucketClose > serverNowEpochSeconds` so forming bars
+    /// are never falsely marked closed. Preserves `nil` volume for OTC feeds when constituent bars lack volume.
+    public static func resample1MTo3M(
+        m1Candles: [Candle],
+        serverNowEpochSeconds: TimeInterval
+    ) -> [Candle] {
+        let bucketSeconds: TimeInterval = Timeframe.m3.seconds // 180
+        var dedupedByOpen: [TimeInterval: Candle] = [:]
+        for bar in m1Candles where bar.isClosed
+            && bar.openTimeEpochSeconds.isFinite && bar.closeTimeEpochSeconds.isFinite
+            && bar.closeTimeEpochSeconds > bar.openTimeEpochSeconds
+            && bar.closeTimeEpochSeconds <= serverNowEpochSeconds
+            && bar.open.isFinite && bar.high.isFinite && bar.low.isFinite && bar.close.isFinite
+            && bar.open > 0 && bar.high > 0 && bar.low > 0 && bar.close > 0
+            && bar.high >= max(bar.open, bar.close) && bar.low <= min(bar.open, bar.close) {
+            dedupedByOpen[bar.openTimeEpochSeconds] = bar
+        }
+
+        var buckets: [TimeInterval: [Candle]] = [:]
+        for bar in dedupedByOpen.values {
+            let bucketStart = floor(bar.openTimeEpochSeconds / bucketSeconds) * bucketSeconds
+            buckets[bucketStart, default: []].append(bar)
+        }
+
+        var result: [Candle] = []
+        result.reserveCapacity(buckets.count)
+        for bucketStart in buckets.keys.sorted() {
+            let bucketClose = bucketStart + bucketSeconds
+            guard bucketClose <= serverNowEpochSeconds else { continue }
+            guard let group = buckets[bucketStart]?.sorted(by: { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }),
+                  let first = group.first,
+                  let last = group.last
+            else { continue }
+
+            let high = group.map(\.high).max() ?? first.high
+            let low = group.map(\.low).min() ?? first.low
+            let volumes = group.compactMap { v -> Double? in
+                guard let vol = v.volume, vol.isFinite, vol >= 0 else { return nil }
+                return vol
+            }
+            let totalVolume: Double? = (volumes.count == group.count && !volumes.isEmpty) ? volumes.reduce(0, +) : nil
+
+            result.append(
+                Candle(
+                    openTimeEpochSeconds: bucketStart,
+                    closeTimeEpochSeconds: bucketClose,
+                    open: first.open,
+                    high: high,
+                    low: low,
+                    close: last.close,
+                    volume: totalVolume,
+                    isClosed: true
                 )
             )
         }

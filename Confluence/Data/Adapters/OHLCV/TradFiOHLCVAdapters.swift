@@ -152,23 +152,30 @@ public struct TradFiOHLCVRouter: Sendable {
             throw NetworkAdapterError.invalidURL("Missing Yahoo symbol for \(asset.symbol)")
         }
 
-        // Yahoo has no native 4h interval; fetch 1h over 60d and causally resample to UTC 4h.
+        // Yahoo has no native 3m or 4h interval; fetch 1m (5d) -> causal 3m and 1h (60d) -> causal 4h.
         // For 30m, try native 30m first; if empty/failed, automatically fetch 15m and resample via CandleHygieneEngine.resample15MTo30M.
         let yahooInterval: String
         let yahooRange: String
         let windowSeconds: TimeInterval
         let needs4HResample: Bool
+        let needs3MResample: Bool
         switch timeframe {
+        case .m1:
+            yahooInterval = "1m"; yahooRange = "5d"; windowSeconds = 4 * 86_400; needs4HResample = false; needs3MResample = false
+        case .m3:
+            yahooInterval = "1m"; yahooRange = "5d"; windowSeconds = 4 * 86_400; needs4HResample = false; needs3MResample = true
+        case .m5:
+            yahooInterval = "5m"; yahooRange = "5d"; windowSeconds = 5 * 86_400; needs4HResample = false; needs3MResample = false
         case .m15:
-            yahooInterval = "15m"; yahooRange = "30d"; windowSeconds = 25 * 86_400; needs4HResample = false
+            yahooInterval = "15m"; yahooRange = "30d"; windowSeconds = 25 * 86_400; needs4HResample = false; needs3MResample = false
         case .m30:
-            yahooInterval = "30m"; yahooRange = "30d"; windowSeconds = 25 * 86_400; needs4HResample = false
+            yahooInterval = "30m"; yahooRange = "30d"; windowSeconds = 25 * 86_400; needs4HResample = false; needs3MResample = false
         case .h1:
-            yahooInterval = "1h"; yahooRange = "60d"; windowSeconds = 55 * 86_400; needs4HResample = false
+            yahooInterval = "1h"; yahooRange = "60d"; windowSeconds = 55 * 86_400; needs4HResample = false; needs3MResample = false
         case .h4:
-            yahooInterval = "1h"; yahooRange = "60d"; windowSeconds = 55 * 86_400; needs4HResample = true
+            yahooInterval = "1h"; yahooRange = "60d"; windowSeconds = 55 * 86_400; needs4HResample = true; needs3MResample = false
         case .d1:
-            yahooInterval = "1d"; yahooRange = "2y"; windowSeconds = 500 * 86_400; needs4HResample = false
+            yahooInterval = "1d"; yahooRange = "2y"; windowSeconds = 500 * 86_400; needs4HResample = false; needs3MResample = false
         }
 
         let hosts = ["query1.finance.yahoo.com", "query2.finance.yahoo.com"]
@@ -192,21 +199,31 @@ public struct TradFiOHLCVRouter: Sendable {
             do {
                 let res = try await http.send(req, maxRetries: 1)
                 let serverNow = (res.serverDate ?? Date()).timeIntervalSince1970
+                let parseTF: Timeframe = needs4HResample ? .h1 : (needs3MResample ? .m1 : timeframe)
                 let candles = try Self.parseYahooChartJSON(
                     data: res.data,
-                    timeframe: needs4HResample ? .h1 : timeframe,
+                    timeframe: parseTF,
                     marketClass: asset.marketClass,
                     serverNowEpochSeconds: serverNow
                 )
-                let finalBars = needs4HResample
-                    ? CandleHygieneEngine.resample1HTo4H(hourlyCandles: candles, serverNowEpochSeconds: serverNow)
-                    : candles
+                let finalBars: [Candle]
+                let providerLabel: String
+                if needs4HResample {
+                    finalBars = CandleHygieneEngine.resample1HTo4H(hourlyCandles: candles, serverNowEpochSeconds: serverNow)
+                    providerLabel = "Yahoo Finance"
+                } else if needs3MResample {
+                    finalBars = CandleHygieneEngine.resample1MTo3M(m1Candles: candles, serverNowEpochSeconds: serverNow)
+                    providerLabel = "Yahoo Finance (1m→3m)"
+                } else {
+                    finalBars = candles
+                    providerLabel = "Yahoo Finance"
+                }
                 guard !finalBars.isEmpty else {
                     throw NetworkAdapterError.decodingFailed("Yahoo Finance returned 0 valid candles")
                 }
                 return OHLCVFetchResult(
                     candles: finalBars,
-                    providerName: "Yahoo Finance",
+                    providerName: providerLabel,
                     latencyMs: res.latencyMs,
                     serverDateEpochSeconds: serverNow
                 )
@@ -341,8 +358,11 @@ public struct TradFiOHLCVRouter: Sendable {
         guard let sym = asset.biquoteSymbol else {
             throw NetworkAdapterError.invalidURL("Missing biquote symbol")
         }
-        let clampedLimit = min(max(limit, 1), 500)
-        let urlStr = "https://biquote.io/api/\(sym)/ohlc?interval=\(timeframe.rawValue)&limit=\(clampedLimit)"
+        let needs3MResample = (timeframe == .m3)
+        let requestTF: Timeframe = needs3MResample ? .m1 : timeframe
+        let requestedLimit = needs3MResample ? max(limit * 3, 240) : limit
+        let clampedLimit = min(max(requestedLimit, 1), 500)
+        let urlStr = "https://biquote.io/api/\(sym)/ohlc?interval=\(requestTF.rawValue)&limit=\(clampedLimit)"
         guard let url = URL(string: urlStr) else { throw NetworkAdapterError.invalidURL(urlStr) }
 
         let res = try await http.send(URLRequest(url: url), maxRetries: 1)
@@ -372,7 +392,7 @@ public struct TradFiOHLCVRouter: Sendable {
                   b.open > 0, b.high > 0, b.low > 0, b.close > 0, b.high >= b.low
             else { continue }
             let openSec = date.timeIntervalSince1970
-            let closeSec = openSec + timeframe.seconds
+            let closeSec = openSec + requestTF.seconds
             let isClosed = (b.isOpen != true) && (closeSec <= serverNow)
             let validVol: Double? = b.volume.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
             let vol: Double? = asset.marketClass.isOTCVolumeUnavailable ? nil : validVol
@@ -384,9 +404,13 @@ public struct TradFiOHLCVRouter: Sendable {
                 isClosed: isClosed
             ))
         }
+        let sorted = out.sorted { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }
+        let finalBars = needs3MResample
+            ? CandleHygieneEngine.resample1MTo3M(m1Candles: sorted, serverNowEpochSeconds: serverNow)
+            : sorted
         return OHLCVFetchResult(
-            candles: out.sorted { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds },
-            providerName: "biquote.io",
+            candles: finalBars,
+            providerName: needs3MResample ? "biquote.io (1m→3m)" : "biquote.io",
             latencyMs: res.latencyMs,
             serverDateEpochSeconds: serverNow
         )

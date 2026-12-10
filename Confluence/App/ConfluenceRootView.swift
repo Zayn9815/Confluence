@@ -156,13 +156,7 @@ public struct ConfluenceRootView: View {
 
     private func selectTab(_ index: Int) {
         guard selectedTab != index else { return }
-        if reduceMotion {
-            selectedTab = index
-        } else {
-            withAnimation(DesignTokens.Motion.standard) {
-                selectedTab = index
-            }
-        }
+        selectedTab = index
     }
 
     private func floatingBannerView(_ banner: FloatingAlertBanner) -> some View {

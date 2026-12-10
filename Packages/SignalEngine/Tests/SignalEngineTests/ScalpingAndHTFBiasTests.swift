@@ -1,0 +1,248 @@
+import XCTest
+@testable import SignalEngine
+
+final class ScalpingAndHTFBiasTests: XCTestCase {
+    private func makeBar(
+        openTime: TimeInterval,
+        step: TimeInterval,
+        open: Double,
+        high: Double,
+        low: Double,
+        close: Double,
+        volume: Double? = 500.0,
+        isClosed: Bool = true
+    ) -> Candle {
+        Candle(
+            openTimeEpochSeconds: openTime,
+            closeTimeEpochSeconds: openTime + step,
+            open: open,
+            high: high,
+            low: low,
+            close: close,
+            volume: volume,
+            isClosed: isClosed
+        )
+    }
+
+    func testMainHTFTimeframesAndScalpHTFRules() {
+        // Main timeframes & allCases stay 100% backwards-compatible
+        XCTAssertEqual(Timeframe.allCases, [.m15, .m30, .h1, .h4, .d1])
+        XCTAssertEqual(Timeframe.mainEntryTimeframes, [.m15, .m30, .h1, .h4, .d1])
+        XCTAssertEqual(Timeframe.mainHTFTimeframes, [.h1, .h4, .d1])
+
+        // Dedicated Scalp Desk timeframes
+        XCTAssertEqual(Timeframe.scalpEntryTimeframes, [.m1, .m3, .m5])
+        XCTAssertEqual(Timeframe.scalpHTFTimeframes, [.m5, .m15, .m30, .h1])
+        XCTAssertTrue(Timeframe.m1.isScalpingTimeframe)
+        XCTAssertTrue(Timeframe.m3.isScalpingTimeframe)
+        XCTAssertTrue(Timeframe.m5.isScalpingTimeframe)
+        XCTAssertFalse(Timeframe.m15.isScalpingTimeframe)
+        XCTAssertFalse(Timeframe.h1.isScalpingTimeframe)
+
+        // Recommended pairings: 1m -> 15m, 3m -> 15m, 5m -> 1H
+        XCTAssertEqual(Timeframe.m1.recommendedScalpHTF, .m15)
+        XCTAssertEqual(Timeframe.m3.recommendedScalpHTF, .m15)
+        XCTAssertEqual(Timeframe.m5.recommendedScalpHTF, .h1)
+
+        // Strictly prevent HTF <= Entry
+        XCTAssertEqual(Timeframe.effectiveScalpHTF(for: .m1, configured: .m5), .m5)
+        XCTAssertEqual(Timeframe.effectiveScalpHTF(for: .m3, configured: .m5), .m5)
+        XCTAssertEqual(Timeframe.effectiveScalpHTF(for: .m5, configured: .m5), .h1)
+        XCTAssertEqual(Timeframe.effectiveScalpHTF(for: .m5, configured: .m15), .m15)
+        XCTAssertEqual(Timeframe.effectiveScalpHTF(for: .m1, configured: .m1), .m15)
+    }
+
+    func testCausalResample1MTo3MDropsFormingAndPreservesOTCNilVolume() {
+        let base: TimeInterval = 1_760_000_400 // Divisible by 180 (3m)
+        let m1Bars: [Candle] = [
+            makeBar(openTime: base, step: 60, open: 2500.0, high: 2502.0, low: 2499.0, close: 2501.0, volume: nil),
+            makeBar(openTime: base + 60, step: 60, open: 2501.0, high: 2505.0, low: 2500.5, close: 2504.0, volume: nil),
+            makeBar(openTime: base + 120, step: 60, open: 2504.0, high: 2504.5, low: 2502.0, close: 2503.5, volume: nil),
+            // Next 3m bucket: only 2 of 3 minutes elapsed -> MUST be dropped as forming!
+            makeBar(openTime: base + 180, step: 60, open: 2503.5, high: 2506.0, low: 2503.0, close: 2505.5, volume: nil),
+            makeBar(openTime: base + 240, step: 60, open: 2505.5, high: 2507.0, low: 2505.0, close: 2506.0, volume: nil)
+        ]
+
+        // At base + 300s (only 120s into the 2nd 3m bucket), strictly 1 closed 3m bar exists
+        let resampled = CandleHygieneEngine.resample1MTo3M(m1Candles: m1Bars, serverNowEpochSeconds: base + 300)
+        XCTAssertEqual(resampled.count, 1)
+        XCTAssertEqual(resampled[0].openTimeEpochSeconds, base)
+        XCTAssertEqual(resampled[0].closeTimeEpochSeconds, base + 180)
+        XCTAssertEqual(resampled[0].open, 2500.0)
+        XCTAssertEqual(resampled[0].high, 2505.0)
+        XCTAssertEqual(resampled[0].low, 2499.0)
+        XCTAssertEqual(resampled[0].close, 2503.5)
+        XCTAssertNil(resampled[0].volume, "OTC nil volume must remain nil when aggregating 1m -> 3m")
+        XCTAssertTrue(resampled[0].isClosed)
+
+        // Volume-bearing crypto/stock bars sum cleanly
+        let volBars = [
+            makeBar(openTime: base, step: 60, open: 100, high: 102, low: 99, close: 101, volume: 10),
+            makeBar(openTime: base + 60, step: 60, open: 101, high: 103, low: 100, close: 102, volume: 25),
+            makeBar(openTime: base + 120, step: 60, open: 102, high: 104, low: 101, close: 103, volume: 15)
+        ]
+        let vol3m = CandleHygieneEngine.resample1MTo3M(m1Candles: volBars, serverNowEpochSeconds: base + 180)
+        XCTAssertEqual(vol3m.count, 1)
+        XCTAssertEqual(vol3m[0].volume ?? -1, 50.0, accuracy: 1e-9)
+    }
+
+    func testMain1HHTFBiasGenuinelyUses1HCandles() {
+        let btc = WatchlistDefaults.descriptor(for: "BTC/USDT")!
+        let endEpoch: TimeInterval = 1_760_000_400
+
+        // 60 closed 15m entry candles with mild bullish drift
+        var entry15m: [Candle] = []
+        for i in 0..<60 {
+            let openT = endEpoch - Double(60 - i) * 900.0
+            let base = 60_000.0 + Double(i) * 35.0
+            entry15m.append(makeBar(openTime: openT, step: 900, open: base, high: base + 80, low: base - 50, close: base + 30, volume: 300))
+        }
+
+        // Strongly bullish 1H candles vs strongly bearish 1H candles
+        var bullish1H: [Candle] = []
+        var bearish1H: [Candle] = []
+        for i in 0..<60 {
+            let openT = endEpoch - Double(60 - i) * 3_600.0
+            let bullBase = 55_000.0 + Double(i) * 180.0
+            bullish1H.append(makeBar(openTime: openT, step: 3_600, open: bullBase, high: bullBase + 220, low: bullBase - 90, close: bullBase + 160, volume: 900))
+
+            let bearBase = 72_000.0 - Double(i) * 180.0
+            bearish1H.append(makeBar(openTime: openT, step: 3_600, open: bearBase, high: bearBase + 90, low: bearBase - 220, close: bearBase - 160, volume: 900))
+        }
+
+        let bullOut = SignalEngine.analyze(
+            asset: btc,
+            rawEntryCandles: entry15m,
+            rawHTFCandles: bullish1H,
+            timeframe: .m15,
+            htfTimeframe: .h1,
+            config: EngineConfig(htfTimeframe: .h1, entryTimeframe: .m15),
+            dataProvider: "Test",
+            serverNowEpochSeconds: endEpoch
+        )
+        let bearOut = SignalEngine.analyze(
+            asset: btc,
+            rawEntryCandles: entry15m,
+            rawHTFCandles: bearish1H,
+            timeframe: .m15,
+            htfTimeframe: .h1,
+            config: EngineConfig(htfTimeframe: .h1, entryTimeframe: .m15),
+            dataProvider: "Test",
+            serverNowEpochSeconds: endEpoch
+        )
+
+        if let bullSig = bullOut.signal {
+            XCTAssertEqual(bullSig.htfTimeframe, .h1)
+            XCTAssertEqual(bullSig.htfBias, .long)
+        }
+        if let bearSig = bearOut.signal {
+            XCTAssertEqual(bearSig.htfTimeframe, .h1)
+            XCTAssertEqual(bearSig.htfBias, .short)
+        }
+        XCTAssertNotNil(bullOut.signal ?? bearOut.signal, "Engine should evaluate 15m + 1H HTF cleanly")
+    }
+
+    func testScalpingFastExpiryAndDeadChopFiltering() {
+        // Fast expiry windows for scalping vs unchanged Main windows
+        XCTAssertEqual(PassiveOutcomeEvaluator.defaultFillWindowBars(for: .m1), 5)
+        XCTAssertEqual(PassiveOutcomeEvaluator.defaultFillWindowBars(for: .m3), 5)
+        XCTAssertEqual(PassiveOutcomeEvaluator.defaultFillWindowBars(for: .m5), 4)
+        XCTAssertEqual(PassiveOutcomeEvaluator.defaultFillWindowBars(for: .m15), 16)
+
+        XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .m1), 300.0)
+        XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .m3), 540.0)
+        XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .m5), 900.0)
+        XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .m15), 2_700.0)
+
+        // Dead flat/low-volatility 1m BTC tape (ATR < spread floor) must NEVER emit a strong scalp signal
+        let btc = WatchlistDefaults.descriptor(for: "BTC/USDT")!
+        let endEpoch: TimeInterval = 1_760_000_400
+        var deadTape: [Candle] = []
+        for i in 0..<60 {
+            let openT = endEpoch - Double(60 - i) * 60.0
+            let jitter = (i % 2 == 0) ? 1.0 : -1.0 // ~0.3 bps range vs 15 bps crypto round-trip cost
+            let o = 60_000.0 + jitter
+            let c = 60_000.0 - jitter
+            deadTape.append(makeBar(openTime: openT, step: 60, open: o, high: max(o, c) + 1.0, low: min(o, c) - 1.0, close: c, volume: 50))
+        }
+        let out = SignalEngine.analyze(
+            asset: btc,
+            rawEntryCandles: deadTape,
+            rawHTFCandles: deadTape,
+            timeframe: .m1,
+            htfTimeframe: .m15,
+            config: EngineConfig(htfTimeframe: .m15, entryTimeframe: .m1),
+            dataProvider: "Test",
+            serverNowEpochSeconds: endEpoch
+        )
+        if let sig = out.signal {
+            XCTAssertNotEqual(sig.category, .strongSignal, "Dead micro-range tape below spread floor must never trigger a strong scalp")
+        }
+    }
+
+    func testScalpPsychologyAnalyzerStreaksCadenceAndTiltGuard() {
+        let now: TimeInterval = 1_760_010_000
+
+        // Empty state is honest and calm
+        let empty = ScalpPsychologyAnalyzer.analyze(entries: [], nowEpochSeconds: now)
+        XCTAssertEqual(empty.totalResolved, 0)
+        XCTAssertEqual(empty.tiltState, .calm)
+        XCTAssertEqual(empty.currentStreakKind, .none)
+
+        func makeTrade(id: String, status: JournalTradeStatus, closedOffsetSec: TimeInterval, r: Double) -> TrackedJournalTrade {
+            TrackedJournalTrade(
+                id: id,
+                symbol: "BTC/USDT",
+                assetClass: .crypto,
+                timeframe: .m1,
+                direction: .long,
+                section: .strongSignals,
+                status: status,
+                score: 78,
+                signalBarTimestamp: now - closedOffsetSec - 300,
+                entryZoneLow: 59_950,
+                entryZoneHigh: 60_050,
+                entryPrice: 60_000,
+                fillPrice: 60_000,
+                stopLoss: 59_800,
+                target1: 60_350,
+                target2: 60_550,
+                isTP2Enabled: true,
+                currentPrice: status == .loss ? 59_800 : 60_350,
+                livePnLPercent: status == .loss ? -0.33 : 0.58,
+                liveRMultiple: r,
+                realizedR: r,
+                isWinLocked: status.isCountedWin,
+                createdAt: now - closedOffsetSec - 240,
+                filledAt: now - closedOffsetSec - 180,
+                closedAt: now - closedOffsetSec,
+                lastEvaluatedAt: now - closedOffsetSec
+            )
+        }
+
+        // 3 consecutive losses -> tiltWarning ("Cool Down")
+        let losingTrades = [
+            makeTrade(id: "s1", status: .winTP1, closedOffsetSec: 2_400, r: 1.7),
+            makeTrade(id: "s2", status: .loss, closedOffsetSec: 1_800, r: -1.0),
+            makeTrade(id: "s3", status: .loss, closedOffsetSec: 1_200, r: -1.0),
+            makeTrade(id: "s4", status: .loss, closedOffsetSec: 600, r: -1.0)
+        ]
+        let tilt = ScalpPsychologyAnalyzer.analyze(entries: losingTrades, nowEpochSeconds: now)
+        XCTAssertEqual(tilt.currentStreakKind, .loss)
+        XCTAssertEqual(tilt.currentStreakCount, 3)
+        XCTAssertEqual(tilt.maxLossStreak, 3)
+        XCTAssertEqual(tilt.tiltState, .tiltWarning)
+        XCTAssertEqual(tilt.tradesLast60Minutes, 4)
+
+        // 3 consecutive wins -> calm ("Locked In")
+        let winningTrades = [
+            makeTrade(id: "w1", status: .winTP1, closedOffsetSec: 1_800, r: 1.6),
+            makeTrade(id: "w2", status: .winTP2, closedOffsetSec: 1_200, r: 2.4),
+            makeTrade(id: "w3", status: .winTP1, closedOffsetSec: 600, r: 1.8)
+        ]
+        let lockedIn = ScalpPsychologyAnalyzer.analyze(entries: winningTrades, nowEpochSeconds: now)
+        XCTAssertEqual(lockedIn.currentStreakKind, .win)
+        XCTAssertEqual(lockedIn.currentStreakCount, 3)
+        XCTAssertEqual(lockedIn.tiltState, .calm)
+    }
+}

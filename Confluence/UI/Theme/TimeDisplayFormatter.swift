@@ -15,20 +15,31 @@ public enum TimeDisplayFormatter {
     private static let compact24Format: Date.FormatString = "\(month: .twoDigits)/\(day: .twoDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits)"
     private static let compact12Format: Date.FormatString = "\(month: .twoDigits)/\(day: .twoDigits) \(hour: .defaultDigits(clock: .twelveHour, hourCycle: .oneBased)):\(minute: .twoDigits) \(dayPeriod: .standard(.abbreviated))"
 
+    private static let dateTime24UTC = Date.VerbatimFormatStyle(format: dateTime24Format, locale: posixLocale, timeZone: utcTimeZone, calendar: gregorianCalendar)
+    private static let dateTime12UTC = Date.VerbatimFormatStyle(format: dateTime12Format, locale: posixLocale, timeZone: utcTimeZone, calendar: gregorianCalendar)
+    private static let shortTime24UTC = Date.VerbatimFormatStyle(format: shortTime24Format, locale: posixLocale, timeZone: utcTimeZone, calendar: gregorianCalendar)
+    private static let shortTime12UTC = Date.VerbatimFormatStyle(format: shortTime12Format, locale: posixLocale, timeZone: utcTimeZone, calendar: gregorianCalendar)
+    private static let compact24UTC = Date.VerbatimFormatStyle(format: compact24Format, locale: posixLocale, timeZone: utcTimeZone, calendar: gregorianCalendar)
+    private static let compact12UTC = Date.VerbatimFormatStyle(format: compact12Format, locale: posixLocale, timeZone: utcTimeZone, calendar: gregorianCalendar)
+
     private static func format(
         epochSeconds: TimeInterval,
         formatString: Date.FormatString,
+        utcCached: Date.VerbatimFormatStyle,
         useUTC: Bool
     ) -> String {
         guard epochSeconds.isFinite else { return "—" }
+        let date = Date(timeIntervalSince1970: epochSeconds)
+        if useUTC {
+            return utcCached.format(date) + " UTC"
+        }
         let style = Date.VerbatimFormatStyle(
             format: formatString,
             locale: posixLocale,
-            timeZone: useUTC ? utcTimeZone : TimeZone.current,
+            timeZone: TimeZone.current,
             calendar: gregorianCalendar
         )
-        let suffix = useUTC ? " UTC" : ""
-        return style.format(Date(timeIntervalSince1970: epochSeconds)) + suffix
+        return style.format(date)
     }
 
     public static func formatDateTime(
@@ -39,6 +50,7 @@ public enum TimeDisplayFormatter {
         format(
             epochSeconds: epochSeconds,
             formatString: use24Hour ? dateTime24Format : dateTime12Format,
+            utcCached: use24Hour ? dateTime24UTC : dateTime12UTC,
             useUTC: useUTC
         )
     }
@@ -51,6 +63,7 @@ public enum TimeDisplayFormatter {
         format(
             epochSeconds: epochSeconds,
             formatString: use24Hour ? shortTime24Format : shortTime12Format,
+            utcCached: use24Hour ? shortTime24UTC : shortTime12UTC,
             useUTC: useUTC
         )
     }
@@ -63,6 +76,7 @@ public enum TimeDisplayFormatter {
         format(
             epochSeconds: epochSeconds,
             formatString: use24Hour ? compact24Format : compact12Format,
+            utcCached: use24Hour ? compact24UTC : compact12UTC,
             useUTC: useUTC
         )
     }

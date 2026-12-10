@@ -213,6 +213,9 @@ public struct CryptoOHLCVRouter: Sendable {
         let instId = "\(asset.baseCurrency)-\(asset.quoteCurrency)"
         let bar: String
         switch timeframe {
+        case .m1: bar = "1m"
+        case .m3: bar = "3m"
+        case .m5: bar = "5m"
         case .m15: bar = "15m"
         case .m30: bar = "30m"
         case .h1: bar = "1H"
@@ -268,14 +271,18 @@ public struct CryptoOHLCVRouter: Sendable {
         guard let pair = asset.krakenPair else {
             throw NetworkAdapterError.invalidURL("Missing Kraken pair for \(asset.symbol)")
         }
+        let needs3MResample = (timeframe == .m3)
         let intervalMins: Int
         switch timeframe {
+        case .m1, .m3: intervalMins = 1
+        case .m5: intervalMins = 5
         case .m15: intervalMins = 15
         case .m30: intervalMins = 30
         case .h1: intervalMins = 60
         case .h4: intervalMins = 240
         case .d1: intervalMins = 1440
         }
+        let barStepSeconds: TimeInterval = needs3MResample ? Timeframe.m1.seconds : timeframe.seconds
         let urlStr = "https://api.kraken.com/0/public/OHLC?pair=\(pair)&interval=\(intervalMins)"
         guard let url = URL(string: urlStr) else { throw NetworkAdapterError.invalidURL(urlStr) }
 
@@ -303,7 +310,7 @@ public struct CryptoOHLCVRouter: Sendable {
                       let v = asDouble(row[6])
                 else { continue }
                 guard o > 0, h > 0, l > 0, c > 0, h >= l, v >= 0 else { continue }
-                let closeSec = openSec + timeframe.seconds
+                let closeSec = openSec + barStepSeconds
                 out.append(Candle(
                     openTimeEpochSeconds: openSec,
                     closeTimeEpochSeconds: closeSec,
@@ -314,10 +321,18 @@ public struct CryptoOHLCVRouter: Sendable {
             break
         }
         out.sort { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }
-        guard !out.isEmpty else {
+        let finalBars = needs3MResample
+            ? CandleHygieneEngine.resample1MTo3M(m1Candles: out, serverNowEpochSeconds: nowSec)
+            : out
+        guard !finalBars.isEmpty else {
             throw NetworkAdapterError.decodingFailed("Kraken returned 0 valid candles")
         }
-        return OHLCVFetchResult(candles: out, providerName: "Kraken", latencyMs: res.latencyMs, serverDateEpochSeconds: nowSec)
+        return OHLCVFetchResult(
+            candles: finalBars,
+            providerName: needs3MResample ? "Kraken (1m→3m)" : "Kraken",
+            latencyMs: res.latencyMs,
+            serverDateEpochSeconds: nowSec
+        )
     }
 
     private func fetchBybit(
@@ -329,6 +344,9 @@ public struct CryptoOHLCVRouter: Sendable {
         let sym = asset.binanceSymbol ?? "\(asset.baseCurrency)\(asset.quoteCurrency)"
         let bybitInterval: String
         switch timeframe {
+        case .m1: bybitInterval = "1"
+        case .m3: bybitInterval = "3"
+        case .m5: bybitInterval = "5"
         case .m15: bybitInterval = "15"
         case .m30: bybitInterval = "30"
         case .h1: bybitInterval = "60"

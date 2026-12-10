@@ -114,6 +114,7 @@ private struct JournalLiveMetricsLeafView: View {
 public struct TradeJournalView: View {
     @Bindable public var coordinator: MarketScannerCoordinator
     public let palette: ConfluencePalette
+    public let scope: JournalStorageScope
 
     @Environment(\.designTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -123,14 +124,24 @@ public struct TradeJournalView: View {
     @State private var selectedEntry: TrackedJournalTrade? = nil
     @State private var orderFlowPayload: OrderFlowSheetPayload? = nil
     @State private var preparedCSVURL: URL? = nil
+    @State private var confirmClearScalpJournal: Bool = false
 
-    public init(coordinator: MarketScannerCoordinator, palette: ConfluencePalette) {
+    public init(
+        coordinator: MarketScannerCoordinator,
+        palette: ConfluencePalette,
+        scope: JournalStorageScope = .main
+    ) {
         self.coordinator = coordinator
         self.palette = palette
+        self.scope = scope
+    }
+
+    private var activeJournal: SignalJournalCoordinator {
+        scope == .scalp ? coordinator.scalpJournalCoordinator : coordinator.journalCoordinator
     }
 
     private var sectionEntries: [TrackedJournalTrade] {
-        coordinator.journalCoordinator.entries(for: selectedSection)
+        activeJournal.entries(for: selectedSection)
     }
 
     private var filteredEntries: [TrackedJournalTrade] {
@@ -146,18 +157,24 @@ public struct TradeJournalView: View {
     }
 
     public var body: some View {
-        let stat = coordinator.journalCoordinator.stat(for: selectedSection)
+        let journal = activeJournal
+        let stat = journal.stat(for: selectedSection)
         let use24h = coordinator.settings.payload.use24HourTime
         let useUTC = coordinator.settings.payload.useUTCTimeZone
 
         ScrollView {
-            VStack(spacing: DesignTokens.Spacing.md) {
+            LazyVStack(spacing: DesignTokens.Spacing.md) {
+                if scope == .scalp {
+                    scalpHeadlineKPIGrid(journal: journal)
+                    scalpPsychologyCard(summary: journal.scalpPsychology)
+                }
+
                 // 1. 3-Section Selector Bar (44pt targets)
                 HStack(spacing: DesignTokens.Spacing.xxs) {
                     ForEach(JournalSection.allCases) { section in
                         let isSelected = (selectedSection == section)
-                        let secStat = coordinator.journalCoordinator.stat(for: section)
-                        let totalCount = coordinator.journalCoordinator.entries(for: section).count
+                        let secStat = journal.stat(for: section)
+                        let totalCount = journal.entries(for: section).count
                         let liveBadge = secStat.liveCount + secStat.pendingCount
                         Button {
                             if reduceMotion {
@@ -211,7 +228,7 @@ public struct TradeJournalView: View {
                 .padding(DesignTokens.Spacing.md)
                 .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
 
-                // 3. Status Filter Chips + CSV ShareLink (all ≥ 44pt height)
+                // 3. Status Filter Chips + CSV/Clear (all ≥ 44pt height)
                 HStack(spacing: DesignTokens.Spacing.xs) {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: DesignTokens.Spacing.xs) {
@@ -231,7 +248,20 @@ public struct TradeJournalView: View {
                         }
                     }
 
-                    if !coordinator.journalCoordinator.allEntries.isEmpty {
+                    if scope == .scalp {
+                        if !journal.allEntries.isEmpty {
+                            Button {
+                                confirmClearScalpJournal = true
+                            } label: {
+                                Label("Clear", systemImage: "trash")
+                                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                                    .foregroundStyle(theme.negative)
+                                    .compactPillChrome(fill: theme.surface)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Clear Scalp Journal")
+                        }
+                    } else if !journal.allEntries.isEmpty {
                         if let csvURL = preparedCSVURL {
                             ShareLink(item: csvURL) {
                                 Label("Share", systemImage: "square.and.arrow.up")
@@ -256,17 +286,21 @@ public struct TradeJournalView: View {
                 // 4. Automatic Tracked Signal Feed
                 if filteredEntries.isEmpty {
                     VStack(spacing: DesignTokens.Spacing.sm) {
-                        Image(systemName: "waveform.path.ecg.rectangle")
+                        Image(systemName: scope == .scalp ? "bolt.shield" : "waveform.path.ecg.rectangle")
                             .font(.title)
                             .foregroundStyle(theme.accent)
                             .accessibilityHidden(true)
-                        Text(sectionEntries.isEmpty ? "No \(selectedSection.displayName) Logged Yet" : "No \(statusFilter.rawValue) Entries")
+                        Text(sectionEntries.isEmpty
+                             ? (scope == .scalp ? "No Scalp \(selectedSection.displayName) Logged Yet" : "No \(selectedSection.displayName) Logged Yet")
+                             : "No \(statusFilter.rawValue) Entries")
                             .font(DesignTokens.Typography.sectionTitle)
                             .foregroundStyle(theme.textPrimary)
                             .multilineTextAlignment(.center)
                         Text(
                             sectionEntries.isEmpty
-                                ? "Confluence automatically records and tracks every scanned Strong Signal, Weak/Filtered setup, and Trap Alert live against market prices — zero manual entry required."
+                                ? (scope == .scalp
+                                    ? "Run a scan on the Scalp Desk (1m, 3m, or 5m). Every scalp trade, Win %, R multiple, and tilt streak tracks automatically here — completely separate from your Main Journal."
+                                    : "Confluence automatically records and tracks every scanned Strong Signal, Weak/Filtered setup, and Trap Alert live against market prices — zero manual entry required.")
                                 : "No entries in \(selectedSection.displayName) match the \(statusFilter.rawValue) filter."
                         )
                         .font(DesignTokens.Typography.secondary)
@@ -307,8 +341,20 @@ public struct TradeJournalView: View {
         .onAppear {
             coordinator.acquireActivePositionsLiveFeed()
         }
-        .onChange(of: coordinator.journalCoordinator.allEntries.count) { _, _ in
+        .onChange(of: journal.allEntries.count) { _, _ in
             preparedCSVURL = nil
+        }
+        .confirmationDialog(
+            "Clear Scalp Journal?",
+            isPresented: $confirmClearScalpJournal,
+            titleVisibility: .visible
+        ) {
+            Button("Clear Scalp Journal", role: .destructive) {
+                coordinator.scalpJournalCoordinator.clearAllEntries()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Permanently clears all tracked scalp trades and scalp streak stats. Your Main Journal and Main Calibration history remain untouched.")
         }
         .sheet(item: $selectedEntry) { entry in
             JournalTradeDetailSheet(
@@ -403,7 +449,7 @@ public struct TradeJournalView: View {
                 // Data Point 2: Isolated Live Metrics & Progress Track
                 JournalLiveMetricsLeafView(
                     entry: entry,
-                    journalCoordinator: coordinator.journalCoordinator,
+                    journalCoordinator: activeJournal,
                     precision: prec
                 )
 
@@ -442,6 +488,158 @@ public struct TradeJournalView: View {
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
         .accessibilityHint("Opens journal trade levels and breakdown")
+    }
+
+    // MARK: - Isolated Scalp KPI & Scalp Psychology Subviews
+
+    private func scalpHeadlineKPIGrid(journal: SignalJournalCoordinator) -> some View {
+        let strongStat = journal.stat(for: .strongSignals)
+        let totalWins = journal.sectionStats.reduce(0) { $0 + $1.wins }
+        let totalLosses = journal.sectionStats.reduce(0) { $0 + $1.losses }
+        let totalResolved = totalWins + totalLosses
+        let totalOpen = journal.sectionStats.reduce(0) { $0 + $1.liveCount + $1.pendingCount }
+        let headlineStat = strongStat.totalResolved > 0 ? strongStat : JournalSectionStat(
+            section: .strongSignals,
+            title: "All Scalps",
+            wins: totalWins,
+            losses: totalLosses,
+            liveCount: totalOpen,
+            pendingCount: 0,
+            expiredCount: 0,
+            totalResolved: totalResolved,
+            winRate: totalResolved > 0 ? Double(totalWins) / Double(totalResolved) : 0,
+            winRateCI: totalResolved > 0 ? WilsonInterval.compute(wins: totalWins, total: totalResolved) : nil,
+            averageR: strongStat.averageR
+        )
+        let winAccent = headlineStat.totalResolved > 0
+            ? (headlineStat.winRate >= 0.5 ? theme.positive : theme.negative)
+            : theme.accent
+        let rAccent = headlineStat.totalResolved > 0
+            ? (headlineStat.averageR >= 0 ? theme.positive : theme.negative)
+            : theme.textSecondary
+
+        return LazyVGrid(
+            columns: [
+                GridItem(.flexible(), spacing: DesignTokens.Spacing.sm),
+                GridItem(.flexible(), spacing: DesignTokens.Spacing.sm)
+            ],
+            spacing: DesignTokens.Spacing.sm
+        ) {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                Label("Scalp Win %", systemImage: "bolt.fill")
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                    .foregroundStyle(theme.accent)
+                Text(headlineStat.totalResolved > 0 ? String(format: "%.1f%%", headlineStat.winRate * 100.0) : "—")
+                    .font(DesignTokens.Typography.heroTitle.monospacedDigit())
+                    .foregroundStyle(winAccent)
+                    .contentTransition(.numericText())
+                if let ci = headlineStat.winRateCI {
+                    Text("n=\(headlineStat.totalResolved) · CI \(ci.formattedSummary)")
+                        .font(DesignTokens.Typography.caption.monospacedDigit())
+                        .foregroundStyle(theme.textSecondary)
+                        .lineLimit(1)
+                } else {
+                    Text("Isolated 1m–5m record")
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(theme.textSecondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(DesignTokens.Spacing.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card, accentBorder: winAccent.opacity(0.32))
+
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                Label("Scalp Avg R", systemImage: "flame.fill")
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                    .foregroundStyle(theme.textSecondary)
+                Text(headlineStat.totalResolved > 0 ? String(format: "%+.2fR", headlineStat.averageR) : "—")
+                    .font(DesignTokens.Typography.heroTitle.monospacedDigit())
+                    .foregroundStyle(rAccent)
+                    .contentTransition(.numericText())
+                Text("\(totalWins)W / \(totalLosses)L · \(totalOpen) Active")
+                    .font(DesignTokens.Typography.compactValue)
+                    .foregroundStyle(theme.textSecondary)
+                    .lineLimit(1)
+            }
+            .padding(DesignTokens.Spacing.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
+        }
+    }
+
+    private func scalpPsychologyCard(summary: ScalpPsychologySummary) -> some View {
+        let tiltColor: Color = {
+            switch summary.tiltState {
+            case .calm: return theme.positive
+            case .elevated: return theme.warning
+            case .tiltWarning: return theme.negative
+            }
+        }()
+        let tiltIcon: String = {
+            switch summary.tiltState {
+            case .calm: return "checkmark.shield.fill"
+            case .elevated: return "exclamationmark.triangle.fill"
+            case .tiltWarning: return "hand.raised.fill"
+            }
+        }()
+        let streakText: String = {
+            switch summary.currentStreakKind {
+            case .none: return "—"
+            case .win: return "\(summary.currentStreakCount)W"
+            case .loss: return "\(summary.currentStreakCount)L"
+            }
+        }()
+        let streakColor: Color = {
+            switch summary.currentStreakKind {
+            case .none: return theme.textSecondary
+            case .win: return theme.positive
+            case .loss: return theme.negative
+            }
+        }()
+
+        return HStack(spacing: 0) {
+            Rectangle()
+                .fill(tiltColor)
+                .frame(width: 4)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+                HStack(spacing: DesignTokens.Spacing.xs) {
+                    Label("Scalp Psychology & Tilt Guard", systemImage: "brain.head.profile")
+                        .font(DesignTokens.Typography.primaryLabel)
+                        .foregroundStyle(theme.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: DesignTokens.Spacing.xs)
+                    Label(summary.tiltState.badgeLabel, systemImage: tiltIcon)
+                        .font(DesignTokens.Typography.caption.weight(.bold))
+                        .foregroundStyle(tiltColor)
+                        .padding(.horizontal, DesignTokens.Spacing.xs)
+                        .padding(.vertical, 3)
+                        .background(tiltColor.opacity(0.14), in: Capsule())
+                }
+
+                HStack(spacing: DesignTokens.Spacing.xs) {
+                    summaryCell("Streak", streakText, streakColor)
+                    summaryCell("Max Loss", "\(summary.maxLossStreak)L", summary.maxLossStreak >= 3 ? theme.negative : theme.textSecondary)
+                    summaryCell("Pace (1h)", "\(summary.tradesLast60Minutes)", summary.tradesLast60Minutes >= 6 ? theme.warning : theme.accent)
+                    summaryCell(
+                        "Last 10",
+                        summary.totalResolved > 0 ? "\(summary.recentTenWins)W-\(summary.recentTenLosses)L" : "—",
+                        summary.netRecentR >= 0 ? theme.positive : theme.negative
+                    )
+                }
+
+                Text(summary.headlineCue)
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(DesignTokens.Spacing.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: theme.cardRadius, style: .continuous))
+        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card, accentBorder: tiltColor.opacity(0.28))
     }
 
     private func shortSectionTitle(_ section: JournalSection) -> String {

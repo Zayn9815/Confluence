@@ -48,6 +48,9 @@ public enum TradingViewSymbolMapper: Sendable {
 
     public static func interval(for timeframe: Timeframe) -> String {
         switch timeframe {
+        case .m1: return "1"
+        case .m3: return "3"
+        case .m5: return "5"
         case .m15: return "15"
         case .m30: return "30"
         case .h1: return "60"

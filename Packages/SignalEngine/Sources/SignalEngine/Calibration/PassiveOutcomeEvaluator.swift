@@ -624,6 +624,9 @@ public enum PassiveOutcomeEvaluator {
     /// Default entry-zone fill expiration window by timeframe (v1.4).
     public static func defaultFillWindowBars(for timeframe: Timeframe) -> Int {
         switch timeframe {
+        case .m1: return 5
+        case .m3: return 5
+        case .m5: return 4
         case .m15: return 16
         case .m30: return 12
         case .h1: return 12

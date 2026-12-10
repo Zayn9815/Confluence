@@ -152,7 +152,7 @@ public struct MarketsScannerTabView: View {
     public var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: DesignTokens.Spacing.md) {
+                LazyVStack(spacing: DesignTokens.Spacing.md) {
                     // 1. Live Multi-Market Scanner Control Card
                     scannerControlCard
 
@@ -281,16 +281,61 @@ public struct MarketsScannerTabView: View {
                 .disabled(coordinator.isScanning || activeCount == 0)
             }
 
-            // HTF Bias Selector
+            // HTF Bias Selector (1H | 4H | 1D — prevents picking HTF <= Entry)
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                Text("Higher-Timeframe Bias")
-                    .font(DesignTokens.Typography.caption.weight(.semibold))
-                    .foregroundStyle(theme.textSecondary)
-                Picker("HTF Bias", selection: $coordinator.settings.payload.htfTimeframe) {
-                    Text("4H").tag(Timeframe.h4)
-                    Text("1D").tag(Timeframe.d1)
+                let entryTF = coordinator.settings.payload.entryTimeframe
+                let effectiveHTF = AppSettingsStore.effectiveHTFTimeframe(
+                    for: entryTF,
+                    configured: coordinator.settings.payload.htfTimeframe
+                )
+                HStack(spacing: DesignTokens.Spacing.xs) {
+                    Text("Higher-Timeframe Bias")
+                        .font(DesignTokens.Typography.caption.weight(.semibold))
+                        .foregroundStyle(theme.textSecondary)
+                    Spacer()
+                    if entryTF.seconds >= Timeframe.h1.seconds {
+                        Text("Must exceed \(entryTF.displayLabel)")
+                            .font(DesignTokens.Typography.caption)
+                            .foregroundStyle(theme.textTertiary)
+                    }
                 }
-                .pickerStyle(.segmented)
+
+                HStack(spacing: DesignTokens.Spacing.xxs) {
+                    ForEach(Timeframe.mainHTFTimeframes, id: \.self) { htf in
+                        let isAllowed = htf.seconds > entryTF.seconds
+                        let isSelected = (effectiveHTF == htf) && isAllowed
+                        Button {
+                            guard isAllowed else { return }
+                            coordinator.handleHTFTimeframeChanged(to: htf)
+                        } label: {
+                            Text(htf.displayLabel)
+                                .font(DesignTokens.Typography.compactValue.weight(isSelected ? .semibold : .medium))
+                                .foregroundStyle(
+                                    isSelected
+                                        ? theme.onAccent
+                                        : (isAllowed ? theme.textSecondary : theme.textTertiary.opacity(0.45))
+                                )
+                                .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.controlVisualHeight)
+                                .background {
+                                    if isSelected {
+                                        RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
+                                            .fill(theme.accent)
+                                    }
+                                }
+                                .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!isAllowed)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        .accessibilityHint(isAllowed ? "Uses \(htf.displayLabel) candles for higher-timeframe bias" : "Requires an entry timeframe smaller than \(htf.displayLabel)")
+                    }
+                }
+                .padding(DesignTokens.Spacing.xxs)
+                .background(
+                    theme.surfaceElevated,
+                    in: RoundedRectangle(cornerRadius: DesignTokens.Radius.inner, style: .continuous)
+                )
             }
 
             // Entry Timeframe Selector (32pt visible · 44pt invisible hit target)

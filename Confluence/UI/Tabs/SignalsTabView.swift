@@ -18,6 +18,13 @@ public enum SignalFeedFilter: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum SignalsDeskMode: String, CaseIterable, Identifiable, Sendable {
+    case mainSignals = "Signals"
+    case scalpDesk = "Scalp Desk"
+
+    public var id: String { rawValue }
+}
+
 public enum SignalFeedSortOrder: String, CaseIterable, Identifiable, Sendable {
     case latest = "latest"
     case validity = "validity"
@@ -501,6 +508,7 @@ public struct SignalsTabView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @State private var deskMode: SignalsDeskMode = .mainSignals
     @State private var selectedMarket: MarketClass? = nil // nil == All
     @State private var feedFilter: SignalFeedFilter = .strong
     /// Keeps `Invalid · Do Not Trade` cards visible & sunk by default (`false`).
@@ -667,7 +675,12 @@ public struct SignalsTabView: View {
     public var body: some View {
         let now = feedValidityTick.timeIntervalSince1970
         let activeSearchQuery = trimmedSearchQuery
-        let snapshot = computeFilteredSnapshot(from: coordinator.displaySignals, query: activeSearchQuery)
+        let isScalpMode = (deskMode == .scalpDesk)
+
+        // Skip Main feed sorting/filtering when viewing the isolated Scalp Desk
+        let snapshot = isScalpMode
+            ? (strongCount: 0, trapCount: 0, weakCount: 0, baseFiltered: [TradeSignal]())
+            : computeFilteredSnapshot(from: coordinator.displaySignals, query: activeSearchQuery)
         let strongCount = snapshot.strongCount
         let trapCount = snapshot.trapCount
         let weakCount = snapshot.weakCount
@@ -678,45 +691,62 @@ public struct SignalsTabView: View {
         let postNewsMins = engineCfg.postNewsWhipsawMinutesAfter
 
         let journalStatusByCanonical = coordinator.journalCoordinator.statusByCanonicalKey
-        let organized = SignalFeedOrganizer.organize(
-            signals: baseFiltered,
-            quotesBySymbol: coordinator.livePriceService.quotes,
-            trackedSymbols: trackedSymbolsSnapshot,
-            calendarEvents: coordinator.calendarEvents,
-            journalStatusByCanonical: journalStatusByCanonical,
-            outcomeByFingerprint: coordinator.outcomeBySignalId,
-            configuredMinimumRiskReward: coordinator.settings.payload.minimumRiskReward,
-            preNewsBlackoutMinutes: preNewsMins,
-            postNewsWhipsawMinutes: postNewsMins,
-            activeOnly: activeOnly,
-            groupByPair: groupByPair,
-            selectedTimeframeBySymbol: selectedGroupedTimeframeByPair,
-            nowEpochSeconds: now,
-            sortOrder: sortOrder
-        )
-        let macroItems = SignalFeedOrganizer.buildMacroCatalystItems(
-            signals: baseFiltered,
-            imminentPreNews: coordinator.imminentPreNewsEvent,
-            calendarEvents: coordinator.calendarEvents,
-            nowEpochSeconds: now,
-            postNewsWhipsawMinutes: postNewsMins
-        )
+        let organized = isScalpMode
+            ? SignalFeedOrganizedResult(entries: [], hiddenInvalidCount: 0, activeCount: 0, invalidCount: 0)
+            : SignalFeedOrganizer.organize(
+                signals: baseFiltered,
+                quotesBySymbol: coordinator.livePriceService.quotes,
+                trackedSymbols: trackedSymbolsSnapshot,
+                calendarEvents: coordinator.calendarEvents,
+                journalStatusByCanonical: journalStatusByCanonical,
+                outcomeByFingerprint: coordinator.outcomeBySignalId,
+                configuredMinimumRiskReward: coordinator.settings.payload.minimumRiskReward,
+                preNewsBlackoutMinutes: preNewsMins,
+                postNewsWhipsawMinutes: postNewsMins,
+                activeOnly: activeOnly,
+                groupByPair: groupByPair,
+                selectedTimeframeBySymbol: selectedGroupedTimeframeByPair,
+                nowEpochSeconds: now,
+                sortOrder: sortOrder
+            )
+        let macroItems = isScalpMode
+            ? [MacroCatalystTickerItem]()
+            : SignalFeedOrganizer.buildMacroCatalystItems(
+                signals: baseFiltered,
+                imminentPreNews: coordinator.imminentPreNewsEvent,
+                calendarEvents: coordinator.calendarEvents,
+                nowEpochSeconds: now,
+                postNewsWhipsawMinutes: postNewsMins
+            )
         let visibleEntries = organized.entries
 
         NavigationStack {
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(spacing: DesignTokens.Spacing.md) {
-                        // 1. Live Watchlist Ticker Strip (isolated per-symbol leaves)
-                        watchlistTickerStrip
+                    LazyVStack(spacing: DesignTokens.Spacing.md) {
+                        // 0. Top Mode Switcher (Signals | Scalp Desk — keeps 5-tab layout intact)
+                        deskModeSwitcher
 
-                        // 2. Timeframe + Category Picker + Filter Controls
-                        feedControlStack(
-                            strongCount: strongCount,
-                            trapCount: trapCount,
-                            weakCount: weakCount,
-                            hiddenInvalidCount: organized.hiddenInvalidCount
-                        )
+                        if isScalpMode {
+                            ScalpDeskView(
+                                coordinator: coordinator,
+                                palette: palette,
+                                onOpenScalpJournal: {
+                                    coordinator.requestedStatsSubTab = 2
+                                    onSelectTab(3)
+                                }
+                            )
+                        } else {
+                            // 1. Live Watchlist Ticker Strip (isolated per-symbol leaves)
+                            watchlistTickerStrip
+
+                            // 2. Timeframe + Category Picker + Filter Controls
+                            feedControlStack(
+                                strongCount: strongCount,
+                                trapCount: trapCount,
+                                weakCount: weakCount,
+                                hiddenInvalidCount: organized.hiddenInvalidCount
+                            )
 
                         // 3. Scan Error + Retry State
                         if let scanError = coordinator.lastScanError, !coordinator.isScanning {
@@ -864,8 +894,9 @@ public struct SignalsTabView: View {
                             }
                         }
 
-                        // 6. Bottom Dual Summary Cards (Market Overview + Active Alerts)
-                        bottomDualSummaryCards
+                            // 6. Bottom Dual Summary Cards (Market Overview + Active Alerts)
+                            bottomDualSummaryCards
+                        }
                     }
                     .padding(.horizontal, DesignTokens.Spacing.md)
                     .padding(.top, DesignTokens.Spacing.xs)
@@ -873,13 +904,20 @@ public struct SignalsTabView: View {
                 }
                 .themedCanvasBackground()
                 .refreshable {
-                    await coordinator.scanAllMarkets()
+                    if isScalpMode {
+                        await coordinator.scanScalpMarkets()
+                    } else {
+                        await coordinator.scanAllMarkets()
+                    }
                 }
                 .onAppear {
                     feedValidityTick = Date()
                     handlePendingDeepLink(coordinator.pendingDeepLink, proxy: proxy)
                 }
                 .onChange(of: coordinator.pendingDeepLink) { _, link in
+                    if link != nil {
+                        deskMode = .mainSignals
+                    }
                     handlePendingDeepLink(link, proxy: proxy)
                 }
                 .onChange(of: coordinator.settings.payload.showWeakFilteredSignals) { _, showWeak in
@@ -888,7 +926,7 @@ public struct SignalsTabView: View {
                     }
                 }
             }
-            .navigationTitle(isSelecting ? "Select (\(selectedFingerprints.count))" : "Confluence")
+            .navigationTitle(isSelecting ? "Select (\(selectedFingerprints.count))" : (isScalpMode ? "Scalp Desk" : "Confluence"))
             .navigationBarTitleDisplayMode(.large)
             .searchable(
                 text: $searchQuery,
@@ -905,17 +943,23 @@ public struct SignalsTabView: View {
                 } else {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button {
-                            Task { await coordinator.scanAllMarkets() }
+                            Task {
+                                if isScalpMode {
+                                    await coordinator.scanScalpMarkets()
+                                } else {
+                                    await coordinator.scanAllMarkets()
+                                }
+                            }
                         } label: {
-                            if coordinator.isScanning {
+                            if isScalpMode ? coordinator.isScalpScanning : coordinator.isScanning {
                                 ProgressView()
                                     .controlSize(.small)
                             } else {
-                                Image(systemName: "arrow.clockwise")
+                                Image(systemName: isScalpMode ? "bolt.fill" : "arrow.clockwise")
                             }
                         }
-                        .disabled(coordinator.isScanning)
-                        .accessibilityLabel(coordinator.isScanning ? "Scanning markets" : "Scan live markets")
+                        .disabled(isScalpMode ? coordinator.isScalpScanning : coordinator.isScanning)
+                        .accessibilityLabel(isScalpMode ? "Scan scalp desk" : (coordinator.isScanning ? "Scanning markets" : "Scan live markets"))
                     }
 
                     ToolbarItem(placement: .topBarTrailing) {
@@ -1140,6 +1184,66 @@ public struct SignalsTabView: View {
             Image(systemName: "ellipsis.circle")
         }
         .accessibilityLabel("Signal feed options")
+    }
+
+    // MARK: - 0. Signals | Scalp Desk Switcher (5-Tab Layout Intact)
+
+    private var deskModeSwitcher: some View {
+        HStack(spacing: DesignTokens.Spacing.xxs) {
+            ForEach(SignalsDeskMode.allCases) { mode in
+                let isSelected = (deskMode == mode)
+                let iconName = (mode == .scalpDesk) ? "bolt.fill" : "dot.radiowaves.left.and.right"
+                Button {
+                    guard deskMode != mode else { return }
+                    let apply = {
+                        if mode == .scalpDesk && isSelecting {
+                            exitSelectionMode()
+                        }
+                        deskMode = mode
+                    }
+                    if reduceMotion {
+                        apply()
+                    } else {
+                        withAnimation(DesignTokens.Motion.standard) { apply() }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: iconName)
+                            .font(DesignTokens.Typography.caption.weight(.bold))
+                        Text(mode.rawValue)
+                            .font(DesignTokens.Typography.secondary.weight(isSelected ? .bold : .medium))
+                            .lineLimit(1)
+                        if mode == .scalpDesk {
+                            let activeScalps = coordinator.scalpJournalCoordinator.openTrackedSymbols.count
+                            if activeScalps > 0 {
+                                Text("\(activeScalps)")
+                                    .font(DesignTokens.Typography.caption.weight(.bold).monospacedDigit())
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(
+                                        (isSelected ? theme.onAccent : theme.accent).opacity(0.22),
+                                        in: Capsule()
+                                    )
+                            }
+                        }
+                    }
+                    .foregroundStyle(isSelected ? theme.onAccent : theme.textSecondary)
+                    .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.controlVisualHeight)
+                    .background {
+                        if isSelected {
+                            RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
+                                .fill(theme.accent)
+                        }
+                    }
+                    .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(DesignTokens.Spacing.xxs)
+        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.inner)
     }
 
     // MARK: - 1. Watchlist Ticker Strip

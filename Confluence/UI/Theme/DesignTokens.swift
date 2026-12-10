@@ -554,9 +554,23 @@ public struct ContentCardSurfaceModifier: ViewModifier {
         let shape = RoundedRectangle(cornerRadius: resolvedRadius, style: .continuous)
         let borderColor = accentBorder ?? theme.cardBorder
         let borderWidth = accentBorder != nil ? max(1.0, theme.cardBorderWidth) : theme.cardBorderWidth
+        let fillColor = elevated ? theme.surfaceElevated : theme.surface
 
         content
-            .background(elevated ? theme.surfaceElevated : theme.surface, in: shape)
+            .background {
+                if !elevated && theme.cardShadowRadius > 0 {
+                    shape
+                        .fill(fillColor)
+                        .shadow(
+                            color: theme.cardShadow,
+                            radius: theme.cardShadowRadius,
+                            x: 0,
+                            y: 2
+                        )
+                } else {
+                    shape.fill(fillColor)
+                }
+            }
             .overlay {
                 if !elevated && !theme.isPureBlackOLED {
                     shape
@@ -578,12 +592,6 @@ public struct ContentCardSurfaceModifier: ViewModifier {
                         .allowsHitTesting(false)
                 }
             }
-            .shadow(
-                color: elevated ? .clear : theme.cardShadow,
-                radius: elevated ? 0 : theme.cardShadowRadius,
-                x: 0,
-                y: elevated ? 0 : 2
-            )
     }
 }
 
