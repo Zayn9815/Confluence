@@ -85,6 +85,79 @@ final class V15M2ServicesTests: XCTestCase {
         XCTAssertEqual(parsed?.binanceSymbol, "BTCUSDT")
         XCTAssertEqual(parsed?.price ?? 0, 61_234.50, accuracy: 0.01)
         XCTAssertEqual(parsed?.isCandleClosed, false)
+
+        // Phase 2: Full OHLC + bucket times + isCandleClosed == true
+        let fullFrame = #"{"stream":"btcusdt@kline_1m","data":{"e":"kline","E":1760050060000,"s":"BTCUSDT","k":{"t":1760050000000,"T":1760050059999,"s":"BTCUSDT","o":"61200.00","h":"61260.00","l":"61190.00","c":"61245.50","v":"18.75","x":true}}}"#
+        let full = BinanceLiveStreamParser.parseKlineFrame(fullFrame)
+        XCTAssertEqual(full?.open ?? 0, 61_200.0, accuracy: 0.01)
+        XCTAssertEqual(full?.high ?? 0, 61_260.0, accuracy: 0.01)
+        XCTAssertEqual(full?.low ?? 0, 61_190.0, accuracy: 0.01)
+        XCTAssertEqual(full?.price ?? 0, 61_245.50, accuracy: 0.01)
+        XCTAssertEqual(full?.isCandleClosed, true)
+        let candle = full?.toCandle()
+        XCTAssertEqual(candle?.open, 61_200.0)
+        XCTAssertEqual(candle?.high, 61_260.0)
+        XCTAssertEqual(candle?.low, 61_190.0)
+        XCTAssertEqual(candle?.close, 61_245.50)
+        XCTAssertEqual(candle?.isClosed, true)
+    }
+
+    func testPhase2ScalpMarginWatchPriorityArmedPollingAndTradFiStaticLevelGuard() async {
+        // 1. High-priority "scalp_margin_watch" owner stays pinned at index 0 even when newer owners acquire > 8 symbols
+        let engine = LivePriceEngine(onQuote: { _ in })
+        await engine.updateModes(tradFi: .off, crypto: .off)
+
+        _ = await engine.acquire(owner: LivePriceEngine.scalpMarginWatchOwner, symbols: ["EUR/USD"])
+        _ = await engine.acquire(owner: "owner_a", symbols: ["BTC/USDT", "ETH/USDT", "SOL/USDT", "GBP/USD", "USD/JPY"])
+        let active = await engine.acquire(owner: "owner_b", symbols: ["XAU/USD", "US500", "NAS100", "AAPL"])
+        XCTAssertEqual(active.count, 8)
+        XCTAssertEqual(active.first, "EUR/USD", "scalp_margin_watch must remain pinned at index 0")
+
+        // 2. Armed TradFi polling accelerates to 2.75s ONLY while armed and reverts to 10.0s on disarm
+        let defaultInterval = await engine.currentTradFiPollIntervalSeconds()
+        XCTAssertEqual(defaultInterval, LivePriceEngine.defaultTradFiPollIntervalSeconds, accuracy: 0.01)
+
+        await engine.setScalpMarginArmed(true, symbol: "EUR/USD")
+        let armedInterval = await engine.currentTradFiPollIntervalSeconds()
+        XCTAssertEqual(armedInterval, LivePriceEngine.armedTradFiPollIntervalSeconds, accuracy: 0.01)
+
+        await engine.setScalpMarginArmed(false, symbol: nil)
+        let revertedInterval = await engine.currentTradFiPollIntervalSeconds()
+        XCTAssertEqual(revertedInterval, LivePriceEngine.defaultTradFiPollIntervalSeconds, accuracy: 0.01)
+
+        // 3. Tightened scalp quote staleness (5s/10s/15s) & TradFi polling-lag Static Level Only guard
+        let now: TimeInterval = 1_781_096_400
+        let polledTradFi = LivePriceQuote(
+            symbol: "EUR/USD",
+            price: 1.10050,
+            asOfEpochSeconds: now - 1.0,
+            sourceLabel: "biquote.io",
+            isStreaming: false
+        )
+        let polledEval = polledTradFi.evaluateScalpFeed(marketClass: .forex, timeframe: .m1, nowEpochSeconds: now)
+        XCTAssertTrue(polledEval.isFreshForScalp)
+        XCTAssertTrue(polledEval.isStaticLevelOnly)
+        XCTAssertFalse(polledEval.allowsMicroBounceLiveTrigger)
+        XCTAssertEqual(polledEval.badgeLabel, "Static Level Only")
+        XCTAssertEqual(polledEval.recommendedTimeframes, [.m3, .m5])
+
+        // Streaming TradFi quote with lag > 2.5s also downgrades to Static Level Only
+        let laggedStream = LivePriceQuote(
+            symbol: "EUR/USD",
+            price: 1.10050,
+            asOfEpochSeconds: now - 3.2,
+            sourceLabel: "Yahoo Live",
+            isStreaming: true
+        )
+        let laggedEval = laggedStream.evaluateScalpFeed(marketClass: .forex, timeframe: .m1, nowEpochSeconds: now)
+        XCTAssertTrue(laggedEval.isStaticLevelOnly)
+        XCTAssertEqual(laggedEval.badgeLabel, "Static Level Only")
+
+        // Stale quote limits: 1m > 5s stale, 3m at 8s fresh, 5m at 14s fresh
+        let sixSecOld = LivePriceQuote(symbol: "BTC/USDT", price: 100_000, asOfEpochSeconds: now - 6.0, sourceLabel: "Binance Live", isStreaming: true)
+        XCTAssertFalse(sixSecOld.isFreshForScalp(timeframe: .m1, nowEpochSeconds: now))
+        XCTAssertTrue(sixSecOld.isFreshForScalp(timeframe: .m3, nowEpochSeconds: now))
+        XCTAssertTrue(sixSecOld.isFreshForScalp(timeframe: .m5, nowEpochSeconds: now))
     }
 
     // MARK: - LivePriceEngine 8-Symbol LRU Cap & Release Tests

@@ -306,4 +306,164 @@ final class ScalpingAndHTFBiasTests: XCTestCase {
         XCTAssertEqual(lockedIn.currentStreakCount, 3)
         XCTAssertEqual(lockedIn.tiltState, .calm)
     }
+
+    // MARK: - Phase 2: Forming Bar Preservation, Strict 1m->3m/5m Completeness & Tightened Scalp Staleness
+
+    func testSanitizePreservesActiveFormingCandleWhileKeepingCandlesStrictlyClosed() {
+        let base: TimeInterval = 1_781_096_400 // 2026-06-10 13:00:00 UTC (exact 1m/3m/5m boundary)
+        let serverNow = base + 30.0 // halfway through active 1m bucket [base, base + 60)
+
+        var raw: [Candle] = (0..<40).map { i in
+            let t0 = base - Double(40 - i) * 60.0
+            return makeBar(openTime: t0, step: 60, open: 1.1000, high: 1.1005, low: 1.0995, close: 1.1002, volume: 123.0, isClosed: true)
+        }
+        // Append active UTC forming candle (must NOT enter `candles`, MUST be preserved in `formingCandle` with nil OTC volume)
+        raw.append(makeBar(openTime: base, step: 60, open: 1.1002, high: 1.1008, low: 1.1000, close: 1.1006, volume: 999.0, isClosed: false))
+
+        let sanitized = CandleHygieneEngine.sanitize(
+            rawCandles: raw,
+            symbol: "EUR/USD",
+            marketClass: .forex,
+            timeframe: .m1,
+            providerName: "Test",
+            serverNowEpochSeconds: serverNow
+        )
+
+        XCTAssertEqual(sanitized.candles.count, 40)
+        XCTAssertTrue(sanitized.candles.allSatisfy { $0.isClosed && $0.closeTimeEpochSeconds <= serverNow })
+        XCTAssertEqual(sanitized.report.droppedOpenBars, 1)
+
+        // Native active-bucket forming bar preserved separately with OTC nil volume
+        XCTAssertNotNil(sanitized.formingCandle)
+        XCTAssertEqual(sanitized.formingCandle?.isClosed, false)
+        XCTAssertEqual(sanitized.formingCandle?.openTimeEpochSeconds, base)
+        XCTAssertEqual(sanitized.formingCandle?.closeTimeEpochSeconds, base + 60.0)
+        XCTAssertNil(sanitized.formingCandle?.volume)
+
+        // Live tick enrichment updates H/L/C ONLY when formingCandle belongs to active bucket
+        let enriched = CandleHygieneEngine.enrichFormingCandle(
+            sanitized.formingCandle,
+            withQuotePrice: 1.1011,
+            quoteEpochSeconds: base + 42.0,
+            timeframe: .m1,
+            serverNowEpochSeconds: base + 42.0
+        )
+        XCTAssertEqual(enriched?.high, 1.1011)
+        XCTAssertEqual(enriched?.close, 1.1011)
+        XCTAssertEqual(enriched?.open, 1.1002)
+
+        // After bucket rolls over to [base+60, base+120), old formingCandle MUST NOT be enriched
+        let staleEnrich = CandleHygieneEngine.enrichFormingCandle(
+            sanitized.formingCandle,
+            withQuotePrice: 1.1015,
+            quoteEpochSeconds: base + 65.0,
+            timeframe: .m1,
+            serverNowEpochSeconds: base + 65.0
+        )
+        XCTAssertNil(staleEnrich)
+    }
+
+    func testStrictConstituentCompletenessInResample1MTo3MAnd1MTo5M() {
+        let base: TimeInterval = 1_781_096_400 // divisible by 180 and 300
+
+        // Incomplete 3m bucket (missing middle 1m bar at base + 60) -> MUST be rejected even after bucketClose
+        let incomplete3m = [
+            makeBar(openTime: base, step: 60, open: 100, high: 102, low: 99, close: 101, volume: 10),
+            makeBar(openTime: base + 120, step: 60, open: 101, high: 104, low: 100, close: 103, volume: 20)
+        ]
+        let res3m = CandleHygieneEngine.resample1MTo3M(m1Candles: incomplete3m, serverNowEpochSeconds: base + 300)
+        XCTAssertTrue(res3m.isEmpty, "Incomplete 3m bucket missing constituent 1m bar must not seal")
+
+        // Complete 5m bucket (all 5 bars) + incomplete 2nd 5m bucket (missing slot 2)
+        var m1For5m: [Candle] = []
+        for i in 0..<5 {
+            let d = Double(i)
+            m1For5m.append(
+                makeBar(
+                    openTime: base + d * 60.0,
+                    step: 60,
+                    open: 100.0 + d,
+                    high: 102.0 + d,
+                    low: 99.0 + d,
+                    close: 101.0 + d,
+                    volume: 10.0
+                )
+            )
+        }
+        // 2nd 5m bucket missing slot 2 (base + 420)
+        for slot in [0, 1, 3, 4] {
+            m1For5m.append(makeBar(openTime: base + 300.0 + Double(slot) * 60.0, step: 60, open: 105, high: 106, low: 104, close: 105.5, volume: 10.0))
+        }
+        let res5m = CandleHygieneEngine.resample1MTo5M(m1Candles: m1For5m, serverNowEpochSeconds: base + 700.0)
+        XCTAssertEqual(res5m.count, 1)
+        XCTAssertEqual(res5m[0].openTimeEpochSeconds, base)
+        XCTAssertEqual(res5m[0].closeTimeEpochSeconds, base + 300.0)
+        XCTAssertEqual(res5m[0].open, 100.0)
+        XCTAssertEqual(res5m[0].high, 106.0)
+        XCTAssertEqual(res5m[0].low, 99.0)
+        XCTAssertEqual(res5m[0].close, 105.0)
+        XCTAssertEqual(res5m[0].volume ?? -1, 50.0, accuracy: 1e-9)
+
+        // Active forming 3m bucket derived from contiguous 1m bars starting at bucketStart
+        let activeForming = CandleHygieneEngine.resampleActiveFormingBucket(
+            m1Candles: [
+                makeBar(openTime: base, step: 60, open: 200, high: 202, low: 199, close: 201, volume: 5),
+                makeBar(openTime: base + 60, step: 60, open: 201, high: 205, low: 200, close: 204, volume: 7)
+            ],
+            formingM1Candle: makeBar(openTime: base + 120, step: 60, open: 204, high: 206, low: 203, close: 205, volume: 3, isClosed: false),
+            targetTimeframe: .m3,
+            marketClass: .crypto,
+            serverNowEpochSeconds: base + 150.0
+        )
+        XCTAssertEqual(activeForming?.open, 200)
+        XCTAssertEqual(activeForming?.high, 206)
+        XCTAssertEqual(activeForming?.low, 199)
+        XCTAssertEqual(activeForming?.close, 205)
+        XCTAssertEqual(activeForming?.isClosed, false)
+    }
+
+    func testTightenedScalpStaleFeedFloorVsMainInvariance() {
+        let base: TimeInterval = 1_781_096_400
+        let m1Bars: [Candle] = (0..<40).map { i in
+            let t0 = base - Double(40 - i) * 60.0
+            return makeBar(openTime: t0, step: 60, open: 100_000, high: 100_100, low: 99_900, close: 100_020, volume: 50)
+        }
+        // Last 1m bar closed at `base`. At `base + 140s` (<= 150s) -> fresh; at `base + 160s` (> 150s) -> stale!
+        let fresh1m = CandleHygieneEngine.sanitize(
+            rawCandles: m1Bars,
+            symbol: "BTC/USDT",
+            marketClass: .crypto,
+            timeframe: .m1,
+            providerName: "Binance",
+            serverNowEpochSeconds: base + 140.0
+        )
+        XCTAssertFalse(fresh1m.report.isStale)
+        XCTAssertNil(fresh1m.report.rejectionReason)
+
+        let stale1m = CandleHygieneEngine.sanitize(
+            rawCandles: m1Bars,
+            symbol: "BTC/USDT",
+            marketClass: .crypto,
+            timeframe: .m1,
+            providerName: "Binance",
+            serverNowEpochSeconds: base + 160.0
+        )
+        XCTAssertTrue(stale1m.report.isStale)
+        XCTAssertEqual(stale1m.report.rejectionReason, .staleFeedDuringOpenSession)
+
+        // Main 15m scanner stale floor remains 3,600s untouched (at +1,800s -> NOT stale)
+        let m15Bars: [Candle] = (0..<40).map { i in
+            let t0 = base - Double(40 - i) * 900.0
+            return makeBar(openTime: t0, step: 900, open: 100_000, high: 100_200, low: 99_800, close: 100_050, volume: 500)
+        }
+        let main15m = CandleHygieneEngine.sanitize(
+            rawCandles: m15Bars,
+            symbol: "BTC/USDT",
+            marketClass: .crypto,
+            timeframe: .m15,
+            providerName: "Binance",
+            serverNowEpochSeconds: base + 1_800.0
+        )
+        XCTAssertFalse(main15m.report.isStale)
+    }
 }

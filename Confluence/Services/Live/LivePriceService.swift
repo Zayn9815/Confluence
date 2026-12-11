@@ -100,20 +100,148 @@ public struct LivePriceQuote: Codable, Sendable, Equatable {
             return "OFFLINE"
         }
     }
+
+    /// Tightened live quote staleness limits for the Dedicated Scalping Desk (`1m: 5s`, `3m: 10s`, `5m: 15s`).
+    public static func scalpMaxQuoteAgeSeconds(for timeframe: Timeframe) -> TimeInterval {
+        switch timeframe {
+        case .m1: return 5.0
+        case .m3: return 10.0
+        case .m5: return 15.0
+        default: return 15.0
+        }
+    }
+
+    public func isFreshForScalp(
+        timeframe: Timeframe,
+        nowEpochSeconds: TimeInterval = Date().timeIntervalSince1970
+    ) -> Bool {
+        let age = max(0.0, nowEpochSeconds - asOfEpochSeconds)
+        return age <= Self.scalpMaxQuoteAgeSeconds(for: timeframe)
+    }
+
+    /// Evaluates scalp live-feed eligibility and enforces the TradFi polling-lag `Static Level Only` guard:
+    /// if `quote.isStreaming == false` or quote lag `> 2.5s`, disables `1m` micro-bounce live triggering,
+    /// badges `Static Level Only`, and recommends `3m` or `5m`.
+    public func evaluateScalpFeed(
+        marketClass: MarketClass,
+        timeframe: Timeframe,
+        nowEpochSeconds: TimeInterval = Date().timeIntervalSince1970
+    ) -> ScalpLiveFeedEvaluation {
+        let lag = max(0.0, nowEpochSeconds - asOfEpochSeconds)
+        let fresh = lag <= Self.scalpMaxQuoteAgeSeconds(for: timeframe)
+        let exceedsBounceLag = (!isStreaming || lag > 2.5)
+        let isStaticLevelOnly = (marketClass != .crypto && exceedsBounceLag) || (timeframe == .m1 && exceedsBounceLag)
+        let allowsMicroBounceLiveTrigger = fresh && !isStaticLevelOnly
+
+        let recommended: [Timeframe] = (isStaticLevelOnly && timeframe == .m1) ? [.m3, .m5] : []
+        let badge: String
+        if !fresh {
+            badge = "Stale Quote"
+        } else if isStaticLevelOnly {
+            badge = "Static Level Only"
+        } else {
+            badge = "Live"
+        }
+
+        return ScalpLiveFeedEvaluation(
+            isFreshForScalp: fresh,
+            quoteLagSeconds: lag,
+            isStaticLevelOnly: isStaticLevelOnly,
+            allowsMicroBounceLiveTrigger: allowsMicroBounceLiveTrigger,
+            recommendedTimeframes: recommended,
+            badgeLabel: badge
+        )
+    }
+}
+
+public struct ScalpLiveFeedEvaluation: Sendable, Equatable {
+    public let isFreshForScalp: Bool
+    public let quoteLagSeconds: TimeInterval
+    public let isStaticLevelOnly: Bool
+    public let allowsMicroBounceLiveTrigger: Bool
+    public let recommendedTimeframes: [Timeframe]
+    public let badgeLabel: String
+
+    public init(
+        isFreshForScalp: Bool,
+        quoteLagSeconds: TimeInterval,
+        isStaticLevelOnly: Bool,
+        allowsMicroBounceLiveTrigger: Bool,
+        recommendedTimeframes: [Timeframe],
+        badgeLabel: String
+    ) {
+        self.isFreshForScalp = isFreshForScalp
+        self.quoteLagSeconds = quoteLagSeconds
+        self.isStaticLevelOnly = isStaticLevelOnly
+        self.allowsMicroBounceLiveTrigger = allowsMicroBounceLiveTrigger
+        self.recommendedTimeframes = recommendedTimeframes
+        self.badgeLabel = badgeLabel
+    }
 }
 
 // MARK: - Pure Binance Vision WS Message Parser (Testable)
 
 public struct BinanceKlineStreamTick: Sendable, Equatable {
     public let binanceSymbol: String
+    public let open: Double?
+    public let high: Double?
+    public let low: Double?
     public let price: Double
+    public let openTimeEpochSeconds: TimeInterval?
+    public let closeTimeEpochSeconds: TimeInterval?
     public let epochSeconds: TimeInterval
     public let volume: Double?
     public let isCandleClosed: Bool
+
+    public init(
+        binanceSymbol: String,
+        open: Double? = nil,
+        high: Double? = nil,
+        low: Double? = nil,
+        price: Double,
+        openTimeEpochSeconds: TimeInterval? = nil,
+        closeTimeEpochSeconds: TimeInterval? = nil,
+        epochSeconds: TimeInterval,
+        volume: Double?,
+        isCandleClosed: Bool
+    ) {
+        self.binanceSymbol = binanceSymbol
+        self.open = open
+        self.high = high
+        self.low = low
+        self.price = price
+        self.openTimeEpochSeconds = openTimeEpochSeconds
+        self.closeTimeEpochSeconds = closeTimeEpochSeconds
+        self.epochSeconds = epochSeconds
+        self.volume = volume
+        self.isCandleClosed = isCandleClosed
+    }
+
+    /// Converts a complete OHLC kline stream tick into a native `Candle` (forming when `!isCandleClosed`).
+    public func toCandle() -> Candle? {
+        guard let o = open, let h = high, let l = low,
+              let openSec = openTimeEpochSeconds, let closeSec = closeTimeEpochSeconds,
+              o.isFinite, h.isFinite, l.isFinite, price.isFinite,
+              o > 0, h > 0, l > 0, price > 0,
+              h >= max(o, price), l <= min(o, price),
+              closeSec > openSec
+        else { return nil }
+        return Candle(
+            openTimeEpochSeconds: openSec,
+            closeTimeEpochSeconds: closeSec,
+            open: o,
+            high: h,
+            low: l,
+            close: price,
+            volume: volume,
+            isClosed: isCandleClosed
+        )
+    }
 }
 
 public enum BinanceLiveStreamParser {
-    /// Parses a Binance combined stream `/stream?streams=...` or raw `/ws/...` kline JSON frame.
+    /// Parses a Binance combined stream `/stream?streams=...` or raw `/ws/...` kline JSON frame,
+    /// preserving full OHLC (`open`, `high`, `low`, `close`), UTC bucket times, and `isCandleClosed`.
     public static func parseKlineFrame(_ text: String) -> BinanceKlineStreamTick? {
         guard let data = text.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -127,14 +255,26 @@ public enum BinanceLiveStreamParser {
               closePrice.isFinite, closePrice > 0
         else { return nil }
 
-        let eventTimeMs = (payload["E"] as? Double) ?? (k["T"] as? Double)
+        let openPrice = (k["o"] as? String).flatMap(Double.init).flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+        let highPrice = (k["h"] as? String).flatMap(Double.init).flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+        let lowPrice = (k["l"] as? String).flatMap(Double.init).flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+        let openTimeMs = (k["t"] as? Double) ?? (k["t"] as? Int).map(Double.init)
+        let closeTimeMs = (k["T"] as? Double) ?? (k["T"] as? Int).map(Double.init)
+        let eventTimeMs = (payload["E"] as? Double) ?? (payload["E"] as? Int).map(Double.init) ?? closeTimeMs
         let epochSec = eventTimeMs.map { $0 / 1000.0 } ?? Date().timeIntervalSince1970
+        let openSec = openTimeMs.map { $0 / 1000.0 }
+        let closeSec = closeTimeMs.map { ($0 + 1.0) / 1000.0 }
         let vol = (k["v"] as? String).flatMap(Double.init)
         let isClosed = (k["x"] as? Bool) ?? false
 
         return BinanceKlineStreamTick(
             binanceSymbol: sym.uppercased(),
+            open: openPrice,
+            high: highPrice,
+            low: lowPrice,
             price: closePrice,
+            openTimeEpochSeconds: openSec,
+            closeTimeEpochSeconds: closeSec,
             epochSeconds: epochSec,
             volume: vol,
             isCandleClosed: isClosed
@@ -147,19 +287,26 @@ public enum BinanceLiveStreamParser {
 /// Foreground-only, owner-scoped live price engine enforcing an 8-symbol LRU cap.
 /// - Crypto: Binance Vision WebSocket (`wss://data-stream.binance.vision`), 3s REST fallback.
 /// - TradFi: Yahoo Live WebSocket (`wss://streamer.finance.yahoo.com/`) with seamless fallback
-///   to `biquote.io` -> Yahoo REST (~10s polling). Twelve Data is NEVER used for live prices.
+///   to `biquote.io` -> Yahoo REST (~10s polling, or `2.75s / interval=1m` strictly while a scalp margin zone is armed).
+///   Twelve Data is NEVER used for live prices.
 public actor LivePriceEngine {
     public static let maxActiveSymbols: Int = 8
+    public static let scalpMarginWatchOwner: String = "scalp_margin_watch"
+    public static let armedTradFiPollIntervalSeconds: TimeInterval = 2.75
+    public static let defaultTradFiPollIntervalSeconds: TimeInterval = 10.0
     private static let binanceReconnectMaxAgeSeconds: TimeInterval = 23 * 3_600
 
     private let http: any HTTPTransport
     private let session: URLSession
     private let yahooStream: YahooLiveStreamAdapter
     private let onQuote: @Sendable (LivePriceQuote) async -> Void
+    private let onScalpMarginTick: (@Sendable (LivePriceQuote) async -> Void)?
+    private let onBinanceBarClosed: (@Sendable (String, BinanceKlineStreamTick) async -> Void)?
 
     private var owners: [String: [String]] = [:]
     private var ownerOrder: [String] = []
     private var activeSymbols: [String] = []
+    private var armedScalpMarginSymbol: String? = nil
     private var referenceCloseBySymbol: [String: Double] = [:]
     private var lastQuoteBySymbol: [String: LivePriceQuote] = [:]
     private var lastDispatchedAtBySymbol: [String: TimeInterval] = [:]
@@ -185,12 +332,16 @@ public actor LivePriceEngine {
     public init(
         http: any HTTPTransport = URLSessionHTTPClient(),
         session: URLSession = .shared,
-        onQuote: @escaping @Sendable (LivePriceQuote) async -> Void
+        onQuote: @escaping @Sendable (LivePriceQuote) async -> Void,
+        onScalpMarginTick: (@Sendable (LivePriceQuote) async -> Void)? = nil,
+        onBinanceBarClosed: (@Sendable (String, BinanceKlineStreamTick) async -> Void)? = nil
     ) {
         self.http = http
         self.session = session
         self.yahooStream = YahooLiveStreamAdapter(session: session)
         self.onQuote = onQuote
+        self.onScalpMarginTick = onScalpMarginTick
+        self.onBinanceBarClosed = onBinanceBarClosed
     }
 
     public func currentActiveSymbols() -> [String] {
@@ -251,11 +402,51 @@ public actor LivePriceEngine {
         return activeSymbols
     }
 
-    /// Computes up to `maxActiveSymbols` (8) symbols prioritizing the most recently acquired owners (LRU drop).
+    /// Arms or disarms fast unthrottled margin watching for a single scalp symbol.
+    /// Only while armed in foreground does TradFi fallback polling accelerate to `2.75s / interval=1m`.
+    public func setScalpMarginArmed(_ armed: Bool, symbol: String?) async {
+        let nextSymbol: String? = armed ? symbol.flatMap { $0.isEmpty ? nil : $0 } : nil
+        let previous = armedScalpMarginSymbol
+        guard nextSymbol != previous else { return }
+        armedScalpMarginSymbol = nextSymbol
+        if isForegroundActive && streamsRunning {
+            let affectedSymbol = nextSymbol ?? previous
+            if let affected = affectedSymbol,
+               let desc = WatchlistDefaults.descriptor(for: affected),
+               desc.marketClass != .crypto {
+                await restartStreamsIfActive()
+            }
+        }
+    }
+
+    public func currentArmedScalpMarginSymbol() -> String? {
+        armedScalpMarginSymbol
+    }
+
+    public func currentTradFiPollIntervalSeconds() -> TimeInterval {
+        if let sym = armedScalpMarginSymbol,
+           let desc = WatchlistDefaults.descriptor(for: sym),
+           desc.marketClass != .crypto {
+            return Self.armedTradFiPollIntervalSeconds
+        }
+        return Self.defaultTradFiPollIntervalSeconds
+    }
+
+    /// Computes up to `maxActiveSymbols` (8) symbols, always pinning `scalp_margin_watch` at highest priority
+    /// before prioritizing the most recently acquired owners (LRU drop).
     private func recomputeActiveSymbols() {
         var seen: Set<String> = []
         var prioritized: [String] = []
-        for owner in ownerOrder.reversed() {
+
+        if let pinned = owners[Self.scalpMarginWatchOwner] {
+            for sym in pinned where !seen.contains(sym) {
+                seen.insert(sym)
+                prioritized.append(sym)
+                if prioritized.count >= Self.maxActiveSymbols { break }
+            }
+        }
+
+        for owner in ownerOrder.reversed() where owner != Self.scalpMarginWatchOwner {
             for sym in owners[owner] ?? [] where !seen.contains(sym) {
                 seen.insert(sym)
                 prioritized.append(sym)
@@ -380,6 +571,9 @@ public actor LivePriceEngine {
                                 isStreaming: true,
                                 changePercent: nil
                             )
+                            if tick.isCandleClosed {
+                                await self.notifyBinanceBarClosed(symbol: asset.symbol, tick: tick)
+                            }
                         }
                     } catch {
                         failed = true
@@ -575,16 +769,23 @@ public actor LivePriceEngine {
         )
     }
 
+    private func notifyBinanceBarClosed(symbol: String, tick: BinanceKlineStreamTick) async {
+        await onBinanceBarClosed?(symbol, tick)
+    }
+
     private func startTradFiPolling(assets: [AssetDescriptor], backupOnly: Bool) {
         tradFiPollTask?.cancel()
+        let pollInterval = currentTradFiPollIntervalSeconds()
+        let isFastArmed = (pollInterval < Self.defaultTradFiPollIntervalSeconds)
         tradFiPollTask = Task { [weak self] in
-            if backupOnly {
+            if backupOnly && !isFastArmed {
                 // Give Yahoo WS a 6-second head start before polling symbols without a live stream tick
                 try? await Task.sleep(for: .seconds(6))
             }
             while !Task.isCancelled {
                 await self?.pollTradFiOnce(assets: assets, backupOnly: backupOnly)
-                try? await Task.sleep(for: .seconds(10))
+                let nextInterval = await self?.currentTradFiPollIntervalSeconds() ?? Self.defaultTradFiPollIntervalSeconds
+                try? await Task.sleep(for: .seconds(nextInterval))
             }
         }
     }
@@ -593,15 +794,18 @@ public actor LivePriceEngine {
         let now = Date().timeIntervalSince1970
         for asset in assets {
             if Task.isCancelled { return }
+            let isArmedSymbol = (armedScalpMarginSymbol == asset.symbol)
             if backupOnly {
                 let forced = forcePollTradFiSymbols.contains(asset.symbol)
+                let streamFreshWindow: TimeInterval = isArmedSymbol ? 3.5 : 12.0
                 if !forced, let existing = lastQuoteBySymbol[asset.symbol],
-                   existing.isStreaming, (now - existing.asOfEpochSeconds) < 12.0 {
+                   existing.isStreaming, (now - existing.asOfEpochSeconds) < streamFreshWindow {
                     continue
                 }
             }
-            // Strictly biquote.io first, then Yahoo REST — NEVER Twelve Data for live polling
-            if let sampled = await fetchBiquoteLatestPrice(asset: asset) {
+            // Strictly biquote.io first, then Yahoo REST — NEVER Twelve Data for live polling.
+            // Switch biquote interval from 15m -> 1m ONLY while this symbol's scalp margin zone is armed.
+            if let sampled = await fetchBiquoteLatestPrice(asset: asset, useFastOneMinuteInterval: isArmedSymbol) {
                 await handleCandidateQuote(
                     asset: asset,
                     price: sampled.price,
@@ -623,9 +827,14 @@ public actor LivePriceEngine {
         }
     }
 
-    private func fetchBiquoteLatestPrice(asset: AssetDescriptor) async -> (price: Double, asOfEpochSeconds: TimeInterval)? {
+    private func fetchBiquoteLatestPrice(
+        asset: AssetDescriptor,
+        useFastOneMinuteInterval: Bool = false
+    ) async -> (price: Double, asOfEpochSeconds: TimeInterval)? {
+        let interval = useFastOneMinuteInterval ? "1m" : "15m"
+        let barSeconds: TimeInterval = useFastOneMinuteInterval ? 60.0 : 900.0
         guard let sym = asset.biquoteSymbol,
-              let url = URL(string: "https://biquote.io/api/\(sym)/ohlc?interval=15m&limit=2")
+              let url = URL(string: "https://biquote.io/api/\(sym)/ohlc?interval=\(interval)&limit=2")
         else { return nil }
         do {
             let res = try await http.send(URLRequest(url: url), maxRetries: 0)
@@ -647,10 +856,10 @@ public actor LivePriceEngine {
                     let isoPlain = ISO8601DateFormatter()
                     if let openDate = isoFrac.date(from: openTime) ?? isoPlain.date(from: openTime) {
                         let openSec = openDate.timeIntervalSince1970
-                        if bar.isOpen == true && (serverNow - openSec) <= 1_800.0 {
+                        if bar.isOpen == true && (serverNow - openSec) <= (barSeconds * 2.0) {
                             asOf = serverNow
                         } else {
-                            asOf = Self.sanitizeUpstreamTimestamp(min(serverNow, openSec + 900.0), now: serverNow)
+                            asOf = Self.sanitizeUpstreamTimestamp(min(serverNow, openSec + barSeconds), now: serverNow)
                         }
                     } else {
                         asOf = serverNow
@@ -743,6 +952,14 @@ public actor LivePriceEngine {
         )
         let prevQuote = lastQuoteBySymbol[asset.symbol]
         lastQuoteBySymbol[asset.symbol] = quote
+
+        // High-priority unthrottled tick dispatch strictly for armed "scalp_margin_watch" symbols
+        let isMarginWatched = (owners[Self.scalpMarginWatchOwner]?.contains(asset.symbol) == true)
+            || (armedScalpMarginSymbol == asset.symbol)
+        if isMarginWatched {
+            await onScalpMarginTick?(quote)
+        }
+
         let nowDispatch = Date().timeIntervalSince1970
         let lastDispatched = lastDispatchedAtBySymbol[asset.symbol] ?? 0
         let significantMove: Bool = {
@@ -783,6 +1000,10 @@ public final class LivePriceService {
     public private(set) var activeSymbols: [String] = []
     public private(set) var isForegroundActive: Bool = false
     public var onQuoteReceived: ((LivePriceQuote) -> Void)?
+    /// Unthrottled callback strictly for armed `"scalp_margin_watch"` symbols (zero parent card redraws).
+    public var onScalpMarginTick: ((LivePriceQuote) -> Void)?
+    /// Immediate bar-seal callback when Binance WS delivers `isCandleClosed == true`.
+    public var onBinanceBarClosed: ((String, BinanceKlineStreamTick) -> Void)?
 
     /// Non-observed slot registry so reading/creating a per-symbol `LiveQuoteSlot` inside SwiftUI `View.body`
     /// never triggers state-mutation warnings and never couples unrelated symbols.
@@ -801,24 +1022,39 @@ public final class LivePriceService {
         for asset in WatchlistDefaults.assets {
             slotsBySymbol[asset.symbol] = LiveQuoteSlot(symbol: asset.symbol)
         }
-        self.engine = LivePriceEngine(http: http) { [weak self] quote in
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                let now = Date().timeIntervalSince1970
-                let prev = self.latestQuotesCache[quote.symbol]
-                let lastPub = self.lastPublishTimeBySymbol[quote.symbol] ?? 0
-                self.latestQuotesCache[quote.symbol] = quote
-                // Always run trade monitor callback; throttle per-symbol @Observable slot writes to <= 4 Hz
-                self.onQuoteReceived?(quote)
-                if prev == nil || (now - lastPub) >= self.minimumUIQuoteIntervalSeconds {
-                    self.lastPublishTimeBySymbol[quote.symbol] = now
-                    let targetSlot = self.slot(for: quote.symbol)
-                    if targetSlot.quote != quote {
-                        targetSlot.quote = quote
+        self.engine = LivePriceEngine(
+            http: http,
+            onQuote: { [weak self] quote in
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    let now = Date().timeIntervalSince1970
+                    let prev = self.latestQuotesCache[quote.symbol]
+                    let lastPub = self.lastPublishTimeBySymbol[quote.symbol] ?? 0
+                    self.latestQuotesCache[quote.symbol] = quote
+                    // Always run trade monitor callback; throttle per-symbol @Observable slot writes to <= 4 Hz
+                    self.onQuoteReceived?(quote)
+                    if prev == nil || (now - lastPub) >= self.minimumUIQuoteIntervalSeconds {
+                        self.lastPublishTimeBySymbol[quote.symbol] = now
+                        let targetSlot = self.slot(for: quote.symbol)
+                        if targetSlot.quote != quote {
+                            targetSlot.quote = quote
+                        }
                     }
                 }
+            },
+            onScalpMarginTick: { [weak self] quote in
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.latestQuotesCache[quote.symbol] = quote
+                    self.onScalpMarginTick?(quote)
+                }
+            },
+            onBinanceBarClosed: { [weak self] symbol, tick in
+                await MainActor.run { [weak self] in
+                    self?.onBinanceBarClosed?(symbol, tick)
+                }
             }
-        }
+        )
     }
 
     private func enqueueCommand(_ operation: @escaping @MainActor () async -> Void) {
@@ -893,6 +1129,28 @@ public final class LivePriceService {
         }
     }
 
+    /// Arms or disarms the high-priority unthrottled `"scalp_margin_watch"` owner for a single symbol.
+    /// Accelerates TradFi fallback polling to `2.75s / interval=1m` ONLY while armed in foreground.
+    public func setScalpMarginArmed(_ armed: Bool, symbol: String?) {
+        guard let engine else { return }
+        let target = armed ? symbol.flatMap { $0.isEmpty ? nil : $0 } : nil
+        enqueueCommand { [weak self] in
+            await engine.setScalpMarginArmed(armed, symbol: target)
+            let active: [String]
+            if let target {
+                active = await engine.acquire(owner: LivePriceEngine.scalpMarginWatchOwner, symbols: [target])
+            } else {
+                active = await engine.release(owner: LivePriceEngine.scalpMarginWatchOwner)
+            }
+            guard let self else { return }
+            self.currentActiveSymbolsSet = Set(active)
+            if self.activeSymbols != active {
+                self.activeSymbols = active
+            }
+            self.syncTrackedSlots()
+        }
+    }
+
     public func setForegroundActive(_ active: Bool) {
         currentForegroundActive = active
         if isForegroundActive != active {
@@ -930,6 +1188,7 @@ public final class LivePriceService {
             targetSlot.quote = quote
         }
         onQuoteReceived?(quote)
+        onScalpMarginTick?(quote)
     }
 
     /// Awaits completion of all queued `acquire`/`release`/`updateModes` commands (for deterministic tests).

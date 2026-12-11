@@ -125,6 +125,11 @@ public enum CandleHygieneEngine {
         var droppedMalformed = 0
         var byOpenTime: [TimeInterval: Candle] = [:]
         var duplicates = 0
+        var activeFormingCandle: Candle? = nil
+
+        let tfSeconds = max(timeframe.seconds, 60.0)
+        let activeBucketOpen = floor(serverNowEpochSeconds / tfSeconds) * tfSeconds
+        let activeBucketClose = activeBucketOpen + tfSeconds
 
         for bar in rawCandles {
             guard bar.open.isFinite, bar.high.isFinite, bar.low.isFinite, bar.close.isFinite,
@@ -137,12 +142,6 @@ public enum CandleHygieneEngine {
                 continue
             }
 
-            // Strictly causal closed-candle gate: drop forming or future-closing bars.
-            if !bar.isClosed || bar.closeTimeEpochSeconds > serverNowEpochSeconds {
-                droppedOpen += 1
-                continue
-            }
-
             // Enforce honest nil volume on OTC feeds unconditionally (matching LiveCandleAggregator).
             let cleanVolume: Double?
             if marketClass.isOTCVolumeUnavailable {
@@ -151,6 +150,30 @@ public enum CandleHygieneEngine {
                 cleanVolume = max(v, 0.0)
             } else {
                 cleanVolume = nil
+            }
+
+            // Strictly causal closed-candle gate: open/forming bars NEVER enter `candles`.
+            // Preserve the latest valid open bar for the active UTC bucket separately in `formingCandle`.
+            if !bar.isClosed || bar.closeTimeEpochSeconds > serverNowEpochSeconds {
+                droppedOpen += 1
+                let belongsToActiveBucket =
+                    bar.openTimeEpochSeconds <= serverNowEpochSeconds &&
+                    serverNowEpochSeconds < bar.closeTimeEpochSeconds &&
+                    abs(bar.openTimeEpochSeconds - activeBucketOpen) <= 1.0 &&
+                    abs(bar.closeTimeEpochSeconds - activeBucketClose) <= 1.0
+                if belongsToActiveBucket {
+                    activeFormingCandle = Candle(
+                        openTimeEpochSeconds: activeBucketOpen,
+                        closeTimeEpochSeconds: activeBucketClose,
+                        open: bar.open,
+                        high: bar.high,
+                        low: bar.low,
+                        close: bar.close,
+                        volume: cleanVolume,
+                        isClosed: false
+                    )
+                }
+                continue
             }
 
             let sanitized = Candle(
@@ -194,8 +217,9 @@ public enum CandleHygieneEngine {
         }
         let isOpenNow = sessionStatus.isOpen
         let lastClose = sorted.last?.closeTimeEpochSeconds
-        let staleFloor: TimeInterval = timeframe.isScalpingTimeframe ? 600.0 : 3_600.0
-        let staleThreshold = max(timeframe.seconds * 2.5, staleFloor)
+        let staleThreshold: TimeInterval = timeframe.isScalpingTimeframe
+            ? max(timeframe.seconds * 2.0, 150.0)
+            : max(timeframe.seconds * 2.5, 3_600.0)
         let age = lastClose.map { serverNowEpochSeconds - $0 } ?? .infinity
         let wasOpenAtThresholdStart: Bool = {
             let probeEpoch = serverNowEpochSeconds - staleThreshold
@@ -237,7 +261,8 @@ public enum CandleHygieneEngine {
             timeframe: timeframe,
             providerName: providerName,
             candles: sorted,
-            report: report
+            report: report,
+            formingCandle: activeFormingCandle
         )
     }
 
@@ -359,13 +384,171 @@ public enum CandleHygieneEngine {
     }
 
     /// Causally aggregates closed 1m candles into exact UTC-aligned 3m candles (`:00, :03, :06, ...`).
-    /// Drops any incomplete forming 3m bucket whose `bucketClose > serverNowEpochSeconds` so forming bars
-    /// are never falsely marked closed. Preserves `nil` volume for OTC feeds when constituent bars lack volume.
+    /// Enforces strict constituent-bar completeness (all 3 constituent 1m bars present) and drops any
+    /// incomplete or forming bucket whose `bucketClose > serverNowEpochSeconds`.
+    /// Preserves `nil` volume for OTC feeds when constituent bars lack volume.
     public static func resample1MTo3M(
         m1Candles: [Candle],
         serverNowEpochSeconds: TimeInterval
     ) -> [Candle] {
-        let bucketSeconds: TimeInterval = Timeframe.m3.seconds // 180
+        resample1MStrict(
+            m1Candles: m1Candles,
+            expectedConstituentCount: 3,
+            bucketSeconds: Timeframe.m3.seconds,
+            serverNowEpochSeconds: serverNowEpochSeconds
+        )
+    }
+
+    /// Causally aggregates closed 1m candles into exact UTC-aligned 5m candles (`:00, :05, :10, ...`).
+    /// Enforces strict constituent-bar completeness (all 5 constituent 1m bars present) and drops any
+    /// incomplete or forming bucket whose `bucketClose > serverNowEpochSeconds`.
+    /// Preserves `nil` volume for OTC feeds when constituent bars lack volume.
+    public static func resample1MTo5M(
+        m1Candles: [Candle],
+        serverNowEpochSeconds: TimeInterval
+    ) -> [Candle] {
+        resample1MStrict(
+            m1Candles: m1Candles,
+            expectedConstituentCount: 5,
+            bucketSeconds: Timeframe.m5.seconds,
+            serverNowEpochSeconds: serverNowEpochSeconds
+        )
+    }
+
+    /// Derives a valid native forming candle for the active `3m` or `5m` UTC bucket from contiguous
+    /// closed `1m` bars starting at `bucketStart` plus an optional active `1m` forming bar.
+    /// Returns `nil` if the bucket's opening `1m` bar (`bucketStart`) is missing (zero mid-bucket fabrication).
+    public static func resampleActiveFormingBucket(
+        m1Candles: [Candle],
+        formingM1Candle: Candle? = nil,
+        targetTimeframe: Timeframe,
+        marketClass: MarketClass,
+        serverNowEpochSeconds: TimeInterval
+    ) -> Candle? {
+        guard targetTimeframe == .m3 || targetTimeframe == .m5 else { return nil }
+        let bucketSeconds = targetTimeframe.seconds
+        let bucketStart = floor(serverNowEpochSeconds / bucketSeconds) * bucketSeconds
+        let bucketClose = bucketStart + bucketSeconds
+        guard bucketStart <= serverNowEpochSeconds, serverNowEpochSeconds < bucketClose else { return nil }
+
+        var byMinute: [Int: Candle] = [:]
+        let expectedSlots = Int((bucketSeconds / 60.0).rounded())
+
+        for bar in m1Candles where bar.isClosed
+            && bar.openTimeEpochSeconds >= bucketStart - 1.0
+            && bar.closeTimeEpochSeconds <= min(serverNowEpochSeconds, bucketClose) + 1.0
+            && bar.open.isFinite && bar.high.isFinite && bar.low.isFinite && bar.close.isFinite
+            && bar.open > 0 && bar.high > 0 && bar.low > 0 && bar.close > 0
+            && bar.high >= max(bar.open, bar.close) && bar.low <= min(bar.open, bar.close) {
+            let slot = Int(((bar.openTimeEpochSeconds - bucketStart) / 60.0).rounded())
+            if slot >= 0 && slot < expectedSlots {
+                byMinute[slot] = bar
+            }
+        }
+
+        if let f = formingM1Candle,
+           f.open.isFinite && f.high.isFinite && f.low.isFinite && f.close.isFinite,
+           f.open > 0 && f.high > 0 && f.low > 0 && f.close > 0,
+           f.high >= max(f.open, f.close) && f.low <= min(f.open, f.close),
+           f.openTimeEpochSeconds >= bucketStart - 1.0 && f.openTimeEpochSeconds < bucketClose {
+            let slot = Int(((f.openTimeEpochSeconds - bucketStart) / 60.0).rounded())
+            if slot >= 0 && slot < expectedSlots, byMinute[slot] == nil {
+                byMinute[slot] = f
+            }
+        }
+
+        // Must have contiguous bars starting from slot 0 (bucketStart) so `open` is genuine
+        guard let first = byMinute[0] else { return nil }
+        let orderedSlots = byMinute.keys.sorted()
+        guard let maxSlot = orderedSlots.last else { return nil }
+        for s in 0...maxSlot {
+            guard byMinute[s] != nil else { return nil }
+        }
+
+        let ordered = (0...maxSlot).compactMap { byMinute[$0] }
+        guard let last = ordered.last else { return nil }
+        let high = ordered.map(\.high).max() ?? first.high
+        let low = ordered.map(\.low).min() ?? first.low
+        let totalVolume: Double?
+        if marketClass.isOTCVolumeUnavailable {
+            totalVolume = nil
+        } else {
+            let vols = ordered.compactMap { v -> Double? in
+                guard let vol = v.volume, vol.isFinite, vol >= 0 else { return nil }
+                return vol
+            }
+            totalVolume = (vols.count == ordered.count && !vols.isEmpty) ? vols.reduce(0, +) : nil
+        }
+
+        return Candle(
+            openTimeEpochSeconds: bucketStart,
+            closeTimeEpochSeconds: bucketClose,
+            open: first.open,
+            high: high,
+            low: low,
+            close: last.close,
+            volume: totalVolume,
+            isClosed: false
+        )
+    }
+
+    /// Enriches a native `formingCandle`'s `high / low / close` with a live tick ONLY when the
+    /// forming candle already belongs to the active UTC bucket (`openTime <= serverNow < closeTime`).
+    /// Never stitches or fabricates a mid-bar candle from raw ticks.
+    public static func enrichFormingCandle(
+        _ formingCandle: Candle?,
+        withQuotePrice price: Double,
+        quoteEpochSeconds: TimeInterval,
+        timeframe: Timeframe,
+        serverNowEpochSeconds: TimeInterval
+    ) -> Candle? {
+        guard let bar = formingCandle,
+              price.isFinite, price > 0,
+              quoteEpochSeconds.isFinite, serverNowEpochSeconds.isFinite
+        else { return nil }
+
+        let tfSeconds = max(timeframe.seconds, 60.0)
+        let activeBucketOpen = floor(serverNowEpochSeconds / tfSeconds) * tfSeconds
+        let activeBucketClose = activeBucketOpen + tfSeconds
+
+        guard abs(bar.openTimeEpochSeconds - activeBucketOpen) <= 1.0,
+              abs(bar.closeTimeEpochSeconds - activeBucketClose) <= 1.0,
+              quoteEpochSeconds >= activeBucketOpen - 1.0,
+              quoteEpochSeconds < activeBucketClose + 1.0
+        else { return nil }
+
+        return Candle(
+            openTimeEpochSeconds: bar.openTimeEpochSeconds,
+            closeTimeEpochSeconds: bar.closeTimeEpochSeconds,
+            open: bar.open,
+            high: max(bar.high, price),
+            low: min(bar.low, price),
+            close: price,
+            volume: bar.volume,
+            isClosed: false
+        )
+    }
+
+    /// Computes causal intrabar HTF directional progress in `[-1.0, +1.0]` strictly from closed
+    /// LTF bars inside the active HTF UTC bucket (`htfBucketStart <= bar.openTime` and `bar.closeTime <= serverNow`).
+    public static func computeIntrabarHTFProgress(
+        closedLTFCandles: [Candle],
+        htfTimeframe: Timeframe,
+        serverNowEpochSeconds: TimeInterval
+    ) -> Double {
+        NextCandleFeatureExtractor.computeCausalIntrabarHTFProgress(
+            closedLTFCandles: closedLTFCandles,
+            htfTimeframe: htfTimeframe,
+            serverNowEpochSeconds: serverNowEpochSeconds
+        )
+    }
+
+    private static func resample1MStrict(
+        m1Candles: [Candle],
+        expectedConstituentCount: Int,
+        bucketSeconds: TimeInterval,
+        serverNowEpochSeconds: TimeInterval
+    ) -> [Candle] {
         var dedupedByOpen: [TimeInterval: Candle] = [:]
         for bar in m1Candles where bar.isClosed
             && bar.openTimeEpochSeconds.isFinite && bar.closeTimeEpochSeconds.isFinite
@@ -374,13 +557,19 @@ public enum CandleHygieneEngine {
             && bar.open.isFinite && bar.high.isFinite && bar.low.isFinite && bar.close.isFinite
             && bar.open > 0 && bar.high > 0 && bar.low > 0 && bar.close > 0
             && bar.high >= max(bar.open, bar.close) && bar.low <= min(bar.open, bar.close) {
-            dedupedByOpen[bar.openTimeEpochSeconds] = bar
+            let alignedOpen = (bar.openTimeEpochSeconds / 60.0).rounded() * 60.0
+            if abs(bar.openTimeEpochSeconds - alignedOpen) <= 1.0 {
+                dedupedByOpen[alignedOpen] = bar
+            }
         }
 
-        var buckets: [TimeInterval: [Candle]] = [:]
-        for bar in dedupedByOpen.values {
-            let bucketStart = floor(bar.openTimeEpochSeconds / bucketSeconds) * bucketSeconds
-            buckets[bucketStart, default: []].append(bar)
+        var buckets: [TimeInterval: [Int: Candle]] = [:]
+        for (alignedOpen, bar) in dedupedByOpen {
+            let bucketStart = floor(alignedOpen / bucketSeconds) * bucketSeconds
+            let slot = Int(((alignedOpen - bucketStart) / 60.0).rounded())
+            if slot >= 0 && slot < expectedConstituentCount {
+                buckets[bucketStart, default: [:]][slot] = bar
+            }
         }
 
         var result: [Candle] = []
@@ -388,10 +577,23 @@ public enum CandleHygieneEngine {
         for bucketStart in buckets.keys.sorted() {
             let bucketClose = bucketStart + bucketSeconds
             guard bucketClose <= serverNowEpochSeconds else { continue }
-            guard let group = buckets[bucketStart]?.sorted(by: { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }),
-                  let first = group.first,
-                  let last = group.last
+            guard let slotMap = buckets[bucketStart],
+                  slotMap.count == expectedConstituentCount
             else { continue }
+
+            // Strict constituent completeness: every 1m slot 0 ..< expectedConstituentCount must exist
+            var group: [Candle] = []
+            group.reserveCapacity(expectedConstituentCount)
+            var isComplete = true
+            for slot in 0..<expectedConstituentCount {
+                if let b = slotMap[slot] {
+                    group.append(b)
+                } else {
+                    isComplete = false
+                    break
+                }
+            }
+            guard isComplete, let first = group.first, let last = group.last else { continue }
 
             let high = group.map(\.high).max() ?? first.high
             let low = group.map(\.low).min() ?? first.low

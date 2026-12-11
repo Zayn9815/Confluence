@@ -122,8 +122,12 @@ public struct SanitizedCandleSeries: Codable, Sendable, Equatable {
     public let marketClass: MarketClass
     public let timeframe: Timeframe
     public let providerName: String
+    /// Strictly 100% closed candles only — open/forming bars NEVER enter this array.
     public let candles: [Candle]
     public let report: HygieneReport
+    /// Optional native open/forming candle for the active UTC bucket (`openTime <= serverNow < closeTime`),
+    /// preserved separately for `preClosePrep` ARMED PREVIEW and live chart display without polluting `candles`.
+    public let formingCandle: Candle?
 
     public init(
         symbol: String,
@@ -131,7 +135,8 @@ public struct SanitizedCandleSeries: Codable, Sendable, Equatable {
         timeframe: Timeframe,
         providerName: String,
         candles: [Candle],
-        report: HygieneReport
+        report: HygieneReport,
+        formingCandle: Candle? = nil
     ) {
         self.symbol = symbol
         self.marketClass = marketClass
@@ -139,5 +144,21 @@ public struct SanitizedCandleSeries: Codable, Sendable, Equatable {
         self.providerName = providerName
         self.candles = candles
         self.report = report
+        self.formingCandle = formingCandle
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case symbol, marketClass, timeframe, providerName, candles, report, formingCandle
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        symbol = try c.decode(String.self, forKey: .symbol)
+        marketClass = try c.decode(MarketClass.self, forKey: .marketClass)
+        timeframe = try c.decode(Timeframe.self, forKey: .timeframe)
+        providerName = try c.decode(String.self, forKey: .providerName)
+        candles = try c.decode([Candle].self, forKey: .candles)
+        report = try c.decode(HygieneReport.self, forKey: .report)
+        formingCandle = try c.decodeIfPresent(Candle.self, forKey: .formingCandle)
     }
 }
