@@ -113,7 +113,10 @@ public struct NextCandleScalpInput: Sendable, Equatable {
     }
 }
 
-public struct NextCandleScalpVerdict: Codable, Sendable, Equatable {
+public struct NextCandleScalpVerdict: Codable, Sendable, Equatable, Identifiable {
+    public var id: String {
+        "\(symbol)_\(timeframe.rawValue)_\(Int(targetBarOpenEpochSeconds))_\(verdict.rawValue)"
+    }
     public let symbol: String
     public let marketClass: MarketClass
     public let timeframe: Timeframe

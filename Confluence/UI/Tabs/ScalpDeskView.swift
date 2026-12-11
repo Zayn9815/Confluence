@@ -418,14 +418,6 @@ public struct ScalpDeskView: View {
     }
 }
 
-// MARK: - NextCandleScalpVerdict Identifiable Conformance for Sheet Presentation
-
-extension NextCandleScalpVerdict: Identifiable {
-    public var id: String {
-        "\(symbol)_\(timeframe.rawValue)_\(Int(targetBarOpenEpochSeconds))_\(verdict.rawValue)"
-    }
-}
-
 // MARK: - Phase 3 Previews (IMMEDIATE, WAIT FOR MARGIN, NO TRADE & Warmup n/40 in Light & Dark Mode)
 
 #if DEBUG
