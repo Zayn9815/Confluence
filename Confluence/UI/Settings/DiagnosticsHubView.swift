@@ -845,7 +845,7 @@ public struct DiagnosticsHubView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.inner, accentBorder: entry.severity == .error ? palette.shortCrimson : nil.opacity(0.35))
+        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.inner, accentBorder: entry.severity == .error ? palette.shortCrimson.opacity(0.35) : nil)
     }
 
     private func showCopiedToast(_ message: String) {
