@@ -415,36 +415,55 @@ private struct SignalsWatchlistTickerChipLeaf: View {
             return ((last - first) / first) * 100.0
         }()
         let isPositive = (changePct ?? 0) >= 0
+        let changeColor = isPositive ? theme.positive : theme.negative
         let prefix = (asset.marketClass == .forex) ? "" : "$"
         let priceText: String = {
             guard let p = lastPrice else { return "—" }
             let prec = PriceFormatHelper.precision(for: asset.symbol, marketClass: asset.marketClass, referencePrice: p)
             return "\(prefix)\(prec.format(p))"
         }()
+        let sparkValues: [Double] = {
+            var pts = cachedCandles.suffix(20).map(\.close).filter { $0.isFinite && $0 > 0 }
+            if let q = liveQuote?.price, q.isFinite, q > 0 {
+                pts.append(q)
+            }
+            return pts
+        }()
 
         Button(action: onTap) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(asset.symbol)
-                    .font(DesignTokens.Typography.caption.weight(.semibold))
-                    .foregroundStyle(theme.textPrimary)
-                    .lineLimit(1)
-
-                HStack(spacing: DesignTokens.Spacing.xxs) {
+            HStack(alignment: .bottom, spacing: DesignTokens.Spacing.xs) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(asset.symbol)
+                        .font(DesignTokens.Typography.secondary.weight(.semibold))
+                        .foregroundStyle(theme.textPrimary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                     Text(priceText)
-                        .font(DesignTokens.Typography.compactValue)
+                        .font(DesignTokens.Typography.compactValue.weight(.medium))
                         .foregroundStyle(theme.textSecondary)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+
+                VStack(alignment: .trailing, spacing: 2) {
+                    MiniGlowingSparkline(values: sparkValues, accent: changePct != nil ? changeColor : theme.accentGlow)
+                        .frame(width: 44, height: 22)
                     if let pct = changePct {
                         Text(String(format: "%+.1f%%", pct))
-                            .font(DesignTokens.Typography.compactValue.weight(.semibold))
-                            .foregroundStyle(isPositive ? theme.positive : theme.negative)
+                            .font(DesignTokens.Typography.compactValue.weight(.bold))
+                            .foregroundStyle(changeColor)
                             .lineLimit(1)
+                    } else {
+                        Text("—")
+                            .font(DesignTokens.Typography.compactValue)
+                            .foregroundStyle(theme.textTertiary)
                     }
                 }
             }
-            .padding(.horizontal, DesignTokens.Spacing.sm)
-            .frame(minHeight: DesignTokens.Spacing.minHitTarget)
-            .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.control)
+            .padding(.horizontal, DesignTokens.Spacing.md)
+            .padding(.vertical, DesignTokens.Spacing.sm)
+            .frame(minHeight: 58)
+            .sapphireGlassCard(cornerRadius: DesignTokens.Radius.inner)
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
@@ -723,6 +742,13 @@ public struct SignalsTabView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: DesignTokens.Spacing.md) {
+                        // Hero Header matching signals.PNG
+                        SapphireScreenHeader(
+                            systemImage: isScalpMode ? "bolt.fill" : "chart.line.uptrend.xyaxis",
+                            title: isSelecting ? "Select (\(selectedFingerprints.count))" : (isScalpMode ? "Scalp Desk" : "Confluence"),
+                            subtitle: isScalpMode ? "Aggressive Execution · 1m–5m" : "Confluence Terminal"
+                        )
+
                         // 0. Top Mode Switcher (Signals | Scalp Desk — keeps 5-tab layout intact)
                         deskModeSwitcher
 
@@ -887,7 +913,7 @@ public struct SignalsTabView: View {
                                     .id(sig.fingerprint)
                                     .overlay(
                                         RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
-                                            .strokeBorder(isHighlighted ? theme.accent : Color.clear, lineWidth: isHighlighted ? 2.0 : 0)
+                                            .strokeBorder(isHighlighted ? theme.accentGlow : Color.clear, lineWidth: isHighlighted ? 2.0 : 0)
                                     )
                                 }
                             }
@@ -897,11 +923,11 @@ public struct SignalsTabView: View {
                             bottomDualSummaryCards
                         }
                     }
-                    .padding(.horizontal, DesignTokens.Spacing.md)
+                    .padding(.horizontal, DesignTokens.Spacing.lg)
                     .padding(.top, DesignTokens.Spacing.xs)
-                    .padding(.bottom, DesignTokens.Spacing.lg)
+                    .padding(.bottom, DesignTokens.Spacing.xxl)
                 }
-                .themedCanvasBackground()
+                .themedCanvasBackground(isTabRoot: true)
                 .refreshable {
                     if isScalpMode {
                         await coordinator.scanScalpMarkets()
@@ -926,7 +952,8 @@ public struct SignalsTabView: View {
                 }
             }
             .navigationTitle(isSelecting ? "Select (\(selectedFingerprints.count))" : (isScalpMode ? "Scalp Desk" : "Confluence"))
-            .navigationBarTitleDisplayMode(.large)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.hidden, for: .navigationBar)
             .searchable(
                 text: $searchQuery,
                 placement: .navigationBarDrawer(displayMode: .automatic),
@@ -1033,6 +1060,7 @@ public struct SignalsTabView: View {
                 FullScreenChartSheet(signal: sig, palette: palette, coordinator: coordinator)
                     .environment(\.designTheme, theme)
                     .environment(\.confluencePalette, palette)
+                    .preferredColorScheme(.dark)
             }
             .sheet(item: $quickChartAsset) { asset in
                 FullScreenChartSheet(
@@ -1044,6 +1072,7 @@ public struct SignalsTabView: View {
                 )
                 .environment(\.designTheme, theme)
                 .environment(\.confluencePalette, palette)
+                .preferredColorScheme(.dark)
             }
             .sheet(item: $sizerSignal) { sig in
                 if let lv = coordinator.settings.displayLevels(for: sig) ?? sig.levels {
@@ -1054,6 +1083,7 @@ public struct SignalsTabView: View {
                         palette: palette
                     )
                     .environment(\.designTheme, theme)
+                    .sapphireSheetBackdrop()
                 }
             }
             .sheet(item: $orderFlowPayload) { payload in
@@ -1064,6 +1094,7 @@ public struct SignalsTabView: View {
                     useUTCTimeZone: coordinator.settings.payload.useUTCTimeZone
                 )
                 .environment(\.designTheme, theme)
+                .sapphireSheetBackdrop()
             }
             .sheet(item: $glossaryQuery) { q in
                 NavigationStack {
@@ -1075,6 +1106,7 @@ public struct SignalsTabView: View {
                         }
                 }
                 .environment(\.designTheme, theme)
+                .sapphireSheetBackdrop()
             }
             .task(id: isTabActive) {
                 guard isTabActive else { return }
@@ -1174,61 +1206,58 @@ public struct SignalsTabView: View {
     // MARK: - 0. Signals | Scalp Desk Switcher (5-Tab Layout Intact)
 
     private var deskModeSwitcher: some View {
-        HStack(spacing: DesignTokens.Spacing.xxs) {
-            ForEach(SignalsDeskMode.allCases) { mode in
-                let isSelected = (deskMode == mode)
-                let iconName = (mode == .scalpDesk) ? "bolt.fill" : "dot.radiowaves.left.and.right"
-                Button {
-                    guard deskMode != mode else { return }
-                    let apply = {
-                        if mode == .scalpDesk && isSelecting {
-                            exitSelectionMode()
+        SapphireGlassContainer(spacing: DesignTokens.Spacing.xxs) {
+            HStack(spacing: DesignTokens.Spacing.xxs) {
+                ForEach(SignalsDeskMode.allCases) { mode in
+                    let isSelected = (deskMode == mode)
+                    let iconName = (mode == .scalpDesk) ? "bolt.fill" : "dot.radiowaves.left.and.right"
+                    Button {
+                        guard deskMode != mode else { return }
+                        let apply = {
+                            if mode == .scalpDesk && isSelecting {
+                                exitSelectionMode()
+                            }
+                            deskMode = mode
                         }
-                        deskMode = mode
-                    }
-                    if reduceMotion {
-                        apply()
-                    } else {
-                        withAnimation(DesignTokens.Motion.standard) { apply() }
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: iconName)
-                            .font(DesignTokens.Typography.caption.weight(.bold))
-                        Text(mode.rawValue)
-                            .font(DesignTokens.Typography.secondary.weight(isSelected ? .bold : .medium))
-                            .lineLimit(1)
-                        if mode == .scalpDesk {
-                            let activeScalps = coordinator.scalpJournalCoordinator.openTrackedSymbols.count
-                            if activeScalps > 0 {
-                                Text("\(activeScalps)")
-                                    .font(DesignTokens.Typography.caption.weight(.bold).monospacedDigit())
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(
-                                        (isSelected ? theme.onAccent : theme.accent).opacity(0.22),
-                                        in: Capsule()
-                                    )
+                        if reduceMotion {
+                            apply()
+                        } else {
+                            withAnimation(DesignTokens.Motion.standard) { apply() }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: iconName)
+                                .font(DesignTokens.Typography.caption.weight(.bold))
+                            Text(mode.rawValue)
+                                .font(DesignTokens.Typography.secondary.weight(isSelected ? .bold : .medium))
+                                .lineLimit(1)
+                            if mode == .scalpDesk {
+                                let activeScalps = coordinator.scalpJournalCoordinator.openTrackedSymbols.count
+                                if activeScalps > 0 {
+                                    Text("\(activeScalps)")
+                                        .font(DesignTokens.Typography.caption.weight(.bold).monospacedDigit())
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(
+                                            Color.white.opacity(isSelected ? 0.24 : 0.14),
+                                            in: Capsule()
+                                        )
+                                }
                             }
                         }
+                        .foregroundStyle(isSelected ? .white : theme.textSecondary)
+                        .frame(maxWidth: .infinity, minHeight: 38)
+                        .sapphireActivePill(isSelected: isSelected)
+                        .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                        .contentShape(Rectangle())
                     }
-                    .foregroundStyle(isSelected ? theme.onAccent : theme.textSecondary)
-                    .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.controlVisualHeight)
-                    .background {
-                        if isSelected {
-                            RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
-                                .fill(theme.accent)
-                        }
-                    }
-                    .frame(minHeight: DesignTokens.Spacing.minHitTarget)
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
+            .padding(DesignTokens.Spacing.xxs)
+            .liquidGlassControl(.regular, in: Capsule(), interactive: false)
         }
-        .padding(DesignTokens.Spacing.xxs)
-        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.inner)
     }
 
     // MARK: - 1. Watchlist Ticker Strip
@@ -1266,131 +1295,154 @@ public struct SignalsTabView: View {
         }
 
         return VStack(spacing: DesignTokens.Spacing.sm) {
-            // Timeframe Selector Bar (44pt targets, solid semantic surface)
-            HStack(spacing: DesignTokens.Spacing.xxs) {
-                ForEach(Timeframe.allCases, id: \.self) { tf in
-                    let isSelected = (coordinator.settings.payload.entryTimeframe == tf)
-                    Button {
-                        guard coordinator.settings.payload.entryTimeframe != tf else { return }
-                        coordinator.handleEntryTimeframeChanged(to: tf)
-                    } label: {
-                        Text(tf.displayLabel)
-                            .font(DesignTokens.Typography.compactValue.weight(isSelected ? .semibold : .medium))
-                            .foregroundStyle(isSelected ? theme.onAccent : theme.textSecondary)
-                            .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.controlVisualHeight)
-                            .background {
-                                if isSelected {
-                                    RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
-                                        .fill(theme.accent)
-                                }
-                            }
-                            .frame(minHeight: DesignTokens.Spacing.minHitTarget)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-                }
-            }
-            .padding(DesignTokens.Spacing.xxs)
-            .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.inner)
-
-            // Native Segmented Category Picker
-            Picker("Signal Category", selection: $feedFilter) {
-                ForEach(visibleFilterCases) { f in
-                    let count = countFor(f)
-                    Text(count > 0 ? "\(f.chipLabel) (\(count))" : f.chipLabel)
-                        .tag(f)
-                }
-            }
-            .pickerStyle(.segmented)
-
-            // Compact Horizontal Filter Chips (all ≥ 44pt height)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: DesignTokens.Spacing.xs) {
-                    Menu {
-                        ForEach(SignalFeedSortOrder.allCases) { option in
-                            Button {
-                                sortOrderRawValue = option.rawValue
-                            } label: {
-                                if sortOrder == option {
-                                    Label(option.displayLabel, systemImage: "checkmark")
-                                } else {
-                                    Label(option.displayLabel, systemImage: option.iconName)
-                                }
-                            }
-                        }
-                    } label: {
-                        filterChipLabel(
-                            title: sortOrder.shortChipLabel,
-                            icon: sortOrder.iconName,
-                            isActive: sortOrder == .validity
-                        )
-                    }
-                    .accessibilityLabel("Sort signals: \(sortOrder.displayLabel)")
-
-                    Button {
-                        if reduceMotion {
-                            activeOnly.toggle()
-                        } else {
-                            withAnimation(DesignTokens.Motion.quick) {
-                                activeOnly.toggle()
-                            }
-                        }
-                    } label: {
-                        filterChipLabel(
-                            title: activeOnly && hiddenInvalidCount > 0 ? "Active (\(hiddenInvalidCount) hidden)" : "Active Only",
-                            icon: activeOnly ? "checkmark.circle.fill" : "circle",
-                            isActive: activeOnly
-                        )
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        if reduceMotion {
-                            groupByPair.toggle()
-                        } else {
-                            withAnimation(DesignTokens.Motion.quick) {
-                                groupByPair.toggle()
-                            }
-                        }
-                    } label: {
-                        filterChipLabel(
-                            title: "Group by Pair",
-                            icon: groupByPair ? "rectangle.stack.fill" : "rectangle.stack",
-                            isActive: groupByPair
-                        )
-                    }
-                    .buttonStyle(.plain)
-
-                    Menu {
+            // Timeframe Selector Bar (Floating Glass Capsule + Glowing Sapphire Active Pill)
+            SapphireGlassContainer(spacing: DesignTokens.Spacing.xxs) {
+                HStack(spacing: DesignTokens.Spacing.xxs) {
+                    ForEach(Timeframe.allCases, id: \.self) { tf in
+                        let isSelected = (coordinator.settings.payload.entryTimeframe == tf)
                         Button {
-                            selectedMarket = nil
+                            guard coordinator.settings.payload.entryTimeframe != tf else { return }
+                            coordinator.handleEntryTimeframeChanged(to: tf)
                         } label: {
-                            if selectedMarket == nil {
-                                Label("All Markets", systemImage: "checkmark")
-                            } else {
-                                Text("All Markets")
-                            }
+                            Text(tf.displayLabel)
+                                .font(DesignTokens.Typography.secondary.weight(isSelected ? .bold : .medium).monospacedDigit())
+                                .foregroundStyle(isSelected ? .white : theme.textSecondary)
+                                .frame(maxWidth: .infinity, minHeight: 36)
+                                .sapphireActivePill(isSelected: isSelected)
+                                .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                                .contentShape(Rectangle())
                         }
-                        ForEach(MarketClass.allCases, id: \.self) { market in
-                            Button {
-                                selectedMarket = market
-                            } label: {
-                                if selectedMarket == market {
-                                    Label(market.displayName, systemImage: "checkmark")
-                                } else {
-                                    Text(market.displayName)
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    }
+                }
+                .padding(DesignTokens.Spacing.xxs)
+                .liquidGlassControl(.regular, in: Capsule(), interactive: false)
+            }
+
+            // Strong / Traps (+ optional Weak) Toggle Capsule matching signals.PNG
+            SapphireGlassContainer(spacing: DesignTokens.Spacing.xxs) {
+                HStack(spacing: DesignTokens.Spacing.xxs) {
+                    ForEach(visibleFilterCases) { f in
+                        let isSelected = (feedFilter == f)
+                        let count = countFor(f)
+                        Button {
+                            guard feedFilter != f else { return }
+                            if reduceMotion {
+                                feedFilter = f
+                            } else {
+                                withAnimation(DesignTokens.Motion.quick) {
+                                    feedFilter = f
                                 }
                             }
+                        } label: {
+                            Text(count > 0 ? "\(f.chipLabel) (\(count))" : f.chipLabel)
+                                .font(DesignTokens.Typography.secondary.weight(isSelected ? .bold : .medium).monospacedDigit())
+                                .foregroundStyle(isSelected ? .white : theme.textSecondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .frame(maxWidth: .infinity, minHeight: 36)
+                                .sapphireActivePill(isSelected: isSelected)
+                                .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                                .contentShape(Rectangle())
                         }
-                    } label: {
-                        filterChipLabel(
-                            title: selectedMarket?.displayName ?? "All Markets",
-                            icon: "line.3.horizontal.decrease.circle",
-                            isActive: selectedMarket != nil
-                        )
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
-                    .accessibilityLabel("Filter by market class")
+                }
+                .padding(DesignTokens.Spacing.xxs)
+                .liquidGlassControl(.regular, in: Capsule(), interactive: false)
+            }
+
+            // Compact Horizontal Filter Chips (Floating Liquid Glass Capsules, all ≥ 44pt height)
+            ScrollView(.horizontal, showsIndicators: false) {
+                SapphireGlassContainer(spacing: DesignTokens.Spacing.xs) {
+                    HStack(spacing: DesignTokens.Spacing.xs) {
+                        Menu {
+                            ForEach(SignalFeedSortOrder.allCases) { option in
+                                Button {
+                                    sortOrderRawValue = option.rawValue
+                                } label: {
+                                    if sortOrder == option {
+                                        Label(option.displayLabel, systemImage: "checkmark")
+                                    } else {
+                                        Label(option.displayLabel, systemImage: option.iconName)
+                                    }
+                                }
+                            }
+                        } label: {
+                            filterChipLabel(
+                                title: sortOrder.shortChipLabel,
+                                icon: sortOrder.iconName,
+                                isActive: sortOrder == .validity
+                            )
+                        }
+                        .accessibilityLabel("Sort signals: \(sortOrder.displayLabel)")
+
+                        Button {
+                            if reduceMotion {
+                                activeOnly.toggle()
+                            } else {
+                                withAnimation(DesignTokens.Motion.quick) {
+                                    activeOnly.toggle()
+                                }
+                            }
+                        } label: {
+                            filterChipLabel(
+                                title: activeOnly && hiddenInvalidCount > 0 ? "Active (\(hiddenInvalidCount) hidden)" : "Active Only",
+                                icon: activeOnly ? "checkmark.circle.fill" : "circle",
+                                isActive: activeOnly
+                            )
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            if reduceMotion {
+                                groupByPair.toggle()
+                            } else {
+                                withAnimation(DesignTokens.Motion.quick) {
+                                    groupByPair.toggle()
+                                }
+                            }
+                        } label: {
+                            filterChipLabel(
+                                title: "Group by Pair",
+                                icon: groupByPair ? "rectangle.stack.fill" : "rectangle.stack",
+                                isActive: groupByPair
+                            )
+                        }
+                        .buttonStyle(.plain)
+
+                        Menu {
+                            Button {
+                                selectedMarket = nil
+                            } label: {
+                                if selectedMarket == nil {
+                                    Label("All Markets", systemImage: "checkmark")
+                                } else {
+                                    Text("All Markets")
+                                }
+                            }
+                            ForEach(MarketClass.allCases, id: \.self) { market in
+                                Button {
+                                    selectedMarket = market
+                                } label: {
+                                    if selectedMarket == market {
+                                        Label(market.displayName, systemImage: "checkmark")
+                                    } else {
+                                        Text(market.displayName)
+                                    }
+                                }
+                            }
+                        } label: {
+                            filterChipLabel(
+                                title: selectedMarket?.displayName ?? "All Markets",
+                                icon: "slider.horizontal.3",
+                                isActive: selectedMarket != nil
+                            )
+                        }
+                        .accessibilityLabel("Filter by market class")
+                    }
                 }
             }
         }
@@ -1399,9 +1451,19 @@ public struct SignalsTabView: View {
     private func filterChipLabel(title: String, icon: String, isActive: Bool) -> some View {
         Label(title, systemImage: icon)
             .font(DesignTokens.Typography.caption.weight(.semibold).monospacedDigit())
-            .foregroundStyle(isActive ? theme.onAccent : theme.textSecondary)
+            .foregroundStyle(isActive ? .white : theme.textSecondary)
             .lineLimit(1)
-            .compactPillChrome(fill: isActive ? theme.accent : theme.surface)
+            .padding(.horizontal, DesignTokens.Spacing.md)
+            .frame(minHeight: 34)
+            .sapphireActivePill(isSelected: isActive)
+            .background {
+                if !isActive {
+                    Capsule().fill(Color.clear)
+                }
+            }
+            .modifier(SignalsChipGlassModifier(isActive: isActive))
+            .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+            .contentShape(Rectangle())
     }
 
     // MARK: - 3. Contextual Banners (Error, Macro, Crisis, Exposure)
@@ -1950,6 +2012,18 @@ public struct SignalsTabView: View {
             if coordinator.highlightedSignalFingerprint == fp {
                 coordinator.highlightedSignalFingerprint = nil
             }
+        }
+    }
+}
+
+private struct SignalsChipGlassModifier: ViewModifier {
+    let isActive: Bool
+
+    func body(content: Content) -> some View {
+        if isActive {
+            content
+        } else {
+            content.liquidGlassControl(.regular, interactive: true)
         }
     }
 }

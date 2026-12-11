@@ -319,14 +319,9 @@ public struct ScalpDeskView: View {
                                             .font(DesignTokens.Typography.caption.weight(isSelected ? .bold : .medium))
                                             .lineLimit(1)
                                     }
-                                    .foregroundStyle(isSelected ? theme.onAccent : theme.textSecondary)
+                                    .foregroundStyle(isSelected ? .white : theme.textSecondary)
                                     .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.controlVisualHeight)
-                                    .background {
-                                        if isSelected {
-                                            RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
-                                                .fill(theme.accent)
-                                        }
-                                    }
+                                    .sapphireActivePill(isSelected: isSelected)
                                     .frame(minHeight: DesignTokens.Spacing.minHitTarget)
                                     .contentShape(Rectangle())
                                 }
@@ -335,10 +330,8 @@ public struct ScalpDeskView: View {
                             }
                         }
                         .padding(DesignTokens.Spacing.xxs)
-                        .background(
-                            theme.surfaceElevated,
-                            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.inner, style: .continuous)
-                        )
+                        .background(theme.traySurface, in: Capsule())
+                        .overlay(Capsule().strokeBorder(theme.hairline, lineWidth: 0.75))
                     }
 
                     if scanMode == .singlePair {
@@ -365,11 +358,13 @@ public struct ScalpDeskView: View {
                             HStack(spacing: DesignTokens.Spacing.sm) {
                                 Image(systemName: "bolt.circle.fill")
                                     .font(.subheadline)
-                                    .foregroundStyle(theme.accent)
+                                    .foregroundStyle(theme.accentGlow)
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(selectedAsset.symbol)
                                         .font(DesignTokens.Typography.primaryLabel)
                                         .foregroundStyle(theme.textPrimary)
+                                        .lineLimit(2)
+                                        .fixedSize(horizontal: false, vertical: true)
                                     Text("\(selectedAsset.displayName) · \(selectedAsset.marketClass.displayName)")
                                         .font(DesignTokens.Typography.caption)
                                         .foregroundStyle(theme.textSecondary)
@@ -378,20 +373,20 @@ public struct ScalpDeskView: View {
                                 Spacer(minLength: DesignTokens.Spacing.xs)
                                 Text("Change")
                                     .font(DesignTokens.Typography.caption.weight(.semibold))
-                                    .foregroundStyle(theme.accent)
+                                    .foregroundStyle(theme.accentGlow)
                                 Image(systemName: "chevron.up.chevron.down")
                                     .font(DesignTokens.Typography.caption.weight(.semibold))
-                                    .foregroundStyle(theme.accent)
+                                    .foregroundStyle(theme.accentGlow)
                             }
                             .padding(.horizontal, DesignTokens.Spacing.sm)
                             .frame(minHeight: DesignTokens.Spacing.minHitTarget)
                             .background(
-                                theme.surfaceElevated,
+                                theme.traySurface,
                                 in: RoundedRectangle(cornerRadius: DesignTokens.Radius.inner, style: .continuous)
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: DesignTokens.Radius.inner, style: .continuous)
-                                    .strokeBorder(theme.accent.opacity(0.28), lineWidth: 0.75)
+                                    .strokeBorder(theme.hairline, lineWidth: 0.75)
                             )
                         }
                         .accessibilityLabel("Select scalp pair, currently \(selectedAsset.symbol)")
@@ -423,14 +418,9 @@ public struct ScalpDeskView: View {
                             } label: {
                                 Text(tf.displayLabel)
                                     .font(DesignTokens.Typography.primaryValue.weight(isSelected ? .bold : .medium))
-                                    .foregroundStyle(isSelected ? theme.onAccent : theme.textSecondary)
+                                    .foregroundStyle(isSelected ? .white : theme.textSecondary)
                                     .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.controlVisualHeight)
-                                    .background {
-                                        if isSelected {
-                                            RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
-                                                .fill(theme.accent)
-                                        }
-                                    }
+                                    .sapphireActivePill(isSelected: isSelected)
                                     .frame(minHeight: DesignTokens.Spacing.minHitTarget)
                                     .contentShape(Rectangle())
                             }
@@ -439,10 +429,8 @@ public struct ScalpDeskView: View {
                         }
                     }
                     .padding(DesignTokens.Spacing.xxs)
-                    .background(
-                        theme.surfaceElevated,
-                        in: RoundedRectangle(cornerRadius: DesignTokens.Radius.inner, style: .continuous)
-                    )
+                    .background(theme.traySurface, in: Capsule())
+                    .overlay(Capsule().strokeBorder(theme.hairline, lineWidth: 0.75))
                 }
 
                 // Scalp HTF Bias Bar (5m | 15m | 30m | 1H) with strict HTF > Entry + Recommended Hint
@@ -462,10 +450,10 @@ public struct ScalpDeskView: View {
                                 systemImage: isUsingRecHTF ? "checkmark.circle.fill" : "sparkles"
                             )
                             .font(DesignTokens.Typography.caption.weight(.semibold))
-                            .foregroundStyle(isUsingRecHTF ? theme.positive : theme.accent)
+                            .foregroundStyle(isUsingRecHTF ? theme.positive : theme.accentGlow)
                             .padding(.horizontal, DesignTokens.Spacing.xs)
                             .padding(.vertical, 2)
-                            .background((isUsingRecHTF ? theme.positive : theme.accent).opacity(0.12), in: Capsule())
+                            .background((isUsingRecHTF ? theme.positive : theme.accent).opacity(0.14), in: Capsule())
                         }
                         .buttonStyle(.plain)
                         .disabled(isUsingRecHTF)
@@ -486,23 +474,18 @@ public struct ScalpDeskView: View {
                                         .font(DesignTokens.Typography.compactValue.weight(isSelected ? .bold : .medium))
                                     if isRecommended && !isSelected && isAllowed {
                                         Circle()
-                                            .fill(theme.accent)
+                                            .fill(theme.accentGlow)
                                             .frame(width: 4, height: 4)
                                             .accessibilityHidden(true)
                                     }
                                 }
                                 .foregroundStyle(
                                     isSelected
-                                        ? theme.onAccent
+                                        ? .white
                                         : (isAllowed ? theme.textSecondary : theme.textTertiary.opacity(0.42))
                                 )
                                 .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.controlVisualHeight)
-                                .background {
-                                    if isSelected {
-                                        RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
-                                            .fill(theme.accent)
-                                    }
-                                }
+                                .sapphireActivePill(isSelected: isSelected)
                                 .frame(minHeight: DesignTokens.Spacing.minHitTarget)
                                 .contentShape(Rectangle())
                             }
@@ -512,10 +495,8 @@ public struct ScalpDeskView: View {
                         }
                     }
                     .padding(DesignTokens.Spacing.xxs)
-                    .background(
-                        theme.surfaceElevated,
-                        in: RoundedRectangle(cornerRadius: DesignTokens.Radius.inner, style: .continuous)
-                    )
+                    .background(theme.traySurface, in: Capsule())
+                    .overlay(Capsule().strokeBorder(theme.hairline, lineWidth: 0.75))
                 }
 
                 // Dominant Primary Execution Action
@@ -797,19 +778,23 @@ public struct ScalpDeskView: View {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
                 // Cluster 1: Identity + Direction + TF/HTF + Live Price + Score
                 HStack(alignment: .center, spacing: DesignTokens.Spacing.xs) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: DesignTokens.Spacing.xs) {
-                            Text(sig.symbol)
-                                .font(DesignTokens.Typography.sectionTitle)
-                                .foregroundStyle(theme.textPrimary)
-                                .lineLimit(1)
+                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                        Text(sig.symbol)
+                            .font(DesignTokens.Typography.sectionTitle.weight(.bold))
+                            .foregroundStyle(theme.textPrimary)
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.82)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .layoutPriority(2)
 
+                        HStack(spacing: DesignTokens.Spacing.xs) {
                             Label(sig.direction.rawValue.uppercased(), systemImage: dirIcon)
                                 .font(DesignTokens.Typography.caption.weight(.heavy))
                                 .foregroundStyle(dirColor)
                                 .padding(.horizontal, DesignTokens.Spacing.xs)
                                 .padding(.vertical, 2)
-                                .background(dirColor.opacity(0.15), in: Capsule())
+                                .background(dirColor.opacity(0.16), in: Capsule())
+                                .fixedSize(horizontal: true, vertical: false)
 
                             Text("\(sig.timeframe.displayLabel)/\(sig.htfTimeframe.displayLabel)")
                                 .font(DesignTokens.Typography.compactValue.weight(.semibold))

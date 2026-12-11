@@ -640,6 +640,7 @@ public struct SignalCardView: View {
             )
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
+            .sapphireSheetBackdrop()
         }
     }
 
@@ -655,87 +656,99 @@ public struct SignalCardView: View {
     // MARK: - Hero Row (Pair Identity + Data Point 1: Live Price + Data Point 2: Score)
 
     private var heroIdentityRow: some View {
-        let content = Group {
-            HStack(alignment: .center, spacing: DesignTokens.Spacing.xs) {
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(directionColor)
-                    .frame(width: 3, height: 34)
-                    .accessibilityHidden(true)
+        let leftIdentity = HStack(alignment: .top, spacing: DesignTokens.Spacing.xs) {
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                .fill(directionColor)
+                .frame(width: 3, height: 42)
+                .padding(.top, 2)
+                .accessibilityHidden(true)
 
-                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
-                    HStack(alignment: .center, spacing: DesignTokens.Spacing.xs) {
-                        Text(signal.symbol)
-                            .font(theme.heroTitleFont)
-                            .foregroundStyle(theme.textPrimary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                // Pair name gets dedicated top line with high layout priority so it NEVER truncates with "..."
+                Text(signal.symbol)
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(theme.textPrimary)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.82)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .layoutPriority(2)
 
-                        Label(signal.direction.rawValue.uppercased(), systemImage: directionIcon)
-                            .font(DesignTokens.Typography.caption.weight(.bold))
-                            .foregroundStyle(directionColor)
+                HStack(alignment: .center, spacing: DesignTokens.Spacing.xs) {
+                    Label(signal.direction.rawValue.uppercased(), systemImage: directionIcon)
+                        .font(DesignTokens.Typography.caption.weight(.bold))
+                        .foregroundStyle(directionColor)
+                        .padding(.horizontal, DesignTokens.Spacing.xs)
+                        .padding(.vertical, 3)
+                        .background(directionColor.opacity(0.16), in: Capsule())
+                        .overlay(Capsule().strokeBorder(directionColor.opacity(0.36), lineWidth: 0.75))
+                        .fixedSize(horizontal: true, vertical: false)
+
+                    if groupedTimeframeOptions.count <= 1 {
+                        Text(signal.timeframe.displayLabel)
+                            .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                            .foregroundStyle(theme.textSecondary)
                             .padding(.horizontal, DesignTokens.Spacing.xs)
                             .padding(.vertical, 3)
-                            .background(directionColor.opacity(0.14), in: Capsule())
-                            .overlay(Capsule().strokeBorder(directionColor.opacity(0.28), lineWidth: 0.5))
+                            .background(theme.traySurface, in: Capsule())
+                            .overlay(Capsule().strokeBorder(theme.hairline, lineWidth: 0.6))
                             .fixedSize(horizontal: true, vertical: false)
-
-                        if groupedTimeframeOptions.count <= 1 {
-                            Text(signal.timeframe.displayLabel)
-                                .font(DesignTokens.Typography.compactValue.weight(.semibold))
-                                .foregroundStyle(theme.textSecondary)
-                                .padding(.horizontal, DesignTokens.Spacing.xs)
-                                .padding(.vertical, 3)
-                                .background(theme.surfaceElevated, in: Capsule())
-                                .fixedSize(horizontal: true, vertical: false)
-                        }
                     }
-
-                    // Data Point 1: Live Price (isolated leaf view)
-                    SignalLivePriceLeafView(
-                        symbol: signal.symbol,
-                        marketClass: signal.marketClass,
-                        referencePrice: activeLevels?.entryMid ?? signal.recentCandles.last.map { $0.close + effectivePriceOffset },
-                        priceOffset: effectivePriceOffset,
-                        livePriceService: livePriceService
-                    )
                 }
-            }
 
-            Spacer(minLength: DesignTokens.Spacing.xs)
-
-            // Data Point 2: Confluence Score Readout Badge
-            VStack(alignment: .trailing, spacing: 2) {
-                Text("\(Int(signal.confidencePercent.rounded()))")
-                    .font(.system(.title3, design: theme.headerFontDesign, weight: .bold).monospacedDigit())
-                    .foregroundStyle(scoreColor)
-                    .lineLimit(1)
-                Text(signal.tier.displayName)
-                    .font(DesignTokens.Typography.caption.weight(.medium))
-                    .foregroundStyle(theme.textSecondary)
-                    .lineLimit(1)
+                // Data Point 1: Live Price (isolated leaf view)
+                SignalLivePriceLeafView(
+                    symbol: signal.symbol,
+                    marketClass: signal.marketClass,
+                    referencePrice: activeLevels?.entryMid ?? signal.recentCandles.last.map { $0.close + effectivePriceOffset },
+                    priceOffset: effectivePriceOffset,
+                    livePriceService: livePriceService
+                )
             }
-            .padding(.horizontal, DesignTokens.Spacing.xs)
-            .padding(.vertical, DesignTokens.Spacing.xxs)
-            .background(
-                scoreColor.opacity(theme.isLight ? 0.08 : 0.12),
-                in: RoundedRectangle(cornerRadius: theme.controlRadius, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: theme.controlRadius, style: .continuous)
-                    .strokeBorder(scoreColor.opacity(0.24), lineWidth: 0.6)
-            )
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("Confluence score \(Int(signal.confidencePercent.rounded())) out of 100, \(signal.tier.displayName)")
         }
+
+        let scoreBox = VStack(alignment: .trailing, spacing: 2) {
+            Text("\(Int(signal.confidencePercent.rounded()))")
+                .font(.title2.weight(.bold).monospacedDigit())
+                .foregroundStyle(scoreColor)
+                .lineLimit(1)
+            Text(signal.tier.displayName)
+                .font(DesignTokens.Typography.caption.weight(.medium))
+                .foregroundStyle(theme.textSecondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+        .padding(.horizontal, DesignTokens.Spacing.md)
+        .padding(.vertical, DesignTokens.Spacing.xs)
+        .background(
+            theme.traySurface,
+            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.inner, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.inner, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.34), scoreColor.opacity(0.42), Color.white.opacity(0.14)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.85
+                )
+        )
+        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Confluence score \(Int(signal.confidencePercent.rounded())) out of 100, \(signal.tier.displayName)")
 
         return Group {
             if dynamicTypeSize.isAccessibilitySize {
                 VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                    content
+                    leftIdentity
+                    scoreBox
                 }
             } else {
                 HStack(alignment: .center, spacing: DesignTokens.Spacing.xs) {
-                    content
+                    leftIdentity
+                    Spacer(minLength: DesignTokens.Spacing.xs)
+                    scoreBox
                 }
             }
         }
@@ -752,8 +765,17 @@ public struct SignalCardView: View {
                     } label: {
                         Text(option.timeframe.displayLabel)
                             .font(DesignTokens.Typography.compactValue)
-                            .foregroundStyle(option.isSelected ? theme.onAccent : theme.textSecondary)
-                            .compactPillChrome(fill: option.isSelected ? theme.accent : theme.surfaceElevated)
+                            .foregroundStyle(option.isSelected ? .white : theme.textSecondary)
+                            .padding(.horizontal, DesignTokens.Spacing.md)
+                            .frame(minHeight: DesignTokens.Spacing.controlVisualHeight)
+                            .sapphireActivePill(isSelected: option.isSelected)
+                            .background {
+                                if !option.isSelected {
+                                    Capsule().fill(theme.traySurface)
+                                }
+                            }
+                            .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(option.isSelected ? .isSelected : [])
@@ -769,23 +791,23 @@ public struct SignalCardView: View {
         let slText = PriceFormatHelper.format(levels.stopLoss, decimals: decimals)
         let tp1Text = PriceFormatHelper.format(levels.tp1, decimals: decimals)
         let rrText = "1:\(String(format: "%.1f", levels.riskRewardRatio))"
-        let stripShape = RoundedRectangle(cornerRadius: theme.controlRadius, style: .continuous)
+        let stripShape = RoundedRectangle(cornerRadius: DesignTokens.Radius.inner, style: .continuous)
 
         return HStack(spacing: DesignTokens.Spacing.xs) {
             levelMetricColumn(label: "ENTRY", value: entryText, valueColor: theme.textPrimary)
             Divider()
-                .frame(height: 24)
+                .frame(height: 26)
                 .overlay(theme.hairline)
             levelMetricColumn(label: "STOP", value: slText, valueColor: theme.negative)
             Divider()
-                .frame(height: 24)
+                .frame(height: 26)
                 .overlay(theme.hairline)
             levelMetricColumn(label: "TP1 · \(rrText)", value: tp1Text, valueColor: theme.positive)
         }
-        .padding(.horizontal, DesignTokens.Spacing.sm)
+        .padding(.horizontal, DesignTokens.Spacing.md)
         .padding(.vertical, DesignTokens.Spacing.sm)
-        .background(theme.surfaceElevated, in: stripShape)
-        .overlay(stripShape.strokeBorder(theme.hairline, lineWidth: 0.6))
+        .background(theme.traySurface, in: stripShape)
+        .overlay(stripShape.strokeBorder(theme.hairline, lineWidth: 0.75))
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Entry \(entryText), Stop loss \(slText), Target 1 \(tp1Text), risk reward \(rrText)")
     }
@@ -795,29 +817,50 @@ public struct SignalCardView: View {
             Text(label)
                 .font(DesignTokens.Typography.caption.weight(.semibold))
                 .tracking(0.3)
-                .foregroundStyle(theme.textTertiary)
+                .foregroundStyle(theme.textSecondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
             Text(value)
-                .font(DesignTokens.Typography.primaryValue)
+                .font(DesignTokens.Typography.primaryValue.weight(.bold))
                 .foregroundStyle(valueColor)
                 .lineLimit(1)
-                .minimumScaleFactor(0.78)
+                .minimumScaleFactor(0.75)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    // MARK: - Clean 2-Button Action Row (32pt Visible · 44pt Invisible Hit Target)
+    // MARK: - Clean 2-Button Action Row (Capsule Glass-Look Pills · 44pt Hit Target)
 
     private var cardActionRow: some View {
-        HStack(spacing: DesignTokens.Spacing.xs) {
+        HStack(spacing: DesignTokens.Spacing.sm) {
             Button {
                 onOpenChart()
             } label: {
                 Label("Chart", systemImage: "chart.xyaxis.line")
                     .font(DesignTokens.Typography.secondary.weight(.semibold))
-                    .foregroundStyle(theme.accent)
-                    .compactButtonChrome(fill: theme.accentSubtle, cornerRadius: theme.controlRadius, expandWidth: true)
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, minHeight: 38)
+                    .background(
+                        LinearGradient(
+                            colors: [Color(hex: 0x1A315E, opacity: 0.80), Color(hex: 0x0E1D3B, opacity: 0.85)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(0.38), Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.20)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.85
+                            )
+                    )
+                    .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
@@ -826,8 +869,29 @@ public struct SignalCardView: View {
             } label: {
                 Label("Details", systemImage: "doc.text.magnifyingglass")
                     .font(DesignTokens.Typography.secondary.weight(.semibold))
-                    .foregroundStyle(theme.textPrimary)
-                    .compactButtonChrome(fill: theme.surfaceElevated, cornerRadius: theme.controlRadius, expandWidth: true)
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, minHeight: 38)
+                    .background(
+                        LinearGradient(
+                            colors: [Color(hex: 0x1A315E, opacity: 0.80), Color(hex: 0x0E1D3B, opacity: 0.85)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(0.38), Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.20)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.85
+                            )
+                    )
+                    .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }

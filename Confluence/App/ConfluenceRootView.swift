@@ -85,8 +85,10 @@ public struct ConfluenceRootView: View {
             OnboardingFlowView(palette: palette) {
                 coordinator.settings.payload.hasCompletedOnboarding = true
             }
+            .background { SapphireRootBackdropView() }
             .environment(\.designTheme, designTheme)
             .environment(\.confluencePalette, palette)
+            .preferredColorScheme(.dark)
         }
         .alert(
             "Scan not started",
@@ -103,6 +105,7 @@ public struct ConfluenceRootView: View {
             NotificationInboxSheet(coordinator: coordinator, palette: palette)
                 .environment(\.designTheme, designTheme)
                 .environment(\.confluencePalette, palette)
+                .sapphireSheetBackdrop()
         }
         .onChange(of: coordinator.pendingDeepLink, initial: true) { _, link in
             guard let link else { return }
