@@ -143,7 +143,7 @@ public struct DiagnosticsHubView: View {
             }
         }
         .padding(4)
-        .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 24, glowIntensity: 0.10)
+        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
     }
 
     // MARK: - SECTION 2: Trade Forensics (5-Day / 7-Day / 30-Day / All + Antigravity AI Bundle)
@@ -183,7 +183,7 @@ public struct DiagnosticsHubView: View {
                 }
             }
             .padding(4)
-            .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 20, glowIntensity: 0.08)
+            .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
 
             // Single Prominent Export CTA for Antigravity Review + Quick Copy
             VStack(spacing: 8) {
@@ -234,7 +234,7 @@ public struct DiagnosticsHubView: View {
                         .frame(width: 60)
                         .frame(maxHeight: .infinity)
                         .padding(.vertical, 10)
-                        .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 16, glowIntensity: 0.08)
+                        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Copy trade forensics summary")
@@ -283,7 +283,7 @@ public struct DiagnosticsHubView: View {
                 }
                 .padding(24)
                 .frame(maxWidth: .infinity)
-                .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 20, glowIntensity: 0.08)
+                .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
             } else {
                 LazyVStack(spacing: 11) {
                     ForEach(records) { rec in
@@ -337,7 +337,7 @@ public struct DiagnosticsHubView: View {
         .frame(maxWidth: .infinity)
         .padding(.vertical, 10)
         .padding(.horizontal, 6)
-        .sovereignGlassCard(palette: palette, accent: tint, cornerRadius: 14, glowIntensity: 0.10)
+        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.inner, accentBorder: tint.opacity(0.35))
     }
 
     private func tradeForensicsCard(_ rec: TradeForensicsDetailRecord) -> some View {
@@ -459,7 +459,7 @@ public struct DiagnosticsHubView: View {
             }
         }
         .padding(14)
-        .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 18, glowIntensity: 0.08)
+        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
     }
 
     private func forensicsRow(label: String, value: String) -> some View {
@@ -532,7 +532,7 @@ public struct DiagnosticsHubView: View {
                 }
             }
             .padding(4)
-            .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 20, glowIntensity: 0.08)
+            .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
 
             // Single Clean Export System Logs Action + Copy + Clear
             HStack(spacing: 8) {
@@ -585,7 +585,7 @@ public struct DiagnosticsHubView: View {
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(palette.primaryInk)
                         .frame(width: 44, height: 44)
-                        .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 15, glowIntensity: 0.08)
+                        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.inner)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Copy system logs")
@@ -637,7 +637,7 @@ public struct DiagnosticsHubView: View {
                     }
                     .padding(22)
                     .frame(maxWidth: .infinity)
-                    .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 18, glowIntensity: 0.08)
+                    .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
                 } else if !displayedLogs.isEmpty {
                     LazyVStack(spacing: 8) {
                         ForEach(displayedLogs.prefix(120)) { entry in
@@ -660,7 +660,7 @@ public struct DiagnosticsHubView: View {
                 }
                 .padding(22)
                 .frame(maxWidth: .infinity)
-                .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 18, glowIntensity: 0.08)
+                .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
             }
 
             // Collapsible Live Feed Health Check
@@ -734,7 +734,7 @@ public struct DiagnosticsHubView: View {
                 }
             }
             .padding(14)
-            .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 18, glowIntensity: 0.08)
+            .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
 
             // Maintenance Controls
             HStack(spacing: 10) {
@@ -747,7 +747,7 @@ public struct DiagnosticsHubView: View {
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
-                        .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 14, glowIntensity: 0.06)
+                        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.inner)
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(palette.secondaryInk)
@@ -759,7 +759,7 @@ public struct DiagnosticsHubView: View {
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
-                        .sovereignGlassCard(palette: palette, accent: palette.shortCrimson, cornerRadius: 14, glowIntensity: 0.06)
+                        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.inner, accentBorder: palette.shortCrimson.opacity(0.35))
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(palette.shortCrimson)
@@ -821,7 +821,7 @@ public struct DiagnosticsHubView: View {
             }
         }
         .padding(12)
-        .sovereignGlassCard(palette: palette, accent: palette.shortCrimson, cornerRadius: 16, glowIntensity: 0.10)
+        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card, accentBorder: palette.shortCrimson.opacity(0.35))
     }
 
     private func runtimeLogRow(_ entry: DiagnosticLogSnapshot) -> some View {
@@ -857,7 +857,7 @@ public struct DiagnosticsHubView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .sovereignGlassCard(palette: palette, accent: entry.severity == .error ? palette.shortCrimson : nil, cornerRadius: 14, glowIntensity: 0.06)
+        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.inner, accentBorder: entry.severity == .error ? palette.shortCrimson : nil.opacity(0.35))
     }
 
     private func showCopiedToast(_ message: String) {

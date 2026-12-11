@@ -505,7 +505,6 @@ public struct SignalsTabView: View {
     let onSelectTab: (Int) -> Void
 
     @Environment(\.designTheme) private var theme
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var deskMode: SignalsDeskMode = .mainSignals
@@ -1092,21 +1091,7 @@ public struct SignalsTabView: View {
     // MARK: - Native Overflow Toolbar Menu
 
     private func overflowOptionsMenu(visibleCount: Int) -> some View {
-        let isDarkActive = (coordinator.settings.payload.appearanceMode == .dark)
-            || (coordinator.settings.payload.appearanceMode == .system && colorScheme == .dark)
-
-        return Menu {
-            Button {
-                coordinator.settings.toggleDarkLightMode(currentlyDark: isDarkActive)
-            } label: {
-                Label(
-                    isDarkActive ? "Switch to Light Mode" : "Switch to Dark Mode",
-                    systemImage: isDarkActive ? "sun.max.fill" : "moon.fill"
-                )
-            }
-
-            Divider()
-
+        Menu {
             Section("Sort Signals") {
                 ForEach(SignalFeedSortOrder.allCases) { option in
                     Button {

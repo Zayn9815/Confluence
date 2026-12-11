@@ -820,31 +820,20 @@ final class V15M2ServicesTests: XCTestCase {
     @MainActor
     func testPhase6ThemeWCAGAMOLEDAndWebViewMemoryWarningSafety() {
         let dark = ConfluencePalette.resolve(
-            colorScheme: .dark,
-            usePureBlackAMOLED: true,
             useColorBlindSafe: false,
-            themePreset: .champagneObsidian
+            increaseContrast: false
         )
-        XCTAssertTrue(dark.isPureBlackAMOLED)
-        XCTAssertEqual(dark.chart.background.hexString, "#000000")
-        XCTAssertEqual(dark.onDestructiveInk, Color(hex: 0x06080D))
+        XCTAssertFalse(dark.isLight)
+        XCTAssertEqual(dark.chart.bullCandle.hexString, "#22E58A")
+        XCTAssertEqual(dark.chart.bearCandle.hexString, "#FF4D6D")
+        XCTAssertEqual(dark.onDestructiveInk, .white)
 
         let darkCB = ConfluencePalette.resolve(
-            colorScheme: .dark,
-            usePureBlackAMOLED: false,
             useColorBlindSafe: true,
-            themePreset: .champagneObsidian
+            increaseContrast: true
         )
-        XCTAssertEqual(darkCB.onDestructiveInk, Color(hex: 0x06080D))
-
-        let light = ConfluencePalette.resolve(
-            colorScheme: .light,
-            usePureBlackAMOLED: false,
-            useColorBlindSafe: true,
-            themePreset: .opalLiquidGlass
-        )
-        XCTAssertEqual(light.onDestructiveInk, .white)
-        XCTAssertEqual(light.chart.background.hexString, "#F4F7FC")
+        XCTAssertEqual(darkCB.chart.bullCandle.hexString, "#56B4E9")
+        XCTAssertEqual(darkCB.onDestructiveInk, .white)
 
         // Verify memory-warning teardown on TradingViewWebSessionManager is safe when unallocated
         TradingViewWebSessionManager.shared.handleMemoryWarning()

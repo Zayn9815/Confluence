@@ -5,7 +5,6 @@ import SignalEngine
 
 public struct ConfluenceRootView: View {
     @Bindable var coordinator: MarketScannerCoordinator
-    @Environment(\.colorScheme) private var systemScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selectedTab: Int = 0
@@ -14,32 +13,17 @@ public struct ConfluenceRootView: View {
         self.coordinator = coordinator
     }
 
-    private var effectiveColorScheme: ColorScheme {
-        switch coordinator.settings.payload.appearanceMode {
-        case .system: return systemScheme
-        case .dark: return .dark
-        case .light: return .light
-        }
-    }
-
     private var palette: ConfluencePalette {
         ConfluencePalette.resolve(
-            colorScheme: effectiveColorScheme,
-            usePureBlackAMOLED: coordinator.settings.payload.usePureBlackAMOLED,
             useColorBlindSafe: coordinator.settings.payload.useColorBlindSafePalette,
-            increaseContrast: colorSchemeContrast == .increased,
-            themePreset: coordinator.settings.payload.terminalThemePreset,
-            glassIntensity: coordinator.settings.payload.liquidGlassIntensity
+            increaseContrast: colorSchemeContrast == .increased
         )
     }
 
     private var designTheme: DesignTheme {
         DesignTheme.resolve(
-            colorScheme: effectiveColorScheme,
-            pureBlackOLED: coordinator.settings.payload.usePureBlackAMOLED,
             colorBlindSafe: coordinator.settings.payload.useColorBlindSafePalette,
-            increaseContrast: colorSchemeContrast == .increased,
-            themePreset: coordinator.settings.payload.terminalThemePreset
+            increaseContrast: colorSchemeContrast == .increased
         )
     }
 

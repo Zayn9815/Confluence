@@ -22,8 +22,7 @@ public struct MiniCandlestickCanvas: View, Equatable {
         lhs.overlays == rhs.overlays &&
         lhs.candles.count == rhs.candles.count &&
         lhs.candles.last == rhs.candles.last &&
-        lhs.palette.chart == rhs.palette.chart &&
-        lhs.palette.themePreset == rhs.palette.themePreset
+        lhs.palette.chart == rhs.palette.chart
     }
 
     public init(

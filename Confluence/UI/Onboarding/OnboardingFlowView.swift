@@ -19,10 +19,27 @@ public struct OnboardingFlowView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                ConfluenceBrandMark(size: 30, isLight: palette.isLight, showGlow: true)
+            HStack(spacing: DesignTokens.Spacing.sm) {
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(hex: 0x2563EB), Color(hex: 0x0E1B3A)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 34, height: 34)
+                    .overlay {
+                        Image(systemName: "chart.line.uptrend.xyaxis")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.white)
+                    }
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.35), lineWidth: 0.75)
+                    )
                 Text("Confluence")
-                    .font(.system(size: 20, weight: .semibold, design: .serif))
+                    .font(.title3.weight(.bold))
                     .foregroundStyle(palette.primaryInk)
                 Spacer()
             }

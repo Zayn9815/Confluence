@@ -119,11 +119,10 @@ public struct TiltedQuoteMiniCard: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .sovereignGlassCard(
-                palette: palette,
-                accent: accentColor,
-                cornerRadius: 13,
-                glowIntensity: 0.18
+            .contentCardSurface(
+                elevated: false,
+                cornerRadius: DesignTokens.Radius.inner,
+                accentBorder: accentColor.opacity(0.35)
             )
             .rotation3DEffect(
                 .degrees(reduceMotion ? 0 : tiltDegrees),

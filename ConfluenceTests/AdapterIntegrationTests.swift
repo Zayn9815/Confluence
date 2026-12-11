@@ -393,19 +393,19 @@ final class AdapterIntegrationTests: XCTestCase {
 
     @MainActor
     func testAppSettingsBackwardsCompatibleDecodeAndThemeToggle() throws {
-        // Legacy v1.1/v1.3 payload with old ThemePreset + removed Random Subset mode
+        // Legacy v1.1/v1.3 payload with retired theme keys + removed Random Subset mode must decode cleanly
         let legacyJSON = """
         {
           "appearanceMode": "Dark Mode",
           "themePreset": "AMOLED Vault",
+          "terminalThemePreset": "opalLiquidGlass",
+          "liquidGlassIntensity": "immersive",
           "strategySelectionMode": "Random Subset",
           "minimumConfidencePercent": 78.0,
           "minimumRiskReward": 2.5
         }
         """.data(using: .utf8)!
         let decoded = try JSONDecoder().decode(PersistedSettingsPayload.self, from: legacyJSON)
-        XCTAssertEqual(decoded.appearanceMode, .dark)
-        XCTAssertTrue(decoded.usePureBlackAMOLED, "Legacy AMOLED Vault must migrate to usePureBlackAMOLED = true")
         XCTAssertEqual(decoded.enabledStrategies, StrategyID.allSet, "Legacy Random Subset must migrate safely to StrategyID.allSet")
         XCTAssertFalse(decoded.showWeakFilteredSignals, "Weak / Filtered signals must default OFF")
         XCTAssertFalse(decoded.showAdvancedSettings, "Show Advanced Settings must default OFF")
@@ -413,28 +413,15 @@ final class AdapterIntegrationTests: XCTestCase {
         XCTAssertEqual(decoded.levelCalculationMode, .structureATR)
         XCTAssertEqual(decoded.calibrationWinDefinition, .tp1OrTp2)
 
-        // Legacy Porcelain Desk without explicit appearanceMode -> Light Mode + AMOLED false
-        let legacyPorcelainJSON = """
+        // Legacy payload with retired themePreset still decodes cleanly
+        let legacyThemeOnlyJSON = """
         {
           "themePreset": "Porcelain Desk"
         }
         """.data(using: .utf8)!
-        let decodedPorcelain = try JSONDecoder().decode(PersistedSettingsPayload.self, from: legacyPorcelainJSON)
-        XCTAssertEqual(decodedPorcelain.appearanceMode, .light)
-        XCTAssertFalse(decodedPorcelain.usePureBlackAMOLED)
-
-        let settings = AppSettingsStore()
-        let originalPayload = settings.payload
-        defer { settings.payload = originalPayload }
-        settings.payload = decoded
-        // Toggle Dark (AMOLED) -> Light -> Dark (preserves usePureBlackAMOLED = true!)
-        settings.toggleDarkLightMode(currentlyDark: true)
-        XCTAssertEqual(settings.payload.appearanceMode, .light)
-        XCTAssertTrue(settings.payload.usePureBlackAMOLED)
-
-        settings.toggleDarkLightMode(currentlyDark: false)
-        XCTAssertEqual(settings.payload.appearanceMode, .dark)
-        XCTAssertTrue(settings.payload.usePureBlackAMOLED)
+        let decodedLegacy = try JSONDecoder().decode(PersistedSettingsPayload.self, from: legacyThemeOnlyJSON)
+        XCTAssertEqual(decodedLegacy.cardDensity, .standard)
+        XCTAssertFalse(decodedLegacy.useColorBlindSafePalette)
     }
 
     @MainActor

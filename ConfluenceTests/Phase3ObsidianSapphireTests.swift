@@ -4,7 +4,7 @@ import XCTest
 @testable import Confluence
 import SignalEngine
 
-final class Phase3ObsidianSovereignTests: XCTestCase {
+final class Phase3ObsidianSapphireTests: XCTestCase {
 
     func testMarketSentimentSnapshotHonestEmptyAndLiveDirectionalWeighting() {
         // 1. Zero signals -> honest empty state (no fake percentage)
@@ -73,37 +73,22 @@ final class Phase3ObsidianSovereignTests: XCTestCase {
         }
     }
 
-    func testObsidianSovereignPaletteTokensAndBrandEmblemGeometry() {
-        let dark = ConfluencePalette.resolve(colorScheme: .dark, usePureBlackAMOLED: false, themePreset: .champagneObsidian)
+    func testObsidianSapphirePaletteTokens() {
+        let dark = ConfluencePalette.resolve(useColorBlindSafe: false, increaseContrast: false)
         XCTAssertFalse(dark.isLight)
-        XCTAssertEqual(dark.chart.background.hexString, "#040507")
-        XCTAssertEqual(dark.chart.surface.hexString, "#0B0E14")
-        XCTAssertEqual(dark.chart.entry.hexString, "#E6BE68")
-        XCTAssertEqual(dark.chart.bullCandle.hexString, "#10E59B")
-        XCTAssertEqual(dark.chart.bearCandle.hexString, "#F43F5E")
+        XCTAssertEqual(dark.chart.bullCandle.hexString, "#22E58A")
+        XCTAssertEqual(dark.chart.bearCandle.hexString, "#FF4D6D")
+        XCTAssertEqual(dark.chart.trap.hexString, "#FFD147")
 
-        let light = ConfluencePalette.resolve(colorScheme: .light, usePureBlackAMOLED: false, themePreset: .ivoryInstitutional)
-        XCTAssertTrue(light.isLight)
-        XCTAssertEqual(light.chart.background.hexString, "#F5F2EB")
-
-        let emblemPath = ConfluenceEmblemShape().path(in: CGRect(x: 0, y: 0, width: 40, height: 40))
-        XCTAssertFalse(emblemPath.isEmpty)
-
-        let starPath = SovereignFourPointStarShape().path(in: CGRect(x: 0, y: 0, width: 20, height: 20))
-        XCTAssertFalse(starPath.isEmpty)
+        let cb = ConfluencePalette.resolve(useColorBlindSafe: true, increaseContrast: true)
+        XCTAssertFalse(cb.isLight)
+        XCTAssertEqual(cb.chart.bullCandle.hexString, "#56B4E9")
     }
 
     @MainActor
-    func testOpalLiquidGlassThemeHTFHierarchyAndStrongScoreFloor() {
-        let opalLight = ConfluencePalette.resolve(colorScheme: .light, usePureBlackAMOLED: false, themePreset: .opalLiquidGlass)
-        XCTAssertTrue(opalLight.isLight)
-        XCTAssertTrue(opalLight.themePreset.isLiquidGlassModern)
-        XCTAssertEqual(opalLight.chart.background.hexString, "#F4F7FC")
-        XCTAssertEqual(opalLight.chart.entry.hexString, "#4652DF")
-
-        let prismDark = ConfluencePalette.resolve(colorScheme: .dark, usePureBlackAMOLED: false, themePreset: .prismAurora)
-        XCTAssertFalse(prismDark.isLight)
-        XCTAssertEqual(prismDark.chart.background.hexString, "#060812")
+    func testHTFHierarchyAndStrongScoreFloor() {
+        let theme = DesignTheme.resolve(colorBlindSafe: false, increaseContrast: false)
+        XCTAssertFalse(theme.isLight)
 
         // Strict HTF hierarchy (never inverted 4H HTF on 1D entry)
         XCTAssertEqual(AppSettingsStore.effectiveHTFTimeframe(for: .d1, configured: .h4), .d1)

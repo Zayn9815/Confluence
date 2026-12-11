@@ -2,21 +2,6 @@ import Foundation
 import SwiftUI
 import SignalEngine
 
-public enum AppearanceMode: String, Codable, Sendable, CaseIterable, Identifiable {
-    case system = "System"
-    case dark = "Dark Mode"
-    case light = "Light Mode"
-
-    public var id: String { rawValue }
-
-    public var colorScheme: ColorScheme? {
-        switch self {
-        case .system: return nil
-        case .dark: return .dark
-        case .light: return .light
-        }
-    }
-}
 
 public enum CardDensity: String, Codable, Sendable, CaseIterable, Identifiable {
     case standard = "Standard"
@@ -70,10 +55,6 @@ public struct BrokerPriceOffset: Codable, Sendable, Equatable {
 
 public struct PersistedSettingsPayload: Codable, Sendable {
     // Section 1 — Appearance, Accessibility & Time Display
-    public var appearanceMode: AppearanceMode = .light
-    public var usePureBlackAMOLED: Bool = false
-    public var terminalThemePreset: TerminalThemePreset = .opalLiquidGlass
-    public var liquidGlassIntensity: LiquidGlassIntensity = .standard
     public var useColorBlindSafePalette: Bool = false
     public var use24HourTime: Bool = false
     public var useUTCTimeZone: Bool = false
@@ -170,7 +151,7 @@ public struct PersistedSettingsPayload: Codable, Sendable {
     public init() {}
 
     enum CodingKeys: String, CodingKey {
-        case appearanceMode, usePureBlackAMOLED, terminalThemePreset, liquidGlassIntensity, useColorBlindSafePalette, use24HourTime, useUTCTimeZone
+        case useColorBlindSafePalette, use24HourTime, useUTCTimeZone
         case cardDensity, showMiniCharts, showAdvancedSettings, hasCompletedOnboarding
         case inAppSignalSoundEnabled, pushNotificationSoundEnabled, soundPreset
         case trapAlertSoundEnabled, preNewsCountdownSoundEnabled, newsReleaseImpactSoundEnabled
@@ -196,8 +177,6 @@ public struct PersistedSettingsPayload: Codable, Sendable {
     }
 
     private enum LegacyCodingKeys: String, CodingKey {
-        case themePreset
-        case lastDarkThemePreset
         case enabledStrategyGroups
         case strategySelectionMode
         case selectedStrategyConcepts
@@ -223,26 +202,6 @@ public struct PersistedSettingsPayload: Codable, Sendable {
         let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
         let d = PersistedSettingsPayload()
 
-        let decodedMode = try? c.decodeIfPresent(AppearanceMode.self, forKey: .appearanceMode)
-        let legacyPreset = try? legacy.decodeIfPresent(String.self, forKey: .themePreset)
-        let legacyDarkPreset = try? legacy.decodeIfPresent(String.self, forKey: .lastDarkThemePreset)
-
-        if let mode = decodedMode {
-            appearanceMode = mode
-        } else if legacyPreset == "Porcelain Desk" {
-            appearanceMode = .light
-        } else {
-            appearanceMode = d.appearanceMode
-        }
-
-        if let explicitAMOLED = try? c.decodeIfPresent(Bool.self, forKey: .usePureBlackAMOLED) {
-            usePureBlackAMOLED = explicitAMOLED
-        } else {
-            usePureBlackAMOLED = (legacyPreset == "AMOLED Vault" || legacyDarkPreset == "AMOLED Vault")
-        }
-
-        terminalThemePreset = (try? c.decodeIfPresent(TerminalThemePreset.self, forKey: .terminalThemePreset)) ?? d.terminalThemePreset
-        liquidGlassIntensity = (try? c.decodeIfPresent(LiquidGlassIntensity.self, forKey: .liquidGlassIntensity)) ?? d.liquidGlassIntensity
         useColorBlindSafePalette = (try? c.decodeIfPresent(Bool.self, forKey: .useColorBlindSafePalette)) ?? d.useColorBlindSafePalette
         use24HourTime = (try? c.decodeIfPresent(Bool.self, forKey: .use24HourTime)) ?? d.use24HourTime
         useUTCTimeZone = (try? c.decodeIfPresent(Bool.self, forKey: .useUTCTimeZone)) ?? d.useUTCTimeZone
@@ -396,10 +355,6 @@ public final class AppSettingsStore {
         if let data = try? JSONEncoder().encode(payload) {
             defaults.set(data, forKey: Self.storageKey)
         }
-    }
-
-    public func toggleDarkLightMode(currentlyDark: Bool) {
-        payload.appearanceMode = currentlyDark ? .light : .dark
     }
 
     public func contractSpec(for symbol: String, marketClass: MarketClass) -> InstrumentContractSpec {

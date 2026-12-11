@@ -18,12 +18,7 @@ public struct SettingsTabView: View {
     }
 
     private var themeSummary: String {
-        let preset = coordinator.settings.payload.terminalThemePreset.displayName
-        let mode = coordinator.settings.payload.appearanceMode.rawValue
-        if coordinator.settings.payload.appearanceMode != .light && coordinator.settings.payload.usePureBlackAMOLED {
-            return "\(preset) · \(mode) OLED"
-        }
-        return "\(preset) · \(mode)"
+        "Obsidian Sapphire"
     }
 
     public var body: some View {
