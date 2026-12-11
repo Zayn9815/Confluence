@@ -23,6 +23,11 @@ public struct NotificationInboxSheet: View {
     @State private var filter: NotificationInboxFilter = .all
     @State private var showClearConfirm: Bool = false
 
+    public init(coordinator: MarketScannerCoordinator, palette: ConfluencePalette) {
+        self.coordinator = coordinator
+        self.palette = palette
+    }
+
     private var filteredItems: [NotificationItemSnapshot] {
         coordinator.notifications.filter { item in
             switch filter {

@@ -596,7 +596,7 @@ public extension View {
     func transparentNavigationSurface() -> some View {
         if #available(iOS 18.0, *) {
             self
-                .containerBackground(.clear, for: .navigation)
+                .containerBackground(Color.clear, for: .navigation)
                 .background(TransparentHostingBackground().allowsHitTesting(false))
         } else {
             self
