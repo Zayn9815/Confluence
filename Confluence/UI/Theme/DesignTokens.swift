@@ -802,4 +802,91 @@ public extension View {
             .frame(maxWidth: expandWidth ? .infinity : nil, minHeight: DesignTokens.Spacing.minHitTarget)
             .contentShape(Rectangle())
     }
+
+    /// Clears ancestor UIKit hosting / navigation / tab container backgrounds so the single
+    /// root-pinned `SapphireRootBackdropView` shines through cleanly on iOS 17–26+.
+    @ViewBuilder
+    func transparentNavigationSurface() -> some View {
+        if #available(iOS 18.0, *) {
+            self
+                .containerBackground(.clear, for: .navigation)
+                .background(TransparentHostingBackground().allowsHitTesting(false))
+        } else {
+            self
+                .background(TransparentHostingBackground().allowsHitTesting(false))
+        }
+    }
 }
+
+// MARK: - Single Root-Pinned Obsidian-Sapphire Backdrop
+
+/// Pinned ONCE behind the root `TabView` (and modal presentation backgrounds).
+/// Uses the catalog `SapphireBackdrop` image with a dark luminance scrim so white text
+/// and emerald/crimson/amber figures stay WCAG AA legible at 60fps with zero shaders.
+public struct SapphireRootBackdropView: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    public init() {}
+
+    public var body: some View {
+        ZStack {
+            Color(hex: 0x040814)
+            if !reduceTransparency {
+                Image("SapphireBackdrop")
+                    .resizable()
+                    .scaledToFill()
+                    .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+                    .clipped()
+                LinearGradient(
+                    stops: [
+                        .init(color: Color(hex: 0x040814, opacity: 0.42), location: 0.0),
+                        .init(color: Color(hex: 0x050B1C, opacity: 0.30), location: 0.45),
+                        .init(color: Color(hex: 0x030712, opacity: 0.48), location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct TransparentHostingBackground: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> TransparentClearingViewController {
+        TransparentClearingViewController()
+    }
+
+    func updateUIViewController(_ uiViewController: TransparentClearingViewController, context: Context) {
+        uiViewController.clearAncestors()
+    }
+}
+
+private final class TransparentClearingViewController: UIViewController {
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+    }
+
+    override func didMove(toParent parent: UIViewController?) {
+        super.didMove(toParent: parent)
+        clearAncestors()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        clearAncestors()
+    }
+
+    func clearAncestors() {
+        view.backgroundColor = .clear
+        parent?.view.backgroundColor = .clear
+        parent?.parent?.view.backgroundColor = .clear
+        navigationController?.view.backgroundColor = .clear
+        tabBarController?.view.backgroundColor = .clear
+    }
+}
+

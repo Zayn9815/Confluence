@@ -91,11 +91,12 @@ public struct ConfluenceRootView: View {
                 }
                 .tag(4)
         }
+        .background { SapphireRootBackdropView() }
         .nativeTabBarMinimizeOnScroll()
         .environment(\.designTheme, designTheme)
         .environment(\.confluencePalette, palette)
         .tint(designTheme.accent)
-        .preferredColorScheme(coordinator.settings.payload.appearanceMode.colorScheme)
+        .preferredColorScheme(.dark)
         .fullScreenCover(isPresented: isOnboardingPresented) {
             OnboardingFlowView(palette: palette) {
                 coordinator.settings.payload.hasCompletedOnboarding = true
