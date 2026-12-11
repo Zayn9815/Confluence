@@ -80,12 +80,13 @@ public struct NewsTradeAnalysisSheet: View {
                     // 3. Interactive News + Math Trade Setup Generator
                     tradeGeneratorSection(currentSummary)
                 }
-                .padding(14)
-                .padding(.bottom, DesignTokens.Spacing.lg)
+                .padding(DesignTokens.Spacing.lg)
+                .padding(.bottom, DesignTokens.Spacing.xxl)
             }
-            .themedCanvasBackground()
+            .themedCanvasBackground(isTabRoot: true)
             .navigationTitle("News & Trade Analysis")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
@@ -94,6 +95,7 @@ public struct NewsTradeAnalysisSheet: View {
             }
             .sheet(item: $chartSignal) { sig in
                 FullScreenChartSheet(signal: sig, palette: palette, coordinator: coordinator)
+                    .preferredColorScheme(.dark)
             }
             .task {
                 if selectedSymbol.isEmpty, let first = candidateSymbols.first {

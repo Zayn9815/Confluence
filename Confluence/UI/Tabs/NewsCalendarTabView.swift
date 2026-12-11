@@ -59,13 +59,47 @@ public struct NewsCalendarTabView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: DesignTokens.Spacing.md) {
-                        // Native Segmented Section Switcher
-                        Picker("News Section", selection: $subTab) {
-                            ForEach(NewsSubTab.allCases) { tab in
-                                Text(tab.rawValue).tag(tab)
+                        SapphireScreenHeader(
+                            systemImage: "newspaper.fill",
+                            title: "News & Macro",
+                            subtitle: "Economic Calendar & Breaking Radar"
+                        )
+
+                        // Floating Glass Section Switcher (Economic Calendar | Breaking Radar)
+                        SapphireGlassContainer(spacing: DesignTokens.Spacing.xxs) {
+                            HStack(spacing: DesignTokens.Spacing.xxs) {
+                                ForEach(NewsSubTab.allCases) { tab in
+                                    let isSelected = (subTab == tab)
+                                    let icon = (tab == .calendar) ? "calendar" : "dot.radiowaves.left.and.right"
+                                    Button {
+                                        guard subTab != tab else { return }
+                                        if reduceMotion {
+                                            subTab = tab
+                                        } else {
+                                            withAnimation(DesignTokens.Motion.quick) { subTab = tab }
+                                        }
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: icon)
+                                                .font(DesignTokens.Typography.caption.weight(.semibold))
+                                            Text(tab.rawValue)
+                                                .font(DesignTokens.Typography.secondary.weight(isSelected ? .bold : .medium))
+                                                .lineLimit(1)
+                                                .minimumScaleFactor(0.85)
+                                        }
+                                        .foregroundStyle(isSelected ? .white : theme.textSecondary)
+                                        .frame(maxWidth: .infinity, minHeight: 38)
+                                        .sapphireActivePill(isSelected: isSelected)
+                                        .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                                }
                             }
+                            .padding(DesignTokens.Spacing.xxs)
+                            .liquidGlassControl(.regular, in: Capsule(), interactive: false)
                         }
-                        .pickerStyle(.segmented)
 
                         // Scan Error + Retry Banner
                         if let err = coordinator.lastScanError, !coordinator.isScanning {
@@ -78,11 +112,11 @@ public struct NewsCalendarTabView: View {
                             breakingRadarSection
                         }
                     }
-                    .padding(.horizontal, DesignTokens.Spacing.md)
+                    .padding(.horizontal, DesignTokens.Spacing.lg)
                     .padding(.top, DesignTokens.Spacing.xs)
-                    .padding(.bottom, DesignTokens.Spacing.lg)
+                    .padding(.bottom, DesignTokens.Spacing.xxl)
                 }
-                .themedCanvasBackground()
+                .themedCanvasBackground(isTabRoot: true)
                 .refreshable {
                     await coordinator.scanAllMarkets()
                 }
@@ -94,7 +128,8 @@ public struct NewsCalendarTabView: View {
                 }
             }
             .navigationTitle("News & Macro")
-            .navigationBarTitleDisplayMode(.large)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.hidden, for: .navigationBar)
             .searchable(
                 text: $searchQuery,
                 placement: .navigationBarDrawer(displayMode: .automatic),
@@ -129,6 +164,7 @@ public struct NewsCalendarTabView: View {
                 NewsTradeAnalysisSheet(target: target, coordinator: coordinator, palette: palette)
                     .environment(\.designTheme, theme)
                     .environment(\.confluencePalette, palette)
+                    .sapphireSheetBackdrop()
             }
         }
     }
@@ -160,44 +196,46 @@ public struct NewsCalendarTabView: View {
 
     private var calendarSection: some View {
         VStack(spacing: DesignTokens.Spacing.sm) {
-            // Impact Menu + Currency Filter Chips (all ≥ 44pt height)
+            // Impact Menu + Currency Filter Chips (Floating Liquid Glass Capsules, all ≥ 44pt height)
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: DesignTokens.Spacing.xs) {
-                    Menu {
-                        Button("High Only") { impactFilter = .high }
-                        Button("Medium + High") { impactFilter = .medium }
-                        Button("All Impact") { impactFilter = .low }
-                    } label: {
-                        Label(
-                            impactFilter == .high ? "High Impact" : (impactFilter == .medium ? "Med + High" : "All Impact"),
-                            systemImage: "line.3.horizontal.decrease.circle"
-                        )
-                        .font(DesignTokens.Typography.caption.weight(.semibold))
-                        .foregroundStyle(impactFilter != .low ? theme.accent : theme.textSecondary)
-                        .lineLimit(1)
-                        .compactPillChrome(fill: theme.surface)
-                    }
-                    .accessibilityLabel("Filter by event impact")
+                SapphireGlassContainer(spacing: DesignTokens.Spacing.xs) {
+                    HStack(spacing: DesignTokens.Spacing.xs) {
+                        Menu {
+                            Button("High Only") { impactFilter = .high }
+                            Button("Medium + High") { impactFilter = .medium }
+                            Button("All Impact") { impactFilter = .low }
+                        } label: {
+                            Label(
+                                impactFilter == .high ? "High Impact" : (impactFilter == .medium ? "Med + High" : "All Impact"),
+                                systemImage: "globe"
+                            )
+                            .font(DesignTokens.Typography.caption.weight(.semibold))
+                            .foregroundStyle(theme.textPrimary)
+                            .lineLimit(1)
+                            .padding(.horizontal, DesignTokens.Spacing.md)
+                            .frame(minHeight: 34)
+                            .liquidGlassControl(.regular, interactive: true)
+                            .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                            .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("Filter by event impact")
 
-                    ForEach(currencies, id: \.self) { ccy in
-                        let isActive = (selectedCurrency == ccy)
-                        Button {
-                            if reduceMotion {
-                                selectedCurrency = ccy
-                            } else {
-                                withAnimation(DesignTokens.Motion.quick) {
+                        ForEach(currencies, id: \.self) { ccy in
+                            let isActive = (selectedCurrency == ccy)
+                            SapphireFilterPillButton(
+                                title: ccy == "ALL" ? "All" : ccy,
+                                isSelected: isActive
+                            ) {
+                                if reduceMotion {
                                     selectedCurrency = ccy
+                                } else {
+                                    withAnimation(DesignTokens.Motion.quick) {
+                                        selectedCurrency = ccy
+                                    }
                                 }
                             }
-                        } label: {
-                            Text(ccy == "ALL" ? "All" : ccy)
-                                .font(DesignTokens.Typography.caption.weight(.semibold))
-                                .foregroundStyle(isActive ? theme.onAccent : theme.textSecondary)
-                                .lineLimit(1)
-                                .compactPillChrome(fill: isActive ? theme.accent : theme.surface)
+                            .accessibilityAddTraits(isActive ? .isSelected : [])
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(isActive ? .isSelected : [])
                     }
                 }
             }
@@ -206,13 +244,19 @@ public struct NewsCalendarTabView: View {
             HStack(spacing: DesignTokens.Spacing.xs) {
                 Text("Feed: \(coordinator.calendarSourceLabel)")
                     .font(DesignTokens.Typography.caption)
-                    .foregroundStyle(theme.textTertiary)
+                    .foregroundStyle(theme.textSecondary)
                     .lineLimit(1)
                 Spacer(minLength: DesignTokens.Spacing.xs)
-                Text("\(coordinator.scheduledPreNewsCount) pre-news alerts")
-                    .font(DesignTokens.Typography.compactValue)
-                    .foregroundStyle(theme.accent)
-                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(theme.accentGlow)
+                        .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                    Text("\(coordinator.scheduledPreNewsCount) pre-news alerts")
+                        .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                        .foregroundStyle(theme.accentGlow)
+                        .lineLimit(1)
+                }
             }
             .padding(.horizontal, DesignTokens.Spacing.xxs)
 
@@ -264,7 +308,7 @@ public struct NewsCalendarTabView: View {
             switch ev.importance {
             case .high: return ("exclamationmark.circle.fill", theme.negative)
             case .medium: return ("minus.circle.fill", theme.warning)
-            case .low: return ("circle.fill", theme.textTertiary)
+            case .low: return ("circle.fill", theme.accentGlow)
             }
         }()
 
@@ -276,7 +320,7 @@ public struct NewsCalendarTabView: View {
                 HStack(alignment: .top, spacing: DesignTokens.Spacing.xs) {
                     RoundedRectangle(cornerRadius: 2, style: .continuous)
                         .fill(impactVisual.color)
-                        .frame(width: 3, height: 34)
+                        .frame(width: 3, height: 38)
                         .accessibilityHidden(true)
 
                     VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
@@ -289,7 +333,7 @@ public struct NewsCalendarTabView: View {
                             if ev.hasRevision {
                                 Text("Revised")
                                     .font(DesignTokens.Typography.caption.weight(.semibold))
-                                    .foregroundStyle(theme.accent)
+                                    .foregroundStyle(theme.accentGlow)
                                     .padding(.horizontal, DesignTokens.Spacing.xs)
                                     .padding(.vertical, 2)
                                     .background(theme.accentSubtle, in: Capsule())
@@ -297,32 +341,39 @@ public struct NewsCalendarTabView: View {
                         }
 
                         Text(ev.name)
-                            .font(theme.sectionTitleFont)
+                            .font(.subheadline.weight(.bold))
                             .foregroundStyle(theme.textPrimary)
                             .multilineTextAlignment(.leading)
                             .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
 
                     Spacer(minLength: DesignTokens.Spacing.xs)
 
                     VStack(alignment: .trailing, spacing: 2) {
                         if ev.isExactClock {
-                            Text(
-                                TimeDisplayFormatter.formatDateTime(
-                                    epochSeconds: ev.scheduledEpochSeconds,
-                                    use24Hour: coordinator.settings.payload.use24HourTime,
-                                    useUTC: coordinator.settings.payload.useUTCTimeZone
+                            HStack(spacing: 4) {
+                                Image(systemName: "clock")
+                                    .font(DesignTokens.Typography.caption)
+                                    .foregroundStyle(theme.accentGlow)
+                                    .accessibilityHidden(true)
+                                Text(
+                                    TimeDisplayFormatter.formatDateTime(
+                                        epochSeconds: ev.scheduledEpochSeconds,
+                                        use24Hour: coordinator.settings.payload.use24HourTime,
+                                        useUTC: coordinator.settings.payload.useUTCTimeZone
+                                    )
                                 )
-                            )
-                            .font(DesignTokens.Typography.compactValue)
-                            .foregroundStyle(theme.textSecondary)
-                            .lineLimit(1)
+                                .font(DesignTokens.Typography.compactValue)
+                                .foregroundStyle(theme.textSecondary)
+                                .lineLimit(1)
+                            }
 
                             if !ev.isPublished && ev.scheduledEpochSeconds > nowEpoch {
                                 let mins = Int(ceil((ev.scheduledEpochSeconds - nowEpoch) / 60.0))
                                 Text(mins < 120 ? "in \(mins)m" : "in \(mins / 60)h \(mins % 60)m")
                                     .font(DesignTokens.Typography.compactValue.weight(.semibold))
-                                    .foregroundStyle(theme.accent)
+                                    .foregroundStyle(theme.accentGlow)
                                     .padding(.horizontal, DesignTokens.Spacing.xs)
                                     .padding(.vertical, 2)
                                     .background(theme.accentSubtle, in: Capsule())
@@ -332,7 +383,7 @@ public struct NewsCalendarTabView: View {
                             // Strict invariant: non-exact timeMode shows date only & suppresses countdown
                             Text(ev.scheduledDate.formatted(date: .abbreviated, time: .omitted))
                                 .font(DesignTokens.Typography.compactValue)
-                                .foregroundStyle(theme.textTertiary)
+                                .foregroundStyle(theme.textSecondary)
                                 .lineLimit(1)
                             Text(ev.timeMode.rawValue.uppercased())
                                 .font(DesignTokens.Typography.caption)
@@ -343,7 +394,7 @@ public struct NewsCalendarTabView: View {
                 }
 
                 // Data Point 3: Actual / Forecast / Previous Numeric Strip (nil stays "—", NEVER 0)
-                let stripShape = RoundedRectangle(cornerRadius: theme.controlRadius, style: .continuous)
+                let stripShape = RoundedRectangle(cornerRadius: DesignTokens.Radius.inner, style: .continuous)
                 HStack(spacing: DesignTokens.Spacing.xs) {
                     macroValueColumn(
                         title: "ACTUAL",
@@ -356,7 +407,7 @@ public struct NewsCalendarTabView: View {
                     macroValueColumn(
                         title: "FORECAST",
                         value: formatMacroNumber(ev.forecast, unit: ev.unit, multiplier: ev.multiplier),
-                        color: theme.textSecondary
+                        color: theme.textPrimary
                     )
                     Divider()
                         .frame(height: 28)
@@ -364,13 +415,17 @@ public struct NewsCalendarTabView: View {
                     macroValueColumn(
                         title: "PREVIOUS",
                         value: formatMacroNumber(ev.revisedPrevious ?? ev.previous, unit: ev.unit, multiplier: ev.multiplier),
-                        color: theme.textTertiary
+                        color: theme.textSecondary
                     )
+                    Image(systemName: "chevron.right")
+                        .font(DesignTokens.Typography.caption.weight(.semibold))
+                        .foregroundStyle(theme.textSecondary)
+                        .accessibilityHidden(true)
                 }
-                .padding(.horizontal, DesignTokens.Spacing.sm)
+                .padding(.horizontal, DesignTokens.Spacing.md)
                 .padding(.vertical, DesignTokens.Spacing.sm)
-                .background(theme.surfaceElevated, in: stripShape)
-                .overlay(stripShape.strokeBorder(theme.hairline, lineWidth: 0.5))
+                .background(theme.traySurface, in: stripShape)
+                .overlay(stripShape.strokeBorder(theme.hairline, lineWidth: 0.75))
 
                 // Active 5-minute post-news whipsaw safety warning (only when live)
                 if let surp = surprise, surp.isInPostNewsWhipsawWindow {
@@ -382,13 +437,7 @@ public struct NewsCalendarTabView: View {
             }
             .padding(DesignTokens.Spacing.md)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
-            .overlay {
-                if isHighlighted {
-                    RoundedRectangle(cornerRadius: theme.cardRadius, style: .continuous)
-                        .strokeBorder(theme.accent, lineWidth: 2.0)
-                }
-            }
+            .sapphireGlassCard(cornerRadius: DesignTokens.Radius.card, isHighlighted: isHighlighted)
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
@@ -402,10 +451,10 @@ public struct NewsCalendarTabView: View {
                 .foregroundStyle(theme.textSecondary)
                 .lineLimit(1)
             Text(value)
-                .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                .font(DesignTokens.Typography.primaryValue.weight(.bold))
                 .foregroundStyle(color)
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .minimumScaleFactor(0.78)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
