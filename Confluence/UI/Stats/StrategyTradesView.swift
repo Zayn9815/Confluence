@@ -103,17 +103,34 @@ public struct StrategyTradesView: View {
         let openCount = allTrades.filter { matchesChip($0, tab: .open, under: scopeFilter) }.count
         let otherCount = allTrades.filter { matchesChip($0, tab: .other, under: scopeFilter) }.count
 
-        VStack(spacing: 0) {
+        VStack(spacing: DesignTokens.Spacing.xs) {
             // Scope Selector (Counted vs. All Signals) — keeps header & list 100% synchronized
-            Picker("Scope", selection: $scope) {
-                Text("Counted (\(configuredFilter.categoryScope.shortLabel))").tag(StrategyTradeScope.counted)
-                Text("All Signals").tag(StrategyTradeScope.allSignals)
+            SapphireGlassContainer(spacing: DesignTokens.Spacing.xxs) {
+                HStack(spacing: DesignTokens.Spacing.xxs) {
+                    ForEach(StrategyTradeScope.allCases) { s in
+                        let isSelected = (scope == s)
+                        Button {
+                            scope = s
+                        } label: {
+                            Text(s == .counted ? "Counted (\(configuredFilter.categoryScope.shortLabel))" : "All Signals")
+                                .font(DesignTokens.Typography.caption.weight(isSelected ? .bold : .medium))
+                                .foregroundStyle(isSelected ? .white : palette.secondaryInk)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .frame(maxWidth: .infinity, minHeight: 34)
+                                .sapphireActivePill(isSelected: isSelected)
+                                .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    }
+                }
+                .padding(DesignTokens.Spacing.xxs)
+                .liquidGlassControl(.regular, in: Capsule(), interactive: false)
             }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 14)
-            .padding(.top, 8)
-            .padding(.bottom, 6)
-            .background(palette.surface)
+            .padding(.horizontal, DesignTokens.Spacing.lg)
+            .padding(.top, DesignTokens.Spacing.xs)
             .onAppear { reloadCachedTrades() }
             .onChange(of: scope) { _, _ in reloadCachedTrades() }
             .onChange(of: coordinator.calibrationSummary.resolvedSignals) { _, _ in reloadCachedTrades() }
@@ -123,52 +140,47 @@ public struct StrategyTradesView: View {
 
             if let stats = breakdown {
                 strategySummaryHeader(stats, scopeSubtitle: scopeFilter.summarySubtitle)
-                Divider().overlay(palette.border)
+                    .padding(.horizontal, DesignTokens.Spacing.lg)
             } else {
-                HStack(spacing: 6) {
+                HStack(spacing: DesignTokens.Spacing.xs) {
                     Image(systemName: "info.circle")
-                        .font(.caption2)
+                        .font(.caption)
                         .foregroundStyle(palette.champagneGold)
                     Text("No resolved filled trades yet under \(scopeFilter.summarySubtitle).")
-                        .font(.caption2)
+                        .font(.caption)
                         .foregroundStyle(palette.secondaryInk)
                     Spacer()
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(palette.surface)
-                Divider().overlay(palette.border)
+                .padding(DesignTokens.Spacing.md)
+                .sapphireGlassCard(cornerRadius: DesignTokens.Radius.inner)
+                .padding(.horizontal, DesignTokens.Spacing.lg)
             }
 
             // Filter Chips (Wins + Losses + Open + Other == All)
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 7) {
-                    ForEach(StrategyTradeFilter.allCases) { tab in
-                        let isSelected = (filter == tab)
-                        let tabCount: Int = {
-                            switch tab {
-                            case .all: return allTrades.count
-                            case .wins: return winCount
-                            case .losses: return lossCount
-                            case .open: return openCount
-                            case .other: return otherCount
+                SapphireGlassContainer(spacing: DesignTokens.Spacing.xs) {
+                    HStack(spacing: DesignTokens.Spacing.xs) {
+                        ForEach(StrategyTradeFilter.allCases) { tab in
+                            let isSelected = (filter == tab)
+                            let tabCount: Int = {
+                                switch tab {
+                                case .all: return allTrades.count
+                                case .wins: return winCount
+                                case .losses: return lossCount
+                                case .open: return openCount
+                                case .other: return otherCount
+                                }
+                            }()
+                            SapphireFilterPillButton(
+                                title: "\(tab.rawValue) (\(tabCount))",
+                                isSelected: isSelected
+                            ) {
+                                filter = tab
                             }
-                        }()
-                        Button {
-                            filter = tab
-                        } label: {
-                            Text("\(tab.rawValue) (\(tabCount))")
-                                .font(.caption2.weight(.bold).monospacedDigit())
-                                .foregroundStyle(isSelected ? palette.onAccentInk : palette.secondaryInk)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(isSelected ? palette.champagneGold : palette.elevatedSurface, in: Capsule())
                         }
-                        .buttonStyle(.plain)
                     }
                 }
-                .padding(.horizontal, DesignTokens.Spacing.md)
-                .padding(.vertical, DesignTokens.Spacing.xs)
+                .padding(.horizontal, DesignTokens.Spacing.lg)
             }
 
             if filteredTrades.isEmpty {
@@ -185,9 +197,9 @@ public struct StrategyTradesView: View {
                             tradeCard(trade)
                         }
                     }
-                    .padding(.horizontal, DesignTokens.Spacing.md)
+                    .padding(.horizontal, DesignTokens.Spacing.lg)
                     .padding(.top, DesignTokens.Spacing.xxs)
-                    .padding(.bottom, DesignTokens.Spacing.lg)
+                    .padding(.bottom, DesignTokens.Spacing.xxl)
                 }
             }
         }

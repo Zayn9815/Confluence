@@ -169,46 +169,46 @@ public struct TradeJournalView: View {
                     scalpPsychologyCard(summary: journal.scalpPsychology)
                 }
 
-                // 1. 3-Section Selector Bar (44pt targets)
-                HStack(spacing: DesignTokens.Spacing.xxs) {
-                    ForEach(JournalSection.allCases) { section in
-                        let isSelected = (selectedSection == section)
-                        let secStat = journal.stat(for: section)
-                        let totalCount = journal.entries(for: section).count
-                        let liveBadge = secStat.liveCount + secStat.pendingCount
-                        Button {
-                            if reduceMotion {
-                                selectedSection = section
-                            } else {
-                                withAnimation(DesignTokens.Motion.quick) {
+                // 1. 3-Section Selector Bar (Floating Glass Capsule · 44pt targets)
+                SapphireGlassContainer(spacing: DesignTokens.Spacing.xxs) {
+                    HStack(spacing: DesignTokens.Spacing.xxs) {
+                        ForEach(JournalSection.allCases) { section in
+                            let isSelected = (selectedSection == section)
+                            let secStat = journal.stat(for: section)
+                            let totalCount = journal.entries(for: section).count
+                            let liveBadge = secStat.liveCount + secStat.pendingCount
+                            Button {
+                                if reduceMotion {
                                     selectedSection = section
+                                } else {
+                                    withAnimation(DesignTokens.Motion.quick) {
+                                        selectedSection = section
+                                    }
                                 }
+                            } label: {
+                                VStack(spacing: 2) {
+                                    Text(shortSectionTitle(section))
+                                        .font(DesignTokens.Typography.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
+                                    Text(liveBadge > 0 ? "\(liveBadge) live · \(totalCount)" : "\(totalCount) total")
+                                        .font(DesignTokens.Typography.compactValue)
+                                        .opacity(isSelected ? 0.92 : 0.78)
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(isSelected ? .white : theme.textSecondary)
+                                .padding(.horizontal, DesignTokens.Spacing.xs)
+                                .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.minHitTarget)
+                                .sapphireActivePill(isSelected: isSelected)
+                                .contentShape(Rectangle())
                             }
-                        } label: {
-                            VStack(spacing: 2) {
-                                Text(shortSectionTitle(section))
-                                    .font(DesignTokens.Typography.caption.weight(.semibold))
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
-                                Text(liveBadge > 0 ? "\(liveBadge) live · \(totalCount)" : "\(totalCount) total")
-                                    .font(DesignTokens.Typography.compactValue)
-                                    .opacity(isSelected ? 0.9 : 0.75)
-                                    .lineLimit(1)
-                            }
-                            .foregroundStyle(isSelected ? theme.onAccent : theme.textPrimary)
-                            .padding(.horizontal, DesignTokens.Spacing.xs)
-                            .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.minHitTarget)
-                            .background(
-                                isSelected ? theme.accent : Color.clear,
-                                in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
-                            )
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
+                    .padding(DesignTokens.Spacing.xxs)
+                    .liquidGlassControl(.regular, in: Capsule(), interactive: false)
                 }
-                .padding(DesignTokens.Spacing.xxs)
-                .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.inner)
 
                 // 2. Section Summary Strip (Live, Pending, Win Rate, Avg R)
                 HStack(spacing: DesignTokens.Spacing.xs) {

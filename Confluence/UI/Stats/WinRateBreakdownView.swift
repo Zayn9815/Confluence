@@ -94,12 +94,12 @@ public struct WinRateBreakdownView: View {
                     }
                     .padding(.vertical, DesignTokens.Spacing.xs)
                     .padding(.horizontal, DesignTokens.Spacing.sm)
-                    .background(theme.surfaceElevated, in: bucketShape)
-                    .overlay(bucketShape.strokeBorder(theme.hairline, lineWidth: 0.5))
+                    .background(theme.traySurface, in: bucketShape)
+                    .overlay(bucketShape.strokeBorder(theme.hairline, lineWidth: 0.75))
                 }
             }
             .padding(DesignTokens.Spacing.md)
-            .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
+            .sapphireGlassCard(cornerRadius: DesignTokens.Radius.card)
         }
     }
 
@@ -107,51 +107,58 @@ public struct WinRateBreakdownView: View {
         let accent: Color = {
             switch stat.section {
             case .strongSignals:
-                return stat.totalResolved > 0 ? (stat.winRate >= 0.5 ? theme.positive : theme.negative) : theme.accent
+                return stat.totalResolved > 0 ? (stat.winRate >= 0.5 ? theme.positive : theme.negative) : theme.accentGlow
             case .weakAndFiltered:
-                return theme.textSecondary
+                return theme.accentGlow
             case .trapAlerts:
                 return theme.warning
             }
         }()
+        let rowShape = RoundedRectangle(cornerRadius: DesignTokens.Radius.inner, style: .continuous)
 
-        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-            HStack(alignment: .firstTextBaseline) {
-                HStack(spacing: DesignTokens.Spacing.xs) {
-                    Circle()
-                        .fill(accent)
-                        .frame(width: 7, height: 7)
-                        .accessibilityHidden(true)
-                    Text(stat.title)
-                        .font(DesignTokens.Typography.secondary.weight(.semibold))
-                        .foregroundStyle(theme.textPrimary)
+        return HStack(spacing: 0) {
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                .fill(accent)
+                .frame(width: 3)
+                .padding(.vertical, DesignTokens.Spacing.xs)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                HStack(alignment: .firstTextBaseline) {
+                    HStack(spacing: DesignTokens.Spacing.xs) {
+                        Circle()
+                            .fill(accent)
+                            .frame(width: 8, height: 8)
+                            .accessibilityHidden(true)
+                        Text(stat.title)
+                            .font(DesignTokens.Typography.primaryLabel)
+                            .foregroundStyle(theme.textPrimary)
+                    }
+                    Spacer()
+                    Text(stat.totalResolved > 0 ? String(format: "%.1f%%", stat.winRate * 100.0) : "—")
+                        .font(.headline.weight(.bold).monospacedDigit())
+                        .foregroundStyle(stat.totalResolved > 0 ? accent : theme.textTertiary)
                 }
-                Spacer()
-                Text(stat.totalResolved > 0 ? String(format: "%.1f%%", stat.winRate * 100.0) : "—")
-                    .font(DesignTokens.Typography.primaryValue)
-                    .foregroundStyle(stat.totalResolved > 0 ? accent : theme.textTertiary)
-            }
 
-            HStack(spacing: DesignTokens.Spacing.xs) {
-                bucketMiniMetric("W / L", "\(stat.wins)W / \(stat.losses)L", theme.textPrimary)
-                bucketMiniMetric("Live / Pend", "\(stat.liveCount) / \(stat.pendingCount)", stat.liveCount > 0 ? theme.accent : theme.textSecondary)
-                bucketMiniMetric(
-                    "Avg R",
-                    stat.totalResolved > 0 ? String(format: "%+.2fR", stat.averageR) : "—",
-                    stat.totalResolved > 0 ? (stat.averageR >= 0 ? theme.positive : theme.negative) : theme.textTertiary
-                )
-                bucketMiniMetric(
-                    "95% CI",
-                    stat.winRateCI?.percentRangeLabel ?? "n=\(stat.totalResolved)",
-                    theme.textSecondary
-                )
+                HStack(spacing: DesignTokens.Spacing.xs) {
+                    bucketMiniMetric("W / L", "\(stat.wins)W / \(stat.losses)L", theme.textPrimary)
+                    bucketMiniMetric("Live / Pend", "\(stat.liveCount) / \(stat.pendingCount)", theme.textPrimary)
+                    bucketMiniMetric(
+                        "Avg R",
+                        stat.totalResolved > 0 ? String(format: "%+.2fR", stat.averageR) : "—",
+                        stat.totalResolved > 0 ? (stat.averageR >= 0 ? theme.positive : theme.negative) : theme.textTertiary
+                    )
+                    bucketMiniMetric(
+                        "95% CI",
+                        stat.winRateCI?.percentRangeLabel ?? "n=\(stat.totalResolved)",
+                        theme.textPrimary
+                    )
+                }
             }
+            .padding(DesignTokens.Spacing.md)
         }
-        .padding(DesignTokens.Spacing.sm)
-        .background(
-            theme.surfaceElevated,
-            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
-        )
+        .background(theme.traySurface, in: rowShape)
+        .overlay(rowShape.strokeBorder(theme.hairline, lineWidth: 0.75))
     }
 
     private func originFallbackCard(_ stat: OriginWinRateStat) -> some View {
@@ -159,10 +166,11 @@ public struct WinRateBreakdownView: View {
             if stat.totalResolved == 0 { return theme.textSecondary }
             switch stat.group {
             case .strongSignals: return stat.winRate >= 0.5 ? theme.positive : theme.negative
-            case .weakAndFiltered: return theme.textSecondary
+            case .weakAndFiltered: return theme.accentGlow
             case .trapAlerts: return theme.warning
             }
         }()
+        let rowShape = RoundedRectangle(cornerRadius: DesignTokens.Radius.inner, style: .continuous)
 
         return HStack(spacing: DesignTokens.Spacing.sm) {
             VStack(alignment: .leading, spacing: 2) {
@@ -186,20 +194,18 @@ public struct WinRateBreakdownView: View {
             }
         }
         .padding(DesignTokens.Spacing.sm)
-        .background(
-            theme.surfaceElevated,
-            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
-        )
+        .background(theme.traySurface, in: rowShape)
+        .overlay(rowShape.strokeBorder(theme.hairline, lineWidth: 0.75))
     }
 
     private func bucketMiniMetric(_ label: String, _ value: String, _ color: Color) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(label)
                 .font(DesignTokens.Typography.caption)
-                .foregroundStyle(theme.textTertiary)
+                .foregroundStyle(theme.textSecondary)
                 .lineLimit(1)
             Text(value)
-                .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                .font(DesignTokens.Typography.compactValue.weight(.bold))
                 .foregroundStyle(color)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)

@@ -43,15 +43,41 @@ public struct StatsCalibrationTabView: View {
         }()
 
         NavigationStack {
-            VStack(spacing: 0) {
-                Picker("Stats Mode", selection: $activeTab) {
-                    ForEach(StatsSubTab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
+            VStack(spacing: DesignTokens.Spacing.sm) {
+                SapphireScreenHeader(
+                    systemImage: activeTab == .calibration ? "slider.horizontal.3" : (activeTab == .journal ? "book.closed.fill" : "bolt.fill"),
+                    title: activeTab == .scalpJournal ? "Scalp Journal" : (activeTab == .journal ? "Signal Journal" : "Calibration Stats"),
+                    subtitle: activeTab == .calibration ? "Causal Win-Rate & Brier Calibration" : "Automatic Closed-Bar Tracking"
+                )
+                .padding(.horizontal, DesignTokens.Spacing.lg)
+                .padding(.top, DesignTokens.Spacing.xs)
+
+                SapphireGlassContainer(spacing: DesignTokens.Spacing.xxs) {
+                    HStack(spacing: DesignTokens.Spacing.xxs) {
+                        ForEach(StatsSubTab.allCases) { tab in
+                            let isSelected = (activeTab == tab)
+                            Button {
+                                guard activeTab != tab else { return }
+                                withAnimation(DesignTokens.Motion.quick) {
+                                    activeTab = tab
+                                }
+                            } label: {
+                                Text(tab.rawValue)
+                                    .font(DesignTokens.Typography.secondary.weight(isSelected ? .bold : .medium))
+                                    .foregroundStyle(isSelected ? .white : theme.textSecondary)
+                                    .frame(maxWidth: .infinity, minHeight: 36)
+                                    .sapphireActivePill(isSelected: isSelected)
+                                    .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        }
                     }
+                    .padding(DesignTokens.Spacing.xxs)
+                    .liquidGlassControl(.regular, in: Capsule(), interactive: false)
                 }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, DesignTokens.Spacing.md)
-                .padding(.vertical, DesignTokens.Spacing.xs)
+                .padding(.horizontal, DesignTokens.Spacing.lg)
 
                 if activeTab == .journal {
                     TradeJournalView(coordinator: coordinator, palette: palette, scope: .main)
@@ -311,15 +337,16 @@ public struct StatsCalibrationTabView: View {
                             .padding(DesignTokens.Spacing.md)
                             .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
                         }
-                        .padding(.horizontal, DesignTokens.Spacing.md)
+                        .padding(.horizontal, DesignTokens.Spacing.lg)
                         .padding(.top, DesignTokens.Spacing.xs)
-                        .padding(.bottom, DesignTokens.Spacing.lg)
+                        .padding(.bottom, DesignTokens.Spacing.xxl)
                     }
                 }
             }
-            .themedCanvasBackground()
+            .themedCanvasBackground(isTabRoot: true)
             .navigationTitle(activeTab == .scalpJournal ? "Scalp Journal" : (activeTab == .journal ? "Signal Journal" : "Calibration Stats"))
-            .navigationBarTitleDisplayMode(.large)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.hidden, for: .navigationBar)
             .onChange(of: coordinator.requestedStatsSubTab, initial: true) { _, target in
                 guard let target else { return }
                 switch target {
@@ -384,15 +411,16 @@ public struct StatsCalibrationTabView: View {
             } else {
                 Text("Tracks whether live Crypto Order Flow alignment improves realized win rate once resolved crypto setups accumulate.")
                     .font(DesignTokens.Typography.caption)
-                    .foregroundStyle(theme.textTertiary)
+                    .foregroundStyle(theme.textSecondary)
             }
         }
         .padding(DesignTokens.Spacing.md)
-        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
+        .sapphireGlassCard(cornerRadius: DesignTokens.Radius.card)
     }
 
     private func ofSliceTile(_ title: String, stat: WinRateSliceStat, accent: Color) -> some View {
-        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+        let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
+        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
             Text(title)
                 .font(DesignTokens.Typography.caption)
                 .foregroundStyle(theme.textSecondary)
@@ -406,10 +434,8 @@ public struct StatsCalibrationTabView: View {
         }
         .padding(DesignTokens.Spacing.sm)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            theme.surfaceElevated,
-            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
-        )
+        .background(theme.traySurface, in: shape)
+        .overlay(shape.strokeBorder(theme.hairline, lineWidth: 0.75))
     }
 
     private func headlineWinRateKPICard(summary: CalibrationSummary, accent: Color) -> some View {
@@ -417,25 +443,25 @@ public struct StatsCalibrationTabView: View {
             HStack(spacing: DesignTokens.Spacing.xxs) {
                 Text("WIN RATE")
                     .font(DesignTokens.Typography.caption.weight(.bold))
-                    .tracking(0.4)
-                    .foregroundStyle(theme.textTertiary)
+                    .tracking(0.5)
+                    .foregroundStyle(theme.textSecondary)
                     .lineLimit(1)
                 Spacer(minLength: 0)
                 Image(systemName: "chart.line.uptrend.xyaxis")
-                    .font(DesignTokens.Typography.caption.weight(.semibold))
-                    .foregroundStyle(accent)
+                    .font(DesignTokens.Typography.secondary.weight(.semibold))
+                    .foregroundStyle(theme.accentGlow)
                     .accessibilityHidden(true)
             }
 
             Text(summary.resolvedSignals > 0 ? String(format: "%.1f%%", summary.winRate * 100.0) : "—")
-                .font(.system(.title2, design: theme.headerFontDesign, weight: .bold).monospacedDigit())
-                .foregroundStyle(accent)
+                .font(.title.weight(.bold).monospacedDigit())
+                .foregroundStyle(summary.resolvedSignals > 0 && summary.winRate >= 0.5 ? theme.positive : theme.textPrimary)
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .minimumScaleFactor(0.78)
 
             VStack(alignment: .leading, spacing: 2) {
                 if let ci = summary.winRateCI {
-                    Text("95% CI \(ci.percentRangeLabel)")
+                    Text("95% CI: \(ci.percentRangeLabel)")
                         .font(DesignTokens.Typography.compactValue)
                         .foregroundStyle(theme.textSecondary)
                         .lineLimit(1)
@@ -448,14 +474,14 @@ public struct StatsCalibrationTabView: View {
                 }
                 Text("Strong · TP1/TP2 · Filled")
                     .font(DesignTokens.Typography.caption.weight(.semibold))
-                    .foregroundStyle(theme.accent)
+                    .foregroundStyle(theme.accentGlow)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
             }
         }
         .padding(DesignTokens.Spacing.md)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card, accentBorder: accent.opacity(0.28))
+        .sapphireGlassCard(cornerRadius: DesignTokens.Radius.card)
     }
 
     private func kpiCard(title: String, icon: String, value: String, sub: String, accent: Color) -> some View {
@@ -463,22 +489,22 @@ public struct StatsCalibrationTabView: View {
             HStack(spacing: DesignTokens.Spacing.xxs) {
                 Text(title.uppercased())
                     .font(DesignTokens.Typography.caption.weight(.bold))
-                    .tracking(0.4)
-                    .foregroundStyle(theme.textTertiary)
+                    .tracking(0.5)
+                    .foregroundStyle(theme.textSecondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.82)
                 Spacer(minLength: 0)
                 Image(systemName: icon)
-                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                    .font(DesignTokens.Typography.secondary.weight(.semibold))
                     .foregroundStyle(accent)
                     .accessibilityHidden(true)
             }
 
             Text(value)
-                .font(.system(.title2, design: theme.headerFontDesign, weight: .bold).monospacedDigit())
+                .font(.title.weight(.bold).monospacedDigit())
                 .foregroundStyle(accent)
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .minimumScaleFactor(0.78)
 
             Text(sub)
                 .font(DesignTokens.Typography.compactValue)
@@ -488,6 +514,6 @@ public struct StatsCalibrationTabView: View {
         }
         .padding(DesignTokens.Spacing.md)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
+        .sapphireGlassCard(cornerRadius: DesignTokens.Radius.card)
     }
 }
