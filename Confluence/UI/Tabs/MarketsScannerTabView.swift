@@ -158,28 +158,26 @@ public struct MarketsScannerTabView: View {
                         systemImage: "chart.bar.fill",
                         title: "Markets"
                     ) {
-                        SapphireGlassContainer(spacing: DesignTokens.Spacing.xxs) {
-                            HStack(spacing: DesignTokens.Spacing.xxs) {
-                                SapphireHeaderCircleButton(
-                                    systemImage: "magnifyingglass",
-                                    isActive: isSearchVisible || !searchQuery.isEmpty,
-                                    accessibilityLabel: "Search instruments"
-                                ) {
-                                    if reduceMotion {
+                        HStack(spacing: DesignTokens.Spacing.xxs) {
+                            SapphireHeaderCircleButton(
+                                systemImage: "magnifyingglass",
+                                isActive: isSearchVisible || !searchQuery.isEmpty,
+                                accessibilityLabel: "Search instruments"
+                            ) {
+                                if reduceMotion {
+                                    isSearchVisible.toggle()
+                                } else {
+                                    withAnimation(DesignTokens.Motion.quick) {
                                         isSearchVisible.toggle()
-                                    } else {
-                                        withAnimation(DesignTokens.Motion.quick) {
-                                            isSearchVisible.toggle()
-                                        }
                                     }
                                 }
+                            }
 
-                                NotificationBellButton(
-                                    unreadCount: coordinator.unreadNotificationCount,
-                                    palette: palette
-                                ) {
-                                    coordinator.isNotificationInboxPresented = true
-                                }
+                            NotificationBellButton(
+                                unreadCount: coordinator.unreadNotificationCount,
+                                palette: palette
+                            ) {
+                                coordinator.isNotificationInboxPresented = true
                             }
                         }
                     }

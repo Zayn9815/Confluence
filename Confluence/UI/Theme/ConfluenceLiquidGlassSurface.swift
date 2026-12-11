@@ -89,8 +89,8 @@ public struct SapphireIconTile: View {
                 .fill(
                     LinearGradient(
                         colors: [
-                            tint.opacity(0.34),
-                            Color(hex: ObsidianSapphireHex.cardBottom, opacity: 0.62)
+                            tint.opacity(0.42),
+                            Color(hex: ObsidianSapphireHex.cardBottom, opacity: 0.48)
                         ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
@@ -99,14 +99,24 @@ public struct SapphireIconTile: View {
             shape
                 .fill(
                     LinearGradient(
-                        colors: [Color.white.opacity(0.22), Color.clear],
+                        stops: [
+                            .init(color: Color.white.opacity(0.32), location: 0.0),
+                            .init(color: Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.12), location: 0.30),
+                            .init(color: Color.clear, location: 0.62)
+                        ],
                         startPoint: .top,
-                        endPoint: .center
+                        endPoint: .bottom
                     )
                 )
             Image(systemName: systemImage)
-                .font(.system(size: size * 0.44, weight: .semibold))
-                .foregroundStyle(.white)
+                .font(.system(size: size * 0.46, weight: .bold))
+                .foregroundStyle(
+                    LinearGradient(
+                        colors: [.white, Color(hex: ObsidianSapphireHex.icySpecular)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
         }
         .frame(width: size, height: size)
         .overlay(
@@ -114,26 +124,27 @@ public struct SapphireIconTile: View {
                 .strokeBorder(
                     LinearGradient(
                         colors: [
-                            Color.white.opacity(0.62),
-                            Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.48),
-                            tint.opacity(0.32),
+                            Color.white.opacity(0.74),
+                            Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.54),
+                            tint.opacity(0.36),
                             Color.white.opacity(0.24)
                         ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: 1.0
+                    lineWidth: 1.25
                 )
         )
+        .shadow(color: tint.opacity(0.36), radius: 10, x: 0, y: 2)
         .accessibilityHidden(true)
     }
 }
 
 /// Visual style for selected segmented capsules and active filter pills.
 public enum SapphireActivePillStyle: Sendable {
-    /// Frosted ice-white rimmed glass over deep translucent sapphire-navy (e.g. `Signals`, `Strong (4)`).
+    /// Illuminated frosty ice-blue glass with bright top/bottom specular highlights (e.g. `Strong (4)`).
     case icyGlass
-    /// Vibrant glowing electric-sapphire capsule (e.g. active `15m` timeframe pill, `Scan Now`).
+    /// Vibrant glowing electric-blue to cyan capsule (`#0070FF -> #00C6FF`, e.g. `Signals`, `15m`, `Scan Now`).
     case sapphireGlow
 }
 
@@ -165,11 +176,11 @@ public struct SapphireActivePillModifier: ViewModifier {
                                 .fill(
                                     LinearGradient(
                                         stops: [
-                                            .init(color: Color.white.opacity(0.42), location: 0.0),
-                                            .init(color: accent.opacity(0.36), location: 0.24),
-                                            .init(color: Color(hex: 0x0E2252, opacity: 0.56), location: 0.54),
-                                            .init(color: accent.opacity(0.32), location: 0.80),
-                                            .init(color: Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.44), location: 1.0)
+                                            .init(color: Color.white.opacity(0.54), location: 0.0),
+                                            .init(color: Color(hex: ObsidianSapphireHex.sapphireGlow, opacity: 0.42), location: 0.25),
+                                            .init(color: Color(hex: 0x0C2A6B, opacity: 0.50), location: 0.55),
+                                            .init(color: Color(hex: ObsidianSapphireHex.sapphireGlow, opacity: 0.40), location: 0.82),
+                                            .init(color: Color.white.opacity(0.46), location: 1.0)
                                         ],
                                         startPoint: .top,
                                         endPoint: .bottom
@@ -182,52 +193,66 @@ public struct SapphireActivePillModifier: ViewModifier {
                             .strokeBorder(
                                 LinearGradient(
                                     colors: [
-                                        Color.white.opacity(0.84),
-                                        Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.56),
-                                        Color.white.opacity(0.62)
+                                        Color.white.opacity(0.90),
+                                        Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.65),
+                                        Color.white.opacity(0.72)
                                     ],
                                     startPoint: .top,
                                     endPoint: .bottom
                                 ),
-                                lineWidth: 1.1
+                                lineWidth: 1.3
                             )
                             .allowsHitTesting(false)
                     )
-                    .shadow(color: Color(hex: ObsidianSapphireHex.sapphireGlow, opacity: 0.34), radius: 10, x: 0, y: 0)
+                    .shadow(color: Color(hex: ObsidianSapphireHex.sapphireGlow, opacity: 0.45), radius: 12, x: 0, y: 0)
 
             case .sapphireGlow:
                 content
                     .background(
-                        Capsule()
-                            .fill(
-                                LinearGradient(
-                                    colors: [
-                                        Color(hex: ObsidianSapphireHex.sapphireGlow, opacity: 0.86),
-                                        accent.opacity(0.88),
-                                        Color(hex: ObsidianSapphireHex.sapphireDeep, opacity: 0.92)
-                                    ],
-                                    startPoint: .top,
-                                    endPoint: .bottom
+                        ZStack {
+                            Capsule()
+                                .fill(
+                                    LinearGradient(
+                                        colors: [
+                                            Color(hex: 0x00C6FF, opacity: 0.92),
+                                            Color(hex: 0x0070FF, opacity: 0.94),
+                                            Color(hex: 0x0052CC, opacity: 0.95)
+                                        ],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    )
                                 )
-                            )
+                            // Specular top-edge highlight band
+                            Capsule()
+                                .fill(
+                                    LinearGradient(
+                                        stops: [
+                                            .init(color: Color.white.opacity(0.42), location: 0.0),
+                                            .init(color: Color.clear, location: 0.45)
+                                        ],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                        }
                     )
                     .overlay(
                         Capsule()
                             .strokeBorder(
                                 LinearGradient(
                                     colors: [
-                                        Color.white.opacity(0.85),
-                                        Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.62),
-                                        accent.opacity(0.45)
+                                        Color.white.opacity(0.92),
+                                        Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.72),
+                                        Color.white.opacity(0.45)
                                     ],
                                     startPoint: .top,
                                     endPoint: .bottom
                                 ),
-                                lineWidth: 1.1
+                                lineWidth: 1.3
                             )
                             .allowsHitTesting(false)
                     )
-                    .shadow(color: accent.opacity(0.55), radius: 10, x: 0, y: 0)
+                    .shadow(color: Color(hex: 0x00A8FF, opacity: 0.62), radius: 12, x: 0, y: 1)
             }
         } else {
             content
@@ -332,7 +357,21 @@ public struct SapphireHeaderCircleButton: View {
                 }
             }
             .frame(width: 40, height: 40)
-            .liquidGlassControl(.regular, in: Circle(), interactive: true, tint: isActive ? theme.accent.opacity(0.30) : nil)
+            .background(
+                Circle()
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(0.16),
+                                Color(hex: ObsidianSapphireHex.sapphireAccent, opacity: isActive ? 0.28 : 0.14),
+                                Color(hex: ObsidianSapphireHex.cardBottom, opacity: 0.34)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+            )
+            .liquidGlassControl(.regular, in: Circle(), interactive: true, tint: isActive ? theme.accent.opacity(0.32) : nil)
             .frame(minWidth: DesignTokens.Spacing.minHitTarget, minHeight: DesignTokens.Spacing.minHitTarget)
             .contentShape(Rectangle())
         }

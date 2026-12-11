@@ -240,7 +240,7 @@ public struct SapphireGlassCardModifier: ViewModifier {
 
     public func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let borderWidth = isHighlighted ? max(1.25, theme.cardBorderWidth) : theme.cardBorderWidth
+        let borderWidth = isHighlighted ? max(1.5, theme.cardBorderWidth + 0.35) : max(1.25, theme.cardBorderWidth)
 
         content
             .background {
@@ -258,12 +258,13 @@ public struct SapphireGlassCardModifier: ViewModifier {
                                 endPoint: .bottomTrailing
                             )
                         )
+                        // Subtle top-edge inner specular glass sheen
                         shape.fill(
                             LinearGradient(
                                 stops: [
-                                    .init(color: Color.white.opacity(0.11), location: 0.0),
-                                    .init(color: Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.04), location: 0.26),
-                                    .init(color: Color.clear, location: 0.55)
+                                    .init(color: Color.white.opacity(0.20), location: 0.0),
+                                    .init(color: Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.07), location: 0.20),
+                                    .init(color: Color.clear, location: 0.48)
                                 ],
                                 startPoint: .top,
                                 endPoint: .bottom
@@ -278,10 +279,10 @@ public struct SapphireGlassCardModifier: ViewModifier {
                         .strokeBorder(
                             LinearGradient(
                                 colors: [
-                                    Color.white.opacity(0.54),
-                                    accentBorder.opacity(0.72),
-                                    accentBorder.opacity(0.32),
-                                    Color.white.opacity(0.28)
+                                    Color.white.opacity(0.68),
+                                    accentBorder.opacity(0.78),
+                                    accentBorder.opacity(0.36),
+                                    Color.white.opacity(0.22)
                                 ],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
@@ -294,10 +295,10 @@ public struct SapphireGlassCardModifier: ViewModifier {
                         .strokeBorder(
                             LinearGradient(
                                 colors: [
-                                    Color.white.opacity(theme.increaseContrast ? 0.66 : 0.54),
-                                    Color(hex: ObsidianSapphireHex.icySpecular, opacity: theme.increaseContrast ? 0.48 : 0.36),
-                                    Color(hex: ObsidianSapphireHex.sapphireAccent, opacity: 0.18),
-                                    Color.white.opacity(theme.increaseContrast ? 0.44 : 0.30)
+                                    Color.white.opacity(theme.increaseContrast ? 0.78 : 0.66),
+                                    Color(hex: ObsidianSapphireHex.icySpecular, opacity: theme.increaseContrast ? 0.54 : 0.42),
+                                    Color(hex: ObsidianSapphireHex.sapphireAccent, opacity: 0.22),
+                                    Color.white.opacity(theme.increaseContrast ? 0.32 : 0.18)
                                 ],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
@@ -308,8 +309,8 @@ public struct SapphireGlassCardModifier: ViewModifier {
                 }
             }
             .shadow(
-                color: isHighlighted ? Color(hex: ObsidianSapphireHex.sapphireAccent, opacity: 0.38) : .clear,
-                radius: isHighlighted ? 10 : 0,
+                color: isHighlighted ? Color(hex: ObsidianSapphireHex.sapphireGlow, opacity: 0.44) : .clear,
+                radius: isHighlighted ? 12 : 0,
                 x: 0,
                 y: 0
             )
@@ -434,6 +435,9 @@ public struct LiquidGlassControlModifier<S: InsettableShape>: ViewModifier {
             #if compiler(>=6.2)
             if #available(iOS 26.0, *) {
                 nativeGlassBody(content)
+                    .overlay {
+                        specularRimOverlay
+                    }
             } else {
                 legacyMaterialBody(content)
             }
@@ -441,6 +445,24 @@ public struct LiquidGlassControlModifier<S: InsettableShape>: ViewModifier {
             legacyMaterialBody(content)
             #endif
         }
+    }
+
+    private var specularRimOverlay: some View {
+        shape
+            .strokeBorder(
+                LinearGradient(
+                    colors: [
+                        Color.white.opacity(0.65),
+                        Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.40),
+                        Color(hex: ObsidianSapphireHex.sapphireAccent, opacity: 0.18),
+                        Color.white.opacity(0.16)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                lineWidth: 1.2
+            )
+            .allowsHitTesting(false)
     }
 
     #if compiler(>=6.2)
@@ -473,24 +495,11 @@ public struct LiquidGlassControlModifier<S: InsettableShape>: ViewModifier {
             .background(.ultraThinMaterial, in: shape)
             .overlay {
                 shape
-                    .fill((tint ?? Color(hex: ObsidianSapphireHex.cardOpaque)).opacity(tint != nil ? 0.22 : 0.22))
+                    .fill((tint ?? Color(hex: ObsidianSapphireHex.cardOpaque)).opacity(tint != nil ? 0.24 : 0.22))
                     .allowsHitTesting(false)
             }
             .overlay {
-                shape
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(0.52),
-                                Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.30),
-                                Color.white.opacity(0.22)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 0.9
-                    )
-                    .allowsHitTesting(false)
+                specularRimOverlay
             }
     }
 }
@@ -639,13 +648,53 @@ public struct SapphireRootBackdropView: View {
                 Image("SapphireBackdrop")
                     .resizable()
                     .scaledToFill()
+                    .saturation(1.28)
+                    .contrast(1.10)
                     .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
                     .clipped()
+
+                // Vivid static electric-sapphire & cyan luminous ribbon blooms (#0066FF -> #00E5FF)
+                RadialGradient(
+                    colors: [
+                        Color(hex: 0x00E5FF, opacity: 0.24),
+                        Color(hex: 0x0066FF, opacity: 0.14),
+                        Color.clear
+                    ],
+                    center: UnitPoint(x: 0.85, y: 0.16),
+                    startRadius: 12,
+                    endRadius: 320
+                )
+                .blendMode(.screen)
+
+                RadialGradient(
+                    colors: [
+                        Color(hex: 0x00C6FF, opacity: 0.22),
+                        Color(hex: 0x0066FF, opacity: 0.12),
+                        Color.clear
+                    ],
+                    center: UnitPoint(x: 0.18, y: 0.54),
+                    startRadius: 16,
+                    endRadius: 340
+                )
+                .blendMode(.screen)
+
+                RadialGradient(
+                    colors: [
+                        Color(hex: 0x00E5FF, opacity: 0.20),
+                        Color(hex: 0x0070FF, opacity: 0.12),
+                        Color.clear
+                    ],
+                    center: UnitPoint(x: 0.78, y: 0.84),
+                    startRadius: 12,
+                    endRadius: 300
+                )
+                .blendMode(.screen)
+
                 LinearGradient(
                     stops: [
-                        .init(color: Color(hex: ObsidianSapphireHex.baseCanvas, opacity: 0.14), location: 0.0),
-                        .init(color: Color(hex: 0x050B1C, opacity: 0.06), location: 0.45),
-                        .init(color: Color(hex: 0x030712, opacity: 0.22), location: 1.0)
+                        .init(color: Color(hex: ObsidianSapphireHex.baseCanvas, opacity: 0.12), location: 0.0),
+                        .init(color: Color(hex: ObsidianSapphireHex.baseCanvas, opacity: 0.04), location: 0.45),
+                        .init(color: Color(hex: ObsidianSapphireHex.baseCanvas, opacity: 0.18), location: 1.0)
                     ],
                     startPoint: .top,
                     endPoint: .bottom

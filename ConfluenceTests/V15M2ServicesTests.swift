@@ -824,8 +824,8 @@ final class V15M2ServicesTests: XCTestCase {
             increaseContrast: false
         )
         XCTAssertFalse(dark.isLight)
-        XCTAssertEqual(dark.chart.bullCandle.hexString, "#22E58A")
-        XCTAssertEqual(dark.chart.bearCandle.hexString, "#FF4D6D")
+        XCTAssertEqual(dark.chart.bullCandle.hexString, "#00FF88")
+        XCTAssertEqual(dark.chart.bearCandle.hexString, "#FF3B6B")
         XCTAssertEqual(dark.onDestructiveInk, .white)
 
         let darkCB = ConfluencePalette.resolve(

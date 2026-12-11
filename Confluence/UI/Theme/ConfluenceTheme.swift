@@ -110,29 +110,29 @@ public struct ConfluenceChartPalette: Sendable, Equatable {
 // MARK: - Canonical Obsidian-Sapphire Hex Constants
 
 public enum ObsidianSapphireHex {
-    public static let baseCanvas: UInt32 = 0x040814
-    public static let cardTop: UInt32 = 0x122347
-    public static let cardBottom: UInt32 = 0x081124
-    public static let cardOpaque: UInt32 = 0x0C162E
-    public static let traySurface: UInt32 = 0x070F22
-    public static let elevatedSurface: UInt32 = 0x112040
-    public static let modalSurface: UInt32 = 0x081124
+    public static let baseCanvas: UInt32 = 0x020617
+    public static let cardTop: UInt32 = 0x0E2248
+    public static let cardBottom: UInt32 = 0x050D22
+    public static let cardOpaque: UInt32 = 0x08132B
+    public static let traySurface: UInt32 = 0x050C1E
+    public static let elevatedSurface: UInt32 = 0x0D1E40
+    public static let modalSurface: UInt32 = 0x050D22
 
     public static let textPrimary: UInt32 = 0xFFFFFF
-    public static let textSecondary: UInt32 = 0x9FB4D6
-    public static let textSecondaryHighContrast: UInt32 = 0xC6D6EE
-    public static let textTertiary: UInt32 = 0x7A93BA
-    public static let textTertiaryHighContrast: UInt32 = 0x9FB4D6
+    public static let textSecondary: UInt32 = 0xA8C0E4
+    public static let textSecondaryHighContrast: UInt32 = 0xCEE0F8
+    public static let textTertiary: UInt32 = 0x7E9AC4
+    public static let textTertiaryHighContrast: UInt32 = 0xA8C0E4
 
-    public static let sapphireAccent: UInt32 = 0x3B82F6
-    public static let sapphireGlow: UInt32 = 0x60A5FA
-    public static let sapphireDeep: UInt32 = 0x1D4ED8
-    public static let icySpecular: UInt32 = 0x7DD3FC
+    public static let sapphireAccent: UInt32 = 0x0070FF
+    public static let sapphireGlow: UInt32 = 0x00C6FF
+    public static let sapphireDeep: UInt32 = 0x0048C8
+    public static let icySpecular: UInt32 = 0x00E5FF
 
-    public static let positive: UInt32 = 0x22E58A
-    public static let positiveTP2: UInt32 = 0x34F5A4
-    public static let negative: UInt32 = 0xFF4D6D
-    public static let warning: UInt32 = 0xFFD147
+    public static let positive: UInt32 = 0x00FF88
+    public static let positiveTP2: UInt32 = 0x33FFA3
+    public static let negative: UInt32 = 0xFF3B6B
+    public static let warning: UInt32 = 0xFFD23F
 
     // Okabe-Ito Color-Blind Safe alternatives (WCAG AA on dark obsidian-navy)
     public static let positiveColorBlind: UInt32 = 0x56B4E9

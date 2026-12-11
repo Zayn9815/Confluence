@@ -65,36 +65,34 @@ public struct NewsCalendarTabView: View {
                             title: "News & Macro",
                             subtitle: "Economic Calendar & Breaking Radar"
                         ) {
-                            SapphireGlassContainer(spacing: DesignTokens.Spacing.xxs) {
-                                HStack(spacing: DesignTokens.Spacing.xxs) {
-                                    SapphireHeaderCircleButton(
-                                        systemImage: "magnifyingglass",
-                                        isActive: isSearchVisible || !searchQuery.isEmpty,
-                                        accessibilityLabel: "Search news and events"
-                                    ) {
-                                        if reduceMotion {
+                            HStack(spacing: DesignTokens.Spacing.xxs) {
+                                SapphireHeaderCircleButton(
+                                    systemImage: "magnifyingglass",
+                                    isActive: isSearchVisible || !searchQuery.isEmpty,
+                                    accessibilityLabel: "Search news and events"
+                                ) {
+                                    if reduceMotion {
+                                        isSearchVisible.toggle()
+                                    } else {
+                                        withAnimation(DesignTokens.Motion.quick) {
                                             isSearchVisible.toggle()
-                                        } else {
-                                            withAnimation(DesignTokens.Motion.quick) {
-                                                isSearchVisible.toggle()
-                                            }
                                         }
                                     }
+                                }
 
-                                    SapphireHeaderCircleButton(
-                                        systemImage: "arrow.clockwise",
-                                        isLoading: coordinator.isScanning,
-                                        accessibilityLabel: coordinator.isScanning ? "Refreshing news and macro feed" : "Refresh news and macro feed"
-                                    ) {
-                                        Task { await coordinator.scanAllMarkets() }
-                                    }
+                                SapphireHeaderCircleButton(
+                                    systemImage: "arrow.clockwise",
+                                    isLoading: coordinator.isScanning,
+                                    accessibilityLabel: coordinator.isScanning ? "Refreshing news and macro feed" : "Refresh news and macro feed"
+                                ) {
+                                    Task { await coordinator.scanAllMarkets() }
+                                }
 
-                                    NotificationBellButton(
-                                        unreadCount: coordinator.unreadNotificationCount,
-                                        palette: palette
-                                    ) {
-                                        coordinator.isNotificationInboxPresented = true
-                                    }
+                                NotificationBellButton(
+                                    unreadCount: coordinator.unreadNotificationCount,
+                                    palette: palette
+                                ) {
+                                    coordinator.isNotificationInboxPresented = true
                                 }
                             }
                         }

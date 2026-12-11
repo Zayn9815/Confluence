@@ -49,33 +49,45 @@ public struct StatsCalibrationTabView: View {
                     title: activeTab == .scalpJournal ? "Scalp Journal" : (activeTab == .journal ? "Signal Journal" : "Calibration Stats"),
                     subtitle: activeTab == .calibration ? "Causal Win-Rate & Brier Calibration" : "Automatic Closed-Bar Tracking"
                 ) {
-                    SapphireGlassContainer(spacing: DesignTokens.Spacing.xxs) {
-                        HStack(spacing: DesignTokens.Spacing.xxs) {
-                            NavigationLink {
-                                SignalRulesSettingsView(coordinator: coordinator, palette: palette)
-                            } label: {
-                                Image(systemName: "slider.horizontal.3")
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 40, height: 40)
-                                    .liquidGlassControl(.regular, in: Circle(), interactive: true)
-                                    .frame(minWidth: DesignTokens.Spacing.minHitTarget, minHeight: DesignTokens.Spacing.minHitTarget)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Win-Rate and Signal Rules")
+                    HStack(spacing: DesignTokens.Spacing.xxs) {
+                        NavigationLink {
+                            SignalRulesSettingsView(coordinator: coordinator, palette: palette)
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 40, height: 40)
+                                .background(
+                                    Circle()
+                                        .fill(
+                                            LinearGradient(
+                                                colors: [
+                                                    Color.white.opacity(0.16),
+                                                    Color(hex: ObsidianSapphireHex.sapphireAccent, opacity: 0.14),
+                                                    Color(hex: ObsidianSapphireHex.cardBottom, opacity: 0.34)
+                                                ],
+                                                startPoint: .topLeading,
+                                                endPoint: .bottomTrailing
+                                            )
+                                        )
+                                )
+                                .liquidGlassControl(.regular, in: Circle(), interactive: true)
+                                .frame(minWidth: DesignTokens.Spacing.minHitTarget, minHeight: DesignTokens.Spacing.minHitTarget)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Win-Rate and Signal Rules")
 
-                            NotificationBellButton(
-                                unreadCount: coordinator.unreadNotificationCount,
-                                palette: palette
-                            ) {
-                                coordinator.isNotificationInboxPresented = true
-                            }
+                        NotificationBellButton(
+                            unreadCount: coordinator.unreadNotificationCount,
+                            palette: palette
+                        ) {
+                            coordinator.isNotificationInboxPresented = true
                         }
                     }
                 }
                 .padding(.horizontal, DesignTokens.Spacing.lg)
-                .padding(.top, DesignTokens.Spacing.xs)
+                .padding(.top, DesignTokens.Spacing.sm)
 
                 SapphireGlassContainer(spacing: DesignTokens.Spacing.xxs) {
                     HStack(spacing: DesignTokens.Spacing.xxs) {

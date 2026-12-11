@@ -288,6 +288,7 @@ private struct SignalValidityHeaderLeafView: View {
                     .padding(.horizontal, DesignTokens.Spacing.xs)
                     .padding(.vertical, DesignTokens.Spacing.xxs)
                     .background(style.fill, in: Capsule())
+                    .shadow(color: isInvalid ? theme.negative.opacity(0.48) : .clear, radius: isInvalid ? 8 : 0, x: 0, y: 1)
 
                 Spacer(minLength: DesignTokens.Spacing.xs)
 
@@ -710,28 +711,56 @@ public struct SignalCardView: View {
             Text("\(Int(signal.confidencePercent.rounded()))")
                 .font(.title2.weight(.bold).monospacedDigit())
                 .foregroundStyle(scoreColor)
+                .shadow(color: scoreColor.opacity(0.45), radius: 6, x: 0, y: 0)
                 .lineLimit(1)
             Text(signal.tier.displayName)
-                .font(DesignTokens.Typography.caption.weight(.medium))
+                .font(DesignTokens.Typography.caption.weight(.semibold))
                 .foregroundStyle(theme.textSecondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
         }
         .padding(.horizontal, DesignTokens.Spacing.md)
-        .padding(.vertical, DesignTokens.Spacing.xs)
-        .background(
-            theme.traySurface,
-            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.inner, style: .continuous)
-        )
+        .padding(.vertical, DesignTokens.Spacing.sm)
+        .background {
+            let boxShape = RoundedRectangle(cornerRadius: DesignTokens.Radius.inner, style: .continuous)
+            ZStack {
+                boxShape.fill(
+                    LinearGradient(
+                        colors: [
+                            Color(hex: ObsidianSapphireHex.cardTop, opacity: 0.42),
+                            theme.traySurface
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                boxShape.fill(
+                    LinearGradient(
+                        stops: [
+                            .init(color: Color.white.opacity(0.18), location: 0.0),
+                            .init(color: scoreColor.opacity(0.08), location: 0.30),
+                            .init(color: Color.clear, location: 0.65)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            }
+        }
         .overlay(
             RoundedRectangle(cornerRadius: DesignTokens.Radius.inner, style: .continuous)
                 .strokeBorder(
                     LinearGradient(
-                        colors: [Color.white.opacity(0.34), scoreColor.opacity(0.42), Color.white.opacity(0.14)],
+                        colors: [
+                            Color.white.opacity(0.75),
+                            scoreColor.opacity(0.70),
+                            scoreColor.opacity(0.30),
+                            Color.white.opacity(0.24)
+                        ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: 0.85
+                    lineWidth: 1.25
                 )
         )
         .fixedSize(horizontal: true, vertical: false)
@@ -768,7 +797,7 @@ public struct SignalCardView: View {
                             .foregroundStyle(option.isSelected ? .white : theme.textSecondary)
                             .padding(.horizontal, DesignTokens.Spacing.md)
                             .frame(minHeight: DesignTokens.Spacing.controlVisualHeight)
-                            .sapphireActivePill(isSelected: option.isSelected)
+                            .sapphireActivePill(isSelected: option.isSelected, style: .sapphireGlow)
                             .background {
                                 if !option.isSelected {
                                     Capsule().fill(theme.traySurface)
@@ -796,18 +825,31 @@ public struct SignalCardView: View {
         return HStack(spacing: DesignTokens.Spacing.xs) {
             levelMetricColumn(label: "ENTRY", value: entryText, valueColor: theme.textPrimary)
             Divider()
-                .frame(height: 26)
-                .overlay(theme.hairline)
+                .frame(height: 28)
+                .overlay(Color.white.opacity(0.24))
             levelMetricColumn(label: "STOP", value: slText, valueColor: theme.negative)
             Divider()
-                .frame(height: 26)
-                .overlay(theme.hairline)
+                .frame(height: 28)
+                .overlay(Color.white.opacity(0.24))
             levelMetricColumn(label: "TP1 · \(rrText)", value: tp1Text, valueColor: theme.positive)
         }
         .padding(.horizontal, DesignTokens.Spacing.md)
         .padding(.vertical, DesignTokens.Spacing.sm)
         .background(theme.traySurface, in: stripShape)
-        .overlay(stripShape.strokeBorder(theme.hairline, lineWidth: 0.75))
+        .overlay(
+            stripShape.strokeBorder(
+                LinearGradient(
+                    colors: [
+                        Color.white.opacity(0.42),
+                        Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.24),
+                        Color.white.opacity(0.14)
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                lineWidth: 1.0
+            )
+        )
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Entry \(entryText), Stop loss \(slText), Target 1 \(tp1Text), risk reward \(rrText)")
     }
@@ -829,72 +871,75 @@ public struct SignalCardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    // MARK: - Clean 2-Button Action Row (Capsule Glass-Look Pills · 44pt Hit Target)
+    // MARK: - Clean 2-Button Action Row (Glossy Frosted Glass Pills · 44pt Hit Target)
 
     private var cardActionRow: some View {
         HStack(spacing: DesignTokens.Spacing.sm) {
             Button {
                 onOpenChart()
             } label: {
-                Label("Chart", systemImage: "chart.xyaxis.line")
-                    .font(DesignTokens.Typography.secondary.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity, minHeight: 38)
-                    .background(
-                        LinearGradient(
-                            colors: [Color(hex: 0x1A315E, opacity: 0.80), Color(hex: 0x0E1D3B, opacity: 0.85)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        in: Capsule()
-                    )
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(
-                                LinearGradient(
-                                    colors: [Color.white.opacity(0.38), Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.20)],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                ),
-                                lineWidth: 0.85
-                            )
-                    )
-                    .frame(minHeight: DesignTokens.Spacing.minHitTarget)
-                    .contentShape(Rectangle())
+                cardGlossyPillLabel(title: "Chart", systemImage: "chart.xyaxis.line")
             }
             .buttonStyle(.plain)
 
             Button {
                 isDetailSheetPresented = true
             } label: {
-                Label("Details", systemImage: "doc.text.magnifyingglass")
-                    .font(DesignTokens.Typography.secondary.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity, minHeight: 38)
-                    .background(
-                        LinearGradient(
-                            colors: [Color(hex: 0x1A315E, opacity: 0.80), Color(hex: 0x0E1D3B, opacity: 0.85)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        in: Capsule()
-                    )
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(
-                                LinearGradient(
-                                    colors: [Color.white.opacity(0.38), Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.20)],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                ),
-                                lineWidth: 0.85
-                            )
-                    )
-                    .frame(minHeight: DesignTokens.Spacing.minHitTarget)
-                    .contentShape(Rectangle())
+                cardGlossyPillLabel(title: "Details", systemImage: "doc.text.magnifyingglass")
             }
             .buttonStyle(.plain)
         }
+    }
+
+    private func cardGlossyPillLabel(title: String, systemImage: String) -> some View {
+        Label(title, systemImage: systemImage)
+            .font(DesignTokens.Typography.secondary.weight(.semibold))
+            .foregroundStyle(.white)
+            .frame(maxWidth: .infinity, minHeight: 38)
+            .background {
+                ZStack {
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color(hex: 0x122C5E, opacity: 0.48),
+                                    Color(hex: 0x07142E, opacity: 0.58)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: Color.white.opacity(0.24), location: 0.0),
+                                    .init(color: Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.08), location: 0.32),
+                                    .init(color: Color.clear, location: 0.60)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                }
+            }
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(0.68),
+                                Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.38),
+                                Color.white.opacity(0.18)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1.2
+                    )
+            )
+            .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+            .contentShape(Rectangle())
     }
 
     private func formattedSetupCopyText(decimals: Int) -> String {

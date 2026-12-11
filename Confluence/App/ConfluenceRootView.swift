@@ -79,7 +79,7 @@ public struct ConfluenceRootView: View {
         .nativeTabBarMinimizeOnScroll()
         .environment(\.designTheme, designTheme)
         .environment(\.confluencePalette, palette)
-        .tint(designTheme.accent)
+        .tint(designTheme.accentGlow)
         .preferredColorScheme(.dark)
         .fullScreenCover(isPresented: isOnboardingPresented) {
             OnboardingFlowView(palette: palette) {

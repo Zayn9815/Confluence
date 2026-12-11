@@ -76,9 +76,9 @@ final class Phase3ObsidianSapphireTests: XCTestCase {
     func testObsidianSapphirePaletteTokens() {
         let dark = ConfluencePalette.resolve(useColorBlindSafe: false, increaseContrast: false)
         XCTAssertFalse(dark.isLight)
-        XCTAssertEqual(dark.chart.bullCandle.hexString, "#22E58A")
-        XCTAssertEqual(dark.chart.bearCandle.hexString, "#FF4D6D")
-        XCTAssertEqual(dark.chart.trap.hexString, "#FFD147")
+        XCTAssertEqual(dark.chart.bullCandle.hexString, "#00FF88")
+        XCTAssertEqual(dark.chart.bearCandle.hexString, "#FF3B6B")
+        XCTAssertEqual(dark.chart.trap.hexString, "#FFD23F")
 
         let cb = ConfluencePalette.resolve(useColorBlindSafe: true, increaseContrast: true)
         XCTAssertFalse(cb.isLight)

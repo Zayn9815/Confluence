@@ -190,15 +190,15 @@ public struct MiniGlowingSparkline: View {
             context.fill(
                 fillPath,
                 with: .linearGradient(
-                    Gradient(colors: [accent.opacity(0.32), accent.opacity(0.0)]),
+                    Gradient(colors: [accent.opacity(0.48), accent.opacity(0.10), accent.opacity(0.0)]),
                     startPoint: CGPoint(x: 0, y: 0),
                     endPoint: CGPoint(x: 0, y: size.height)
                 )
             )
-            // Soft outer glow stroke
-            context.stroke(line, with: .color(accent.opacity(0.38)), style: StrokeStyle(lineWidth: 3.2, lineCap: .round, lineJoin: .round))
-            // Crisp foreground curve
-            context.stroke(line, with: .color(accent), style: StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round))
+            // Soft outer neon glow stroke
+            context.stroke(line, with: .color(accent.opacity(0.50)), style: StrokeStyle(lineWidth: 4.0, lineCap: .round, lineJoin: .round))
+            // Crisp bright foreground curve
+            context.stroke(line, with: .color(accent), style: StrokeStyle(lineWidth: 1.75, lineCap: .round, lineJoin: .round))
         }
     }
 }

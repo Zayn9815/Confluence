@@ -431,39 +431,44 @@ private struct SignalsWatchlistTickerChipLeaf: View {
         }()
 
         Button(action: onTap) {
-            HStack(alignment: .bottom, spacing: DesignTokens.Spacing.xs) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(asset.symbol)
-                        .font(DesignTokens.Typography.secondary.weight(.semibold))
-                        .foregroundStyle(theme.textPrimary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(asset.symbol)
+                    .font(DesignTokens.Typography.caption.weight(.bold))
+                    .foregroundStyle(theme.textPrimary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+
+                HStack(alignment: .bottom, spacing: 4) {
                     Text(priceText)
                         .font(DesignTokens.Typography.compactValue.weight(.medium))
                         .foregroundStyle(theme.textSecondary)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                }
+                        .minimumScaleFactor(0.72)
 
-                VStack(alignment: .trailing, spacing: 2) {
-                    MiniGlowingSparkline(values: sparkValues, accent: changePct != nil ? changeColor : theme.accentGlow)
-                        .frame(width: 44, height: 22)
-                    if let pct = changePct {
-                        Text(String(format: "%+.1f%%", pct))
-                            .font(DesignTokens.Typography.compactValue.weight(.bold))
-                            .foregroundStyle(changeColor)
-                            .lineLimit(1)
-                    } else {
-                        Text("—")
-                            .font(DesignTokens.Typography.compactValue)
-                            .foregroundStyle(theme.textTertiary)
+                    Spacer(minLength: 2)
+
+                    VStack(alignment: .trailing, spacing: 1) {
+                        MiniGlowingSparkline(values: sparkValues, accent: changePct != nil ? changeColor : theme.accentGlow)
+                            .frame(width: 34, height: 18)
+                        if let pct = changePct {
+                            Text(String(format: "%+.1f%%", pct))
+                                .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                .foregroundStyle(changeColor)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        } else {
+                            Text("—")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(theme.textTertiary)
+                        }
                     }
                 }
             }
-            .padding(.horizontal, DesignTokens.Spacing.md)
+            .padding(.horizontal, 10)
             .padding(.vertical, DesignTokens.Spacing.sm)
-            .frame(minHeight: 58)
+            .frame(maxWidth: .infinity, minHeight: 62, alignment: .leading)
             .sapphireGlassCard(cornerRadius: DesignTokens.Radius.inner)
+            .containerRelativeFrame(.horizontal, count: 3, spacing: DesignTokens.Spacing.xs)
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
@@ -761,31 +766,29 @@ public struct SignalsTabView: View {
                                 .frame(minHeight: DesignTokens.Spacing.minHitTarget)
                                 .buttonStyle(.plain)
                             } else {
-                                SapphireGlassContainer(spacing: DesignTokens.Spacing.xxs) {
-                                    HStack(spacing: DesignTokens.Spacing.xxs) {
-                                        SapphireHeaderCircleButton(
-                                            systemImage: "magnifyingglass",
-                                            isActive: isSearchVisible || !searchQuery.isEmpty,
-                                            accessibilityLabel: "Search pairs"
-                                        ) {
-                                            if reduceMotion {
+                                HStack(spacing: DesignTokens.Spacing.xxs) {
+                                    SapphireHeaderCircleButton(
+                                        systemImage: "magnifyingglass",
+                                        isActive: isSearchVisible || !searchQuery.isEmpty,
+                                        accessibilityLabel: "Search pairs"
+                                    ) {
+                                        if reduceMotion {
+                                            isSearchVisible.toggle()
+                                        } else {
+                                            withAnimation(DesignTokens.Motion.quick) {
                                                 isSearchVisible.toggle()
-                                            } else {
-                                                withAnimation(DesignTokens.Motion.quick) {
-                                                    isSearchVisible.toggle()
-                                                }
                                             }
                                         }
-
-                                        NotificationBellButton(
-                                            unreadCount: coordinator.unreadNotificationCount,
-                                            palette: palette
-                                        ) {
-                                            coordinator.isNotificationInboxPresented = true
-                                        }
-
-                                        overflowOptionsMenu(visibleCount: visibleEntries.count)
                                     }
+
+                                    NotificationBellButton(
+                                        unreadCount: coordinator.unreadNotificationCount,
+                                        palette: palette
+                                    ) {
+                                        coordinator.isNotificationInboxPresented = true
+                                    }
+
+                                    overflowOptionsMenu(visibleCount: visibleEntries.count)
                                 }
                             }
                         }
@@ -1226,6 +1229,20 @@ public struct SignalsTabView: View {
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(.white)
                 .frame(width: 40, height: 40)
+                .background(
+                    Circle()
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(0.16),
+                                    Color(hex: ObsidianSapphireHex.sapphireAccent, opacity: 0.14),
+                                    Color(hex: ObsidianSapphireHex.cardBottom, opacity: 0.34)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                )
                 .liquidGlassControl(.regular, in: Circle(), interactive: true)
                 .frame(minWidth: DesignTokens.Spacing.minHitTarget, minHeight: DesignTokens.Spacing.minHitTarget)
                 .contentShape(Rectangle())
@@ -1277,7 +1294,7 @@ public struct SignalsTabView: View {
                         }
                         .foregroundStyle(isSelected ? .white : theme.textSecondary)
                         .frame(maxWidth: .infinity, minHeight: 38)
-                        .sapphireActivePill(isSelected: isSelected)
+                        .sapphireActivePill(isSelected: isSelected, style: .sapphireGlow)
                         .frame(minHeight: DesignTokens.Spacing.minHitTarget)
                         .contentShape(Rectangle())
                     }

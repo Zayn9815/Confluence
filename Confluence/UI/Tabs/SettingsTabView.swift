@@ -38,26 +38,24 @@ public struct SettingsTabView: View {
                                 .foregroundStyle(theme.textSecondary)
                         }
                         Spacer(minLength: DesignTokens.Spacing.xs)
-                        SapphireGlassContainer(spacing: DesignTokens.Spacing.xxs) {
-                            HStack(spacing: DesignTokens.Spacing.xxs) {
-                                SapphireHeaderCircleButton(
-                                    systemImage: "arrow.clockwise",
-                                    isLoading: coordinator.isScanning,
-                                    accessibilityLabel: "Scan live markets"
-                                ) {
-                                    Task { await coordinator.scanAllMarkets() }
-                                }
+                        HStack(spacing: DesignTokens.Spacing.xxs) {
+                            SapphireHeaderCircleButton(
+                                systemImage: "arrow.clockwise",
+                                isLoading: coordinator.isScanning,
+                                accessibilityLabel: "Scan live markets"
+                            ) {
+                                Task { await coordinator.scanAllMarkets() }
+                            }
 
-                                NotificationBellButton(
-                                    unreadCount: coordinator.unreadNotificationCount,
-                                    palette: palette
-                                ) {
-                                    coordinator.isNotificationInboxPresented = true
-                                }
+                            NotificationBellButton(
+                                unreadCount: coordinator.unreadNotificationCount,
+                                palette: palette
+                            ) {
+                                coordinator.isNotificationInboxPresented = true
                             }
                         }
                     }
-                    .padding(.top, DesignTokens.Spacing.xs)
+                    .padding(.top, DesignTokens.Spacing.sm)
 
                     // Grouped Settings Rows inside ONE SapphireGlassCard (zero card-inside-card glass)
                     VStack(spacing: 0) {
