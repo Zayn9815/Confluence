@@ -64,6 +64,9 @@ public final class SignalJournalCoordinator {
     public private(set) var statusByCanonicalKey: [String: JournalTradeStatus] = [:]
     public private(set) var sectionStats: [JournalSectionStat] = WinRateBreakdown.byJournalSection(entries: [])
     public private(set) var scalpPsychology: ScalpPsychologySummary = ScalpPsychologyAnalyzer.analyze(entries: [])
+    public private(set) var scalpNextCandleRecords: [ScalpNextCandleJournalRecord] = []
+    public private(set) var scalpPureCloseStats: ScalpDualModeJournalStats = ScalpDualModeJournalStats.compute(records: [], gradingMode: .pureClose)
+    public private(set) var scalpSpreadAdjustedStats: ScalpDualModeJournalStats = ScalpDualModeJournalStats.compute(records: [], gradingMode: .spreadAdjusted)
     public private(set) var suppressedSignals: [SuppressedSignalEvent] = []
     public private(set) var timestampInvariantViolations: Int = 0
     public private(set) var journalMutationVersion: Int = 0
@@ -131,6 +134,9 @@ public final class SignalJournalCoordinator {
         case .scalp: store.clearScalpJournalEntries()
         }
         applyEntries([])
+        if scope == .scalp {
+            applyNextCandleRecords([])
+        }
         onStatsChanged?()
     }
 
@@ -191,6 +197,9 @@ public final class SignalJournalCoordinator {
     public func loadFromStore() {
         let loaded = loadScopedEntries()
         applyEntries(loaded)
+        if scope == .scalp {
+            reloadNextCandleRecordsFromStore()
+        }
     }
 
     /// Enforces **at most 1 net directional bias per `(symbol, timeframe)`**:
@@ -915,5 +924,183 @@ public final class SignalJournalCoordinator {
             return "Off-Session"
         }
         return "Score \(Int(signal.confidencePercent.rounded())) filtered"
+    }
+
+    // MARK: - V3.2 Isolated Next-Candle Dual-Mode Scalp Journal Recording & Reconciliation
+
+    public func dualModeStats(for gradingMode: ScalpJournalGradingMode) -> ScalpDualModeJournalStats {
+        switch gradingMode {
+        case .pureClose: return scalpPureCloseStats
+        case .spreadAdjusted: return scalpSpreadAdjustedStats
+        }
+    }
+
+    public func reloadNextCandleRecordsFromStore() {
+        guard scope == .scalp else { return }
+        applyNextCandleRecords(store.loadScalpNextCandleRecords())
+    }
+
+    private func applyNextCandleRecords(_ records: [ScalpNextCandleJournalRecord]) {
+        let sorted = records.sorted { $0.createdAtEpoch > $1.createdAtEpoch }
+        self.scalpNextCandleRecords = sorted
+        self.scalpPureCloseStats = ScalpDualModeJournalStats.compute(records: sorted, gradingMode: .pureClose)
+        self.scalpSpreadAdjustedStats = ScalpDualModeJournalStats.compute(records: sorted, gradingMode: .spreadAdjusted)
+    }
+
+    /// Automatically persists an actionable Next-Candle verdict (non-preview) into the isolated Scalp Journal.
+    /// Deduplicates strictly by `(symbol, timeframe, targetBarOpenEpoch)`.
+    public func recordNextCandleVerdict(
+        _ verdict: NextCandleScalpVerdict,
+        marginFillPrice: Double? = nil,
+        nowEpochSeconds: TimeInterval = Date().timeIntervalSince1970
+    ) {
+        guard scope == .scalp, verdict.verdict.isActionable, !verdict.isArmedPreview else { return }
+        let entryMode: ScalpNextCandleEntryMode = verdict.verdict.isImmediate ? .immediate : .waitForMargin
+        let recordID = "nc_\(verdict.symbol)_\(verdict.timeframe.rawValue)_\(Int(verdict.targetBarOpenEpochSeconds))"
+
+        var working = scalpNextCandleRecords
+        if let idx = working.firstIndex(where: { $0.id == recordID }) {
+            // Update fill price if a margin trigger fired live
+            if let fill = marginFillPrice, working[idx].fillPrice == nil {
+                working[idx].fillPrice = fill
+                working[idx].lastEvaluatedAtEpoch = nowEpochSeconds
+                store.upsertScalpNextCandleRecords([working[idx]])
+                applyNextCandleRecords(working)
+                onStatsChanged?()
+            }
+            return
+        }
+
+        let entryPrice = verdict.verdict.isImmediate
+            ? (verdict.immediateEntryPrice ?? verdict.referenceOpenPrice)
+            : (verdict.marginTargetPrice ?? verdict.referenceOpenPrice)
+
+        let record = ScalpNextCandleJournalRecord(
+            id: recordID,
+            symbol: verdict.symbol,
+            assetClass: verdict.marketClass,
+            timeframe: verdict.timeframe,
+            direction: verdict.direction,
+            entryMode: entryMode,
+            payoffMode: verdict.payoffMode,
+            convictionScore: verdict.convictionScore,
+            targetBarOpenEpoch: verdict.targetBarOpenEpochSeconds,
+            targetBarCloseEpoch: verdict.targetBarCloseEpochSeconds,
+            targetBarOpenPrice: verdict.referenceOpenPrice,
+            entryPrice: entryPrice,
+            fillPrice: verdict.verdict.isImmediate ? entryPrice : marginFillPrice,
+            expiryClosePrice: nil,
+            marginBandLow: verdict.marginBandLow,
+            marginBandHigh: verdict.marginBandHigh,
+            marginTargetPrice: verdict.marginTargetPrice,
+            invalidationPrice: verdict.invalidationPrice,
+            effectiveSpreadBps: verdict.spread.effectiveSpreadBps,
+            isSpreadEstimated: verdict.spread.isSpreadEstimated,
+            pWick: verdict.pWick,
+            pureCloseOutcome: nil,
+            spreadAdjustedOutcome: nil,
+            realizedR: nil,
+            createdAtEpoch: nowEpochSeconds,
+            closedAtEpoch: nil,
+            lastEvaluatedAtEpoch: nowEpochSeconds
+        )
+        working.insert(record, at: 0)
+        store.upsertScalpNextCandleRecords([record])
+        applyNextCandleRecords(working)
+        onStatsChanged?()
+    }
+
+    /// Reconciles exact 1-candle expiry-close outcomes (`Pure Close` and `Spread-Adjusted`)
+    /// strictly from closed candles matching each open record's `(symbol, targetBarOpenEpoch)`.
+    @discardableResult
+    public func reconcileNextCandleOutcomes(
+        closedCandlesBySymbol: [String: [Candle]],
+        timeframe: Timeframe,
+        nowEpochSeconds: TimeInterval = Date().timeIntervalSince1970
+    ) -> Int {
+        guard scope == .scalp else { return 0 }
+        var working = scalpNextCandleRecords
+        var updated: [ScalpNextCandleJournalRecord] = []
+
+        for idx in working.indices {
+            guard !working[idx].isResolved, working[idx].timeframe == timeframe else { continue }
+            let rec = working[idx]
+            guard let bars = closedCandlesBySymbol[rec.symbol],
+                  let expiryBar = bars.first(where: {
+                      $0.isClosed && abs($0.openTimeEpochSeconds - rec.targetBarOpenEpoch) <= 1.0
+                  })
+            else { continue }
+
+            let spreadPrice = max(0.0, rec.entryPrice * (rec.effectiveSpreadBps / 10_000.0))
+            let (pureOut, spreadOut, resolvedFill) = Self.gradeExpiryBar(
+                record: rec,
+                expiryBar: expiryBar,
+                spreadPrice: spreadPrice
+            )
+
+            working[idx].fillPrice = resolvedFill
+            working[idx].expiryClosePrice = expiryBar.close
+            working[idx].pureCloseOutcome = pureOut
+            working[idx].spreadAdjustedOutcome = spreadOut
+            working[idx].realizedR = (pureOut == .win) ? 0.85 : ((pureOut == .loss || pureOut == .invalidated) ? -1.0 : 0.0)
+            working[idx].closedAtEpoch = expiryBar.closeTimeEpochSeconds
+            working[idx].lastEvaluatedAtEpoch = nowEpochSeconds
+            updated.append(working[idx])
+        }
+
+        if !updated.isEmpty {
+            store.upsertScalpNextCandleRecords(updated)
+            applyNextCandleRecords(working)
+            onStatsChanged?()
+        }
+        return updated.count
+    }
+
+    public static func gradeExpiryBar(
+        record: ScalpNextCandleJournalRecord,
+        expiryBar: Candle,
+        spreadPrice: Double
+    ) -> (pureClose: NextCandleTradeOutcome, spreadAdjusted: NextCandleTradeOutcome, fillPrice: Double?) {
+        switch record.entryMode {
+        case .immediate:
+            let entry = expiryBar.open
+            let pureWin: Bool
+            let spreadWin: Bool
+            if record.direction == .long {
+                pureWin = expiryBar.close > entry
+                spreadWin = expiryBar.close > (entry + spreadPrice)
+            } else {
+                pureWin = expiryBar.close < entry
+                spreadWin = expiryBar.close < (entry - spreadPrice)
+            }
+            return (pureWin ? .win : .loss, spreadWin ? .win : .loss, entry)
+
+        case .waitForMargin:
+            let target = record.fillPrice ?? record.marginTargetPrice ?? record.entryPrice
+            let penetrationBuffer = max(0.0, expiryBar.rangeSize * NextCandleWalkForwardHarness.defaultPenetrationBufferATRMultiple)
+            if record.direction == .long {
+                if record.fillPrice == nil {
+                    guard expiryBar.open > target else { return (.gappedThrough, .gappedThrough, nil) }
+                    guard expiryBar.low <= (target - penetrationBuffer) else { return (.notFilled, .notFilled, nil) }
+                }
+                if let inv = record.invalidationPrice, expiryBar.low <= inv {
+                    return (.invalidated, .invalidated, target)
+                }
+                let pureWin = expiryBar.close > target
+                let spreadWin = expiryBar.close > (target + spreadPrice)
+                return (pureWin ? .win : .loss, spreadWin ? .win : .loss, target)
+            } else {
+                if record.fillPrice == nil {
+                    guard expiryBar.open < target else { return (.gappedThrough, .gappedThrough, nil) }
+                    guard expiryBar.high >= (target + penetrationBuffer) else { return (.notFilled, .notFilled, nil) }
+                }
+                if let inv = record.invalidationPrice, expiryBar.high >= inv {
+                    return (.invalidated, .invalidated, target)
+                }
+                let pureWin = expiryBar.close < target
+                let spreadWin = expiryBar.close < (target - spreadPrice)
+                return (pureWin ? .win : .loss, spreadWin ? .win : .loss, target)
+            }
+        }
     }
 }

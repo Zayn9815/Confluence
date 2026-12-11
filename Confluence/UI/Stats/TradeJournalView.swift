@@ -125,6 +125,7 @@ public struct TradeJournalView: View {
     @State private var orderFlowPayload: OrderFlowSheetPayload? = nil
     @State private var preparedCSVURL: URL? = nil
     @State private var confirmClearScalpJournal: Bool = false
+    @State private var scalpGradingMode: ScalpJournalGradingMode = .pureClose
 
     public init(
         coordinator: MarketScannerCoordinator,
@@ -165,6 +166,7 @@ public struct TradeJournalView: View {
         ScrollView {
             LazyVStack(spacing: DesignTokens.Spacing.md) {
                 if scope == .scalp {
+                    scalpDualModeNextCandleCard(journal: journal)
                     scalpHeadlineKPIGrid(journal: journal)
                     scalpPsychologyCard(summary: journal.scalpPsychology)
                 }
@@ -491,6 +493,110 @@ public struct TradeJournalView: View {
     }
 
     // MARK: - Isolated Scalp KPI & Scalp Psychology Subviews
+
+    private func scalpDualModeNextCandleCard(journal: SignalJournalCoordinator) -> some View {
+        let stats = journal.dualModeStats(for: scalpGradingMode)
+        let fillRateLabel = stats.marginEmittedResolved > 0
+            ? String(format: "%.0f%% (%d/%d)", stats.marginFillRate * 100.0, stats.marginFilledCount, stats.marginEmittedResolved)
+            : "0/0"
+
+        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Next-Candle Performance")
+                        .font(DesignTokens.Typography.sectionTitle)
+                        .foregroundStyle(theme.textPrimary)
+                    Text("\(stats.totalRecords) tracked · \(scalpGradingMode.displayLabel) grading")
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(theme.textSecondary)
+                        .monospacedDigit()
+                }
+                Spacer(minLength: DesignTokens.Spacing.xs)
+            }
+
+            // Control-Layer Liquid Glass Segmented Toggle (Fixed Expiry | Spread-Adjusted)
+            SapphireGlassContainer(spacing: DesignTokens.Spacing.xxs) {
+                HStack(spacing: DesignTokens.Spacing.xxs) {
+                    ForEach(ScalpJournalGradingMode.allCases) { mode in
+                        let isSelected = (scalpGradingMode == mode)
+                        Button {
+                            if reduceMotion {
+                                scalpGradingMode = mode
+                            } else {
+                                withAnimation(DesignTokens.Motion.quick) {
+                                    scalpGradingMode = mode
+                                }
+                            }
+                        } label: {
+                            Text(mode.displayLabel)
+                                .font(DesignTokens.Typography.secondary.weight(isSelected ? .bold : .medium))
+                                .foregroundStyle(isSelected ? .white : theme.textSecondary)
+                                .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.minHitTarget)
+                                .sapphireActivePill(isSelected: isSelected, style: .sapphireGlow)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    }
+                }
+                .padding(DesignTokens.Spacing.xxs)
+                .liquidGlassControl(.regular, in: Capsule(), interactive: false)
+            }
+
+            // 3 Solid-Surface KPI Tiles: Immediate Win %, Margin-Filled Win %, Margin Fill Rate %
+            LazyVGrid(
+                columns: [
+                    GridItem(.flexible(), spacing: DesignTokens.Spacing.xs),
+                    GridItem(.flexible(), spacing: DesignTokens.Spacing.xs),
+                    GridItem(.flexible(), spacing: DesignTokens.Spacing.xs)
+                ],
+                spacing: DesignTokens.Spacing.xs
+            ) {
+                dualModeKPITile(
+                    title: "Immediate Win %",
+                    value: stats.immediateHitRate.displayLabel,
+                    subtitle: "n=\(stats.immediateResolved)"
+                )
+                dualModeKPITile(
+                    title: "Margin-Filled Win %",
+                    value: stats.marginFilledHitRate.displayLabel,
+                    subtitle: "n=\(stats.marginFilledCount)"
+                )
+                dualModeKPITile(
+                    title: "Margin Fill Rate %",
+                    value: fillRateLabel,
+                    subtitle: "of \(stats.marginEmittedResolved) armed"
+                )
+            }
+        }
+        .padding(DesignTokens.Spacing.lg)
+        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
+    }
+
+    private func dualModeKPITile(title: String, value: String, subtitle: String) -> some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+            Text(title)
+                .font(DesignTokens.Typography.caption)
+                .foregroundStyle(theme.textTertiary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Text(value)
+                .font(DesignTokens.Typography.compactValue)
+                .foregroundStyle(theme.textPrimary)
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            Text(subtitle)
+                .font(.caption2)
+                .foregroundStyle(theme.textSecondary)
+                .monospacedDigit()
+                .lineLimit(1)
+        }
+        .padding(DesignTokens.Spacing.sm)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentCardSurface(elevated: true, cornerRadius: DesignTokens.Radius.inner)
+        .accessibilityElement(children: .combine)
+    }
 
     private func scalpHeadlineKPIGrid(journal: SignalJournalCoordinator) -> some View {
         let strongStat = journal.stat(for: .strongSignals)

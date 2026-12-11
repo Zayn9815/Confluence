@@ -176,7 +176,20 @@ public final class MarketScannerCoordinator {
     @ObservationIgnored private var scanGeneration: UInt64 = 0
 
     // Dedicated Scalping Desk state (strictly isolated from Main signals, Main Journal & Main Calibration)
+    public enum ScalpHapticEvent: String, Sendable, Equatable {
+        case armedPreview
+        case marginRejectedExecute
+        case invalidated
+    }
+
     public var scalpSignals: [TradeSignal] = []
+    public var scalpVerdicts: [NextCandleScalpVerdict] = []
+    public var activeScalpVerdict: NextCandleScalpVerdict? = nil
+    public var activeScalpAntiFlipGuard: ScalpAntiFlipGuard? = nil
+    public var activeScalpFeedEvaluation: ScalpLiveFeedEvaluation? = nil
+    public var scalpHapticEvent: ScalpHapticEvent? = nil
+    public var scalpHapticToken: Int = 0
+    public var isScalpFeedStale: Bool = false
     public var isScalpScanning: Bool = false
     public var scalpScanProgress: String? = nil
     public var lastScalpScanDate: Date? = nil
@@ -185,6 +198,7 @@ public final class MarketScannerCoordinator {
     public var scalpPsychologySummary: ScalpPsychologySummary = ScalpPsychologyAnalyzer.analyze(entries: [])
     public var requestedStatsSubTab: Int? = nil
     @ObservationIgnored private var cachedScalpCandlesBySymbol: [String: [Candle]] = [:]
+    @ObservationIgnored private var armedPreviewDirectionBySymbol: [String: TradeDirection] = [:]
     @ObservationIgnored private var activeScalpScanTask: Task<Void, Never>?
     @ObservationIgnored private var scalpScanGeneration: UInt64 = 0
 
@@ -320,18 +334,14 @@ public final class MarketScannerCoordinator {
         cachedScalpCandlesBySymbol[symbol] ?? []
     }
 
-    /// Runs an isolated, high-tempo Scalping Desk scan (`1m | 3m | 5m`) for either the selected Single Pair
-    /// or All Active Pairs. Never mutates Main `signals`, Main `PersistedSignalRecord`, Main Calibration,
-    /// or Main `journalCoordinator`.
-    public func scanScalpMarkets() async {
+    /// Runs the isolated Next-Candle Close Predictor & Safety-Margin Entry Engine (`NextCandleScalpEngine`)
+    /// on `1m | 3m | 5m` using a single `1m` fetch (`limit = 500`) -> local `3m / 5m` derivation + 1 HTF fetch.
+    /// Never mutates Main `signals`, Main `PersistedSignalRecord`, Main Calibration, or Main `journalCoordinator`.
+    public func scanScalpMarkets(didReceiveBarCloseEvent: Bool = false) async {
         guard !isScalpScanning else { return }
-        guard !settings.payload.enabledStrategies.isEmpty else {
-            lastScalpScanError = Self.noStrategiesEnabledMessage
-            scanBlockedMessage = Self.noStrategiesEnabledMessage
-            return
-        }
         guard reachability.isOnline else {
             lastScalpScanError = "Device is offline."
+            isScalpFeedStale = true
             return
         }
 
@@ -340,6 +350,7 @@ public final class MarketScannerCoordinator {
         if settings.payload.scalpHTFTimeframe != htfTF {
             settings.payload.scalpHTFTimeframe = htfTF
         }
+        let payoffMode = settings.payload.scalpPayoffMode
 
         let targetAssets: [AssetDescriptor]
         switch settings.payload.scalpScanMode {
@@ -365,7 +376,8 @@ public final class MarketScannerCoordinator {
         let generation = scalpScanGeneration
         isScalpScanning = true
         lastScalpScanError = nil
-        scalpScanProgress = "Scanning 0/\(targetAssets.count) (\(entryTF.displayLabel) / \(htfTF.displayLabel))…"
+        isScalpFeedStale = false
+        scalpScanProgress = "Analyzing \(targetAssets.count == 1 ? targetAssets[0].symbol : "\(targetAssets.count) pairs") (\(entryTF.displayLabel))…"
 
         defer {
             if generation == scalpScanGeneration {
@@ -375,19 +387,18 @@ public final class MarketScannerCoordinator {
             }
         }
 
-        let scalpConfig = settings.buildScalpEngineConfig()
         let cryptoPrimary = settings.payload.cryptoPrimaryExchange
         let tradFiPref = settings.payload.tradFiProviderPreference
-        let positioningOn = settings.payload.positioningFeedsEnabled
+        let orderFlowOn = settings.payload.isOrderFlowEnabled
         let calendarSnapshot = calendarEvents
-        let newsSnapshot = breakingNews
-        let fgSnapshot = fearGreed
         let httpClient = self.http
         let cRouter = self.cryptoRouter
         let tRouter = self.tradFiRouter
-        let okxAdapter = self.okxPositioning
-        let cotAdapter = self.cftcCOT
         let ofAdapter = self.orderFlowAdapter
+        let dualStats = scalpJournalCoordinator.dualModeStats(for: payoffMode == .fixedExpiry ? .pureClose : .spreadAdjusted)
+        let resolvedHistCount = dualStats.combinedResolved
+        let resolvedHistWins = dualStats.combinedWins
+        let armedPreviewMap = self.armedPreviewDirectionBySymbol
         let logHook: ProviderLogHook = { [weak self] sev, cat, msg in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -397,42 +408,180 @@ public final class MarketScannerCoordinator {
             }
         }
 
-        var scannedScalps: [TradeSignal] = []
-        var scannedScalpTraps: [BehavioralTrap] = []
+        struct SingleScalpOutcome: Sendable {
+            let asset: AssetDescriptor
+            let verdict: NextCandleScalpVerdict?
+            let closedEntryBars: [Candle]
+            let isStale: Bool
+            let errorText: String?
+            let isOffline: Bool
+        }
+
+        var verdicts: [NextCandleScalpVerdict] = []
         var closedCandlesMap: [String: [Candle]] = [:]
-        var regimeMap: [String: MarketRegime] = [:]
-        var providerMap: [String: String] = [:]
         var errors: [String] = []
-        var completed = 0
+        var sawStale = false
         var nextIdx = 0
 
-        await withTaskGroup(of: AssetScanOutcome.self) { group in
+        await withTaskGroup(of: SingleScalpOutcome.self) { group in
             @MainActor func enqueueNext() {
                 guard nextIdx < targetAssets.count, !Task.isCancelled, generation == scalpScanGeneration else { return }
                 let asset = targetAssets[nextIdx]
                 nextIdx += 1
-                // Skip slow weekly CFTC COT fetches on TradFi scalps to keep 1m-5m execution scans crisp
-                let assetPositioning = (asset.marketClass == .crypto) ? positioningOn : false
+                let armedPreviewDir = armedPreviewMap[asset.symbol]
                 group.addTask(priority: .userInitiated) {
-                    await Self.scanSingleAsset(
-                        asset: asset,
-                        entryTF: entryTF,
-                        htfTF: htfTF,
-                        cryptoPrimary: cryptoPrimary,
-                        tradFiPref: tradFiPref,
-                        positioningOn: assetPositioning,
-                        engineConfig: scalpConfig,
-                        calendarEvents: calendarSnapshot,
-                        breakingNews: newsSnapshot,
-                        fearGreed: fgSnapshot,
-                        http: httpClient,
-                        cryptoRouter: cRouter,
-                        tradFiRouter: tRouter,
-                        okxPositioning: okxAdapter,
-                        cftcCOT: cotAdapter,
-                        orderFlowAdapter: ofAdapter,
-                        logHook: logHook
-                    )
+                    do {
+                        // 1. Single 1m fetch (limit = 500) -> local 3m/5m derivation + 1 HTF fetch
+                        let m1Result: OHLCVFetchResult
+                        let htfResult: OHLCVFetchResult
+                        if asset.marketClass == .crypto {
+                            async let m1Task = cRouter.fetchCandles(
+                                asset: asset,
+                                timeframe: .m1,
+                                limit: 500,
+                                primary: cryptoPrimary,
+                                onLog: logHook
+                            )
+                            async let htfTask = cRouter.fetchCandles(
+                                asset: asset,
+                                timeframe: htfTF,
+                                limit: 120,
+                                primary: cryptoPrimary,
+                                onLog: logHook
+                            )
+                            (m1Result, htfResult) = try await (m1Task, htfTask)
+                        } else {
+                            async let m1Task = tRouter.fetchCandles(
+                                asset: asset,
+                                timeframe: .m1,
+                                preference: tradFiPref,
+                                limit: 500,
+                                onLog: logHook
+                            )
+                            async let htfTask = tRouter.fetchCandles(
+                                asset: asset,
+                                timeframe: htfTF,
+                                preference: tradFiPref,
+                                limit: 120,
+                                onLog: logHook
+                            )
+                            (m1Result, htfResult) = try await (m1Task, htfTask)
+                        }
+
+                        let skew = await httpClient.estimatedClockSkewSeconds()
+                        let serverNow = m1Result.serverDateEpochSeconds ?? (Date().timeIntervalSince1970 + skew)
+
+                        // Sanitize 1m (preserving native active-bucket formingCandle while keeping candles 100% closed)
+                        let sanitized1m = CandleHygieneEngine.sanitize(
+                            rawCandles: m1Result.candles,
+                            symbol: asset.symbol,
+                            marketClass: asset.marketClass,
+                            timeframe: .m1,
+                            providerName: m1Result.providerName,
+                            serverNowEpochSeconds: serverNow,
+                            clockSkewSeconds: skew,
+                            asset: asset
+                        )
+                        let sanitizedHTF = CandleHygieneEngine.sanitize(
+                            rawCandles: htfResult.candles,
+                            symbol: asset.symbol,
+                            marketClass: asset.marketClass,
+                            timeframe: htfTF,
+                            providerName: htfResult.providerName,
+                            serverNowEpochSeconds: serverNow,
+                            clockSkewSeconds: skew,
+                            enforceMinimumBars: false,
+                            asset: asset
+                        )
+
+                        // Locally derive 3m / 5m with strict constituent completeness + native forming bucket
+                        let closedEntryBars: [Candle]
+                        let formingEntryBar: Candle?
+                        let derived5mBars = CandleHygieneEngine.resample1MTo5M(
+                            m1Candles: sanitized1m.candles,
+                            serverNowEpochSeconds: serverNow
+                        )
+                        switch entryTF {
+                        case .m1:
+                            closedEntryBars = sanitized1m.candles
+                            formingEntryBar = sanitized1m.formingCandle
+                        case .m3:
+                            closedEntryBars = CandleHygieneEngine.resample1MTo3M(
+                                m1Candles: sanitized1m.candles,
+                                serverNowEpochSeconds: serverNow
+                            )
+                            formingEntryBar = CandleHygieneEngine.resampleActiveFormingBucket(
+                                m1Candles: sanitized1m.candles,
+                                formingM1Candle: sanitized1m.formingCandle,
+                                targetTimeframe: .m3,
+                                marketClass: asset.marketClass,
+                                serverNowEpochSeconds: serverNow
+                            )
+                        case .m5:
+                            closedEntryBars = derived5mBars
+                            formingEntryBar = CandleHygieneEngine.resampleActiveFormingBucket(
+                                m1Candles: sanitized1m.candles,
+                                formingM1Candle: sanitized1m.formingCandle,
+                                targetTimeframe: .m5,
+                                marketClass: asset.marketClass,
+                                serverNowEpochSeconds: serverNow
+                            )
+                        default:
+                            closedEntryBars = sanitized1m.candles
+                            formingEntryBar = sanitized1m.formingCandle
+                        }
+
+                        // Optional Crypto Order Flow snapshot
+                        var ofSnap: OrderFlowSnapshot? = nil
+                        if asset.marketClass == .crypto && orderFlowOn {
+                            ofSnap = try? await ofAdapter.fetchSnapshot(asset: asset)
+                        }
+
+                        let tier1Bars: [Candle] = (entryTF == .m1) ? derived5mBars : sanitizedHTF.candles
+                        let tier1TF: Timeframe = (entryTF == .m1) ? .m5 : htfTF
+                        let tier2Bars: [Candle] = (entryTF == .m1) ? sanitizedHTF.candles : []
+                        let tier2TF: Timeframe? = (entryTF == .m1) ? htfTF : nil
+
+                        let input = NextCandleScalpInput(
+                            asset: asset,
+                            timeframe: entryTF,
+                            closedCandles: closedEntryBars,
+                            formingCandle: formingEntryBar,
+                            htfTier1Candles: tier1Bars,
+                            htfTier2Candles: tier2Bars,
+                            htfTier1Timeframe: tier1TF,
+                            htfTier2Timeframe: tier2TF,
+                            serverNowEpochSeconds: serverNow,
+                            didReceiveBarCloseEvent: didReceiveBarCloseEvent,
+                            payoffMode: payoffMode,
+                            calendarEvents: calendarSnapshot,
+                            liveBidAskSpreadBps: nil,
+                            orderFlowSnapshot: ofSnap,
+                            armedPreviewDirection: armedPreviewDir,
+                            historicalResolvedCount: resolvedHistCount,
+                            historicalWins: resolvedHistWins
+                        )
+
+                        let verdict = NextCandleScalpEngine.evaluate(input)
+                        return SingleScalpOutcome(
+                            asset: asset,
+                            verdict: verdict,
+                            closedEntryBars: closedEntryBars,
+                            isStale: sanitized1m.report.isStale,
+                            errorText: nil,
+                            isOffline: false
+                        )
+                    } catch {
+                        let offline = NetworkReachabilityMonitor.isOfflineError(error)
+                        return SingleScalpOutcome(
+                            asset: asset,
+                            verdict: nil,
+                            closedEntryBars: [],
+                            isStale: offline,
+                            errorText: error.localizedDescription,
+                            isOffline: offline
+                        )
+                    }
                 }
             }
 
@@ -444,77 +593,143 @@ public final class MarketScannerCoordinator {
                     group.cancelAll()
                     break
                 }
-                completed += 1
-                scalpScanProgress = "Scanning \(completed)/\(targetAssets.count) (\(entryTF.displayLabel) / \(htfTF.displayLabel))…"
-
-                switch outcome {
-                case .cancelled:
-                    break
-                case .offline(let asset, let reason):
-                    lastScalpScanError = "Offline while scanning \(asset.symbol): \(reason)"
+                if outcome.isOffline {
+                    lastScalpScanError = "Offline while scanning \(outcome.asset.symbol): \(outcome.errorText ?? "No connection")"
+                    isScalpFeedStale = true
                     group.cancelAll()
-                case .failure(let asset, let errText, _):
-                    errors.append("\(asset.symbol): \(errText)")
-                    enqueueNext()
-                case .success(let res):
-                    let sym = res.asset.symbol
-                    closedCandlesMap[sym] = Array(res.sanitizedEntry.candles.suffix(Self.maxCachedBarsPerSymbol))
-                    cachedScalpCandlesBySymbol[sym] = closedCandlesMap[sym]
-                    regimeMap[sym] = res.output.regimeAssessment.regime
-                    providerMap[sym] = res.entryResult.providerName
-                    scannedScalpTraps.append(contentsOf: res.output.activeTraps)
-                    if let sig = res.output.signal {
-                        scannedScalps.append(sig)
-                    }
-                    enqueueNext()
+                    break
                 }
+                if outcome.isStale { sawStale = true }
+                if let err = outcome.errorText {
+                    errors.append("\(outcome.asset.symbol): \(err)")
+                }
+                if !outcome.closedEntryBars.isEmpty {
+                    let tail = Array(outcome.closedEntryBars.suffix(Self.maxCachedBarsPerSymbol))
+                    closedCandlesMap[outcome.asset.symbol] = tail
+                    cachedScalpCandlesBySymbol[outcome.asset.symbol] = tail
+                }
+                if let v = outcome.verdict {
+                    verdicts.append(v)
+                    if v.isArmedPreview && v.verdict.isActionable {
+                        armedPreviewDirectionBySymbol[v.symbol] = v.direction
+                    } else if !v.isArmedPreview {
+                        armedPreviewDirectionBySymbol.removeValue(forKey: v.symbol)
+                    }
+                }
+                enqueueNext()
             }
         }
 
         guard !Task.isCancelled, generation == scalpScanGeneration else { return }
 
-        let resolvedScalps = scalpJournalCoordinator.resolveDirectionConflicts(scannedScalps)
-            .sorted { lhs, rhs in
-                if lhs.category != rhs.category {
-                    let rank: (SignalCategory) -> Int = { cat in
-                        switch cat {
-                        case .strongSignal: return 0
-                        case .trapAlert: return 1
-                        case .weakSignal: return 2
-                        }
-                    }
-                    return rank(lhs.category) < rank(rhs.category)
+        let ranked = verdicts.sorted { lhs, rhs in
+            let rank: (ScalpActionVerdict) -> Int = { v in
+                switch v {
+                case .immediateBuy, .immediateSell: return 0
+                case .waitForMarginBuy, .waitForMarginSell: return 1
+                case .noTrade: return 2
                 }
-                return lhs.confidencePercent > rhs.confidencePercent
             }
+            if rank(lhs.verdict) != rank(rhs.verdict) {
+                return rank(lhs.verdict) < rank(rhs.verdict)
+            }
+            return lhs.convictionScore > rhs.convictionScore
+        }
 
-        self.scalpSignals = resolvedScalps
-        if resolvedScalps.isEmpty && !errors.isEmpty {
+        self.scalpVerdicts = ranked
+        self.isScalpFeedStale = sawStale
+
+        let selectedSym = settings.payload.scalpSelectedSymbol
+        let primaryVerdict = ranked.first { $0.symbol == selectedSym } ?? ranked.first
+        applyActiveScalpVerdict(primaryVerdict)
+
+        if ranked.isEmpty && !errors.isEmpty {
             self.lastScalpScanError = errors.prefix(2).joined(separator: " · ")
         }
 
-        // Capture & reconcile strictly in the isolated Scalp Journal (never touches Main Journal or Main Calibration!)
-        let liveMap = currentLivePricesMap()
-        await scalpJournalCoordinator.reconcileClosedCandles(
-            candlesBySymbol: closedCandlesMap,
-            candlesTimeframe: entryTF,
-            livePrices: liveMap
+        // Reconcile & persist strictly in the isolated Scalp Journal (never touches Main Journal or Main Calibration!)
+        _ = scalpJournalCoordinator.reconcileNextCandleOutcomes(
+            closedCandlesBySymbol: closedCandlesMap,
+            timeframe: entryTF
         )
-        _ = scalpJournalCoordinator.captureFromScan(
-            signals: resolvedScalps,
-            traps: scannedScalpTraps,
-            candlesBySymbol: closedCandlesMap,
-            livePrices: liveMap,
-            timeframe: entryTF,
-            activeProfileKey: settings.activeStrategyProfile.profileKey,
-            regimeBySymbol: regimeMap,
-            providerBySymbol: providerMap
-        )
+        for v in ranked where v.verdict.isActionable && !v.isArmedPreview {
+            scalpJournalCoordinator.recordNextCandleVerdict(v)
+        }
         self.scalpSectionStats = scalpJournalCoordinator.sectionStats
         self.scalpPsychologySummary = scalpJournalCoordinator.scalpPsychology
 
-        // Keep live prices subscribed for open scalp trades + scanned single pair (zero extra WebSockets)
         acquireActivePositionsLiveFeed()
+    }
+
+    public func applyActiveScalpVerdict(_ verdict: NextCandleScalpVerdict?) {
+        self.activeScalpVerdict = verdict
+        if let v = verdict, v.verdict.isWaitForMargin, let guardState = v.antiFlipGuard {
+            self.activeScalpAntiFlipGuard = guardState
+            livePriceService.setScalpMarginArmed(true, symbol: v.symbol)
+        } else {
+            self.activeScalpAntiFlipGuard = nil
+            livePriceService.setScalpMarginArmed(false, symbol: nil)
+        }
+
+        if let v = verdict, v.isArmedPreview && v.verdict.isActionable {
+            emitScalpHaptic(.armedPreview)
+        }
+        refreshActiveScalpFeedEvaluation()
+    }
+
+    public func refreshActiveScalpFeedEvaluation(nowEpochSeconds: TimeInterval = Date().timeIntervalSince1970) {
+        let sym = activeScalpVerdict?.symbol ?? settings.payload.scalpSelectedSymbol
+        let tf = settings.payload.scalpEntryTimeframe.isScalpingTimeframe ? settings.payload.scalpEntryTimeframe : .m1
+        let marketClass = WatchlistDefaults.descriptor(for: sym)?.marketClass ?? .crypto
+        if let quote = livePriceService.quotes[sym] {
+            self.activeScalpFeedEvaluation = quote.evaluateScalpFeed(
+                marketClass: marketClass,
+                timeframe: tf,
+                nowEpochSeconds: nowEpochSeconds
+            )
+        } else {
+            self.activeScalpFeedEvaluation = nil
+        }
+    }
+
+    public func handleScalpMarginTick(_ quote: LivePriceQuote) {
+        guard let active = activeScalpVerdict, active.symbol == quote.symbol else { return }
+        let eval = quote.evaluateScalpFeed(
+            marketClass: active.marketClass,
+            timeframe: active.timeframe,
+            nowEpochSeconds: Date().timeIntervalSince1970
+        )
+        self.activeScalpFeedEvaluation = eval
+
+        // TradFi polling-lag Static Level Only guard: disable 1m live micro-bounce triggering
+        if eval.isStaticLevelOnly && active.timeframe == .m1 {
+            return
+        }
+
+        guard var guardState = activeScalpAntiFlipGuard, !guardState.state.isTerminal else { return }
+        let transition = guardState.processTick(price: quote.price, tickEpochSeconds: quote.asOfEpochSeconds)
+        self.activeScalpAntiFlipGuard = guardState
+
+        if transition.didChangeState {
+            switch transition.currentState {
+            case .marginRejectedTrigger(let triggerPrice):
+                emitScalpHaptic(.marginRejectedExecute)
+                scalpJournalCoordinator.recordNextCandleVerdict(active, marginFillPrice: triggerPrice)
+                livePriceService.setScalpMarginArmed(false, symbol: nil)
+            case .invalidatedTooDeep:
+                emitScalpHaptic(.invalidated)
+                livePriceService.setScalpMarginArmed(false, symbol: nil)
+            case .missedRunaway, .missedCutoff:
+                livePriceService.setScalpMarginArmed(false, symbol: nil)
+            case .waitingForZone, .inMarginZone:
+                break
+            }
+        }
+    }
+
+    private func emitScalpHaptic(_ event: ScalpHapticEvent) {
+        self.scalpHapticEvent = event
+        self.scalpHapticToken &+= 1
     }
 
     public func triggerScalpScan() {
@@ -648,6 +863,18 @@ public final class MarketScannerCoordinator {
         livePriceService.onQuoteReceived = { [weak self] quote in
             guard let self else { return }
             self.handleLivePriceTick(quote)
+        }
+        livePriceService.onScalpMarginTick = { [weak self] quote in
+            guard let self else { return }
+            self.handleScalpMarginTick(quote)
+        }
+        livePriceService.onBinanceBarClosed = { [weak self] symbol, _ in
+            guard let self else { return }
+            if self.activeScalpVerdict?.symbol == symbol && !self.isScalpScanning {
+                Task { [weak self] in
+                    await self?.scanScalpMarkets(didReceiveBarCloseEvent: true)
+                }
+            }
         }
     }
 

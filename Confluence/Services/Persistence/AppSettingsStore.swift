@@ -147,6 +147,7 @@ public struct PersistedSettingsPayload: Codable, Sendable {
     public var scalpHTFTimeframe: Timeframe = .m15
     public var scalpScanMode: ScalpScanMode = .singlePair
     public var scalpSelectedSymbol: String = "BTC/USDT"
+    public var scalpPayoffMode: ScalpPayoffMode = .fixedExpiry
 
     public init() {}
 
@@ -173,7 +174,7 @@ public struct PersistedSettingsPayload: Codable, Sendable {
         case geminiEnabled, aiProvider, aiModelID, geminiDailyCallLimit, geminiConfirmationThreshold
         case tradFiLiveFeedMode, cryptoLiveFeedMode, defaultChartViewMode, chartEngine, tradingViewPreferDesktop, showTradingViewOption
         case scanOnOpenEnabled, autoScanIntervalMinutes
-        case scalpEntryTimeframe, scalpHTFTimeframe, scalpScanMode, scalpSelectedSymbol
+        case scalpEntryTimeframe, scalpHTFTimeframe, scalpScanMode, scalpSelectedSymbol, scalpPayoffMode
     }
 
     private enum LegacyCodingKeys: String, CodingKey {
@@ -304,6 +305,7 @@ public struct PersistedSettingsPayload: Codable, Sendable {
         scalpScanMode = (try? c.decodeIfPresent(ScalpScanMode.self, forKey: .scalpScanMode)) ?? d.scalpScanMode
         let decodedScalpSymbol = (try? c.decodeIfPresent(String.self, forKey: .scalpSelectedSymbol)) ?? d.scalpSelectedSymbol
         scalpSelectedSymbol = decodedScalpSymbol.isEmpty ? d.scalpSelectedSymbol : decodedScalpSymbol
+        scalpPayoffMode = (try? c.decodeIfPresent(ScalpPayoffMode.self, forKey: .scalpPayoffMode)) ?? d.scalpPayoffMode
     }
 }
 

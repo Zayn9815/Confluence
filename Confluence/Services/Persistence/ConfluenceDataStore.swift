@@ -1187,6 +1187,30 @@ public final class ConfluenceDataStore {
         }
     }
 
+    public func loadScalpNextCandleRecords() -> [ScalpNextCandleJournalRecord] {
+        let desc = FetchDescriptor<TrackedScalpJournalEntry>(
+            sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+        )
+        return ((try? context.fetch(desc)) ?? []).compactMap { $0.toNextCandleRecord() }
+    }
+
+    public func upsertScalpNextCandleRecords(_ records: [ScalpNextCandleJournalRecord]) {
+        guard !records.isEmpty else { return }
+        for rec in records {
+            let targetId = rec.id
+            let desc = FetchDescriptor<TrackedScalpJournalEntry>(
+                predicate: #Predicate { $0.id == targetId }
+            )
+            if let existing = try? context.fetch(desc).first {
+                existing.apply(from: rec)
+            } else {
+                let row = TrackedScalpJournalEntry(from: rec)
+                context.insert(row)
+            }
+        }
+        try? context.save()
+    }
+
     // MARK: - Reset & Export
 
     public func resetCalibrationAndHistory() {

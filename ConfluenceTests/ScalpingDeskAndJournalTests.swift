@@ -151,4 +151,105 @@ final class ScalpingDeskAndJournalTests: XCTestCase {
         coordinator.handleScalpHTFTimeframeChanged(to: .m5)
         XCTAssertEqual(coordinator.settings.payload.scalpHTFTimeframe, .m5)
     }
+
+    func testPhase3DualModeScalpJournalReconciliationWarmupAndMainIsolation() throws {
+        let (coordinator, _, _) = makeIsolatedCoordinator()
+        XCTAssertEqual(coordinator.settings.payload.scalpPayoffMode, .fixedExpiry)
+
+        let barOpen: TimeInterval = 1_781_096_400
+        let clock = CandleClockStateMachine.evaluate(
+            timeframe: .m1,
+            serverNowEpochSeconds: barOpen + 5.0,
+            didReceiveBarCloseEvent: true
+        )
+        let spread = ScalpSpreadEstimate(
+            effectiveSpreadBps: 10.0, // 0.10% = $100 on $100,000
+            effectiveSpreadPrice: 100.0,
+            isSpreadEstimated: false,
+            sourceDescription: "OKX Book"
+        )
+        let veto = ScalpRegimeVetoResult(
+            isVetoed: false,
+            reasons: [],
+            atr10: 120.0,
+            atr10Bps: 12.0,
+            chop10: 40.0,
+            efficiencyRatio10: 0.60,
+            dojiCountLast6: 0,
+            meanAdjacentOverlapLast6: 0.30,
+            medianTrueRange40: 100.0,
+            medianBody40Bps: 7.0,
+            spread: spread
+        )
+
+        // 1. Immediate BUY verdict at 100,000
+        let immVerdict = NextCandleScalpVerdict(
+            symbol: "BTC/USDT",
+            marketClass: .crypto,
+            timeframe: .m1,
+            payoffMode: .fixedExpiry,
+            verdict: .immediateBuy,
+            direction: .long,
+            confirmationStamp: .confirmed,
+            isArmedPreview: false,
+            clock: clock,
+            targetBarOpenEpochSeconds: barOpen,
+            targetBarCloseEpochSeconds: barOpen + 60.0,
+            referenceOpenPrice: 100_000.0,
+            immediateEntryPrice: 100_000.0,
+            marginTargetPrice: nil,
+            marginBandLow: nil,
+            marginBandHigh: nil,
+            invalidationPrice: 99_900.0,
+            deltaFromOpenPrice: 0.0,
+            convictionScore: 78.0,
+            pillarAgreementPercent: 80.0,
+            pWick: 0.30,
+            hitRate: ScalpHitRateSummary(resolvedCount: 0, wins: 0),
+            fixedExpiryBreakevenWinRate: 0.5405,
+            spread: spread,
+            primaryReason: "High conviction",
+            vetoResult: veto,
+            trapResult: .clear,
+            features: nil,
+            wickMargin: nil,
+            spotProtectiveLevels: nil,
+            antiFlipGuard: nil
+        )
+
+        coordinator.scalpJournalCoordinator.recordNextCandleVerdict(immVerdict, nowEpochSeconds: barOpen + 5.0)
+
+        // Expiry bar closes at 100,040 (+$40 > Open -> Pure Close WIN, but < Open + $100 spread -> Spread-Adjusted LOSS!)
+        let expiryBar = Candle(
+            openTimeEpochSeconds: barOpen,
+            closeTimeEpochSeconds: barOpen + 60.0,
+            open: 100_000.0,
+            high: 100_080.0,
+            low: 99_980.0,
+            close: 100_040.0,
+            volume: 300.0,
+            isClosed: true
+        )
+        let reconciled = coordinator.scalpJournalCoordinator.reconcileNextCandleOutcomes(
+            closedCandlesBySymbol: ["BTC/USDT": [expiryBar]],
+            timeframe: .m1,
+            nowEpochSeconds: barOpen + 65.0
+        )
+        XCTAssertEqual(reconciled, 1)
+
+        let pureStats = coordinator.scalpJournalCoordinator.dualModeStats(for: .pureClose)
+        let spreadStats = coordinator.scalpJournalCoordinator.dualModeStats(for: .spreadAdjusted)
+
+        XCTAssertEqual(pureStats.immediateResolved, 1)
+        XCTAssertEqual(pureStats.immediateWins, 1)
+        XCTAssertEqual(pureStats.immediateHitRate.displayLabel, "Warmup (1/40)")
+
+        XCTAssertEqual(spreadStats.immediateResolved, 1)
+        XCTAssertEqual(spreadStats.immediateWins, 0)
+        XCTAssertEqual(spreadStats.immediateHitRate.displayLabel, "Warmup (1/40)")
+
+        // Strict isolation: Main Journal and Main Calibration remain completely untouched
+        XCTAssertEqual(coordinator.journalCoordinator.allEntries.count, 0)
+        XCTAssertEqual(coordinator.headlineCalibrationSummary.resolvedSignals, 0)
+    }
 }

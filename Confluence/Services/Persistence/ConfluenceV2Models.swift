@@ -1407,6 +1407,23 @@ public final class TrackedScalpJournalEntry {
     public var isLookaheadQuarantined: Bool = false
     public var forensicsJSON: Data? = nil
 
+    // MARK: - V3.2 Purely Additive Next-Candle Predictor Fields (Inline Defaults for Lossless Migration)
+    public var entryModeRaw: String = ""
+    public var payoffModeRaw: String = "fixed_expiry"
+    public var targetBarOpenEpoch: Double = 0
+    public var targetBarCloseEpoch: Double = 0
+    public var targetBarOpenPrice: Double = 0
+    public var expiryClosePrice: Double? = nil
+    public var marginBandLow: Double? = nil
+    public var marginBandHigh: Double? = nil
+    public var marginTargetPrice: Double? = nil
+    public var invalidationPrice: Double? = nil
+    public var effectiveSpreadBps: Double = 0
+    public var isSpreadEstimated: Bool = false
+    public var pWick: Double = 0
+    public var pureCloseOutcomeRaw: String = ""
+    public var spreadAdjustedOutcomeRaw: String = ""
+
     public init(from trade: TrackedJournalTrade) {
         self.id = trade.id
         self.symbol = trade.symbol
@@ -1443,6 +1460,109 @@ public final class TrackedScalpJournalEntry {
         self.matchedStrategyIDsCSV = trade.matchedStrategyIDs.joined(separator: ",")
         self.isLookaheadQuarantined = trade.isLookaheadQuarantined
         self.forensicsJSON = try? JSONEncoder().encode(trade.resolvedForensicsPayload())
+    }
+
+    public init(from nextCandle: ScalpNextCandleJournalRecord) {
+        self.id = nextCandle.id
+        self.symbol = nextCandle.symbol
+        self.assetClassRaw = nextCandle.assetClass.rawValue
+        self.timeframeRaw = nextCandle.timeframe.rawValue
+        self.directionRaw = nextCandle.direction.rawValue
+        self.sectionRaw = JournalSection.strongSignals.rawValue
+        self.statusRaw = nextCandle.mappedJournalStatus.rawValue
+        self.score = nextCandle.convictionScore
+        self.signalBarTimestamp = nextCandle.targetBarOpenEpoch
+        self.entryZoneLow = nextCandle.marginBandLow ?? nextCandle.entryPrice
+        self.entryZoneHigh = nextCandle.marginBandHigh ?? nextCandle.entryPrice
+        self.entryPrice = nextCandle.entryPrice
+        self.fillPrice = nextCandle.fillPrice
+        self.stopLoss = nextCandle.invalidationPrice ?? nextCandle.entryPrice
+        self.target1 = nextCandle.entryPrice
+        self.target2 = nextCandle.entryPrice
+        self.isTP2Enabled = false
+        self.currentPrice = nextCandle.expiryClosePrice ?? nextCandle.entryPrice
+        self.livePnLPercent = 0
+        self.liveRMultiple = 0
+        self.realizedR = nextCandle.realizedR
+        self.isWinLocked = (nextCandle.pureCloseOutcome == .win)
+        self.createdAt = Date(timeIntervalSince1970: nextCandle.createdAtEpoch)
+        self.closedAt = nextCandle.closedAtEpoch.map { Date(timeIntervalSince1970: $0) }
+        self.lastEvaluatedAt = Date(timeIntervalSince1970: nextCandle.lastEvaluatedAtEpoch)
+        self.entryModeRaw = nextCandle.entryMode.rawValue
+        self.payoffModeRaw = nextCandle.payoffMode.rawValue
+        self.targetBarOpenEpoch = nextCandle.targetBarOpenEpoch
+        self.targetBarCloseEpoch = nextCandle.targetBarCloseEpoch
+        self.targetBarOpenPrice = nextCandle.targetBarOpenPrice
+        self.expiryClosePrice = nextCandle.expiryClosePrice
+        self.marginBandLow = nextCandle.marginBandLow
+        self.marginBandHigh = nextCandle.marginBandHigh
+        self.marginTargetPrice = nextCandle.marginTargetPrice
+        self.invalidationPrice = nextCandle.invalidationPrice
+        self.effectiveSpreadBps = nextCandle.effectiveSpreadBps
+        self.isSpreadEstimated = nextCandle.isSpreadEstimated
+        self.pWick = nextCandle.pWick
+        self.pureCloseOutcomeRaw = nextCandle.pureCloseOutcome?.rawValue ?? "PENDING"
+        self.spreadAdjustedOutcomeRaw = nextCandle.spreadAdjustedOutcome?.rawValue ?? "PENDING"
+    }
+
+    public func apply(from nextCandle: ScalpNextCandleJournalRecord) {
+        self.statusRaw = nextCandle.mappedJournalStatus.rawValue
+        self.fillPrice = nextCandle.fillPrice
+        self.currentPrice = nextCandle.expiryClosePrice ?? nextCandle.entryPrice
+        self.realizedR = nextCandle.realizedR
+        self.isWinLocked = (nextCandle.pureCloseOutcome == .win)
+        self.closedAt = nextCandle.closedAtEpoch.map { Date(timeIntervalSince1970: $0) }
+        self.lastEvaluatedAt = Date(timeIntervalSince1970: nextCandle.lastEvaluatedAtEpoch)
+        self.entryModeRaw = nextCandle.entryMode.rawValue
+        self.payoffModeRaw = nextCandle.payoffMode.rawValue
+        self.targetBarOpenEpoch = nextCandle.targetBarOpenEpoch
+        self.targetBarCloseEpoch = nextCandle.targetBarCloseEpoch
+        self.targetBarOpenPrice = nextCandle.targetBarOpenPrice
+        self.expiryClosePrice = nextCandle.expiryClosePrice
+        self.marginBandLow = nextCandle.marginBandLow
+        self.marginBandHigh = nextCandle.marginBandHigh
+        self.marginTargetPrice = nextCandle.marginTargetPrice
+        self.invalidationPrice = nextCandle.invalidationPrice
+        self.effectiveSpreadBps = nextCandle.effectiveSpreadBps
+        self.isSpreadEstimated = nextCandle.isSpreadEstimated
+        self.pWick = nextCandle.pWick
+        self.pureCloseOutcomeRaw = nextCandle.pureCloseOutcome?.rawValue ?? "PENDING"
+        self.spreadAdjustedOutcomeRaw = nextCandle.spreadAdjustedOutcome?.rawValue ?? "PENDING"
+    }
+
+    public func toNextCandleRecord() -> ScalpNextCandleJournalRecord? {
+        guard let mode = ScalpNextCandleEntryMode(rawValue: entryModeRaw),
+              targetBarOpenEpoch > 0, targetBarCloseEpoch > targetBarOpenEpoch
+        else { return nil }
+        return ScalpNextCandleJournalRecord(
+            id: id,
+            symbol: symbol,
+            assetClass: MarketClass(rawValue: assetClassRaw) ?? .crypto,
+            timeframe: Timeframe(rawValue: timeframeRaw) ?? .m1,
+            direction: TradeDirection(rawValue: directionRaw) ?? .long,
+            entryMode: mode,
+            payoffMode: ScalpPayoffMode(rawValue: payoffModeRaw) ?? .fixedExpiry,
+            convictionScore: score,
+            targetBarOpenEpoch: targetBarOpenEpoch,
+            targetBarCloseEpoch: targetBarCloseEpoch,
+            targetBarOpenPrice: targetBarOpenPrice,
+            entryPrice: entryPrice,
+            fillPrice: fillPrice,
+            expiryClosePrice: expiryClosePrice,
+            marginBandLow: marginBandLow,
+            marginBandHigh: marginBandHigh,
+            marginTargetPrice: marginTargetPrice,
+            invalidationPrice: invalidationPrice,
+            effectiveSpreadBps: effectiveSpreadBps,
+            isSpreadEstimated: isSpreadEstimated,
+            pWick: pWick,
+            pureCloseOutcome: NextCandleTradeOutcome(rawValue: pureCloseOutcomeRaw),
+            spreadAdjustedOutcome: NextCandleTradeOutcome(rawValue: spreadAdjustedOutcomeRaw),
+            realizedR: realizedR,
+            createdAtEpoch: createdAt.timeIntervalSince1970,
+            closedAtEpoch: closedAt?.timeIntervalSince1970,
+            lastEvaluatedAtEpoch: lastEvaluatedAt.timeIntervalSince1970
+        )
     }
 
     public func apply(from trade: TrackedJournalTrade) {
@@ -1536,6 +1656,129 @@ public final class TrackedScalpJournalEntry {
             trapKey: decodedForensics?.trapKey,
             fillSlippageR: decodedForensics?.fillSlippageR,
             forensics: decodedForensics
+        )
+    }
+}
+
+// MARK: - V3.2 Next-Candle Dual-Mode Scalp Journal Models
+
+public enum ScalpNextCandleEntryMode: String, Codable, Sendable, Equatable, Hashable {
+    case immediate = "immediate"
+    case waitForMargin = "wait_for_margin"
+}
+
+public enum ScalpJournalGradingMode: String, Codable, Sendable, CaseIterable, Equatable, Identifiable {
+    case pureClose = "pure_close"
+    case spreadAdjusted = "spread_adjusted"
+
+    public var id: String { rawValue }
+
+    public var displayLabel: String {
+        switch self {
+        case .pureClose: return "Fixed Expiry"
+        case .spreadAdjusted: return "Spread-Adjusted"
+        }
+    }
+}
+
+public struct ScalpNextCandleJournalRecord: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let symbol: String
+    public let assetClass: MarketClass
+    public let timeframe: Timeframe
+    public let direction: TradeDirection
+    public let entryMode: ScalpNextCandleEntryMode
+    public let payoffMode: ScalpPayoffMode
+    public let convictionScore: Double
+    public let targetBarOpenEpoch: TimeInterval
+    public let targetBarCloseEpoch: TimeInterval
+    public let targetBarOpenPrice: Double
+    public let entryPrice: Double
+    public var fillPrice: Double?
+    public var expiryClosePrice: Double?
+    public let marginBandLow: Double?
+    public let marginBandHigh: Double?
+    public let marginTargetPrice: Double?
+    public let invalidationPrice: Double?
+    public let effectiveSpreadBps: Double
+    public let isSpreadEstimated: Bool
+    public let pWick: Double
+    public var pureCloseOutcome: NextCandleTradeOutcome?
+    public var spreadAdjustedOutcome: NextCandleTradeOutcome?
+    public var realizedR: Double?
+    public let createdAtEpoch: TimeInterval
+    public var closedAtEpoch: TimeInterval?
+    public var lastEvaluatedAtEpoch: TimeInterval
+
+    public var isResolved: Bool {
+        pureCloseOutcome != nil
+    }
+
+    public func outcome(for gradingMode: ScalpJournalGradingMode) -> NextCandleTradeOutcome? {
+        switch gradingMode {
+        case .pureClose: return pureCloseOutcome
+        case .spreadAdjusted: return spreadAdjustedOutcome
+        }
+    }
+
+    public var mappedJournalStatus: JournalTradeStatus {
+        guard let out = pureCloseOutcome else { return .live }
+        switch out {
+        case .win: return .winTP1
+        case .loss, .invalidated: return .loss
+        case .notFilled, .gappedThrough: return .expired
+        }
+    }
+}
+
+public struct ScalpDualModeJournalStats: Sendable, Equatable {
+    public let gradingMode: ScalpJournalGradingMode
+    public let totalRecords: Int
+    public let immediateResolved: Int
+    public let immediateWins: Int
+    public let immediateHitRate: ScalpHitRateSummary
+    public let marginEmittedResolved: Int
+    public let marginFilledCount: Int
+    public let marginFilledWins: Int
+    public let marginFillRate: Double
+    public let marginFilledHitRate: ScalpHitRateSummary
+    public let combinedResolved: Int
+    public let combinedWins: Int
+    public let combinedHitRate: ScalpHitRateSummary
+
+    public static func compute(
+        records: [ScalpNextCandleJournalRecord],
+        gradingMode: ScalpJournalGradingMode
+    ) -> ScalpDualModeJournalStats {
+        let resolved = records.filter { $0.outcome(for: gradingMode) != nil }
+        let imm = resolved.filter { $0.entryMode == .immediate }
+        let immWins = imm.filter { $0.outcome(for: gradingMode) == .win }.count
+
+        let margin = resolved.filter { $0.entryMode == .waitForMargin }
+        let marginFilled = margin.filter {
+            let out = $0.outcome(for: gradingMode)
+            return out == .win || out == .loss || out == .invalidated
+        }
+        let marginWins = marginFilled.filter { $0.outcome(for: gradingMode) == .win }.count
+        let fillRate = margin.isEmpty ? 0.0 : Double(marginFilled.count) / Double(margin.count)
+
+        let totalFilled = imm.count + marginFilled.count
+        let totalWins = immWins + marginWins
+
+        return ScalpDualModeJournalStats(
+            gradingMode: gradingMode,
+            totalRecords: records.count,
+            immediateResolved: imm.count,
+            immediateWins: immWins,
+            immediateHitRate: ScalpHitRateSummary(resolvedCount: imm.count, wins: immWins),
+            marginEmittedResolved: margin.count,
+            marginFilledCount: marginFilled.count,
+            marginFilledWins: marginWins,
+            marginFillRate: fillRate,
+            marginFilledHitRate: ScalpHitRateSummary(resolvedCount: marginFilled.count, wins: marginWins),
+            combinedResolved: totalFilled,
+            combinedWins: totalWins,
+            combinedHitRate: ScalpHitRateSummary(resolvedCount: totalFilled, wins: totalWins)
         )
     }
 }
