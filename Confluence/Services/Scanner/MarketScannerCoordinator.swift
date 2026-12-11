@@ -534,7 +534,7 @@ public final class MarketScannerCoordinator {
                         // Optional Crypto Order Flow snapshot
                         var ofSnap: OrderFlowSnapshot? = nil
                         if asset.marketClass == .crypto && orderFlowOn {
-                            ofSnap = try? await ofAdapter.fetchSnapshot(asset: asset)
+                            ofSnap = await ofAdapter.fetchSnapshot(symbol: asset.symbol, assetClass: asset.marketClass)
                         }
 
                         let tier1Bars: [Candle] = (entryTF == .m1) ? derived5mBars : sanitizedHTF.candles
