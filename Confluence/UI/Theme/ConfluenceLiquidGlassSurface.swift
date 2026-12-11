@@ -88,9 +88,20 @@ public struct SapphireIconTile: View {
             shape
                 .fill(
                     LinearGradient(
-                        colors: [tint.opacity(0.38), tint.opacity(0.16)],
+                        colors: [
+                            tint.opacity(0.34),
+                            Color(hex: ObsidianSapphireHex.cardBottom, opacity: 0.62)
+                        ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
+                    )
+                )
+            shape
+                .fill(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.22), Color.clear],
+                        startPoint: .top,
+                        endPoint: .center
                     )
                 )
             Image(systemName: systemImage)
@@ -102,73 +113,135 @@ public struct SapphireIconTile: View {
             shape
                 .strokeBorder(
                     LinearGradient(
-                        colors: [Color.white.opacity(0.42), tint.opacity(0.45), Color.white.opacity(0.14)],
+                        colors: [
+                            Color.white.opacity(0.62),
+                            Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.48),
+                            tint.opacity(0.32),
+                            Color.white.opacity(0.24)
+                        ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
-                    lineWidth: 0.85
+                    lineWidth: 1.0
                 )
         )
         .accessibilityHidden(true)
     }
 }
 
-/// Glowing sapphire active pill chrome for segmented controls, timeframe strips, and filter chips.
+/// Visual style for selected segmented capsules and active filter pills.
+public enum SapphireActivePillStyle: Sendable {
+    /// Frosted ice-white rimmed glass over deep translucent sapphire-navy (e.g. `Signals`, `Strong (4)`).
+    case icyGlass
+    /// Vibrant glowing electric-sapphire capsule (e.g. active `15m` timeframe pill, `Scan Now`).
+    case sapphireGlow
+}
+
+/// Glowing active pill chrome for segmented controls, timeframe strips, and filter chips.
 /// Keeps the glow strictly on the active/selected element (never stacked on every scrolling card).
 public struct SapphireActivePillModifier: ViewModifier {
     let isSelected: Bool
     let accent: Color
+    let style: SapphireActivePillStyle
 
-    public init(isSelected: Bool, accent: Color = Color(hex: ObsidianSapphireHex.sapphireAccent)) {
+    public init(
+        isSelected: Bool,
+        accent: Color = Color(hex: ObsidianSapphireHex.sapphireAccent),
+        style: SapphireActivePillStyle = .icyGlass
+    ) {
         self.isSelected = isSelected
         self.accent = accent
+        self.style = style
     }
 
     public func body(content: Content) -> some View {
         if isSelected {
-            content
-                .background(
-                    Capsule()
-                        .fill(
-                            LinearGradient(
-                                colors: [
-                                    accent.opacity(0.95),
-                                    Color(hex: ObsidianSapphireHex.sapphireDeep, opacity: 0.92)
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
+            switch style {
+            case .icyGlass:
+                content
+                    .background(
+                        ZStack {
+                            Capsule()
+                                .fill(
+                                    LinearGradient(
+                                        stops: [
+                                            .init(color: Color.white.opacity(0.42), location: 0.0),
+                                            .init(color: accent.opacity(0.36), location: 0.24),
+                                            .init(color: Color(hex: 0x0E2252, opacity: 0.56), location: 0.54),
+                                            .init(color: accent.opacity(0.32), location: 0.80),
+                                            .init(color: Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.44), location: 1.0)
+                                        ],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                        }
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(0.84),
+                                        Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.56),
+                                        Color.white.opacity(0.62)
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 1.1
                             )
-                        )
-                )
-                .overlay(
-                    Capsule()
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(0.70),
-                                    Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.55),
-                                    accent.opacity(0.35)
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 1.0
-                        )
-                        .allowsHitTesting(false)
-                )
-                .shadow(color: accent.opacity(0.45), radius: 8, x: 0, y: 0)
+                            .allowsHitTesting(false)
+                    )
+                    .shadow(color: Color(hex: ObsidianSapphireHex.sapphireGlow, opacity: 0.34), radius: 10, x: 0, y: 0)
+
+            case .sapphireGlow:
+                content
+                    .background(
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: [
+                                        Color(hex: ObsidianSapphireHex.sapphireGlow, opacity: 0.86),
+                                        accent.opacity(0.88),
+                                        Color(hex: ObsidianSapphireHex.sapphireDeep, opacity: 0.92)
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(0.85),
+                                        Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.62),
+                                        accent.opacity(0.45)
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 1.1
+                            )
+                            .allowsHitTesting(false)
+                    )
+                    .shadow(color: accent.opacity(0.55), radius: 10, x: 0, y: 0)
+            }
         } else {
             content
         }
     }
 }
 
-/// Consistent screen header block matching the reference mockups (Sapphire icon tile + bold title + subtitle).
-public struct SapphireScreenHeader: View {
+/// Consistent screen header block matching the reference mockups (Sapphire icon tile + bold title + subtitle + optional trailing glass controls).
+public struct SapphireScreenHeader<Trailing: View>: View {
     public let systemImage: String
     public let title: String
     public let subtitle: String?
     public let tint: Color
+    @ViewBuilder public let trailing: () -> Trailing
 
     @Environment(\.designTheme) private var theme
 
@@ -176,12 +249,14 @@ public struct SapphireScreenHeader: View {
         systemImage: String,
         title: String,
         subtitle: String? = nil,
-        tint: Color = Color(hex: ObsidianSapphireHex.sapphireAccent)
+        tint: Color = Color(hex: ObsidianSapphireHex.sapphireAccent),
+        @ViewBuilder trailing: @escaping () -> Trailing
     ) {
         self.systemImage = systemImage
         self.title = title
         self.subtitle = subtitle
         self.tint = tint
+        self.trailing = trailing
     }
 
     public var body: some View {
@@ -192,7 +267,7 @@ public struct SapphireScreenHeader: View {
                     .font(DesignTokens.Typography.screenTitle)
                     .foregroundStyle(theme.textPrimary)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.85)
+                    .minimumScaleFactor(0.82)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
                         .font(DesignTokens.Typography.secondary)
@@ -200,9 +275,119 @@ public struct SapphireScreenHeader: View {
                         .lineLimit(1)
                 }
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: DesignTokens.Spacing.xs)
+            trailing()
         }
-        .accessibilityElement(children: .combine)
+    }
+}
+
+public extension SapphireScreenHeader where Trailing == EmptyView {
+    init(
+        systemImage: String,
+        title: String,
+        subtitle: String? = nil,
+        tint: Color = Color(hex: ObsidianSapphireHex.sapphireAccent)
+    ) {
+        self.init(systemImage: systemImage, title: title, subtitle: subtitle, tint: tint) {
+            EmptyView()
+        }
+    }
+}
+
+/// Circular Liquid Glass header action button (40pt visual circle inside a 44pt minimum tap target).
+public struct SapphireHeaderCircleButton: View {
+    public let systemImage: String
+    public let isLoading: Bool
+    public let isActive: Bool
+    public let accessibilityLabel: String
+    public let action: () -> Void
+
+    @Environment(\.designTheme) private var theme
+
+    public init(
+        systemImage: String,
+        isLoading: Bool = false,
+        isActive: Bool = false,
+        accessibilityLabel: String,
+        action: @escaping () -> Void
+    ) {
+        self.systemImage = systemImage
+        self.isLoading = isLoading
+        self.isActive = isActive
+        self.accessibilityLabel = accessibilityLabel
+        self.action = action
+    }
+
+    public var body: some View {
+        Button(action: action) {
+            Group {
+                if isLoading {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
+                } else {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(isActive ? theme.accentGlow : .white)
+                }
+            }
+            .frame(width: 40, height: 40)
+            .liquidGlassControl(.regular, in: Circle(), interactive: true, tint: isActive ? theme.accent.opacity(0.30) : nil)
+            .frame(minWidth: DesignTokens.Spacing.minHitTarget, minHeight: DesignTokens.Spacing.minHitTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isLoading)
+        .accessibilityLabel(accessibilityLabel)
+    }
+}
+
+/// Compact toggleable frosted-glass search bar shown only when the user taps the Search header icon.
+public struct SapphireInlineSearchBar: View {
+    @Binding public var text: String
+    public let prompt: String
+    public let onDismiss: () -> Void
+
+    @Environment(\.designTheme) private var theme
+
+    public init(text: Binding<String>, prompt: String, onDismiss: @escaping () -> Void) {
+        self._text = text
+        self.prompt = prompt
+        self.onDismiss = onDismiss
+    }
+
+    public var body: some View {
+        HStack(spacing: DesignTokens.Spacing.xs) {
+            Image(systemName: "magnifyingglass")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(theme.textSecondary)
+            TextField(prompt, text: $text)
+                .font(.subheadline)
+                .foregroundStyle(theme.textPrimary)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(theme.textSecondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+            }
+            Button("Done") {
+                text = ""
+                onDismiss()
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(theme.accentGlow)
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, DesignTokens.Spacing.md)
+        .frame(minHeight: 40)
+        .liquidGlassControl(.regular, in: Capsule(), interactive: true)
     }
 }
 
@@ -241,7 +426,7 @@ public struct SapphireFilterPillButton: View {
             .foregroundStyle(isSelected ? .white : theme.textSecondary)
             .padding(.horizontal, DesignTokens.Spacing.md)
             .frame(minHeight: DesignTokens.Spacing.controlVisualHeight)
-            .sapphireActivePill(isSelected: isSelected)
+            .sapphireActivePill(isSelected: isSelected, style: .sapphireGlow)
             .modifier(UnselectedPillGlassModifier(isSelected: isSelected))
             .frame(minHeight: DesignTokens.Spacing.minHitTarget)
             .contentShape(Rectangle())
@@ -272,8 +457,9 @@ public extension View {
 
     func sapphireActivePill(
         isSelected: Bool,
-        accent: Color = Color(hex: ObsidianSapphireHex.sapphireAccent)
+        accent: Color = Color(hex: ObsidianSapphireHex.sapphireAccent),
+        style: SapphireActivePillStyle = .icyGlass
     ) -> some View {
-        modifier(SapphireActivePillModifier(isSelected: isSelected, accent: accent))
+        modifier(SapphireActivePillModifier(isSelected: isSelected, accent: accent, style: style))
     }
 }

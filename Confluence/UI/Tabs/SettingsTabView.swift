@@ -27,14 +27,35 @@ public struct SettingsTabView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
-                    // Screen Title + Configuration Header
-                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                        Text("Settings")
-                            .font(.largeTitle.weight(.bold))
-                            .foregroundStyle(theme.textPrimary)
-                        Text("Configuration")
-                            .font(.headline.weight(.semibold))
-                            .foregroundStyle(theme.textSecondary)
+                    // Screen Title + Configuration Header (single unified header, zero duplicate nav bar)
+                    HStack(alignment: .top, spacing: DesignTokens.Spacing.md) {
+                        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                            Text("Settings")
+                                .font(.largeTitle.weight(.bold))
+                                .foregroundStyle(theme.textPrimary)
+                            Text("Configuration")
+                                .font(.headline.weight(.semibold))
+                                .foregroundStyle(theme.textSecondary)
+                        }
+                        Spacer(minLength: DesignTokens.Spacing.xs)
+                        SapphireGlassContainer(spacing: DesignTokens.Spacing.xxs) {
+                            HStack(spacing: DesignTokens.Spacing.xxs) {
+                                SapphireHeaderCircleButton(
+                                    systemImage: "arrow.clockwise",
+                                    isLoading: coordinator.isScanning,
+                                    accessibilityLabel: "Scan live markets"
+                                ) {
+                                    Task { await coordinator.scanAllMarkets() }
+                                }
+
+                                NotificationBellButton(
+                                    unreadCount: coordinator.unreadNotificationCount,
+                                    palette: palette
+                                ) {
+                                    coordinator.isNotificationInboxPresented = true
+                                }
+                            }
+                        }
                     }
                     .padding(.top, DesignTokens.Spacing.xs)
 
@@ -148,34 +169,7 @@ public struct SettingsTabView: View {
                 .padding(.bottom, DesignTokens.Spacing.xxl)
             }
             .themedCanvasBackground(isTabRoot: true)
-            .navigationTitle("Settings")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(.hidden, for: .navigationBar)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        Task { await coordinator.scanAllMarkets() }
-                    } label: {
-                        if coordinator.isScanning {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                    }
-                    .disabled(coordinator.isScanning)
-                    .accessibilityLabel("Scan live markets")
-                }
-
-                ToolbarItem(placement: .topBarTrailing) {
-                    NotificationBellButton(
-                        unreadCount: coordinator.unreadNotificationCount,
-                        palette: palette
-                    ) {
-                        coordinator.isNotificationInboxPresented = true
-                    }
-                }
-            }
+            .toolbar(.hidden, for: .navigationBar)
         }
     }
 

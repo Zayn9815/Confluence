@@ -113,6 +113,7 @@ public struct MarketsScannerTabView: View {
 
     @State private var selectedMarketFilter: MarketClass? = nil // nil == All
     @State private var searchQuery: String = ""
+    @State private var isSearchVisible: Bool = false
     @State private var selectedTrap: BehavioralTrap?
     @State private var chartAsset: AssetDescriptor?
 
@@ -156,7 +157,47 @@ public struct MarketsScannerTabView: View {
                     SapphireScreenHeader(
                         systemImage: "chart.bar.fill",
                         title: "Markets"
-                    )
+                    ) {
+                        SapphireGlassContainer(spacing: DesignTokens.Spacing.xxs) {
+                            HStack(spacing: DesignTokens.Spacing.xxs) {
+                                SapphireHeaderCircleButton(
+                                    systemImage: "magnifyingglass",
+                                    isActive: isSearchVisible || !searchQuery.isEmpty,
+                                    accessibilityLabel: "Search instruments"
+                                ) {
+                                    if reduceMotion {
+                                        isSearchVisible.toggle()
+                                    } else {
+                                        withAnimation(DesignTokens.Motion.quick) {
+                                            isSearchVisible.toggle()
+                                        }
+                                    }
+                                }
+
+                                NotificationBellButton(
+                                    unreadCount: coordinator.unreadNotificationCount,
+                                    palette: palette
+                                ) {
+                                    coordinator.isNotificationInboxPresented = true
+                                }
+                            }
+                        }
+                    }
+
+                    if isSearchVisible || !searchQuery.isEmpty {
+                        SapphireInlineSearchBar(
+                            text: $searchQuery,
+                            prompt: "Search instruments (BTC, XAU, EUR/USD)"
+                        ) {
+                            if reduceMotion {
+                                isSearchVisible = false
+                            } else {
+                                withAnimation(DesignTokens.Motion.quick) {
+                                    isSearchVisible = false
+                                }
+                            }
+                        }
+                    }
 
                     // 1. Multi-Market Scanner Hero Card
                     scannerHeroCard
@@ -192,39 +233,7 @@ public struct MarketsScannerTabView: View {
             .refreshable {
                 await coordinator.scanAllMarkets()
             }
-            .navigationTitle("Markets")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(.hidden, for: .navigationBar)
-            .searchable(
-                text: $searchQuery,
-                placement: .navigationBarDrawer(displayMode: .automatic),
-                prompt: "Search instruments (BTC, XAU, EUR/USD)"
-            )
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        Task { await coordinator.scanAllMarkets() }
-                    } label: {
-                        if coordinator.isScanning {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                    }
-                    .disabled(coordinator.isScanning)
-                    .accessibilityLabel(coordinator.isScanning ? "Scanning markets" : "Scan live markets")
-                }
-
-                ToolbarItem(placement: .topBarTrailing) {
-                    NotificationBellButton(
-                        unreadCount: coordinator.unreadNotificationCount,
-                        palette: palette
-                    ) {
-                        coordinator.isNotificationInboxPresented = true
-                    }
-                }
-            }
+            .toolbar(.hidden, for: .navigationBar)
             .sheet(item: $selectedTrap) { trap in
                 TrapDetailSheet(
                     trap: trap,
@@ -295,7 +304,7 @@ public struct MarketsScannerTabView: View {
                 .foregroundStyle(.white)
                 .padding(.horizontal, DesignTokens.Spacing.md)
                 .frame(minWidth: 108, minHeight: 38)
-                .sapphireActivePill(isSelected: true)
+                .sapphireActivePill(isSelected: true, style: .sapphireGlow)
                 .frame(minHeight: DesignTokens.Spacing.minHitTarget)
                 .contentShape(Rectangle())
             }
@@ -348,7 +357,7 @@ public struct MarketsScannerTabView: View {
                                     : (isAllowed ? theme.textSecondary : theme.textTertiary.opacity(0.45))
                             )
                             .frame(maxWidth: .infinity, minHeight: 36)
-                            .sapphireActivePill(isSelected: isSelected)
+                            .sapphireActivePill(isSelected: isSelected, style: .sapphireGlow)
                             .frame(minHeight: DesignTokens.Spacing.minHitTarget)
                             .contentShape(Rectangle())
                     }
@@ -392,7 +401,7 @@ public struct MarketsScannerTabView: View {
                             .font(DesignTokens.Typography.secondary.weight(isSelected ? .bold : .medium).monospacedDigit())
                             .foregroundStyle(isSelected ? .white : theme.textSecondary)
                             .frame(maxWidth: .infinity, minHeight: 36)
-                            .sapphireActivePill(isSelected: isSelected)
+                            .sapphireActivePill(isSelected: isSelected, style: .sapphireGlow)
                             .frame(minHeight: DesignTokens.Spacing.minHitTarget)
                             .contentShape(Rectangle())
                     }
@@ -528,7 +537,7 @@ public struct MarketsScannerTabView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, DesignTokens.Spacing.md)
                     .frame(minHeight: DesignTokens.Spacing.minHitTarget)
-                    .sapphireActivePill(isSelected: true)
+                    .sapphireActivePill(isSelected: true, style: .sapphireGlow)
             }
             .buttonStyle(.plain)
         }
@@ -790,7 +799,7 @@ private struct TrapDetailSheet: View {
                                 .font(DesignTokens.Typography.secondary.weight(.bold))
                                 .foregroundStyle(.white)
                                 .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.minHitTarget)
-                                .sapphireActivePill(isSelected: true)
+                                .sapphireActivePill(isSelected: true, style: .sapphireGlow)
                         }
                         .buttonStyle(.plain)
                     }

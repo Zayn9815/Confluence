@@ -18,6 +18,7 @@ public struct NewsCalendarTabView: View {
     @State private var impactFilter: MacroImportance = .medium
     @State private var selectedCurrency: String = "ALL"
     @State private var searchQuery: String = ""
+    @State private var isSearchVisible: Bool = false
     @State private var selectedAnalysisTarget: NewsAnalysisTarget?
     @State private var highlightScrollTask: Task<Void, Never>?
 
@@ -63,7 +64,55 @@ public struct NewsCalendarTabView: View {
                             systemImage: "newspaper.fill",
                             title: "News & Macro",
                             subtitle: "Economic Calendar & Breaking Radar"
-                        )
+                        ) {
+                            SapphireGlassContainer(spacing: DesignTokens.Spacing.xxs) {
+                                HStack(spacing: DesignTokens.Spacing.xxs) {
+                                    SapphireHeaderCircleButton(
+                                        systemImage: "magnifyingglass",
+                                        isActive: isSearchVisible || !searchQuery.isEmpty,
+                                        accessibilityLabel: "Search news and events"
+                                    ) {
+                                        if reduceMotion {
+                                            isSearchVisible.toggle()
+                                        } else {
+                                            withAnimation(DesignTokens.Motion.quick) {
+                                                isSearchVisible.toggle()
+                                            }
+                                        }
+                                    }
+
+                                    SapphireHeaderCircleButton(
+                                        systemImage: "arrow.clockwise",
+                                        isLoading: coordinator.isScanning,
+                                        accessibilityLabel: coordinator.isScanning ? "Refreshing news and macro feed" : "Refresh news and macro feed"
+                                    ) {
+                                        Task { await coordinator.scanAllMarkets() }
+                                    }
+
+                                    NotificationBellButton(
+                                        unreadCount: coordinator.unreadNotificationCount,
+                                        palette: palette
+                                    ) {
+                                        coordinator.isNotificationInboxPresented = true
+                                    }
+                                }
+                            }
+                        }
+
+                        if isSearchVisible || !searchQuery.isEmpty {
+                            SapphireInlineSearchBar(
+                                text: $searchQuery,
+                                prompt: "Search events, currencies, or headlines"
+                            ) {
+                                if reduceMotion {
+                                    isSearchVisible = false
+                                } else {
+                                    withAnimation(DesignTokens.Motion.quick) {
+                                        isSearchVisible = false
+                                    }
+                                }
+                            }
+                        }
 
                         // Floating Glass Section Switcher (Economic Calendar | Breaking Radar)
                         SapphireGlassContainer(spacing: DesignTokens.Spacing.xxs) {
@@ -127,39 +176,7 @@ public struct NewsCalendarTabView: View {
                     scrollToHighlightedEvent(eventID, proxy: proxy)
                 }
             }
-            .navigationTitle("News & Macro")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(.hidden, for: .navigationBar)
-            .searchable(
-                text: $searchQuery,
-                placement: .navigationBarDrawer(displayMode: .automatic),
-                prompt: "Search events, currencies, or headlines"
-            )
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        Task { await coordinator.scanAllMarkets() }
-                    } label: {
-                        if coordinator.isScanning {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                    }
-                    .disabled(coordinator.isScanning)
-                    .accessibilityLabel(coordinator.isScanning ? "Refreshing news and macro feed" : "Refresh news and macro feed")
-                }
-
-                ToolbarItem(placement: .topBarTrailing) {
-                    NotificationBellButton(
-                        unreadCount: coordinator.unreadNotificationCount,
-                        palette: palette
-                    ) {
-                        coordinator.isNotificationInboxPresented = true
-                    }
-                }
-            }
+            .toolbar(.hidden, for: .navigationBar)
             .sheet(item: $selectedAnalysisTarget) { target in
                 NewsTradeAnalysisSheet(target: target, coordinator: coordinator, palette: palette)
                     .environment(\.designTheme, theme)

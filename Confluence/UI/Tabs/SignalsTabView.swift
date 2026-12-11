@@ -538,6 +538,7 @@ public struct SignalsTabView: View {
     @State private var selectedGroupedTimeframeByPair: [String: Timeframe] = [:]
     @State private var isMacroTickerExpanded: Bool = false
     @State private var searchQuery: String = ""
+    @State private var isSearchVisible: Bool = false
 
     @State private var expandedSignalIDs: Set<String> = []
     @State private var chartSignal: TradeSignal?
@@ -742,12 +743,67 @@ public struct SignalsTabView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: DesignTokens.Spacing.md) {
-                        // Hero Header matching signals.PNG
+                        // Hero Header matching signals.PNG (single unified header, zero duplicate nav bar)
                         SapphireScreenHeader(
                             systemImage: isScalpMode ? "bolt.fill" : "chart.line.uptrend.xyaxis",
                             title: isSelecting ? "Select (\(selectedFingerprints.count))" : (isScalpMode ? "Scalp Desk" : "Confluence"),
                             subtitle: isScalpMode ? "Aggressive Execution · 1m–5m" : "Confluence Terminal"
-                        )
+                        ) {
+                            if isSelecting {
+                                Button("Done") {
+                                    exitSelectionMode()
+                                }
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, DesignTokens.Spacing.md)
+                                .frame(minHeight: 36)
+                                .liquidGlassControl(.regular, in: Capsule(), interactive: true)
+                                .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                                .buttonStyle(.plain)
+                            } else {
+                                SapphireGlassContainer(spacing: DesignTokens.Spacing.xxs) {
+                                    HStack(spacing: DesignTokens.Spacing.xxs) {
+                                        SapphireHeaderCircleButton(
+                                            systemImage: "magnifyingglass",
+                                            isActive: isSearchVisible || !searchQuery.isEmpty,
+                                            accessibilityLabel: "Search pairs"
+                                        ) {
+                                            if reduceMotion {
+                                                isSearchVisible.toggle()
+                                            } else {
+                                                withAnimation(DesignTokens.Motion.quick) {
+                                                    isSearchVisible.toggle()
+                                                }
+                                            }
+                                        }
+
+                                        NotificationBellButton(
+                                            unreadCount: coordinator.unreadNotificationCount,
+                                            palette: palette
+                                        ) {
+                                            coordinator.isNotificationInboxPresented = true
+                                        }
+
+                                        overflowOptionsMenu(visibleCount: visibleEntries.count)
+                                    }
+                                }
+                            }
+                        }
+
+                        if isSearchVisible || !searchQuery.isEmpty {
+                            SapphireInlineSearchBar(
+                                text: $searchQuery,
+                                prompt: "Search pair (BTC, XAU, EUR/USD)"
+                            ) {
+                                if reduceMotion {
+                                    isSearchVisible = false
+                                } else {
+                                    withAnimation(DesignTokens.Motion.quick) {
+                                        isSearchVisible = false
+                                    }
+                                }
+                            }
+                        }
 
                         // 0. Top Mode Switcher (Signals | Scalp Desk — keeps 5-tab layout intact)
                         deskModeSwitcher
@@ -951,57 +1007,7 @@ public struct SignalsTabView: View {
                     }
                 }
             }
-            .navigationTitle(isSelecting ? "Select (\(selectedFingerprints.count))" : (isScalpMode ? "Scalp Desk" : "Confluence"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(.hidden, for: .navigationBar)
-            .searchable(
-                text: $searchQuery,
-                placement: .navigationBarDrawer(displayMode: .automatic),
-                prompt: "Search pair (BTC, XAU, EUR/USD)"
-            )
-            .toolbar {
-                if isSelecting {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("Done") {
-                            exitSelectionMode()
-                        }
-                    }
-                } else {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            Task {
-                                if isScalpMode {
-                                    await coordinator.scanScalpMarkets()
-                                } else {
-                                    await coordinator.scanAllMarkets()
-                                }
-                            }
-                        } label: {
-                            if isScalpMode ? coordinator.isScalpScanning : coordinator.isScanning {
-                                ProgressView()
-                                    .controlSize(.small)
-                            } else {
-                                Image(systemName: isScalpMode ? "bolt.fill" : "arrow.clockwise")
-                            }
-                        }
-                        .disabled(isScalpMode ? coordinator.isScalpScanning : coordinator.isScanning)
-                        .accessibilityLabel(isScalpMode ? "Scan scalp desk" : (coordinator.isScanning ? "Scanning markets" : "Scan live markets"))
-                    }
-
-                    ToolbarItem(placement: .topBarTrailing) {
-                        NotificationBellButton(
-                            unreadCount: coordinator.unreadNotificationCount,
-                            palette: palette
-                        ) {
-                            coordinator.isNotificationInboxPresented = true
-                        }
-                    }
-
-                    ToolbarItem(placement: .topBarTrailing) {
-                        overflowOptionsMenu(visibleCount: visibleEntries.count)
-                    }
-                }
-            }
+            .toolbar(.hidden, for: .navigationBar)
             .safeAreaInset(edge: .bottom) {
                 if isSelecting {
                     multiSelectActionBar(visibleFingerprints: Set(visibleEntries.map(\.primarySignal.fingerprint)))
@@ -1124,6 +1130,24 @@ public struct SignalsTabView: View {
 
     private func overflowOptionsMenu(visibleCount: Int) -> some View {
         Menu {
+            Button {
+                Task {
+                    if deskMode == .scalpDesk {
+                        await coordinator.scanScalpMarkets()
+                    } else {
+                        await coordinator.scanAllMarkets()
+                    }
+                }
+            } label: {
+                Label(
+                    deskMode == .scalpDesk ? "Scan Scalp Desk" : "Scan Live Markets",
+                    systemImage: deskMode == .scalpDesk ? "bolt.fill" : "arrow.clockwise"
+                )
+            }
+            .disabled(deskMode == .scalpDesk ? coordinator.isScalpScanning : coordinator.isScanning)
+
+            Divider()
+
             Section("Sort Signals") {
                 ForEach(SignalFeedSortOrder.allCases) { option in
                     Button {
@@ -1198,7 +1222,13 @@ public struct SignalsTabView: View {
             }
             .disabled(coordinator.signals.isEmpty)
         } label: {
-            Image(systemName: "ellipsis.circle")
+            Image(systemName: "ellipsis")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 40, height: 40)
+                .liquidGlassControl(.regular, in: Circle(), interactive: true)
+                .frame(minWidth: DesignTokens.Spacing.minHitTarget, minHeight: DesignTokens.Spacing.minHitTarget)
+                .contentShape(Rectangle())
         }
         .accessibilityLabel("Signal feed options")
     }
@@ -1308,7 +1338,7 @@ public struct SignalsTabView: View {
                                 .font(DesignTokens.Typography.secondary.weight(isSelected ? .bold : .medium).monospacedDigit())
                                 .foregroundStyle(isSelected ? .white : theme.textSecondary)
                                 .frame(maxWidth: .infinity, minHeight: 36)
-                                .sapphireActivePill(isSelected: isSelected)
+                                .sapphireActivePill(isSelected: isSelected, style: .sapphireGlow)
                                 .frame(minHeight: DesignTokens.Spacing.minHitTarget)
                                 .contentShape(Rectangle())
                         }
@@ -1435,11 +1465,21 @@ public struct SignalsTabView: View {
                                 }
                             }
                         } label: {
-                            filterChipLabel(
-                                title: selectedMarket?.displayName ?? "All Markets",
-                                icon: "slider.horizontal.3",
-                                isActive: selectedMarket != nil
-                            )
+                            if let market = selectedMarket {
+                                filterChipLabel(
+                                    title: market.displayName,
+                                    icon: "slider.horizontal.3",
+                                    isActive: true
+                                )
+                            } else {
+                                Image(systemName: "slider.horizontal.3")
+                                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                                    .foregroundStyle(theme.textSecondary)
+                                    .frame(width: 34, height: 34)
+                                    .liquidGlassControl(.regular, in: Circle(), interactive: true)
+                                    .frame(minWidth: DesignTokens.Spacing.minHitTarget, minHeight: DesignTokens.Spacing.minHitTarget)
+                                    .contentShape(Rectangle())
+                            }
                         }
                         .accessibilityLabel("Filter by market class")
                     }
@@ -1453,9 +1493,9 @@ public struct SignalsTabView: View {
             .font(DesignTokens.Typography.caption.weight(.semibold).monospacedDigit())
             .foregroundStyle(isActive ? .white : theme.textSecondary)
             .lineLimit(1)
-            .padding(.horizontal, DesignTokens.Spacing.md)
+            .padding(.horizontal, 10)
             .frame(minHeight: 34)
-            .sapphireActivePill(isSelected: isActive)
+            .sapphireActivePill(isSelected: isActive, style: .sapphireGlow)
             .background {
                 if !isActive {
                     Capsule().fill(Color.clear)

@@ -18,9 +18,10 @@ public struct NotificationBellButton: View {
         Button(action: action) {
             ZStack(alignment: .topTrailing) {
                 Image(systemName: unreadCount > 0 ? "bell.fill" : "bell")
-                    .font(.body.weight(.semibold))
+                    .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 30, height: 30)
+                    .frame(width: 40, height: 40)
+                    .liquidGlassControl(.regular, in: Circle(), interactive: true)
 
                 if unreadCount > 0 {
                     Text(unreadCount > 99 ? "99+" : "\(unreadCount)")
@@ -29,10 +30,11 @@ public struct NotificationBellButton: View {
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(theme.negative, in: Capsule())
-                        .offset(x: 6, y: -3)
+                        .offset(x: 4, y: -4)
                 }
             }
-            .minimumHitTarget()
+            .frame(minWidth: DesignTokens.Spacing.minHitTarget, minHeight: DesignTokens.Spacing.minHitTarget)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(unreadCount > 0 ? "Notifications, \(unreadCount) unread" : "Notifications")

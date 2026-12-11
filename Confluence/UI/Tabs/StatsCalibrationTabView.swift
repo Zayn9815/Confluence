@@ -48,7 +48,32 @@ public struct StatsCalibrationTabView: View {
                     systemImage: activeTab == .calibration ? "slider.horizontal.3" : (activeTab == .journal ? "book.closed.fill" : "bolt.fill"),
                     title: activeTab == .scalpJournal ? "Scalp Journal" : (activeTab == .journal ? "Signal Journal" : "Calibration Stats"),
                     subtitle: activeTab == .calibration ? "Causal Win-Rate & Brier Calibration" : "Automatic Closed-Bar Tracking"
-                )
+                ) {
+                    SapphireGlassContainer(spacing: DesignTokens.Spacing.xxs) {
+                        HStack(spacing: DesignTokens.Spacing.xxs) {
+                            NavigationLink {
+                                SignalRulesSettingsView(coordinator: coordinator, palette: palette)
+                            } label: {
+                                Image(systemName: "slider.horizontal.3")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 40, height: 40)
+                                    .liquidGlassControl(.regular, in: Circle(), interactive: true)
+                                    .frame(minWidth: DesignTokens.Spacing.minHitTarget, minHeight: DesignTokens.Spacing.minHitTarget)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Win-Rate and Signal Rules")
+
+                            NotificationBellButton(
+                                unreadCount: coordinator.unreadNotificationCount,
+                                palette: palette
+                            ) {
+                                coordinator.isNotificationInboxPresented = true
+                            }
+                        }
+                    }
+                }
                 .padding(.horizontal, DesignTokens.Spacing.lg)
                 .padding(.top, DesignTokens.Spacing.xs)
 
@@ -344,9 +369,7 @@ public struct StatsCalibrationTabView: View {
                 }
             }
             .themedCanvasBackground(isTabRoot: true)
-            .navigationTitle(activeTab == .scalpJournal ? "Scalp Journal" : (activeTab == .journal ? "Signal Journal" : "Calibration Stats"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(.hidden, for: .navigationBar)
+            .toolbar(.hidden, for: .navigationBar)
             .onChange(of: coordinator.requestedStatsSubTab, initial: true) { _, target in
                 guard let target else { return }
                 switch target {
@@ -355,25 +378,6 @@ public struct StatsCalibrationTabView: View {
                 default: activeTab = .calibration
                 }
                 coordinator.requestedStatsSubTab = nil
-            }
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    NavigationLink {
-                        SignalRulesSettingsView(coordinator: coordinator, palette: palette)
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                    }
-                    .accessibilityLabel("Win-Rate and Signal Rules")
-                }
-
-                ToolbarItem(placement: .topBarTrailing) {
-                    NotificationBellButton(
-                        unreadCount: coordinator.unreadNotificationCount,
-                        palette: palette
-                    ) {
-                        coordinator.isNotificationInboxPresented = true
-                    }
-                }
             }
         }
     }

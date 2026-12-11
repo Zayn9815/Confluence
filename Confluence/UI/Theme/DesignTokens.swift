@@ -170,14 +170,14 @@ public struct DesignTheme: Sendable, Equatable {
 
         return DesignTheme(
             canvas: Color(hex: ObsidianSapphireHex.baseCanvas),
-            surface: Color(hex: ObsidianSapphireHex.cardOpaque, opacity: 0.72),
-            surfaceElevated: Color(hex: ObsidianSapphireHex.elevatedSurface, opacity: 0.78),
-            traySurface: Color(hex: ObsidianSapphireHex.traySurface, opacity: 0.72),
+            surface: Color(hex: ObsidianSapphireHex.cardOpaque, opacity: 0.34),
+            surfaceElevated: Color(hex: ObsidianSapphireHex.elevatedSurface, opacity: 0.42),
+            traySurface: Color(hex: ObsidianSapphireHex.traySurface, opacity: 0.40),
             opaqueCardFallback: Color(hex: ObsidianSapphireHex.cardOpaque),
-            hairline: Color(hex: ObsidianSapphireHex.icySpecular, opacity: increaseContrast ? 0.30 : 0.16),
+            hairline: Color(hex: ObsidianSapphireHex.icySpecular, opacity: increaseContrast ? 0.36 : 0.22),
             canvasWashPrimary: Color(hex: ObsidianSapphireHex.sapphireDeep, opacity: 0.22),
             canvasWashSecondary: Color(hex: ObsidianSapphireHex.sapphireAccent, opacity: 0.08),
-            cardBorder: Color(hex: ObsidianSapphireHex.icySpecular, opacity: increaseContrast ? 0.42 : 0.28),
+            cardBorder: Color(hex: ObsidianSapphireHex.icySpecular, opacity: increaseContrast ? 0.50 : 0.36),
             cardBorderWidth: increaseContrast ? 1.25 : 1.0,
             cardShadow: .clear,
             cardShadowRadius: 0,
@@ -247,16 +247,29 @@ public struct SapphireGlassCardModifier: ViewModifier {
                 if reduceTransparency {
                     shape.fill(theme.opaqueCardFallback)
                 } else {
-                    shape.fill(
-                        LinearGradient(
-                            colors: [
-                                Color(hex: ObsidianSapphireHex.cardTop, opacity: 0.68),
-                                Color(hex: ObsidianSapphireHex.cardBottom, opacity: 0.78)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
+                    ZStack {
+                        shape.fill(
+                            LinearGradient(
+                                colors: [
+                                    Color(hex: ObsidianSapphireHex.cardTop, opacity: 0.24),
+                                    Color(hex: ObsidianSapphireHex.cardBottom, opacity: 0.36)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
                         )
-                    )
+                        shape.fill(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: Color.white.opacity(0.11), location: 0.0),
+                                    .init(color: Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.04), location: 0.26),
+                                    .init(color: Color.clear, location: 0.55)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                    }
                 }
             }
             .overlay {
@@ -265,10 +278,10 @@ public struct SapphireGlassCardModifier: ViewModifier {
                         .strokeBorder(
                             LinearGradient(
                                 colors: [
-                                    Color.white.opacity(0.40),
-                                    accentBorder.opacity(0.70),
-                                    accentBorder.opacity(0.28),
-                                    Color.white.opacity(0.22)
+                                    Color.white.opacity(0.54),
+                                    accentBorder.opacity(0.72),
+                                    accentBorder.opacity(0.32),
+                                    Color.white.opacity(0.28)
                                 ],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
@@ -281,10 +294,10 @@ public struct SapphireGlassCardModifier: ViewModifier {
                         .strokeBorder(
                             LinearGradient(
                                 colors: [
-                                    Color.white.opacity(theme.increaseContrast ? 0.55 : 0.40),
-                                    Color(hex: ObsidianSapphireHex.icySpecular, opacity: theme.increaseContrast ? 0.42 : 0.28),
-                                    Color(hex: ObsidianSapphireHex.sapphireAccent, opacity: 0.16),
-                                    Color.white.opacity(theme.increaseContrast ? 0.36 : 0.22)
+                                    Color.white.opacity(theme.increaseContrast ? 0.66 : 0.54),
+                                    Color(hex: ObsidianSapphireHex.icySpecular, opacity: theme.increaseContrast ? 0.48 : 0.36),
+                                    Color(hex: ObsidianSapphireHex.sapphireAccent, opacity: 0.18),
+                                    Color.white.opacity(theme.increaseContrast ? 0.44 : 0.30)
                                 ],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
@@ -295,7 +308,7 @@ public struct SapphireGlassCardModifier: ViewModifier {
                 }
             }
             .shadow(
-                color: isHighlighted ? Color(hex: ObsidianSapphireHex.sapphireAccent, opacity: 0.32) : .clear,
+                color: isHighlighted ? Color(hex: ObsidianSapphireHex.sapphireAccent, opacity: 0.38) : .clear,
                 radius: isHighlighted ? 10 : 0,
                 x: 0,
                 y: 0
@@ -336,16 +349,17 @@ public struct ContentCardSurfaceModifier: ViewModifier {
                 .background(shape.fill(fill))
                 .overlay(
                     shape
-                        .strokeBorder(border, lineWidth: 0.75)
+                        .strokeBorder(border, lineWidth: 0.85)
                         .allowsHitTesting(false)
                 )
         }
     }
 }
 
-/// Background modifier for pushed detail screens / forms inside NavigationStack.
-/// Keeps the single root-pinned `SapphireRootBackdropView` subtly visible while preventing
-/// text bleed-through during horizontal push transitions.
+/// Background modifier for tab roots and pushed detail screens / forms inside NavigationStack.
+/// Renders `SapphireRootBackdropView()` directly behind the NavigationStack's content so iOS 26
+/// `UITabBarController` / `UINavigationController` containers can never obscure the sapphire waves
+/// with an opaque black systemBackground.
 public struct ThemedCanvasBackgroundModifier: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.designTheme) private var theme
@@ -362,10 +376,13 @@ public struct ThemedCanvasBackgroundModifier: ViewModifier {
                 if reduceTransparency {
                     theme.canvas.ignoresSafeArea()
                 } else if isTabRoot {
-                    Color.clear
+                    SapphireRootBackdropView()
                 } else {
-                    Color(hex: ObsidianSapphireHex.baseCanvas, opacity: 0.68)
-                        .ignoresSafeArea()
+                    ZStack {
+                        SapphireRootBackdropView()
+                        Color(hex: ObsidianSapphireHex.baseCanvas, opacity: 0.36)
+                            .ignoresSafeArea()
+                    }
                 }
             }
             .transparentNavigationSurface()
@@ -456,7 +473,7 @@ public struct LiquidGlassControlModifier<S: InsettableShape>: ViewModifier {
             .background(.ultraThinMaterial, in: shape)
             .overlay {
                 shape
-                    .fill((tint ?? Color(hex: ObsidianSapphireHex.cardOpaque)).opacity(tint != nil ? 0.24 : 0.44))
+                    .fill((tint ?? Color(hex: ObsidianSapphireHex.cardOpaque)).opacity(tint != nil ? 0.22 : 0.22))
                     .allowsHitTesting(false)
             }
             .overlay {
@@ -464,14 +481,14 @@ public struct LiquidGlassControlModifier<S: InsettableShape>: ViewModifier {
                     .strokeBorder(
                         LinearGradient(
                             colors: [
-                                Color.white.opacity(0.36),
-                                Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.22),
-                                Color.white.opacity(0.14)
+                                Color.white.opacity(0.52),
+                                Color(hex: ObsidianSapphireHex.icySpecular, opacity: 0.30),
+                                Color.white.opacity(0.22)
                             ],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
-                        lineWidth: 0.85
+                        lineWidth: 0.9
                     )
                     .allowsHitTesting(false)
             }
@@ -626,9 +643,9 @@ public struct SapphireRootBackdropView: View {
                     .clipped()
                 LinearGradient(
                     stops: [
-                        .init(color: Color(hex: ObsidianSapphireHex.baseCanvas, opacity: 0.42), location: 0.0),
-                        .init(color: Color(hex: 0x050B1C, opacity: 0.30), location: 0.45),
-                        .init(color: Color(hex: 0x030712, opacity: 0.48), location: 1.0)
+                        .init(color: Color(hex: ObsidianSapphireHex.baseCanvas, opacity: 0.14), location: 0.0),
+                        .init(color: Color(hex: 0x050B1C, opacity: 0.06), location: 0.45),
+                        .init(color: Color(hex: 0x030712, opacity: 0.22), location: 1.0)
                     ],
                     startPoint: .top,
                     endPoint: .bottom
