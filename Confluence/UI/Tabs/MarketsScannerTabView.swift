@@ -153,30 +153,48 @@ public struct MarketsScannerTabView: View {
         NavigationStack {
             ScrollView {
                 LazyVStack(spacing: DesignTokens.Spacing.md) {
-                    // 1. Live Multi-Market Scanner Control Card
-                    scannerControlCard
+                    SapphireScreenHeader(
+                        systemImage: "chart.bar.fill",
+                        title: "Markets"
+                    )
 
-                    // 2. Scan Error + Retry State
+                    // 1. Multi-Market Scanner Hero Card
+                    scannerHeroCard
+
+                    // 2. Higher-Timeframe Bias Card
+                    htfBiasCard
+
+                    // 3. Entry Timeframe Card
+                    entryTimeframeCard
+
+                    // 4. Market Categories Status Card (crisp flat SF Symbols)
+                    marketCategoriesCard
+
+                    // 5. Background App Refresh Toggle Card
+                    backgroundRefreshCard
+
+                    // 6. Scan Error + Retry State
                     if let err = coordinator.lastScanError, !coordinator.isScanning {
                         scanErrorCard(message: err)
                     }
 
-                    // 3. Behavioral Traps Summary Card (Progressive Disclosure Sheet)
+                    // 7. Behavioral Traps Summary Card (Progressive Disclosure Sheet)
                     behavioralTrapsCard
 
-                    // 4. Multi-Market Watchlist Section (Filter Chips + Searchable Rows)
+                    // 8. Multi-Market Watchlist Section (Filter Chips + Searchable Rows)
                     watchlistSection
                 }
-                .padding(.horizontal, DesignTokens.Spacing.md)
+                .padding(.horizontal, DesignTokens.Spacing.lg)
                 .padding(.top, DesignTokens.Spacing.xs)
-                .padding(.bottom, DesignTokens.Spacing.lg)
+                .padding(.bottom, DesignTokens.Spacing.xxl)
             }
-            .themedCanvasBackground()
+            .themedCanvasBackground(isTabRoot: true)
             .refreshable {
                 await coordinator.scanAllMarkets()
             }
             .navigationTitle("Markets")
-            .navigationBarTitleDisplayMode(.large)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.hidden, for: .navigationBar)
             .searchable(
                 text: $searchQuery,
                 placement: .navigationBarDrawer(displayMode: .automatic),
@@ -224,6 +242,7 @@ public struct MarketsScannerTabView: View {
                 .environment(\.designTheme, theme)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+                .sapphireSheetBackdrop()
             }
             .sheet(item: $chartAsset) { asset in
                 FullScreenChartSheet(
@@ -235,207 +254,252 @@ public struct MarketsScannerTabView: View {
                 )
                 .environment(\.designTheme, theme)
                 .environment(\.confluencePalette, palette)
+                .preferredColorScheme(.dark)
             }
         }
     }
 
-    // MARK: - 1. Scanner Control Card
+    // MARK: - 1. Multi-Market Scanner Hero Card
 
-    private var scannerControlCard: some View {
+    private var scannerHeroCard: some View {
         let activeCount = coordinator.settings.activeWatchlistAssets.count
 
-        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
-            HStack(alignment: .center, spacing: DesignTokens.Spacing.sm) {
-                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
-                    Text("Multi-Market Scanner")
-                        .font(DesignTokens.Typography.primaryLabel)
-                        .foregroundStyle(theme.textPrimary)
-                    Text("\(activeCount) active · HTF \(coordinator.settings.payload.htfTimeframe.displayLabel) / Entry \(coordinator.settings.payload.entryTimeframe.displayLabel)")
-                        .font(DesignTokens.Typography.compactValue)
-                        .foregroundStyle(theme.textSecondary)
-                }
-
-                Spacer(minLength: DesignTokens.Spacing.xs)
-
-                Button {
-                    Task { await coordinator.scanAllMarkets() }
-                } label: {
-                    HStack(spacing: DesignTokens.Spacing.xs) {
-                        if coordinator.isScanning {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(theme.onAccent)
-                        } else {
-                            Image(systemName: "radar")
-                                .font(DesignTokens.Typography.secondary.weight(.semibold))
-                        }
-                        Text(coordinator.isScanning ? "Scanning" : "Scan Now")
-                            .font(DesignTokens.Typography.secondary.weight(.semibold))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(theme.onAccent)
-                    .frame(minWidth: 96)
-                    .compactPillChrome(fill: theme.accent)
-                }
-                .buttonStyle(.plain)
-                .disabled(coordinator.isScanning || activeCount == 0)
-            }
-
-            // HTF Bias Selector (1H | 4H | 1D — prevents picking HTF <= Entry)
-            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                let entryTF = coordinator.settings.payload.entryTimeframe
-                let effectiveHTF = AppSettingsStore.effectiveHTFTimeframe(
-                    for: entryTF,
-                    configured: coordinator.settings.payload.htfTimeframe
-                )
-                HStack(spacing: DesignTokens.Spacing.xs) {
-                    Text("Higher-Timeframe Bias")
-                        .font(DesignTokens.Typography.caption.weight(.semibold))
-                        .foregroundStyle(theme.textSecondary)
-                    Spacer()
-                    if entryTF.seconds >= Timeframe.h1.seconds {
-                        Text("Must exceed \(entryTF.displayLabel)")
-                            .font(DesignTokens.Typography.caption)
-                            .foregroundStyle(theme.textTertiary)
-                    }
-                }
-
-                HStack(spacing: DesignTokens.Spacing.xxs) {
-                    ForEach(Timeframe.mainHTFTimeframes, id: \.self) { htf in
-                        let isAllowed = htf.seconds > entryTF.seconds
-                        let isSelected = (effectiveHTF == htf) && isAllowed
-                        Button {
-                            guard isAllowed else { return }
-                            coordinator.handleHTFTimeframeChanged(to: htf)
-                        } label: {
-                            Text(htf.displayLabel)
-                                .font(DesignTokens.Typography.compactValue.weight(isSelected ? .semibold : .medium))
-                                .foregroundStyle(
-                                    isSelected
-                                        ? theme.onAccent
-                                        : (isAllowed ? theme.textSecondary : theme.textTertiary.opacity(0.45))
-                                )
-                                .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.controlVisualHeight)
-                                .background {
-                                    if isSelected {
-                                        RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
-                                            .fill(theme.accent)
-                                    }
-                                }
-                                .frame(minHeight: DesignTokens.Spacing.minHitTarget)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!isAllowed)
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
-                        .accessibilityHint(isAllowed ? "Uses \(htf.displayLabel) candles for higher-timeframe bias" : "Requires an entry timeframe smaller than \(htf.displayLabel)")
-                    }
-                }
-                .padding(DesignTokens.Spacing.xxs)
-                .background(
-                    theme.surfaceElevated,
-                    in: RoundedRectangle(cornerRadius: DesignTokens.Radius.inner, style: .continuous)
-                )
-            }
-
-            // Entry Timeframe Selector (32pt visible · 44pt invisible hit target)
-            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                Text("Entry Timeframe")
-                    .font(DesignTokens.Typography.caption.weight(.semibold))
+        return HStack(alignment: .center, spacing: DesignTokens.Spacing.sm) {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                Text("Multi-Market Scanner")
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(theme.textPrimary)
+                Text("\(activeCount) active · HTF \(coordinator.settings.payload.htfTimeframe.displayLabel) / Entry \(coordinator.settings.payload.entryTimeframe.displayLabel)")
+                    .font(DesignTokens.Typography.compactValue)
                     .foregroundStyle(theme.textSecondary)
-
-                HStack(spacing: DesignTokens.Spacing.xxs) {
-                    ForEach(Timeframe.allCases, id: \.self) { tf in
-                        let isSelected = (coordinator.settings.payload.entryTimeframe == tf)
-                        Button {
-                            guard coordinator.settings.payload.entryTimeframe != tf else { return }
-                            coordinator.handleEntryTimeframeChanged(to: tf)
-                        } label: {
-                            Text(tf.displayLabel)
-                                .font(DesignTokens.Typography.compactValue.weight(isSelected ? .semibold : .medium))
-                                .foregroundStyle(isSelected ? theme.onAccent : theme.textSecondary)
-                                .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.controlVisualHeight)
-                                .background {
-                                    if isSelected {
-                                        RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
-                                            .fill(theme.accent)
-                                    }
-                                }
-                                .frame(minHeight: DesignTokens.Spacing.minHitTarget)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
-                    }
-                }
-                .padding(DesignTokens.Spacing.xxs)
-                .background(
-                    theme.surfaceElevated,
-                    in: RoundedRectangle(cornerRadius: DesignTokens.Radius.inner, style: .continuous)
-                )
             }
 
-            // Loading / Per-Market Scan Progress
-            if coordinator.isScanning || !coordinator.scanProgressByMarket.isEmpty {
-                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                    if coordinator.isScanning && coordinator.scanProgressByMarket.isEmpty {
-                        HStack(spacing: DesignTokens.Spacing.xs) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("Evaluating closed candles across active markets…")
-                                .font(DesignTokens.Typography.caption)
-                                .foregroundStyle(theme.textSecondary)
-                        }
+            Spacer(minLength: DesignTokens.Spacing.xs)
+
+            Button {
+                Task { await coordinator.scanAllMarkets() }
+            } label: {
+                HStack(spacing: 6) {
+                    if coordinator.isScanning {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
                     } else {
-                        ForEach(MarketClass.allCases, id: \.self) { m in
-                            if let status = coordinator.scanProgressByMarket[m] {
-                                HStack {
-                                    Text(m.displayName)
-                                        .font(DesignTokens.Typography.caption.weight(.semibold))
-                                        .foregroundStyle(theme.textSecondary)
-                                    Spacer()
-                                    Text(status)
-                                        .font(DesignTokens.Typography.compactValue)
-                                        .foregroundStyle(theme.positive)
-                                }
-                            }
-                        }
+                        Image(systemName: "bolt.fill")
+                            .font(DesignTokens.Typography.caption.weight(.bold))
                     }
+                    Text(coordinator.isScanning ? "Scanning" : "Scan Now")
+                        .font(DesignTokens.Typography.secondary.weight(.bold))
+                        .lineLimit(1)
                 }
-                .padding(DesignTokens.Spacing.sm)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    theme.surfaceElevated,
-                    in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
-                )
+                .foregroundStyle(.white)
+                .padding(.horizontal, DesignTokens.Spacing.md)
+                .frame(minWidth: 108, minHeight: 38)
+                .sapphireActivePill(isSelected: true)
+                .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(coordinator.isScanning || activeCount == 0)
+        }
+        .padding(DesignTokens.Spacing.md)
+        .sapphireGlassCard(cornerRadius: DesignTokens.Radius.card)
+    }
+
+    // MARK: - 2. Higher-Timeframe Bias Card
+
+    private var htfBiasCard: some View {
+        let entryTF = coordinator.settings.payload.entryTimeframe
+        let effectiveHTF = AppSettingsStore.effectiveHTFTimeframe(
+            for: entryTF,
+            configured: coordinator.settings.payload.htfTimeframe
+        )
+
+        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                Image(systemName: "waveform.path.ecg")
+                    .font(DesignTokens.Typography.secondary.weight(.semibold))
+                    .foregroundStyle(theme.accentGlow)
+                    .accessibilityHidden(true)
+                Text("Higher-Timeframe Bias")
+                    .font(DesignTokens.Typography.primaryLabel)
+                    .foregroundStyle(theme.textPrimary)
+                Spacer()
+                if entryTF.seconds >= Timeframe.h1.seconds {
+                    Text("Must exceed \(entryTF.displayLabel)")
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(theme.textTertiary)
+                }
             }
 
-            Divider().overlay(theme.hairline)
-
-            // Background Refresh Toggle
-            Toggle(isOn: Binding(
-                get: { coordinator.settings.payload.backgroundRefreshEnabled },
-                set: { newVal in
-                    coordinator.settings.payload.backgroundRefreshEnabled = newVal
-                    coordinator.scheduleNextBackgroundRefresh()
+            HStack(spacing: DesignTokens.Spacing.xxs) {
+                ForEach(Timeframe.mainHTFTimeframes, id: \.self) { htf in
+                    let isAllowed = htf.seconds > entryTF.seconds
+                    let isSelected = (effectiveHTF == htf) && isAllowed
+                    Button {
+                        guard isAllowed else { return }
+                        coordinator.handleHTFTimeframeChanged(to: htf)
+                    } label: {
+                        Text(htf.displayLabel)
+                            .font(DesignTokens.Typography.secondary.weight(isSelected ? .bold : .medium).monospacedDigit())
+                            .foregroundStyle(
+                                isSelected
+                                    ? .white
+                                    : (isAllowed ? theme.textSecondary : theme.textTertiary.opacity(0.45))
+                            )
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                            .sapphireActivePill(isSelected: isSelected)
+                            .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!isAllowed)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    .accessibilityHint(isAllowed ? "Uses \(htf.displayLabel) candles for higher-timeframe bias" : "Requires an entry timeframe smaller than \(htf.displayLabel)")
                 }
-            )) {
+            }
+            .padding(DesignTokens.Spacing.xxs)
+            .background(theme.traySurface, in: Capsule())
+            .overlay(Capsule().strokeBorder(theme.hairline, lineWidth: 0.75))
+        }
+        .padding(DesignTokens.Spacing.md)
+        .sapphireGlassCard(cornerRadius: DesignTokens.Radius.card)
+    }
+
+    // MARK: - 3. Entry Timeframe Card
+
+    private var entryTimeframeCard: some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                Image(systemName: "clock")
+                    .font(DesignTokens.Typography.secondary.weight(.semibold))
+                    .foregroundStyle(theme.accentGlow)
+                    .accessibilityHidden(true)
+                Text("Entry Timeframe")
+                    .font(DesignTokens.Typography.primaryLabel)
+                    .foregroundStyle(theme.textPrimary)
+                Spacer()
+            }
+
+            HStack(spacing: DesignTokens.Spacing.xxs) {
+                ForEach(Timeframe.allCases, id: \.self) { tf in
+                    let isSelected = (coordinator.settings.payload.entryTimeframe == tf)
+                    Button {
+                        guard coordinator.settings.payload.entryTimeframe != tf else { return }
+                        coordinator.handleEntryTimeframeChanged(to: tf)
+                    } label: {
+                        Text(tf.displayLabel)
+                            .font(DesignTokens.Typography.secondary.weight(isSelected ? .bold : .medium).monospacedDigit())
+                            .foregroundStyle(isSelected ? .white : theme.textSecondary)
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                            .sapphireActivePill(isSelected: isSelected)
+                            .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+            .padding(DesignTokens.Spacing.xxs)
+            .background(theme.traySurface, in: Capsule())
+            .overlay(Capsule().strokeBorder(theme.hairline, lineWidth: 0.75))
+        }
+        .padding(DesignTokens.Spacing.md)
+        .sapphireGlassCard(cornerRadius: DesignTokens.Radius.card)
+    }
+
+    // MARK: - 4. Market Categories Status Card (Crisp Flat SF Symbols)
+
+    private var marketCategoriesCard: some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+            if coordinator.isScanning && coordinator.scanProgressByMarket.isEmpty {
+                HStack(spacing: DesignTokens.Spacing.xs) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Evaluating closed candles across active markets…")
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(theme.textSecondary)
+                }
+            }
+
+            ForEach(MarketClass.allCases, id: \.self) { market in
+                let spec = marketCategoryIcon(for: market)
+                let marketAssets = WatchlistDefaults.assets.filter { $0.marketClass == market }
+                let selectedCount = marketAssets.filter { coordinator.settings.payload.watchlistSymbols.contains($0.symbol) }.count
+                let isEnabled = coordinator.settings.payload.enabledMarkets.contains(market)
+                let statusText: String = {
+                    if let progress = coordinator.scanProgressByMarket[market] {
+                        return progress
+                    }
+                    return isEnabled ? "\(selectedCount)/\(marketAssets.count) active" : "Disabled"
+                }()
+
+                HStack(spacing: DesignTokens.Spacing.md) {
+                    Image(systemName: spec.icon)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(isEnabled ? spec.color : theme.textTertiary)
+                        .frame(width: 24, alignment: .center)
+                        .accessibilityHidden(true)
+
+                    Text(market.displayName)
+                        .font(DesignTokens.Typography.primaryLabel)
+                        .foregroundStyle(isEnabled ? theme.textPrimary : theme.textTertiary)
+
+                    Spacer()
+
+                    Text(statusText)
+                        .font(DesignTokens.Typography.primaryValue)
+                        .foregroundStyle(isEnabled ? theme.positive : theme.textTertiary)
+                }
+                .padding(.vertical, 2)
+            }
+        }
+        .padding(DesignTokens.Spacing.md)
+        .sapphireGlassCard(cornerRadius: DesignTokens.Radius.card)
+    }
+
+    private func marketCategoryIcon(for market: MarketClass) -> (icon: String, color: Color) {
+        switch market {
+        case .crypto: return ("bitcoinsign.circle", theme.warning)
+        case .forex: return ("arrow.left.arrow.right.circle", theme.accentGlow)
+        case .metals: return ("diamond", theme.warning)
+        case .indices: return ("chart.bar.fill", theme.accent)
+        case .stocks: return ("building.columns", theme.textSecondary)
+        }
+    }
+
+    // MARK: - 5. Background App Refresh Card
+
+    private var backgroundRefreshCard: some View {
+        Toggle(isOn: Binding(
+            get: { coordinator.settings.payload.backgroundRefreshEnabled },
+            set: { newVal in
+                coordinator.settings.payload.backgroundRefreshEnabled = newVal
+                coordinator.scheduleNextBackgroundRefresh()
+            }
+        )) {
+            HStack(alignment: .top, spacing: DesignTokens.Spacing.sm) {
+                Image(systemName: "iphone")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(theme.accentGlow)
+                    .padding(.top, 2)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Background App Refresh")
-                        .font(DesignTokens.Typography.secondary.weight(.semibold))
+                        .font(DesignTokens.Typography.primaryLabel)
                         .foregroundStyle(theme.textPrimary)
                     Text("Uses iOS BGAppRefreshTask with zero persistent WebSockets.")
                         .font(DesignTokens.Typography.caption)
                         .foregroundStyle(theme.textSecondary)
                 }
             }
-            .tint(theme.accent)
         }
+        .tint(theme.accent)
         .padding(DesignTokens.Spacing.md)
-        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
+        .sapphireGlassCard(cornerRadius: DesignTokens.Radius.card)
     }
 
-    // MARK: - 2. Scan Error Banner
+    // MARK: - 6. Scan Error Banner
 
     private func scanErrorCard(message: String) -> some View {
         HStack(spacing: DesignTokens.Spacing.sm) {
@@ -461,18 +525,18 @@ public struct MarketsScannerTabView: View {
             } label: {
                 Text("Retry Scan")
                     .font(DesignTokens.Typography.caption.weight(.semibold))
-                    .foregroundStyle(theme.onAccent)
-                    .padding(.horizontal, DesignTokens.Spacing.sm)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, DesignTokens.Spacing.md)
                     .frame(minHeight: DesignTokens.Spacing.minHitTarget)
-                    .background(theme.accent, in: Capsule())
+                    .sapphireActivePill(isSelected: true)
             }
             .buttonStyle(.plain)
         }
         .padding(DesignTokens.Spacing.sm)
-        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.inner)
+        .sapphireGlassCard(cornerRadius: DesignTokens.Radius.inner)
     }
 
-    // MARK: - 3. Behavioral Traps Summary Card (≤ 3 Data Points per Row + Sheet Detail)
+    // MARK: - 7. Behavioral Traps Summary Card (≤ 3 Data Points per Row + Sheet Detail)
 
     private var behavioralTrapsCard: some View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
@@ -496,42 +560,41 @@ public struct MarketsScannerTabView: View {
             } else {
                 VStack(spacing: DesignTokens.Spacing.xs) {
                     ForEach(coordinator.activeTraps) { trap in
+                        let rowShape = RoundedRectangle(cornerRadius: DesignTokens.Radius.inner, style: .continuous)
                         Button {
                             selectedTrap = trap
                         } label: {
                             HStack(spacing: DesignTokens.Spacing.sm) {
                                 // Data Point 1: Symbol
                                 Text(trap.symbol)
-                                    .font(DesignTokens.Typography.secondary.weight(.semibold))
+                                    .font(DesignTokens.Typography.primaryLabel)
                                     .foregroundStyle(theme.textPrimary)
                                     .lineLimit(1)
 
                                 // Data Point 2: Trap Direction
                                 Text(trap.direction.rawValue)
-                                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                                    .font(DesignTokens.Typography.caption.weight(.bold))
                                     .foregroundStyle(theme.warning)
                                     .padding(.horizontal, DesignTokens.Spacing.xs)
                                     .padding(.vertical, DesignTokens.Spacing.xxs)
-                                    .background(theme.warning.opacity(0.14), in: Capsule())
+                                    .background(theme.warning.opacity(0.16), in: Capsule())
 
                                 Spacer(minLength: DesignTokens.Spacing.xs)
 
                                 // Data Point 3: Lifecycle State
                                 Text(trap.state.rawValue.uppercased())
-                                    .font(DesignTokens.Typography.compactValue)
+                                    .font(DesignTokens.Typography.compactValue.weight(.semibold))
                                     .foregroundStyle(theme.textSecondary)
 
                                 Image(systemName: "chevron.right")
                                     .font(DesignTokens.Typography.caption)
-                                    .foregroundStyle(theme.textTertiary)
+                                    .foregroundStyle(theme.textSecondary)
                                     .accessibilityHidden(true)
                             }
-                            .padding(.horizontal, DesignTokens.Spacing.sm)
+                            .padding(.horizontal, DesignTokens.Spacing.md)
                             .frame(minHeight: DesignTokens.Spacing.minHitTarget)
-                            .background(
-                                theme.surfaceElevated,
-                                in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
-                            )
+                            .background(theme.traySurface, in: rowShape)
+                            .overlay(rowShape.strokeBorder(theme.hairline, lineWidth: 0.75))
                         }
                         .buttonStyle(.plain)
                         .accessibilityElement(children: .combine)
@@ -543,10 +606,10 @@ public struct MarketsScannerTabView: View {
         }
         .padding(DesignTokens.Spacing.md)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
+        .sapphireGlassCard(cornerRadius: DesignTokens.Radius.card)
     }
 
-    // MARK: - 4. Watchlist Instruments Section
+    // MARK: - 8. Watchlist Instruments Section
 
     private var watchlistSection: some View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
@@ -560,18 +623,20 @@ public struct MarketsScannerTabView: View {
                     .foregroundStyle(theme.textSecondary)
             }
 
-            // Market Class Filter Chips (44pt targets)
+            // Market Class Filter Chips (Floating Liquid Glass Capsules, 44pt targets)
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: DesignTokens.Spacing.xs) {
-                    marketFilterChip(title: "All", isActive: selectedMarketFilter == nil) {
-                        selectMarketFilter(nil)
-                    }
-                    ForEach(MarketClass.allCases, id: \.self) { market in
-                        marketFilterChip(
-                            title: market.displayName,
-                            isActive: selectedMarketFilter == market
-                        ) {
-                            selectMarketFilter(market)
+                SapphireGlassContainer(spacing: DesignTokens.Spacing.xs) {
+                    HStack(spacing: DesignTokens.Spacing.xs) {
+                        SapphireFilterPillButton(title: "All", isSelected: selectedMarketFilter == nil) {
+                            selectMarketFilter(nil)
+                        }
+                        ForEach(MarketClass.allCases, id: \.self) { market in
+                            SapphireFilterPillButton(
+                                title: market.displayName,
+                                isSelected: selectedMarketFilter == market
+                            ) {
+                                selectMarketFilter(market)
+                            }
                         }
                     }
                 }
@@ -663,18 +728,6 @@ public struct MarketsScannerTabView: View {
             }
         }
     }
-
-    private func marketFilterChip(title: String, isActive: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(DesignTokens.Typography.caption.weight(.semibold))
-                .foregroundStyle(isActive ? theme.onAccent : theme.textSecondary)
-                .lineLimit(1)
-                .compactPillChrome(fill: isActive ? theme.accent : theme.surfaceElevated)
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(isActive ? .isSelected : [])
-    }
 }
 
 // MARK: - Progressive Disclosure Trap Detail Sheet
@@ -702,7 +755,7 @@ private struct TrapDetailSheet: View {
                                 .foregroundStyle(theme.textSecondary)
                                 .padding(.horizontal, DesignTokens.Spacing.xs)
                                 .padding(.vertical, DesignTokens.Spacing.xxs)
-                                .background(theme.surfaceElevated, in: Capsule())
+                                .background(theme.traySurface, in: Capsule())
                         }
 
                         Text(trap.detail)
@@ -711,7 +764,7 @@ private struct TrapDetailSheet: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(DesignTokens.Spacing.md)
-                    .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
+                    .sapphireGlassCard(cornerRadius: DesignTokens.Radius.card)
 
                     VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
                         Text("Trap Telemetry")
@@ -729,24 +782,25 @@ private struct TrapDetailSheet: View {
                         }
                     }
                     .padding(DesignTokens.Spacing.md)
-                    .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
+                    .sapphireGlassCard(cornerRadius: DesignTokens.Radius.card)
 
                     if WatchlistDefaults.descriptor(for: trap.symbol) != nil {
                         Button(action: onOpenChart) {
                             Label("Open Interactive Chart", systemImage: "chart.xyaxis.line")
-                                .font(DesignTokens.Typography.secondary.weight(.semibold))
-                                .foregroundStyle(theme.onAccent)
+                                .font(DesignTokens.Typography.secondary.weight(.bold))
+                                .foregroundStyle(.white)
                                 .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.minHitTarget)
-                                .background(theme.accent, in: Capsule())
+                                .sapphireActivePill(isSelected: true)
                         }
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(DesignTokens.Spacing.md)
+                .padding(DesignTokens.Spacing.lg)
             }
-            .background(theme.canvas.ignoresSafeArea())
+            .themedCanvasBackground(isTabRoot: true)
             .navigationTitle(trap.symbol)
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { dismiss() }
