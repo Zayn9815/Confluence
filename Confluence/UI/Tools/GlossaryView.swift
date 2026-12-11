@@ -28,30 +28,37 @@ public struct GlossaryView: View {
     }
 
     public var body: some View {
-        List {
-            ForEach(filteredTerms) { item in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(item.term)
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(palette.primaryInk)
-                        Spacer()
-                        Text(item.category.uppercased())
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(palette.macroIceBlue)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(palette.macroIceBlue.opacity(0.14), in: Capsule())
+        ScrollView {
+            LazyVStack(spacing: DesignTokens.Spacing.sm) {
+                ForEach(filteredTerms) { item in
+                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                        HStack(alignment: .top, spacing: DesignTokens.Spacing.xs) {
+                            Text(item.term)
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(palette.primaryInk)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: DesignTokens.Spacing.xs)
+                            Text(item.category.uppercased())
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(palette.macroIceBlue)
+                                .padding(.horizontal, DesignTokens.Spacing.xs)
+                                .padding(.vertical, 2)
+                                .background(palette.macroIceBlue.opacity(0.16), in: Capsule())
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        Text(item.definition)
+                            .font(.caption)
+                            .foregroundStyle(palette.secondaryInk)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    Text(item.definition)
-                        .font(.caption)
-                        .foregroundStyle(palette.secondaryInk)
-                        .fixedSize(horizontal: false, vertical: true)
+                    .padding(DesignTokens.Spacing.md)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .sapphireGlassCard(cornerRadius: DesignTokens.Radius.card)
                 }
-                .padding(.vertical, 3)
             }
+            .padding(.horizontal, DesignTokens.Spacing.lg)
+            .padding(.vertical, DesignTokens.Spacing.md)
         }
-        .scrollContentBackground(.hidden)
         .themedCanvasBackground()
         .searchable(text: $searchText, prompt: "Search terms (FVG, Wilson CI, OFI, Journal...)")
         .navigationTitle("Quant & Trading Glossary")

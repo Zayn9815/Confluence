@@ -17,19 +17,19 @@ public struct NotificationBellButton: View {
     public var body: some View {
         Button(action: action) {
             ZStack(alignment: .topTrailing) {
-                Image(systemName: unreadCount > 0 ? "bell.badge.fill" : "bell")
+                Image(systemName: unreadCount > 0 ? "bell.fill" : "bell")
                     .font(.body.weight(.semibold))
-                    .foregroundStyle(unreadCount > 0 ? theme.accent : theme.textPrimary)
+                    .foregroundStyle(.white)
                     .frame(width: 30, height: 30)
 
                 if unreadCount > 0 {
                     Text(unreadCount > 99 ? "99+" : "\(unreadCount)")
                         .font(.caption2.weight(.bold).monospacedDigit())
-                        .foregroundStyle(theme.onStatusFill)
-                        .padding(.horizontal, DesignTokens.Spacing.xxs)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(theme.negative, in: Capsule())
-                        .offset(x: 5, y: -2)
+                        .offset(x: 6, y: -3)
                 }
             }
             .minimumHitTarget()

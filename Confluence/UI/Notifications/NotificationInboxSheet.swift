@@ -10,12 +10,15 @@ public enum NotificationInboxFilter: String, CaseIterable, Identifiable {
     public var id: String { rawValue }
 }
 
-/// Persistent stored-notification inbox (latest 250 alerts) with category filter chips,
-/// Today / Earlier grouping, unread dots, swipe-to-delete & mark-read, and tap-to-navigate.
+/// Persistent stored-notification inbox (latest 250 alerts) matching notifications.PNG:
+/// Floating glass top pills (Mark All Read / Clear All / Done), category filter pills,
+/// TODAY / EARLIER sections, and SapphireGlassCard alert rows whose titles wrap up to 2 lines without truncating.
 public struct NotificationInboxSheet: View {
     @Bindable public var coordinator: MarketScannerCoordinator
     public let palette: ConfluencePalette
+    @Environment(\.designTheme) private var theme
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var filter: NotificationInboxFilter = .all
     @State private var showClearConfirm: Bool = false
@@ -41,13 +44,13 @@ public struct NotificationInboxSheet: View {
 
     public var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                filterBar
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(palette.surface)
+            VStack(spacing: DesignTokens.Spacing.sm) {
+                topActionBar
+                    .padding(.horizontal, DesignTokens.Spacing.lg)
+                    .padding(.top, DesignTokens.Spacing.md)
 
-                Divider().overlay(palette.border)
+                filterBar
+                    .padding(.horizontal, DesignTokens.Spacing.lg)
 
                 if filteredItems.isEmpty {
                     emptyState
@@ -57,60 +60,48 @@ public struct NotificationInboxSheet: View {
                             Section {
                                 ForEach(todayItems) { item in
                                     notificationRow(item)
+                                        .listRowBackground(Color.clear)
+                                        .listRowSeparator(.hidden)
+                                        .listRowInsets(
+                                            EdgeInsets(
+                                                top: DesignTokens.Spacing.xs / 2,
+                                                leading: DesignTokens.Spacing.lg,
+                                                bottom: DesignTokens.Spacing.xs / 2,
+                                                trailing: DesignTokens.Spacing.lg
+                                            )
+                                        )
                                 }
                             } header: {
-                                Text("TODAY")
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(palette.secondaryInk)
+                                sectionHeader("TODAY")
                             }
-                            .listRowBackground(palette.surface)
                         }
 
                         if !earlierItems.isEmpty {
                             Section {
                                 ForEach(earlierItems) { item in
                                     notificationRow(item)
+                                        .listRowBackground(Color.clear)
+                                        .listRowSeparator(.hidden)
+                                        .listRowInsets(
+                                            EdgeInsets(
+                                                top: DesignTokens.Spacing.xs / 2,
+                                                leading: DesignTokens.Spacing.lg,
+                                                bottom: DesignTokens.Spacing.xs / 2,
+                                                trailing: DesignTokens.Spacing.lg
+                                            )
+                                        )
                                 }
                             } header: {
-                                Text("EARLIER")
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(palette.secondaryInk)
+                                sectionHeader("EARLIER")
                             }
-                            .listRowBackground(palette.surface)
                         }
                     }
-                    .listStyle(.insetGrouped)
+                    .listStyle(.plain)
                     .scrollContentBackground(.hidden)
-                    .themedCanvasBackground()
                 }
             }
-            .themedCanvasBackground()
-            .navigationTitle("Notifications")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    if coordinator.unreadNotificationCount > 0 {
-                        Button("Mark All Read") {
-                            coordinator.markAllNotificationsRead()
-                        }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(palette.champagneGold)
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    HStack(spacing: 12) {
-                        if !coordinator.notifications.isEmpty {
-                            Button("Clear All") {
-                                showClearConfirm = true
-                            }
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(palette.shortCrimson)
-                        }
-                        Button("Done") { dismiss() }
-                            .font(.subheadline.weight(.semibold))
-                    }
-                }
-            }
+            .themedCanvasBackground(isTabRoot: true)
+            .toolbar(.hidden, for: .navigationBar)
             .confirmationDialog(
                 "Clear all stored notifications?",
                 isPresented: $showClearConfirm,
@@ -124,109 +115,194 @@ public struct NotificationInboxSheet: View {
         }
     }
 
-    private var filterBar: some View {
-        HStack(spacing: 8) {
-            ForEach(NotificationInboxFilter.allCases) { tab in
-                let selected = (filter == tab)
-                Button {
-                    filter = tab
-                } label: {
-                    Text(tab.rawValue)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(selected ? palette.canvas : palette.secondaryInk)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(selected ? palette.champagneGold : palette.elevatedSurface, in: Capsule())
+    // MARK: - Top Floating Glass Pills (Mark All Read | Clear All · Done)
+
+    private var topActionBar: some View {
+        SapphireGlassContainer(spacing: DesignTokens.Spacing.sm) {
+            HStack(spacing: DesignTokens.Spacing.sm) {
+                if coordinator.unreadNotificationCount > 0 {
+                    Button {
+                        coordinator.markAllNotificationsRead()
+                    } label: {
+                        Text("Mark All Read")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(theme.accentGlow)
+                            .padding(.horizontal, DesignTokens.Spacing.lg)
+                            .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                            .liquidGlassControl(.regular, interactive: true)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
+
+                Spacer(minLength: DesignTokens.Spacing.xs)
+
+                HStack(spacing: DesignTokens.Spacing.md) {
+                    if !coordinator.notifications.isEmpty {
+                        Button {
+                            showClearConfirm = true
+                        } label: {
+                            Text("Clear All")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(theme.negative)
+                                .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button {
+                        dismiss()
+                    } label: {
+                        Text("Done")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, DesignTokens.Spacing.lg)
+                .liquidGlassControl(.regular, in: Capsule(), interactive: false)
             }
-            Spacer()
         }
     }
 
+    // MARK: - Category Filter Pills (All | Signals | Traps | News)
+
+    private var filterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            SapphireGlassContainer(spacing: DesignTokens.Spacing.xs) {
+                HStack(spacing: DesignTokens.Spacing.xs) {
+                    ForEach(NotificationInboxFilter.allCases) { tab in
+                        let selected = (filter == tab)
+                        SapphireFilterPillButton(title: tab.rawValue, isSelected: selected) {
+                            if reduceMotion {
+                                filter = tab
+                            } else {
+                                withAnimation(DesignTokens.Motion.quick) {
+                                    filter = tab
+                                }
+                            }
+                        }
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+            }
+        }
+    }
+
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(DesignTokens.Typography.caption.weight(.bold))
+            .tracking(0.8)
+            .foregroundStyle(theme.textSecondary)
+            .padding(.top, DesignTokens.Spacing.xs)
+            .padding(.bottom, DesignTokens.Spacing.xxs)
+    }
+
     private var emptyState: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: DesignTokens.Spacing.md) {
             Spacer()
-            Image(systemName: "bell.slash")
-                .font(.system(size: 36, weight: .light))
-                .foregroundStyle(palette.tertiaryInk)
+            SapphireIconTile(systemImage: "bell.slash", tint: theme.accent, size: 52, cornerRadius: DesignTokens.Radius.inner)
             Text("No Stored Alerts Yet")
-                .font(.headline)
-                .foregroundStyle(palette.primaryInk)
+                .font(.headline.weight(.bold))
+                .foregroundStyle(theme.textPrimary)
             Text("Strong Signals, Behavioral Trap Warnings, Pre-News Countdowns, and Macro Release impacts are saved here automatically so nothing is lost when dismissed from the lock screen.")
-                .font(.caption)
-                .foregroundStyle(palette.secondaryInk)
+                .font(DesignTokens.Typography.secondary)
+                .foregroundStyle(theme.textSecondary)
                 .multilineTextAlignment(.center)
-                .padding(.horizontal, 32)
+                .padding(.horizontal, DesignTokens.Spacing.xxxl)
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    // MARK: - Notification Card Row (SapphireGlassCard · 2-Line Wrapping Title)
+
     private func notificationRow(_ item: NotificationItemSnapshot) -> some View {
         let isHighConviction = (item.confidence ?? 0) >= 70.0
         let isLowScoreMuted = item.confidence.map { $0 < 50.0 } ?? false
-        let rowAccent = isLowScoreMuted ? palette.secondaryInk : accentColor(for: item)
+        let rowAccent = isLowScoreMuted ? theme.textSecondary : accentColor(for: item)
 
         return Button {
             coordinator.handleNotificationTap(item)
             dismiss()
         } label: {
-            HStack(alignment: .top, spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(rowAccent.opacity(isLowScoreMuted ? 0.10 : 0.16))
-                        .frame(width: 34, height: 34)
-                    Image(systemName: iconName(for: item))
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(rowAccent)
-                }
+            HStack(alignment: .top, spacing: DesignTokens.Spacing.md) {
+                SapphireIconTile(
+                    systemImage: iconName(for: item),
+                    tint: rowAccent,
+                    size: 42,
+                    cornerRadius: DesignTokens.Radius.control
+                )
 
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        if !item.isRead {
-                            Circle()
-                                .fill(palette.champagneGold)
-                                .frame(width: 7, height: 7)
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                    HStack(alignment: .top, spacing: DesignTokens.Spacing.xs) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            if !item.isRead {
+                                Circle()
+                                    .fill(theme.accentGlow)
+                                    .frame(width: 7, height: 7)
+                                    .accessibilityHidden(true)
+                            }
+                            Text(item.title)
+                                .font(.subheadline.weight(isHighConviction || !item.isRead ? .bold : .semibold))
+                                .foregroundStyle(isLowScoreMuted ? theme.textSecondary : theme.textPrimary)
+                                .multilineTextAlignment(.leading)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .layoutPriority(1)
                         }
-                        Text(item.title)
-                            .font(.subheadline.weight(isHighConviction || !item.isRead ? .bold : .medium))
-                            .foregroundStyle(isLowScoreMuted ? palette.secondaryInk : palette.primaryInk)
-                            .lineLimit(1)
-                        Spacer()
+
+                        Spacer(minLength: DesignTokens.Spacing.xs)
+
                         Text(item.createdAt, style: .relative)
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(palette.tertiaryInk)
+                            .font(DesignTokens.Typography.compactValue)
+                            .foregroundStyle(theme.textSecondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
 
                     Text(item.subtitle)
-                        .font(.caption)
-                        .foregroundStyle(isLowScoreMuted ? palette.tertiaryInk : palette.secondaryInk)
+                        .font(DesignTokens.Typography.secondary)
+                        .foregroundStyle(theme.textSecondary)
+                        .multilineTextAlignment(.leading)
                         .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
 
-                    HStack(spacing: 6) {
-                        Text(item.type.displayName)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(rowAccent)
+                    HStack(spacing: DesignTokens.Spacing.xs) {
+                        Text(shortTypeLabel(for: item))
+                            .font(DesignTokens.Typography.caption.weight(.bold))
+                            .foregroundStyle(typeLabelColor(for: item, muted: isLowScoreMuted))
+
                         if let tf = item.timeframe {
-                            Text("· \(tf.displayLabel)")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(palette.tertiaryInk)
+                            Text("·")
+                                .font(DesignTokens.Typography.caption)
+                                .foregroundStyle(theme.textTertiary)
+                            Text(tf.displayLabel)
+                                .font(DesignTokens.Typography.compactValue)
+                                .foregroundStyle(theme.textSecondary)
                         }
+
                         if let conf = item.confidence {
                             let scoreInt = Int(conf.rounded())
                             Text("\(scoreInt)/100")
-                                .font(.system(size: 10, weight: .bold).monospacedDigit())
-                                .foregroundStyle(isHighConviction ? palette.champagneGold : (isLowScoreMuted ? palette.tertiaryInk : palette.secondaryInk))
-                                .padding(.horizontal, 6)
+                                .font(DesignTokens.Typography.compactValue.weight(.bold))
+                                .foregroundStyle(theme.accentGlow)
+                                .padding(.horizontal, DesignTokens.Spacing.xs)
                                 .padding(.vertical, 2)
-                                .background((isHighConviction ? palette.champagneGold.opacity(0.16) : palette.elevatedSurface), in: Capsule())
+                                .background(theme.accent.opacity(0.22), in: Capsule())
+                                .overlay(Capsule().strokeBorder(theme.accentGlow.opacity(0.35), lineWidth: 0.6))
                         }
+
+                        Spacer(minLength: 0)
                     }
                 }
             }
-            .padding(.vertical, 4)
-            .opacity(isLowScoreMuted ? 0.72 : 1.0)
+            .padding(DesignTokens.Spacing.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .sapphireGlassCard(cornerRadius: DesignTokens.Radius.card)
+            .opacity(isLowScoreMuted ? 0.78 : 1.0)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -243,7 +319,24 @@ public struct NotificationInboxSheet: View {
             } label: {
                 Label(item.isRead ? "Unread" : "Read", systemImage: item.isRead ? "envelope.badge" : "envelope.open")
             }
-            .tint(palette.champagneGold)
+            .tint(theme.accent)
+        }
+    }
+
+    private func shortTypeLabel(for item: NotificationItemSnapshot) -> String {
+        switch item.type {
+        case .strongSignal: return "Signal"
+        case .trapAlert: return "Trap"
+        case .preNewsCountdown, .newsReleaseImpact: return "News"
+        }
+    }
+
+    private func typeLabelColor(for item: NotificationItemSnapshot, muted: Bool) -> Color {
+        if muted { return theme.textSecondary }
+        switch item.type {
+        case .strongSignal: return theme.positive
+        case .trapAlert: return theme.warning
+        case .preNewsCountdown, .newsReleaseImpact: return theme.accentGlow
         }
     }
 
@@ -263,13 +356,11 @@ public struct NotificationInboxSheet: View {
     private func accentColor(for item: NotificationItemSnapshot) -> Color {
         switch item.type {
         case .strongSignal:
-            return item.direction == .short ? palette.shortCrimson : palette.longEmerald
+            return item.direction == .short ? theme.negative : theme.positive
         case .trapAlert:
-            return palette.trapAmber
-        case .preNewsCountdown:
-            return palette.champagneGold
-        case .newsReleaseImpact:
-            return palette.champagneGold
+            return theme.warning
+        case .preNewsCountdown, .newsReleaseImpact:
+            return theme.accent
         }
     }
 }

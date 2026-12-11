@@ -112,168 +112,183 @@ public struct PositionSizeCalculatorSheet: View {
     public var body: some View {
         NavigationStack {
             Form {
-                if let res = computedResult {
-                    Section {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack(alignment: .firstTextBaseline) {
-                                Text(formatQuantity(res.primaryQuantity))
-                                    .font(.largeTitle.weight(.bold).monospacedDigit())
-                                    .foregroundStyle(palette.champagneGold)
-                                Text(res.primaryUnitLabel)
-                                    .font(.headline.weight(.semibold))
-                                    .foregroundStyle(palette.primaryInk)
-                                Spacer()
-                            }
+                Group {
+                    if let res = computedResult {
+                        Section {
+                            VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+                                HStack(alignment: .firstTextBaseline) {
+                                    Text(formatQuantity(res.primaryQuantity))
+                                        .font(.largeTitle.weight(.bold).monospacedDigit())
+                                        .foregroundStyle(palette.champagneGold)
+                                    Text(res.primaryUnitLabel)
+                                        .font(.headline.weight(.semibold))
+                                        .foregroundStyle(palette.primaryInk)
+                                    Spacer()
+                                }
 
-                            if let sec = res.secondaryQuantity, let secLabel = res.secondaryUnitLabel {
-                                Text("= \(formatQuantity(sec)) \(secLabel)")
-                                    .font(.caption.weight(.semibold).monospacedDigit())
+                                if let sec = res.secondaryQuantity, let secLabel = res.secondaryUnitLabel {
+                                    Text("= \(formatQuantity(sec)) \(secLabel)")
+                                        .font(.caption.weight(.semibold).monospacedDigit())
+                                        .foregroundStyle(palette.secondaryInk)
+                                }
+
+                                Divider().overlay(palette.hairlineDivider)
+
+                                HStack {
+                                    resultPill("RISK", "\(accountCurrency.symbolPrefix)\(String(format: "%.2f", res.riskAmountAccount))", palette.shortCrimson)
+                                    if let rw = res.estimatedReward1Account {
+                                        resultPill("TP1 EST.", "+\(accountCurrency.symbolPrefix)\(String(format: "%.2f", rw))", palette.longEmerald)
+                                    }
+                                    resultPill("NOTIONAL (USD)", "$\(String(format: "%.0f", res.estimatedNotionalUSD))", palette.macroIceBlue)
+                                }
+
+                                Text(res.formulaSummary)
+                                    .font(.caption2.monospacedDigit())
                                     .foregroundStyle(palette.secondaryInk)
                             }
+                            .padding(.vertical, DesignTokens.Spacing.xxs)
+                        } header: {
+                            Text("\(signal.symbol) · \(signal.direction.rawValue.uppercased()) Position Size")
+                        } footer: {
+                            Text(res.disclaimer)
+                                .foregroundStyle(palette.trapAmber)
+                        }
+                    } else {
+                        Section("Position Size") {
+                            Text(fxCrossQuoteCurrency != nil
+                                 ? "Enter valid positive account balance, risk %, entry/stop prices, and the \(fxCrossQuoteCurrency!) -> USD quote rate."
+                                 : "Enter valid positive account balance, risk %, entry, and stop-loss prices (entry != stop loss).")
+                                .font(.caption)
+                                .foregroundStyle(palette.shortCrimson)
+                        }
+                    }
 
-                            Divider().overlay(palette.border)
-
-                            HStack {
-                                resultPill("RISK", "\(accountCurrency.symbolPrefix)\(String(format: "%.2f", res.riskAmountAccount))", palette.shortCrimson)
-                                if let rw = res.estimatedReward1Account {
-                                    resultPill("TP1 EST.", "+\(accountCurrency.symbolPrefix)\(String(format: "%.2f", rw))", palette.longEmerald)
-                                }
-                                resultPill("NOTIONAL (USD)", "$\(String(format: "%.0f", res.estimatedNotionalUSD))", palette.macroIceBlue)
+                    Section("Account & Risk") {
+                        Picker("Account Currency", selection: $accountCurrency) {
+                            ForEach(AccountCurrency.allCases) { cur in
+                                Text(cur.rawValue).tag(cur)
                             }
-
-                            Text(res.formulaSummary)
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(palette.secondaryInk)
                         }
-                        .padding(.vertical, 4)
-                    } header: {
-                        Text("\(signal.symbol) · \(signal.direction.rawValue.uppercased()) Position Size")
-                    } footer: {
-                        Text(res.disclaimer)
-                            .foregroundStyle(palette.trapAmber)
-                    }
-                } else {
-                    Section("Position Size") {
-                        Text(fxCrossQuoteCurrency != nil
-                             ? "Enter valid positive account balance, risk %, entry/stop prices, and the \(fxCrossQuoteCurrency!) -> USD quote rate."
-                             : "Enter valid positive account balance, risk %, entry, and stop-loss prices (entry != stop loss).")
-                            .font(.caption)
-                            .foregroundStyle(palette.shortCrimson)
-                    }
-                }
 
-                Section("Account & Risk") {
-                    Picker("Account Currency", selection: $accountCurrency) {
-                        ForEach(AccountCurrency.allCases) { cur in
-                            Text(cur.rawValue).tag(cur)
-                        }
-                    }
-
-                    if accountCurrency != .usd {
-                        HStack {
-                            Text("1 USD = (\(accountCurrency.rawValue))")
-                            Spacer()
-                            TextField("e.g. 0.92", text: $conversionRateText)
-                                .keyboardType(.decimalPad)
-                                .multilineTextAlignment(.trailing)
-                                .monospacedDigit()
-                        }
-                    }
-
-                    if let quoteCcy = fxCrossQuoteCurrency {
-                        HStack {
-                            Text("1 \(quoteCcy) = (USD)")
-                            Spacer()
-                            TextField("e.g. 1.27", text: $quoteToUSDRateText)
-                                .keyboardType(.decimalPad)
-                                .multilineTextAlignment(.trailing)
-                                .monospacedDigit()
-                        }
-                    }
-
-                    HStack {
-                        Text("Account Balance (\(accountCurrency.rawValue))")
-                        Spacer()
-                        TextField("10000", text: $balanceText)
-                            .keyboardType(.decimalPad)
-                            .multilineTextAlignment(.trailing)
-                            .monospacedDigit()
-                    }
-
-                    HStack {
-                        Text("Risk Per Trade (%)")
-                        Spacer()
-                        TextField("1.0", text: $riskPercentText)
-                            .keyboardType(.decimalPad)
-                            .multilineTextAlignment(.trailing)
-                            .monospacedDigit()
-                    }
-
-                    HStack(spacing: 8) {
-                        ForEach(["0.25", "0.50", "1.00", "2.00"], id: \.self) { preset in
-                            Button("\(preset)%") {
-                                riskPercentText = preset
-                            }
-                            .font(.caption2.weight(.bold).monospacedDigit())
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(palette.elevatedSurface, in: Capsule())
-                            .buttonStyle(.plain)
-                        }
-                        Spacer()
-                    }
-                }
-
-                Section("Setup Prices") {
-                    HStack {
-                        Text("Entry Price")
-                        Spacer()
-                        TextField("Entry", text: $entryText)
-                            .keyboardType(.decimalPad)
-                            .multilineTextAlignment(.trailing)
-                            .monospacedDigit()
-                    }
-                    HStack {
-                        Text("Stop Loss")
-                        Spacer()
-                        TextField("SL", text: $stopText)
-                            .keyboardType(.decimalPad)
-                            .multilineTextAlignment(.trailing)
-                            .monospacedDigit()
-                    }
-                }
-
-                if showContractSpecEditor {
-                    Section {
-                        HStack {
-                            Text(signal.marketClass == .metals ? "Oz per Lot" : "Contract Size")
-                            Spacer()
-                            TextField("1.0", text: $contractSizeText)
-                                .keyboardType(.decimalPad)
-                                .multilineTextAlignment(.trailing)
-                                .monospacedDigit()
-                        }
-                        if signal.marketClass == .indices || signal.marketClass == .metals {
+                        if accountCurrency != .usd {
                             HStack {
-                                Text("USD Point Value")
+                                Text("1 USD = (\(accountCurrency.rawValue))")
                                 Spacer()
-                                TextField("1.0", text: $pointValueText)
+                                TextField("e.g. 0.92", text: $conversionRateText)
                                     .keyboardType(.decimalPad)
                                     .multilineTextAlignment(.trailing)
                                     .monospacedDigit()
                             }
                         }
-                    } header: {
-                        Text("Broker Contract Spec (\(signal.symbol))")
-                    } footer: {
-                        Text("Default: 1.0 contract × $1.00/pt for US500/NAS100 CFDs, 100 oz/lot × $1.00/pt for XAU/USD. Saved per symbol when you tap Save Defaults.")
+
+                        if let quoteCcy = fxCrossQuoteCurrency {
+                            HStack {
+                                Text("1 \(quoteCcy) = (USD)")
+                                Spacer()
+                                TextField("e.g. 1.27", text: $quoteToUSDRateText)
+                                    .keyboardType(.decimalPad)
+                                    .multilineTextAlignment(.trailing)
+                                    .monospacedDigit()
+                            }
+                        }
+
+                        HStack {
+                            Text("Account Balance (\(accountCurrency.rawValue))")
+                            Spacer()
+                            TextField("10000", text: $balanceText)
+                                .keyboardType(.decimalPad)
+                                .multilineTextAlignment(.trailing)
+                                .monospacedDigit()
+                        }
+
+                        HStack {
+                            Text("Risk Per Trade (%)")
+                            Spacer()
+                            TextField("1.0", text: $riskPercentText)
+                                .keyboardType(.decimalPad)
+                                .multilineTextAlignment(.trailing)
+                                .monospacedDigit()
+                        }
+
+                        HStack(spacing: DesignTokens.Spacing.xs) {
+                            ForEach(["0.25", "0.50", "1.00", "2.00"], id: \.self) { preset in
+                                let isActive = riskPercentText == preset
+                                Button {
+                                    riskPercentText = preset
+                                } label: {
+                                    Text("\(preset)%")
+                                        .font(.caption2.weight(.bold).monospacedDigit())
+                                        .foregroundStyle(isActive ? .white : palette.secondaryInk)
+                                        .padding(.horizontal, DesignTokens.Spacing.md)
+                                        .frame(minHeight: DesignTokens.Spacing.controlVisualHeight)
+                                        .sapphireActivePill(isSelected: isActive)
+                                        .background {
+                                            if !isActive {
+                                                Capsule().fill(palette.elevatedSurface)
+                                            }
+                                        }
+                                        .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            Spacer()
+                        }
+                    }
+
+                    Section("Setup Prices") {
+                        HStack {
+                            Text("Entry Price")
+                            Spacer()
+                            TextField("Entry", text: $entryText)
+                                .keyboardType(.decimalPad)
+                                .multilineTextAlignment(.trailing)
+                                .monospacedDigit()
+                        }
+                        HStack {
+                            Text("Stop Loss")
+                            Spacer()
+                            TextField("SL", text: $stopText)
+                                .keyboardType(.decimalPad)
+                                .multilineTextAlignment(.trailing)
+                                .monospacedDigit()
+                        }
+                    }
+
+                    if showContractSpecEditor {
+                        Section {
+                            HStack {
+                                Text(signal.marketClass == .metals ? "Oz per Lot" : "Contract Size")
+                                Spacer()
+                                TextField("1.0", text: $contractSizeText)
+                                    .keyboardType(.decimalPad)
+                                    .multilineTextAlignment(.trailing)
+                                    .monospacedDigit()
+                            }
+                            if signal.marketClass == .indices || signal.marketClass == .metals {
+                                HStack {
+                                    Text("USD Point Value")
+                                    Spacer()
+                                    TextField("1.0", text: $pointValueText)
+                                        .keyboardType(.decimalPad)
+                                        .multilineTextAlignment(.trailing)
+                                        .monospacedDigit()
+                                }
+                            }
+                        } header: {
+                            Text("Broker Contract Spec (\(signal.symbol))")
+                        } footer: {
+                            Text("Default: 1.0 contract × $1.00/pt for US500/NAS100 CFDs, 100 oz/lot × $1.00/pt for XAU/USD. Saved per symbol when you tap Save Defaults.")
+                        }
                     }
                 }
+                .listRowBackground(palette.surface)
             }
             .scrollContentBackground(.hidden)
-            .themedCanvasBackground()
+            .themedCanvasBackground(isTabRoot: true)
             .navigationTitle("Position Size Calculator")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { dismiss() }

@@ -182,19 +182,20 @@ public struct OrderFlowInsightSheet: View {
         let info = narrative
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
                     heroVerdictCard(info)
                     bookAndFlowCard(info)
                     eventsSection(info)
                     wallsSection(info)
                     takeawayCallout(info)
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, DesignTokens.Spacing.lg)
                 .padding(.vertical, DesignTokens.Spacing.md)
             }
-            .themedCanvasBackground()
+            .themedCanvasBackground(isTabRoot: true)
             .navigationTitle("Order Flow · \(payload.symbol)")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
