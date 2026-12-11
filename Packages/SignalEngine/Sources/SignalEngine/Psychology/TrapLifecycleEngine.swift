@@ -40,9 +40,20 @@ public enum TrapLifecycleEngine {
             }
             let rawBarDuration = bar.closeTimeEpochSeconds - bar.openTimeEpochSeconds
             let barDurationSeconds: TimeInterval = (rawBarDuration.isFinite && rawBarDuration >= 60.0) ? rawBarDuration : 3_600.0
-            let barLifetimeSeconds: TimeInterval = useDefaultScaledLifetime
-                ? max(12.0 * 3_600.0, min(72.0 * 3_600.0, barDurationSeconds * 16.0))
-                : (safeLifetimeHours * 3_600.0)
+            let barLifetimeSeconds: TimeInterval
+            if useDefaultScaledLifetime {
+                if barDurationSeconds <= 90.0 {
+                    barLifetimeSeconds = barDurationSeconds * 20.0   // 1m: 20 bars (20m)
+                } else if barDurationSeconds <= 240.0 {
+                    barLifetimeSeconds = barDurationSeconds * 16.0   // 3m: 16 bars (48m)
+                } else if barDurationSeconds <= 360.0 {
+                    barLifetimeSeconds = barDurationSeconds * 14.0   // 5m: 14 bars (70m)
+                } else {
+                    barLifetimeSeconds = max(12.0 * 3_600.0, min(72.0 * 3_600.0, barDurationSeconds * 16.0))
+                }
+            } else {
+                barLifetimeSeconds = safeLifetimeHours * 3_600.0
+            }
             let atrIdx = max(0, i - 13)
             let rawATR = atrIdx < atrSeries.count ? atrSeries[atrIdx] : bar.rangeSize
             let atrFloor = max(bar.close * 0.0005, Double.leastNormalMagnitude)

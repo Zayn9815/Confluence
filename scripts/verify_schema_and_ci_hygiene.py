@@ -52,8 +52,8 @@ def check_schema_enum_parity() -> list[str]:
 
     expected_enums = {
         "marketClass": ["crypto", "forex", "metals", "indices", "stocks"],
-        "timeframe": ["15m", "30m", "1h", "4h", "1d"],
-        "htfTimeframe": ["15m", "30m", "1h", "4h", "1d"],
+        "timeframe": ["1m", "3m", "5m", "15m", "30m", "1h", "4h", "1d"],
+        "htfTimeframe": ["1m", "3m", "5m", "15m", "30m", "1h", "4h", "1d"],
         "category": ["STRONG_SIGNAL", "WEAK_SIGNAL", "TRAP_ALERT"],
         "direction": ["long", "short", "neutral"],
         "trapDirection": ["BULL TRAP", "BEAR TRAP", None],
