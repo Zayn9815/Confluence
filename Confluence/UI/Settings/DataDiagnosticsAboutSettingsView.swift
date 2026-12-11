@@ -50,6 +50,7 @@ public struct DataDiagnosticsAboutSettingsView: View {
             } footer: {
                 Text("Two clean sections: System Logs (crashes, errors & normal logs) and Trade Forensics (5-day / 7-day per-trade analysis bundle ready for Antigravity).")
             }
+            .listRowBackground(palette.surface)
 
             Section {
                 if let backupURL = preparedBackupURL {
@@ -106,6 +107,7 @@ public struct DataDiagnosticsAboutSettingsView: View {
             } footer: {
                 Text("Keychain API keys are never included in backups, and every export is scrubbed by SecretRedactor.")
             }
+            .listRowBackground(palette.surface)
 
             Section("Learning, Legal & About") {
                 NavigationLink {
@@ -145,6 +147,7 @@ public struct DataDiagnosticsAboutSettingsView: View {
                     }
                 }
             }
+            .listRowBackground(palette.surface)
         }
         .scrollContentBackground(.hidden)
         .themedCanvasBackground()

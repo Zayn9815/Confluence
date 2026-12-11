@@ -17,6 +17,7 @@ public struct AlertsSettingsView: View {
 
     public var body: some View {
         Form {
+            Group {
             Section("System Notification Permission") {
                 HStack {
                     Text("iOS Notifications")
@@ -154,6 +155,8 @@ public struct AlertsSettingsView: View {
                     }
                 }
             }
+            }
+            .listRowBackground(palette.surface)
         }
         .scrollContentBackground(.hidden)
         .themedCanvasBackground()
@@ -196,6 +199,7 @@ private struct MarketAlertRuleDetailView: View {
     var body: some View {
         let rule = coordinator.settings.payload.alertRules.rule(for: market)
         Form {
+            Group {
             Section("Delivery Channels") {
                 Toggle("Enable \(market.displayName) Alerts", isOn: binding(\.enabled))
                 if rule.enabled {
@@ -246,6 +250,8 @@ private struct MarketAlertRuleDetailView: View {
                     Text("When OFF, inherits the global Strong Signal raw score gate (\(Int(coordinator.settings.payload.minimumConfidencePercent.rounded()))/100).")
                 }
             }
+            }
+            .listRowBackground(palette.surface)
         }
         .scrollContentBackground(.hidden)
         .themedCanvasBackground()

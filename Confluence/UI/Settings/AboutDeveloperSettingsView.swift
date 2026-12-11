@@ -33,7 +33,7 @@ public struct AboutDeveloperSettingsView: View {
                     Text("Bundle ID")
                     Spacer()
                     Text("com.bilal.confluence")
-                        .font(.caption.monospaced())
+                        .font(.caption.monospacedDigit())
                         .foregroundStyle(palette.secondaryInk)
                 }
                 HStack {
@@ -44,6 +44,7 @@ public struct AboutDeveloperSettingsView: View {
                         .foregroundStyle(palette.secondaryInk)
                 }
             }
+            .listRowBackground(palette.surface)
 
             Section("Developer") {
                 HStack {
@@ -71,6 +72,7 @@ public struct AboutDeveloperSettingsView: View {
                     }
                 }
             }
+            .listRowBackground(palette.surface)
 
             Section("Attribution & Legal") {
                 Button {
@@ -83,6 +85,7 @@ public struct AboutDeveloperSettingsView: View {
                     .font(.caption)
                     .foregroundStyle(palette.secondaryInk)
             }
+            .listRowBackground(palette.surface)
         }
         .scrollContentBackground(.hidden)
         .themedCanvasBackground()
@@ -90,6 +93,7 @@ public struct AboutDeveloperSettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showLicensesSheet) {
             OpenSourceAttributionSheet(palette: palette)
+                .sapphireSheetBackdrop()
         }
     }
 }
@@ -105,17 +109,20 @@ private struct OpenSourceAttributionSheet: View {
                     licenseRow("TradingView Full Web", "Persistent embedded TradingView web chart with automatic symbol & timeframe sync")
                     licenseRow("Confluence Native Levels Canvas", "Zero-dependency SwiftUI Canvas engine for Trade Replay pins and live Entry/SL/TP overlays")
                 }
+                .listRowBackground(palette.surface)
                 Section("SwiftUI Packages (MIT)") {
                     licenseRow("EmergeTools/Pow", "MIT License — Restrained arrival micro-interactions")
                     licenseRow("exyte/PopupView", "MIT License — Translucent floating live alert banners")
                 }
+                .listRowBackground(palette.surface)
                 Section("Public Data & Research Attribution") {
                     licenseRow("CFTC Commitments of Traders", "Public Domain Socrata JSON (publicreporting.cftc.gov)")
                     licenseRow("Behavioral Finance Foundations", "Carol Osler (Stop-Loss Clustering), Barber & Odean (Attention FOMO), Kahneman & Tversky / Shefrin & Statman (Disposition Effect)")
                 }
+                .listRowBackground(palette.surface)
             }
             .scrollContentBackground(.hidden)
-            .themedCanvasBackground()
+            .themedCanvasBackground(isTabRoot: true)
             .navigationTitle("Licenses & Attribution")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

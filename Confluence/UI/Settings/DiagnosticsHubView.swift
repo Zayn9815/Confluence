@@ -168,22 +168,16 @@ public struct DiagnosticsHubView: View {
                     } label: {
                         Text(win.rawValue)
                             .font(.caption.weight(isSelected ? .bold : .medium))
-                            .foregroundStyle(isSelected ? palette.primaryInk : palette.secondaryInk)
+                            .foregroundStyle(isSelected ? .white : palette.secondaryInk)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)
-                            .background {
-                                if isSelected {
-                                    Capsule()
-                                        .fill(palette.isLight ? Color.white.opacity(0.95) : palette.elevatedSurface)
-                                        .shadow(color: Color.black.opacity(palette.isLight ? 0.06 : 0.2), radius: 6, y: 2)
-                                }
-                            }
+                            .sapphireActivePill(isSelected: isSelected)
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(4)
-            .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
+            .liquidGlassControl(.regular, in: Capsule(), interactive: false)
 
             // Single Prominent Export CTA for Antigravity Review + Quick Copy
             VStack(spacing: 8) {
@@ -517,22 +511,16 @@ public struct DiagnosticsHubView: View {
                                     .foregroundStyle(f == .crashes || f == .errors ? palette.shortCrimson : palette.secondaryInk)
                             }
                         }
-                        .foregroundStyle(isSelected ? palette.primaryInk : palette.secondaryInk)
+                        .foregroundStyle(isSelected ? .white : palette.secondaryInk)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
-                        .background {
-                            if isSelected {
-                                Capsule()
-                                    .fill(palette.isLight ? Color.white.opacity(0.95) : palette.elevatedSurface)
-                                    .shadow(color: Color.black.opacity(palette.isLight ? 0.06 : 0.2), radius: 6, y: 2)
-                            }
-                        }
+                        .sapphireActivePill(isSelected: isSelected)
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(4)
-            .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
+            .liquidGlassControl(.regular, in: Capsule(), interactive: false)
 
             // Single Clean Export System Logs Action + Copy + Clear
             HStack(spacing: 8) {

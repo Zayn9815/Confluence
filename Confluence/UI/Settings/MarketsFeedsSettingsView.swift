@@ -18,6 +18,7 @@ public struct MarketsFeedsSettingsView: View {
 
     public var body: some View {
         Form {
+            Group {
             Section {
                 ForEach(MarketClass.allCases, id: \.self) { market in
                     Toggle(market.displayName, isOn: Binding(
@@ -214,6 +215,8 @@ public struct MarketsFeedsSettingsView: View {
             } footer: {
                 Text(SettingHelpKey.matchToBrokerPrice.copy.subtitle)
             }
+            }
+            .listRowBackground(palette.surface)
         }
         .scrollContentBackground(.hidden)
         .themedCanvasBackground()
@@ -250,6 +253,7 @@ private struct BrokerPriceOffsetsCalibrationView: View {
 
     var body: some View {
         Form {
+            Group {
             Section {
                 Picker("Instrument", selection: $selectedSymbol) {
                     ForEach(WatchlistDefaults.assets, id: \.symbol) { asset in
@@ -348,6 +352,8 @@ private struct BrokerPriceOffsetsCalibrationView: View {
                     }
                 }
             }
+            }
+            .listRowBackground(palette.surface)
         }
         .scrollContentBackground(.hidden)
         .themedCanvasBackground()

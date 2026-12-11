@@ -53,6 +53,7 @@ public struct SignalRulesSettingsView: View {
         let isAdvanced = coordinator.settings.payload.showAdvancedSettings
 
         Form {
+            Group {
             // SECTION 1 — Strong Signal Raw Score Gate
             Section {
                 HStack(spacing: 8) {
@@ -546,6 +547,8 @@ public struct SignalRulesSettingsView: View {
             } footer: {
                 Text("Confluence works 100% natively with this off. When enabled, your selected provider reviews new Strong setups, Trap warnings, and News setups, but can NEVER override deterministic Stop loss, Target 1, Target 2, risk limits, or Crisis suppression.")
             }
+            }
+            .listRowBackground(palette.surface)
         }
         .scrollContentBackground(.hidden)
         .themedCanvasBackground()
