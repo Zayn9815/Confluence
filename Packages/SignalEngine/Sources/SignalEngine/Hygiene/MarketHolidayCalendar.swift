@@ -479,4 +479,47 @@ public enum MarketHolidayCalendar {
 
         return totalOpenSeconds
     }
+
+    // MARK: - Next Session Open Lookup & Formatting (DST + Holiday Exact)
+
+    /// Returns the exact UTC epoch timestamp of the next open trading session strictly after `epochSeconds`
+    /// whenever the specified market is currently closed. Returns `nil` for 24/7 `.crypto` or already-open sessions.
+    public static func nextSessionOpen(
+        marketClass: MarketClass,
+        isUSCashEquityETF: Bool = false,
+        after epochSeconds: TimeInterval
+    ) -> TimeInterval? {
+        guard epochSeconds.isFinite, marketClass != .crypto else { return nil }
+        if sessionStatus(marketClass: marketClass, isUSCashEquityETF: isUSCashEquityETF, at: epochSeconds).isOpen {
+            return nil
+        }
+
+        // Every NYSE, CME Globex/COMEX, and FX session boundary lies on an exact 30-minute (1,800s) multiple.
+        let step: TimeInterval = 1_800.0
+        var cursor = ceil(epochSeconds / step) * step
+        if cursor <= epochSeconds {
+            cursor += step
+        }
+
+        let maxSteps = 14 * 48 // 14 calendar days safely spans any extended holiday weekend
+        for _ in 0..<maxSteps {
+            if sessionStatus(marketClass: marketClass, isUSCashEquityETF: isUSCashEquityETF, at: cursor).isOpen {
+                return cursor
+            }
+            cursor += step
+        }
+        return nil
+    }
+
+    /// Formats a reopen timestamp deterministically in `America/New_York` (e.g., `"Sun 17:00 ET"`, `"Mon 09:30 ET"`).
+    public static func formatNextReopenLabel(epochSeconds: TimeInterval) -> String {
+        guard epochSeconds.isFinite else { return "Next Session" }
+        let comps = newYorkCalendar.dateComponents([.weekday, .hour, .minute], from: Date(timeIntervalSince1970: epochSeconds))
+        let weekdayNames = ["", "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+        let wd = comps.weekday ?? 2
+        let dayName = (1...7).contains(wd) ? weekdayNames[wd] : "Day"
+        let hour = comps.hour ?? 0
+        let minute = comps.minute ?? 0
+        return String(format: "%@ %02d:%02d ET", dayName, hour, minute)
+    }
 }

@@ -135,6 +135,8 @@ public struct ICTAnalysis: Codable, Sendable, Equatable {
     public let intactSwingHighs: [SwingPivot]
     /// Strictly causal stack of unbroken/intact swing lows (no bar in `(p+1)...lastIdx` breached below `swing.price`).
     public let intactSwingLows: [SwingPivot]
+    /// Strictly causal resting/swept institutional liquidity pools (`PDH`/`PDL`, Asia/London H/L, `EQH`/`EQL`).
+    public let liquidityPools: [LiquidityPoolLevel]
 
     public init(
         swings: [SwingPivot],
@@ -149,7 +151,8 @@ public struct ICTAnalysis: Codable, Sendable, Equatable {
         dealingZone: DealingRangeZone?,
         contributions: [StrategyContribution],
         intactSwingHighs: [SwingPivot]? = nil,
-        intactSwingLows: [SwingPivot]? = nil
+        intactSwingLows: [SwingPivot]? = nil,
+        liquidityPools: [LiquidityPoolLevel] = []
     ) {
         self.swings = swings
         self.structureBreaks = structureBreaks
@@ -164,12 +167,13 @@ public struct ICTAnalysis: Codable, Sendable, Equatable {
         self.contributions = contributions
         self.intactSwingHighs = intactSwingHighs ?? swings.filter(\.isHigh)
         self.intactSwingLows = intactSwingLows ?? swings.filter { !$0.isHigh }
+        self.liquidityPools = liquidityPools
     }
 
     enum CodingKeys: String, CodingKey {
         case swings, structureBreaks, fvgs, orderBlocks, liquiditySweeps
         case currentStructureBias, equilibriumPrice, dealingRangeHigh, dealingRangeLow
-        case dealingZone, contributions, intactSwingHighs, intactSwingLows
+        case dealingZone, contributions, intactSwingHighs, intactSwingLows, liquidityPools
     }
 
     public init(from decoder: Decoder) throws {
@@ -188,6 +192,7 @@ public struct ICTAnalysis: Codable, Sendable, Equatable {
         contributions = try c.decode([StrategyContribution].self, forKey: .contributions)
         intactSwingHighs = (try? c.decodeIfPresent([SwingPivot].self, forKey: .intactSwingHighs)) ?? decodedSwings.filter(\.isHigh)
         intactSwingLows = (try? c.decodeIfPresent([SwingPivot].self, forKey: .intactSwingLows)) ?? decodedSwings.filter { !$0.isHigh }
+        liquidityPools = (try? c.decodeIfPresent([LiquidityPoolLevel].self, forKey: .liquidityPools)) ?? []
     }
 }
 
@@ -682,6 +687,15 @@ public enum CausalICTDetector {
             }
         }
 
+        let liquidityPools = CausalLiquidityPoolDetector.detect(
+            candles: candles,
+            upTo: lastIdx,
+            intactSwingHighs: intactHighStack,
+            intactSwingLows: intactLowStack,
+            atr: causalATR,
+            marketClass: marketClass
+        )
+
         return ICTAnalysis(
             swings: swings,
             structureBreaks: structureBreaks,
@@ -695,7 +709,8 @@ public enum CausalICTDetector {
             dealingZone: dealingZone,
             contributions: contributions,
             intactSwingHighs: intactHighStack,
-            intactSwingLows: intactLowStack
+            intactSwingLows: intactLowStack,
+            liquidityPools: liquidityPools
         )
     }
 

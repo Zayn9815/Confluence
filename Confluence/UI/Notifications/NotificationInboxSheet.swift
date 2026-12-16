@@ -17,9 +17,11 @@ public struct NotificationInboxSheet: View {
 
     @Environment(\.designTheme) private var theme
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var filter: NotificationInboxFilter = .all
     @State private var showClearConfirm: Bool = false
+    @State private var isDigestExpanded: Bool = false
 
     public init(coordinator: MarketScannerCoordinator) {
         self.coordinator = coordinator
@@ -56,6 +58,7 @@ public struct NotificationInboxSheet: View {
 
     public var body: some View {
         let partitioned = computeFilteredAndPartitioned()
+        let activeDigest = coordinator.quietHoursDigest.flatMap { $0.items.isEmpty ? nil : $0 }
 
         NavigationStack {
             VStack(spacing: 0) {
@@ -66,10 +69,14 @@ public struct NotificationInboxSheet: View {
 
                 Divider().overlay(theme.hairline)
 
-                if partitioned.filtered.isEmpty {
+                if partitioned.filtered.isEmpty && activeDigest == nil {
                     emptyState(hasAnyNotifications: !coordinator.notifications.isEmpty)
                 } else {
                     List {
+                        if let digest = activeDigest {
+                            quietHoursDigestSection(digest)
+                        }
+
                         if !partitioned.today.isEmpty {
                             Section {
                                 ForEach(partitioned.today) { item in
@@ -92,6 +99,19 @@ public struct NotificationInboxSheet: View {
                                 Text("EARLIER")
                                     .font(DesignTokens.Typography.caption.weight(.bold))
                                     .foregroundStyle(theme.textSecondary)
+                            }
+                            .listRowBackground(theme.surface)
+                        }
+
+                        if partitioned.filtered.isEmpty {
+                            Section {
+                                Text(
+                                    filter == .all
+                                        ? "No additional stored alerts outside Quiet Hours."
+                                        : "No \(filter.rawValue) alerts match this filter."
+                                )
+                                .font(DesignTokens.Typography.secondary)
+                                .foregroundStyle(theme.textSecondary)
                             }
                             .listRowBackground(theme.surface)
                         }
@@ -139,6 +159,192 @@ public struct NotificationInboxSheet: View {
             } message: {
                 Text("Removes all saved alerts from your Notification Inbox.")
             }
+        }
+    }
+
+    // MARK: - Section 0: Smart Quiet-Hours Digest Catch-Up Card
+
+    private func quietHoursDigestSection(_ digest: QuietHoursDigestSummary) -> some View {
+        let notificationsByID = Dictionary(
+            coordinator.notifications.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        return Section {
+            // Collapsible Header Row
+            Button {
+                if reduceMotion {
+                    isDigestExpanded.toggle()
+                } else {
+                    withAnimation(DesignTokens.Motion.quick) {
+                        isDigestExpanded.toggle()
+                    }
+                }
+            } label: {
+                HStack(alignment: .top, spacing: DesignTokens.Spacing.sm) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: theme.controlRadius, style: .continuous)
+                            .fill(theme.accentSubtle)
+                            .frame(width: 34, height: 34)
+                        Image(systemName: "moon.stars.fill")
+                            .font(DesignTokens.Typography.sectionTitle)
+                            .foregroundStyle(theme.accent)
+                    }
+                    .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                        HStack(spacing: DesignTokens.Spacing.xs) {
+                            if !digest.isRead {
+                                Circle()
+                                    .fill(theme.accent)
+                                    .frame(width: 8, height: 8)
+                                    .accessibilityHidden(true)
+                            }
+                            Text("Quiet Hours Digest · \(digest.totalMutedCount) Muted")
+                                .font(DesignTokens.Typography.primaryLabel.monospacedDigit())
+                                .foregroundStyle(theme.textPrimary)
+                                .lineLimit(1)
+                            Spacer(minLength: DesignTokens.Spacing.xxs)
+                            Image(systemName: "chevron.down")
+                                .font(DesignTokens.Typography.caption.weight(.semibold))
+                                .foregroundStyle(theme.textTertiary)
+                                .rotationEffect(.degrees(isDigestExpanded ? 180 : 0))
+                                .accessibilityHidden(true)
+                        }
+
+                        Text(digest.summaryLine)
+                            .font(DesignTokens.Typography.secondary)
+                            .foregroundStyle(theme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if !digest.windowLabel.isEmpty {
+                            Text(digest.windowLabel)
+                                .font(DesignTokens.Typography.compactValue)
+                                .foregroundStyle(theme.textTertiary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .padding(.vertical, DesignTokens.Spacing.xxs)
+                .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.minHitTarget, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Quiet Hours Digest, \(digest.totalMutedCount) muted alerts. \(digest.summaryLine)")
+            .accessibilityHint(isDigestExpanded ? "Collapses muted alerts" : "Expands muted alerts")
+
+            if isDigestExpanded {
+                ForEach(digest.items) { record in
+                    let matchingItem = notificationsByID[record.notificationID]
+                    let timeStamp = TimeDisplayFormatter.formatShortTime(
+                        epochSeconds: record.mutedAtEpochSeconds,
+                        use24Hour: coordinator.settings.payload.use24HourTime,
+                        useUTC: coordinator.settings.payload.useUTCTimeZone
+                    )
+                    Button {
+                        if let matchingItem {
+                            coordinator.handleNotificationTap(matchingItem)
+                            dismiss()
+                        }
+                    } label: {
+                        HStack(spacing: DesignTokens.Spacing.xs) {
+                            Image(systemName: digestIconName(for: record.type))
+                                .font(DesignTokens.Typography.secondary.weight(.semibold))
+                                .foregroundStyle(digestAccentColor(for: record.type))
+                                .frame(width: 20)
+                                .accessibilityHidden(true)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(record.title)
+                                    .font(DesignTokens.Typography.secondary.weight(.semibold))
+                                    .foregroundStyle(theme.textPrimary)
+                                    .lineLimit(1)
+                                HStack(spacing: DesignTokens.Spacing.xs) {
+                                    Text(record.type.displayName)
+                                        .font(DesignTokens.Typography.caption)
+                                        .foregroundStyle(theme.textSecondary)
+                                    if let conf = record.confidence {
+                                        Text(WinRateBadgeView.rawScoreLabel(conf))
+                                            .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                                            .foregroundStyle(theme.accent)
+                                    }
+                                }
+                            }
+
+                            Spacer(minLength: DesignTokens.Spacing.xs)
+
+                            Text(timeStamp)
+                                .font(DesignTokens.Typography.compactValue)
+                                .foregroundStyle(theme.textTertiary)
+                                .lineLimit(1)
+
+                            if matchingItem != nil {
+                                Image(systemName: "chevron.right")
+                                    .font(DesignTokens.Typography.caption)
+                                    .foregroundStyle(theme.textTertiary)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.minHitTarget, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(matchingItem == nil)
+                    .opacity(matchingItem == nil ? 0.65 : 1.0)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("\(record.title), \(record.type.displayName), \(timeStamp)")
+                }
+            }
+
+            // Action Row (44pt Targets, Borderless List Isolation)
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                Button {
+                    coordinator.markQuietHoursDigestRead()
+                } label: {
+                    Label(digest.isRead ? "Marked Read" : "Mark Read", systemImage: "envelope.open")
+                        .font(DesignTokens.Typography.caption.weight(.semibold))
+                        .foregroundStyle(digest.isRead ? theme.textTertiary : theme.accent)
+                        .compactButtonChrome(
+                            fill: digest.isRead ? theme.surfaceElevated : theme.accentSubtle,
+                            expandWidth: true
+                        )
+                }
+                .buttonStyle(.borderless)
+                .disabled(digest.isRead)
+
+                Button {
+                    coordinator.dismissQuietHoursDigest()
+                } label: {
+                    Label("Dismiss", systemImage: "xmark.circle")
+                        .font(DesignTokens.Typography.caption.weight(.semibold))
+                        .foregroundStyle(theme.textSecondary)
+                        .compactButtonChrome(fill: theme.surfaceElevated, expandWidth: true)
+                }
+                .buttonStyle(.borderless)
+            }
+        } header: {
+            Text("QUIET HOURS CATCH-UP")
+                .font(DesignTokens.Typography.caption.weight(.bold))
+                .foregroundStyle(theme.accent)
+        }
+        .listRowBackground(theme.surface)
+    }
+
+    private func digestIconName(for type: NotificationItemType) -> String {
+        switch type {
+        case .strongSignal: return "arrow.up.right.circle.fill"
+        case .trapAlert: return "exclamationmark.triangle.fill"
+        case .preNewsCountdown: return "clock.badge.exclamationmark.fill"
+        case .newsReleaseImpact: return "newspaper.fill"
+        }
+    }
+
+    private func digestAccentColor(for type: NotificationItemType) -> Color {
+        switch type {
+        case .strongSignal: return theme.positive
+        case .trapAlert: return theme.warning
+        case .preNewsCountdown, .newsReleaseImpact: return theme.accent
         }
     }
 

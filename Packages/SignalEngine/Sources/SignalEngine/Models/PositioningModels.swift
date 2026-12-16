@@ -35,6 +35,17 @@ public struct OKXOpenInterestPoint: Codable, Sendable, Equatable {
     }
 }
 
+/// Timestamped directional long/short account ratio sample used for causal replay & live Pro-vs-Retail evidence.
+public struct PositioningRatioPoint: Codable, Sendable, Equatable, Hashable {
+    public let timestampEpochSeconds: TimeInterval
+    public let longShortRatio: Double
+
+    public init(timestampEpochSeconds: TimeInterval, longShortRatio: Double) {
+        self.timestampEpochSeconds = timestampEpochSeconds
+        self.longShortRatio = longShortRatio
+    }
+}
+
 public struct OKXDerivativesSnapshot: Codable, Sendable, Equatable {
     public let instId: String
     public let currentFundingRate: Double
@@ -43,6 +54,14 @@ public struct OKXDerivativesSnapshot: Codable, Sendable, Equatable {
     public let fundingHistory: [OKXFundingPoint]
     public let openInterestHistory: [OKXOpenInterestPoint]
     public let fetchedAtEpochSeconds: TimeInterval
+    /// Optional upstream venue label (`"OKX"`, `"Bybit"`, `"Binance"`) for multi-venue crypto positioning failover.
+    public let venueName: String?
+    /// Optional live global/retail long-to-short account ratio (`> 1.0` = more longs).
+    public let longShortRatio: Double?
+    /// Optional live top-trader long-to-short account ratio (`> 1.0` = pro accounts net long).
+    public let topTraderLongShortRatio: Double?
+    /// Causal timestamped top-trader long/short ratio history for anti-lookahead historical evaluation.
+    public let topTraderRatioHistory: [PositioningRatioPoint]?
 
     public init(
         instId: String,
@@ -51,7 +70,11 @@ public struct OKXDerivativesSnapshot: Codable, Sendable, Equatable {
         liveOpenInterestUSD: Double?,
         fundingHistory: [OKXFundingPoint],
         openInterestHistory: [OKXOpenInterestPoint],
-        fetchedAtEpochSeconds: TimeInterval
+        fetchedAtEpochSeconds: TimeInterval,
+        venueName: String? = nil,
+        longShortRatio: Double? = nil,
+        topTraderLongShortRatio: Double? = nil,
+        topTraderRatioHistory: [PositioningRatioPoint]? = nil
     ) {
         self.instId = instId
         self.currentFundingRate = currentFundingRate
@@ -60,6 +83,33 @@ public struct OKXDerivativesSnapshot: Codable, Sendable, Equatable {
         self.fundingHistory = fundingHistory
         self.openInterestHistory = openInterestHistory
         self.fetchedAtEpochSeconds = fetchedAtEpochSeconds
+        self.venueName = venueName
+        self.longShortRatio = (longShortRatio?.isFinite == true && longShortRatio! > 0) ? longShortRatio : nil
+        self.topTraderLongShortRatio = (topTraderLongShortRatio?.isFinite == true && topTraderLongShortRatio! > 0) ? topTraderLongShortRatio : nil
+        self.topTraderRatioHistory = topTraderRatioHistory
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case instId, currentFundingRate, nextFundingTimeEpochSeconds, liveOpenInterestUSD
+        case fundingHistory, openInterestHistory, fetchedAtEpochSeconds
+        case venueName, longShortRatio, topTraderLongShortRatio, topTraderRatioHistory
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            instId: try c.decode(String.self, forKey: .instId),
+            currentFundingRate: try c.decode(Double.self, forKey: .currentFundingRate),
+            nextFundingTimeEpochSeconds: try c.decodeIfPresent(TimeInterval.self, forKey: .nextFundingTimeEpochSeconds),
+            liveOpenInterestUSD: try c.decodeIfPresent(Double.self, forKey: .liveOpenInterestUSD),
+            fundingHistory: try c.decode([OKXFundingPoint].self, forKey: .fundingHistory),
+            openInterestHistory: try c.decode([OKXOpenInterestPoint].self, forKey: .openInterestHistory),
+            fetchedAtEpochSeconds: try c.decode(TimeInterval.self, forKey: .fetchedAtEpochSeconds),
+            venueName: try c.decodeIfPresent(String.self, forKey: .venueName),
+            longShortRatio: try c.decodeIfPresent(Double.self, forKey: .longShortRatio),
+            topTraderLongShortRatio: try c.decodeIfPresent(Double.self, forKey: .topTraderLongShortRatio),
+            topTraderRatioHistory: try c.decodeIfPresent([PositioningRatioPoint].self, forKey: .topTraderRatioHistory)
+        )
     }
 }
 
@@ -157,6 +207,9 @@ public struct PositioningAssessment: Codable, Sendable, Equatable {
     public let cotRetailPercentile: Double?
     public let summary: String
     public let badges: [String]
+    public let topTraderLongShortRatio: Double?
+    public let retailLongShortRatio: Double?
+    public let venueName: String?
 
     public init(
         provenance: PositioningProvenance,
@@ -169,7 +222,10 @@ public struct PositioningAssessment: Codable, Sendable, Equatable {
         cotInstitutionalPercentile: Double? = nil,
         cotRetailPercentile: Double? = nil,
         summary: String,
-        badges: [String]
+        badges: [String],
+        topTraderLongShortRatio: Double? = nil,
+        retailLongShortRatio: Double? = nil,
+        venueName: String? = nil
     ) {
         self.provenance = provenance
         self.proDirection = proDirection
@@ -182,5 +238,35 @@ public struct PositioningAssessment: Codable, Sendable, Equatable {
         self.cotRetailPercentile = cotRetailPercentile
         self.summary = summary
         self.badges = badges
+        self.topTraderLongShortRatio = (topTraderLongShortRatio?.isFinite == true && topTraderLongShortRatio! > 0) ? topTraderLongShortRatio : nil
+        self.retailLongShortRatio = (retailLongShortRatio?.isFinite == true && retailLongShortRatio! > 0) ? retailLongShortRatio : nil
+        self.venueName = venueName
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case provenance, proDirection, retailCrowdDirection, priceOIDivergence
+        case fundingRate, fundingPercentile, oiChangePercent
+        case cotInstitutionalPercentile, cotRetailPercentile, summary, badges
+        case topTraderLongShortRatio, retailLongShortRatio, venueName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            provenance: try c.decode(PositioningProvenance.self, forKey: .provenance),
+            proDirection: try c.decode(TradeDirection.self, forKey: .proDirection),
+            retailCrowdDirection: try c.decode(TradeDirection.self, forKey: .retailCrowdDirection),
+            priceOIDivergence: try c.decode(PriceOIDivergence.self, forKey: .priceOIDivergence),
+            fundingRate: try c.decodeIfPresent(Double.self, forKey: .fundingRate),
+            fundingPercentile: try c.decodeIfPresent(Double.self, forKey: .fundingPercentile),
+            oiChangePercent: try c.decodeIfPresent(Double.self, forKey: .oiChangePercent),
+            cotInstitutionalPercentile: try c.decodeIfPresent(Double.self, forKey: .cotInstitutionalPercentile),
+            cotRetailPercentile: try c.decodeIfPresent(Double.self, forKey: .cotRetailPercentile),
+            summary: try c.decode(String.self, forKey: .summary),
+            badges: try c.decode([String].self, forKey: .badges),
+            topTraderLongShortRatio: try c.decodeIfPresent(Double.self, forKey: .topTraderLongShortRatio),
+            retailLongShortRatio: try c.decodeIfPresent(Double.self, forKey: .retailLongShortRatio),
+            venueName: try c.decodeIfPresent(String.self, forKey: .venueName)
+        )
     }
 }

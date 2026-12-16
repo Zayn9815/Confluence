@@ -255,6 +255,11 @@ public struct TradeJournalView: View {
 
     public var body: some View {
         let stat = coordinator.journalCoordinator.stat(for: selectedSection)
+        let forensicsReport = ExecutionForensicsAnalyzer.analyze(
+            entries: sectionEntries,
+            section: selectedSection,
+            includeLiveTicks: false
+        )
         let use24h = coordinator.settings.payload.use24HourTime
         let useUTC = coordinator.settings.payload.useUTCTimeZone
         let hasExportableEntries = !coordinator.journalCoordinator.allEntries.isEmpty || !coordinator.journalEntries.isEmpty
@@ -266,6 +271,11 @@ public struct TradeJournalView: View {
 
                 // 2. Section Summary Strip (Live, Pending, Win Rate + Wilson 95% CI, Avg R)
                 sectionSummaryStrip(stat: stat)
+
+                // 2b. Execution Forensics Summary Card (hidden when 0 resolved closed-bar trades)
+                if forensicsReport.totalEvaluated > 0 {
+                    executionForensicsSummaryCard(report: forensicsReport)
+                }
 
                 // 3. Status Filter Chips + Single-Tap Transferable CSV ShareLink (all >= 44pt height)
                 HStack(spacing: DesignTokens.Spacing.xs) {
@@ -545,7 +555,56 @@ public struct TradeJournalView: View {
         .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
     }
 
-    // MARK: - Decluttered Journal Card (<= 3 Data Points + Tap for Detail Sheet)
+    private func executionForensicsSummaryCard(report: ExecutionForensicsReport) -> some View {
+        let mfeValue = report.overallMFE.sampleCount > 0
+            ? String(format: "+%.2fR", report.overallMFE.mean)
+            : "—"
+        let maeValue = report.overallAdverseDepth.sampleCount > 0
+            ? String(format: "-%.2fR", report.overallAdverseDepth.mean)
+            : "—"
+        let captureValue = report.averageCaptureEfficiency.map {
+            String(format: "%.0f%%", $0 * 100.0)
+        } ?? "—"
+
+        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                Label("Execution Forensics", systemImage: "waveform.path.ecg")
+                    .font(DesignTokens.Typography.primaryLabel)
+                    .foregroundStyle(theme.textPrimary)
+                Spacer(minLength: DesignTokens.Spacing.xs)
+                Text("n=\(report.totalEvaluated) closed-bar")
+                    .font(DesignTokens.Typography.compactValue)
+                    .foregroundStyle(theme.textSecondary)
+            }
+
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                    summaryCell("Avg MFE", mfeValue, theme.positive)
+                    summaryCell("Avg MAE Depth", maeValue, theme.negative)
+                    summaryCell("Capture Eff.", captureValue, theme.accent)
+                }
+            } else {
+                HStack(alignment: .top, spacing: DesignTokens.Spacing.xs) {
+                    summaryCell("Avg MFE", mfeValue, theme.positive)
+                    summaryCell("Avg MAE Depth", maeValue, theme.negative)
+                    summaryCell("Capture Eff.", captureValue, theme.accent)
+                }
+            }
+
+            Divider().overlay(theme.hairline)
+
+            Text(report.stopTightnessSummary)
+                .font(DesignTokens.Typography.caption)
+                .foregroundStyle(theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(DesignTokens.Spacing.md)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
+        .accessibilityElement(children: .combine)
+    }
+
+    // MARK: - Decluttered Journal Card (<= 3 Data Points + Sibling 1-Tap Chart Launch)
 
     private func journalCard(_ entry: TrackedJournalTrade, use24h: Bool, useUTC: Bool) -> some View {
         let prec = ChartPricePrecision.resolve(
@@ -557,83 +616,134 @@ public struct TradeJournalView: View {
         let dirColor = theme.color(for: entry.direction)
         let dirIcon = entry.direction == .long ? "arrow.up.right" : (entry.direction == .short ? "arrow.down.right" : "minus")
 
-        return Button {
-            chartLoadTask?.cancel()
-            chartLoadTask = nil
-            isLoadingChart = false
-            selectedEntry = entry
-        } label: {
-            VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
-                // Data Point 1: Symbol + Direction + Status
-                HStack(spacing: DesignTokens.Spacing.xs) {
-                    Text(entry.symbol)
-                        .font(DesignTokens.Typography.primaryLabel)
-                        .foregroundStyle(theme.textPrimary)
-                        .lineLimit(1)
+        return HStack(alignment: .center, spacing: DesignTokens.Spacing.xs) {
+            Button {
+                chartLoadTask?.cancel()
+                chartLoadTask = nil
+                isLoadingChart = false
+                selectedEntry = entry
+            } label: {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+                    // Data Point 1: Symbol + Direction + Status
+                    HStack(spacing: DesignTokens.Spacing.xs) {
+                        Text(entry.symbol)
+                            .font(DesignTokens.Typography.primaryLabel)
+                            .foregroundStyle(theme.textPrimary)
+                            .lineLimit(1)
 
-                    Label(entry.direction.rawValue.uppercased(), systemImage: dirIcon)
-                        .font(DesignTokens.Typography.caption.weight(.semibold))
-                        .foregroundStyle(dirColor)
-                        .padding(.horizontal, DesignTokens.Spacing.xs)
-                        .padding(.vertical, 2)
-                        .background(dirColor.opacity(0.14), in: Capsule())
-
-                    Text(entry.timeframe.displayLabel)
-                        .font(DesignTokens.Typography.compactValue)
-                        .foregroundStyle(theme.textSecondary)
-
-                    Spacer(minLength: DesignTokens.Spacing.xs)
-
-                    Text(entry.status.badgeLabel)
-                        .font(DesignTokens.Typography.caption.weight(.semibold))
-                        .foregroundStyle(statusTone)
-                        .padding(.horizontal, DesignTokens.Spacing.xs)
-                        .padding(.vertical, DesignTokens.Spacing.xxs)
-                        .background(statusTone.opacity(0.14), in: Capsule())
-                }
-
-                // Data Point 2: Isolated Live Metrics & Progress Track
-                JournalLiveMetricsLeafView(
-                    entry: entry,
-                    journalCoordinator: coordinator.journalCoordinator,
-                    precision: prec
-                )
-
-                // Data Point 3: Raw Score (no %) + Timestamp Footer
-                HStack(spacing: DesignTokens.Spacing.xs) {
-                    Text(WinRateBadgeView.rawScoreLabel(entry.score))
-                        .font(DesignTokens.Typography.compactValue.weight(.semibold))
-                        .foregroundStyle(theme.accent)
-
-                    Text("·")
-                        .foregroundStyle(theme.textTertiary)
-
-                    Text(TimeDisplayFormatter.formatDateTime(epochSeconds: entry.createdAt, use24Hour: use24h, useUTC: useUTC))
-                        .font(DesignTokens.Typography.compactValue)
-                        .foregroundStyle(theme.textTertiary)
-                        .lineLimit(1)
-
-                    Spacer(minLength: DesignTokens.Spacing.xs)
-
-                    if entry.isWinLocked {
-                        Text("Win Locked")
+                        Label(entry.direction.rawValue.uppercased(), systemImage: dirIcon)
                             .font(DesignTokens.Typography.caption.weight(.semibold))
-                            .foregroundStyle(theme.positive)
-                    } else {
-                        Image(systemName: "chevron.right")
-                            .font(DesignTokens.Typography.caption)
+                            .foregroundStyle(dirColor)
+                            .padding(.horizontal, DesignTokens.Spacing.xs)
+                            .padding(.vertical, 2)
+                            .background(dirColor.opacity(0.14), in: Capsule())
+
+                        Text(entry.timeframe.displayLabel)
+                            .font(DesignTokens.Typography.compactValue)
+                            .foregroundStyle(theme.textSecondary)
+
+                        Spacer(minLength: DesignTokens.Spacing.xs)
+
+                        Text(entry.status.badgeLabel)
+                            .font(DesignTokens.Typography.caption.weight(.semibold))
+                            .foregroundStyle(statusTone)
+                            .padding(.horizontal, DesignTokens.Spacing.xs)
+                            .padding(.vertical, DesignTokens.Spacing.xxs)
+                            .background(statusTone.opacity(0.14), in: Capsule())
+                    }
+
+                    // Data Point 2: Isolated Live Metrics & Progress Track
+                    JournalLiveMetricsLeafView(
+                        entry: entry,
+                        journalCoordinator: coordinator.journalCoordinator,
+                        precision: prec
+                    )
+
+                    if entry.status.isOpen && entry.assetClass != .crypto {
+                        let nowEpoch = Date().timeIntervalSince1970
+                        let windowSec = TradeValidityEvaluator.validityWindowSeconds(for: entry.timeframe)
+                        let openElapsed = TradeValidityEvaluator.openSessionElapsedSeconds(
+                            symbol: entry.symbol,
+                            marketClass: entry.assetClass,
+                            from: entry.signalBarTimestamp,
+                            to: nowEpoch
+                        )
+                        let sessionSnap = TradeValidityEvaluator.sessionCountdown(
+                            symbol: entry.symbol,
+                            marketClass: entry.assetClass,
+                            remainingValiditySeconds: max(0.0, windowSec - openElapsed),
+                            nowEpochSeconds: nowEpoch
+                        )
+                        if sessionSnap.isPausedForMarketClose {
+                            Label(sessionSnap.label, systemImage: "pause.circle.fill")
+                                .font(DesignTokens.Typography.caption.weight(.semibold))
+                                .foregroundStyle(theme.warning)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .padding(.horizontal, DesignTokens.Spacing.xs)
+                                .padding(.vertical, 2)
+                                .background(theme.warning.opacity(0.14), in: Capsule())
+                        }
+                    }
+
+                    // Data Point 3: Raw Score (no %) + Timestamp Footer
+                    HStack(spacing: DesignTokens.Spacing.xs) {
+                        Text(WinRateBadgeView.rawScoreLabel(entry.score))
+                            .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                            .foregroundStyle(theme.accent)
+
+                        Text("·")
                             .foregroundStyle(theme.textTertiary)
-                            .accessibilityHidden(true)
+
+                        Text(TimeDisplayFormatter.formatDateTime(epochSeconds: entry.createdAt, use24Hour: use24h, useUTC: useUTC))
+                            .font(DesignTokens.Typography.compactValue)
+                            .foregroundStyle(theme.textTertiary)
+                            .lineLimit(1)
+
+                        Spacer(minLength: DesignTokens.Spacing.xs)
+
+                        if entry.isWinLocked {
+                            Text("Win Locked")
+                                .font(DesignTokens.Typography.caption.weight(.semibold))
+                                .foregroundStyle(theme.positive)
+                        } else {
+                            Image(systemName: "chevron.right")
+                                .font(DesignTokens.Typography.caption)
+                                .foregroundStyle(theme.textTertiary)
+                                .accessibilityHidden(true)
+                        }
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .padding(DesignTokens.Spacing.md)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .combine)
+            .accessibilityHint("Opens journal trade levels and execution forensics")
+
+            // Sibling 1-Tap Chart Replay Launch Button (44x44pt HIG target, never nested inside parent Button)
+            Button {
+                openInteractiveChart(for: entry)
+            } label: {
+                Image(systemName: "chart.xyaxis.line")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(theme.accent)
+                    .frame(width: 34, height: 34)
+                    .background(
+                        theme.accentSubtle,
+                        in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
+                    )
+                    .minimumHitTarget()
+            }
+            .buttonStyle(.plain)
+            .disabled(isLoadingChart)
+            .accessibilityLabel("Open chart replay for \(entry.symbol) \(entry.timeframe.displayLabel)")
         }
-        .buttonStyle(.plain)
-        .accessibilityElement(children: .combine)
-        .accessibilityHint("Opens journal trade levels, performance telemetry, and interactive chart")
+        .padding(.leading, DesignTokens.Spacing.md)
+        .padding(.trailing, DesignTokens.Spacing.xs)
+        .padding(.vertical, DesignTokens.Spacing.md)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
     }
 
     private func shortSectionTitle(_ section: JournalSection) -> String {
@@ -700,6 +810,7 @@ private struct JournalTradeDetailSheet: View {
         )
         let visual = statusVisual
         let rValue = entry.status.isOpen ? entry.liveRMultiple : entry.effectiveRMultiple
+        let forensics = ExecutionForensicsAnalyzer.evaluate(trade: entry)
         let rColor = entry.status == .pending || entry.status == .expired
             ? theme.textSecondary
             : (rValue >= 0 ? theme.positive : theme.negative)
@@ -754,14 +865,24 @@ private struct JournalTradeDetailSheet: View {
                                 color: rColor
                             )
                         }
-                        if let mfe = entry.forensics?.mfeR, mfe.isFinite {
+                        if forensics.mfeR != nil || forensics.maeR != nil {
+                            JournalExcursionBarView(
+                                forensics: forensics,
+                                displayedR: (entry.status != .pending && entry.status != .expired) ? rValue : nil
+                            )
+                            .padding(.vertical, DesignTokens.Spacing.xxs)
+                        }
+                        if let mfe = forensics.mfeR {
                             levelRow("Max Favorable (MFE)", value: String(format: "%+.2fR", mfe), color: theme.positive)
                         }
-                        if let mae = entry.forensics?.maeR, mae.isFinite {
+                        if let mae = forensics.maeR {
                             levelRow("Max Adverse (MAE)", value: String(format: "%+.2fR", mae), color: theme.negative)
                         }
-                        if let bars = entry.forensics?.barsHeld, bars > 0 {
-                            levelRow("Bars Held", value: "\(bars)", color: theme.textSecondary)
+                        if let cap = forensics.captureEfficiency {
+                            levelRow("Capture Efficiency", value: String(format: "%.0f%%", cap * 100.0), color: theme.accent)
+                        }
+                        if forensics.barsHeld > 0 {
+                            levelRow("Bars Held", value: "\(forensics.barsHeld)", color: theme.textSecondary)
                         }
                         levelRow("Raw Score", value: WinRateBadgeView.rawScoreLabel(entry.score), color: theme.accent)
                     }
@@ -801,6 +922,25 @@ private struct JournalTradeDetailSheet: View {
                                 value: TimeDisplayFormatter.formatDateTime(epochSeconds: closedAt, use24Hour: use24h, useUTC: useUTC),
                                 color: theme.textSecondary
                             )
+                        }
+                        if entry.status.isOpen && entry.assetClass != .crypto {
+                            let nowEpoch = Date().timeIntervalSince1970
+                            let windowSec = TradeValidityEvaluator.validityWindowSeconds(for: entry.timeframe)
+                            let openElapsed = TradeValidityEvaluator.openSessionElapsedSeconds(
+                                symbol: entry.symbol,
+                                marketClass: entry.assetClass,
+                                from: entry.signalBarTimestamp,
+                                to: nowEpoch
+                            )
+                            let sessionSnap = TradeValidityEvaluator.sessionCountdown(
+                                symbol: entry.symbol,
+                                marketClass: entry.assetClass,
+                                remainingValiditySeconds: max(0.0, windowSec - openElapsed),
+                                nowEpochSeconds: nowEpoch
+                            )
+                            if sessionSnap.isPausedForMarketClose {
+                                levelRow("Session Timer", value: sessionSnap.label, color: theme.warning)
+                            }
                         }
                     }
                     .padding(DesignTokens.Spacing.md)
@@ -845,3 +985,120 @@ private struct JournalTradeDetailSheet: View {
         }
     }
 }
+
+// MARK: - Horizontal MAE <-> 0R <-> MFE Excursion Bar (Accessible Content-Layer Telemetry)
+
+private struct JournalExcursionBarView: View {
+    let forensics: TradeExecutionForensics
+    let displayedR: Double?
+
+    @Environment(\.designTheme) private var theme
+
+    private var tightnessVisual: (icon: String, color: Color) {
+        switch forensics.stopTightnessFlag {
+        case .cleanExecution: return ("checkmark.circle.fill", theme.positive)
+        case .tightStopWhipsaw, .gaveBackOneR: return ("exclamationmark.triangle.fill", theme.warning)
+        case .deepDrawdownRecovery: return ("arrow.uturn.up.circle.fill", theme.neutralAccent)
+        case .noExcursionData: return ("minus.circle", theme.textTertiary)
+        }
+    }
+
+    var body: some View {
+        let maeDepth = forensics.adverseDepthR ?? 0.0
+        let mfe = max(0.0, forensics.mfeR ?? 0.0)
+        let leftScale = max(1.0, maeDepth)
+        let rightScale = max(2.0, mfe, displayedR ?? 0.0)
+        let totalSpan = leftScale + rightScale
+        let zeroFrac = leftScale / max(totalSpan, 1e-6)
+        let maeWidthFrac = min(zeroFrac, maeDepth / max(totalSpan, 1e-6))
+        let mfeWidthFrac = min(1.0 - zeroFrac, mfe / max(totalSpan, 1e-6))
+        let realizedFrac: Double? = displayedR.map { r in
+            min(1.0, max(0.0, (leftScale + r) / max(totalSpan, 1e-6)))
+        }
+        let flagStyle = tightnessVisual
+
+        let maeText = forensics.maeR.map { String(format: "%+.2fR", $0) } ?? "0.00R"
+        let mfeText = forensics.mfeR.map { String(format: "%+.2fR", $0) } ?? "0.00R"
+        let realizedVoiceOver = displayedR.map { String(format: "%+.2fR", $0) } ?? "unfilled"
+
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                Text("Excursion Range (MAE ↔ 0R ↔ MFE)")
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                    .foregroundStyle(theme.textSecondary)
+                Spacer(minLength: DesignTokens.Spacing.xs)
+                if forensics.stopTightnessFlag != .noExcursionData {
+                    Label(forensics.stopTightnessFlag.displayLabel, systemImage: flagStyle.icon)
+                        .font(DesignTokens.Typography.caption.weight(.semibold))
+                        .foregroundStyle(flagStyle.color)
+                        .lineLimit(1)
+                }
+            }
+
+            GeometryReader { geo in
+                let w = max(1.0, geo.size.width)
+                let zeroX = zeroFrac * w
+                let maeW = maeWidthFrac * w
+                let mfeW = mfeWidthFrac * w
+
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(theme.surfaceElevated)
+                        .frame(height: 8)
+
+                    if maeW > 0.5 {
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(theme.negative.opacity(0.85))
+                            .frame(width: maeW, height: 8)
+                            .offset(x: max(0, zeroX - maeW))
+                    }
+
+                    if mfeW > 0.5 {
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(theme.positive.opacity(0.85))
+                            .frame(width: mfeW, height: 8)
+                            .offset(x: zeroX)
+                    }
+
+                    Rectangle()
+                        .fill(theme.textPrimary)
+                        .frame(width: 2, height: 14)
+                        .offset(x: max(0, min(w - 2, zeroX - 1)))
+
+                    if let rFrac = realizedFrac {
+                        Circle()
+                            .fill(theme.accent)
+                            .overlay(Circle().strokeBorder(theme.surface, lineWidth: 1.5))
+                            .frame(width: 10, height: 10)
+                            .offset(x: max(0, min(w - 10, rFrac * w - 5)))
+                    }
+                }
+            }
+            .frame(height: 14)
+
+            HStack {
+                Text("MAE \(maeText)")
+                    .font(DesignTokens.Typography.compactValue)
+                    .foregroundStyle(theme.negative)
+                Spacer()
+                Text("0R")
+                    .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                    .foregroundStyle(theme.textTertiary)
+                Spacer()
+                Text("MFE \(mfeText)")
+                    .font(DesignTokens.Typography.compactValue)
+                    .foregroundStyle(theme.positive)
+            }
+        }
+        .padding(DesignTokens.Spacing.sm)
+        .background(
+            theme.surfaceElevated.opacity(0.55),
+            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
+        )
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(
+            "Trade excursion bar. Maximum adverse excursion \(maeText), maximum favorable excursion \(mfeText), current or realized outcome \(realizedVoiceOver), stop assessment \(forensics.stopTightnessFlag.displayLabel)."
+        )
+    }
+}
+

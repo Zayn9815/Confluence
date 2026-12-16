@@ -163,6 +163,31 @@ public struct AssetMacroImpact: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+/// Institutional macro regime classification synthesized from simultaneous economic releases.
+public enum MacroRegimeTag: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case stagflationShock = "stagflation_shock"
+    case goldilocksDisinflation = "goldilocks_disinflation"
+    case hotGrowthCoolingWages = "hot_growth_cooling_wages"
+    case reflationBoom = "reflation_boom"
+    case growthSlowdown = "growth_slowdown"
+    case hawkishInflationShock = "hawkish_inflation_shock"
+    case dovishPivotSignal = "dovish_pivot_signal"
+    case mixedWhipsaw = "mixed_whipsaw"
+
+    public var displayName: String {
+        switch self {
+        case .stagflationShock: return "Stagflation Shock"
+        case .goldilocksDisinflation: return "Goldilocks Disinflation"
+        case .hotGrowthCoolingWages: return "Hot Growth + Cooling Wages"
+        case .reflationBoom: return "Reflation Boom"
+        case .growthSlowdown: return "Growth Slowdown"
+        case .hawkishInflationShock: return "Hawkish Inflation Shock"
+        case .dovishPivotSignal: return "Dovish Pivot Signal"
+        case .mixedWhipsaw: return "Mixed Whipsaw"
+        }
+    }
+}
+
 public struct MacroSurpriseResult: Codable, Sendable, Equatable {
     public let event: EconomicEvent
     public let surpriseDelta: Double
@@ -176,6 +201,11 @@ public struct MacroSurpriseResult: Codable, Sendable, Equatable {
     /// Net delta incorporating half-weighted prior revision (`(actual - forecast) + 0.5 * (revisedPrevious - previous)`),
     /// strictly computed only when `event.actual != nil`.
     public let revisionAdjustedDelta: Double?
+    /// Dimensionless prior-revision z-score (`(revisedPrevious - previous) / sigma`), strictly nil when `actual`,
+    /// `previous`, `revisedPrevious`, or `canonicalIndicator` is absent.
+    public let revisionZScore: Double?
+    /// Optional single-release macro regime tag derived from indicator & stance.
+    public let regimeTag: MacroRegimeTag?
 
     public init(
         event: EconomicEvent,
@@ -186,7 +216,9 @@ public struct MacroSurpriseResult: Codable, Sendable, Equatable {
         summaryLine: String,
         isInPostNewsWhipsawWindow: Bool,
         surpriseZScore: Double? = nil,
-        revisionAdjustedDelta: Double? = nil
+        revisionAdjustedDelta: Double? = nil,
+        revisionZScore: Double? = nil,
+        regimeTag: MacroRegimeTag? = nil
     ) {
         self.event = event
         self.surpriseDelta = surpriseDelta
@@ -197,12 +229,14 @@ public struct MacroSurpriseResult: Codable, Sendable, Equatable {
         self.isInPostNewsWhipsawWindow = isInPostNewsWhipsawWindow
         self.surpriseZScore = (surpriseZScore?.isFinite == true) ? surpriseZScore : nil
         self.revisionAdjustedDelta = (revisionAdjustedDelta?.isFinite == true) ? revisionAdjustedDelta : nil
+        self.revisionZScore = (revisionZScore?.isFinite == true) ? revisionZScore : nil
+        self.regimeTag = regimeTag
     }
 
     enum CodingKeys: String, CodingKey {
         case event, surpriseDelta, surprisePercent, currencyStance, impacts
         case summaryLine, isInPostNewsWhipsawWindow
-        case surpriseZScore, revisionAdjustedDelta
+        case surpriseZScore, revisionAdjustedDelta, revisionZScore, regimeTag
     }
 
     public init(from decoder: Decoder) throws {
@@ -216,7 +250,9 @@ public struct MacroSurpriseResult: Codable, Sendable, Equatable {
             summaryLine: try c.decode(String.self, forKey: .summaryLine),
             isInPostNewsWhipsawWindow: try c.decode(Bool.self, forKey: .isInPostNewsWhipsawWindow),
             surpriseZScore: try c.decodeIfPresent(Double.self, forKey: .surpriseZScore),
-            revisionAdjustedDelta: try c.decodeIfPresent(Double.self, forKey: .revisionAdjustedDelta)
+            revisionAdjustedDelta: try c.decodeIfPresent(Double.self, forKey: .revisionAdjustedDelta),
+            revisionZScore: try c.decodeIfPresent(Double.self, forKey: .revisionZScore),
+            regimeTag: try c.decodeIfPresent(MacroRegimeTag.self, forKey: .regimeTag)
         )
     }
 }
@@ -229,6 +265,10 @@ public struct MacroClusterImpulse: Codable, Sendable, Equatable {
     public let impacts: [AssetMacroImpact]
     public let headlineStrip: String
     public let isWhipsawCautionActive: Bool
+    /// Deduplicated ordered institutional macro regime tags classified across constituent releases.
+    public let regimeTags: [MacroRegimeTag]
+    /// Largest-magnitude signed prior-revision z-score among constituent releases (if any).
+    public let maxRevisionZScore: Double?
 
     public init(
         currency: String,
@@ -237,7 +277,9 @@ public struct MacroClusterImpulse: Codable, Sendable, Equatable {
         netStance: MacroStance,
         impacts: [AssetMacroImpact],
         headlineStrip: String,
-        isWhipsawCautionActive: Bool
+        isWhipsawCautionActive: Bool,
+        regimeTags: [MacroRegimeTag] = [],
+        maxRevisionZScore: Double? = nil
     ) {
         self.currency = currency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         self.clusterEpochSeconds = clusterEpochSeconds
@@ -246,6 +288,33 @@ public struct MacroClusterImpulse: Codable, Sendable, Equatable {
         self.impacts = impacts
         self.headlineStrip = headlineStrip
         self.isWhipsawCautionActive = isWhipsawCautionActive
+        self.regimeTags = regimeTags
+        self.maxRevisionZScore = (maxRevisionZScore?.isFinite == true) ? maxRevisionZScore : nil
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case currency, clusterEpochSeconds, results, netStance, impacts
+        case headlineStrip, isWhipsawCautionActive, regimeTags, maxRevisionZScore
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            currency: try c.decode(String.self, forKey: .currency),
+            clusterEpochSeconds: try c.decode(TimeInterval.self, forKey: .clusterEpochSeconds),
+            results: try c.decode([MacroSurpriseResult].self, forKey: .results),
+            netStance: try c.decode(MacroStance.self, forKey: .netStance),
+            impacts: try c.decode([AssetMacroImpact].self, forKey: .impacts),
+            headlineStrip: try c.decode(String.self, forKey: .headlineStrip),
+            isWhipsawCautionActive: try c.decode(Bool.self, forKey: .isWhipsawCautionActive),
+            regimeTags: (try? c.decodeIfPresent([MacroRegimeTag].self, forKey: .regimeTags)) ?? [],
+            maxRevisionZScore: try c.decodeIfPresent(Double.self, forKey: .maxRevisionZScore)
+        )
+    }
+
+    /// Primary headline macro regime tag for compact news/signal badges.
+    public var primaryRegimeTag: MacroRegimeTag? {
+        regimeTags.first
     }
 
     /// Weighted dominant economic transmission channel across constituent releases

@@ -67,6 +67,9 @@ public struct DiagnosticsHubView: View {
     @State private var dateWindow: ForensicsDateWindow = .sevenDays
     @State private var expandedTradeIDs: Set<String> = []
     @State private var expandedCrashIDs: Set<String> = []
+    @State private var showRuntimeHealth: Bool = true
+    @State private var isRefreshingRuntimeHealth: Bool = false
+    @State private var runtimeHealthTask: Task<Void, Never>?
     @State private var showFeedHealth: Bool = false
     @State private var showClearLogsConfirmation: Bool = false
     @State private var showResetConfirmation: Bool = false
@@ -78,7 +81,7 @@ public struct DiagnosticsHubView: View {
     @State private var cachedForensicsSummary: ForensicsWindowSummary?
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.0"
+        AppVersionMetadata.currentShortVersion
     }
 
     private var appBuild: String {
@@ -205,9 +208,15 @@ public struct DiagnosticsHubView: View {
         .onAppear {
             refreshForensicsCache()
         }
+        .task {
+            await refreshRuntimeHealthSnapshot()
+        }
         .onDisappear {
             copiedToastTask?.cancel()
             copiedToastTask = nil
+            runtimeHealthTask?.cancel()
+            runtimeHealthTask = nil
+            isRefreshingRuntimeHealth = false
         }
         .onChange(of: dateWindow) { _, _ in
             refreshForensicsCache()
@@ -756,6 +765,9 @@ public struct DiagnosticsHubView: View {
                 .contentCardSurface()
             }
 
+            // Runtime, Persistence, WebSocket & Cache Health Card (T3 #18)
+            runtimeAndPersistenceHealthCard
+
             // Collapsible Live Feed Health Check
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
                 HStack(spacing: DesignTokens.Spacing.xs) {
@@ -976,6 +988,194 @@ public struct DiagnosticsHubView: View {
         .accessibilityElement(children: .combine)
     }
 
+    // MARK: - Runtime & Persistence Health Card
+
+    private var runtimeAndPersistenceHealthCard: some View {
+        let snap = coordinator.latestDiagnosticsHealth
+
+        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                Button {
+                    performAnimated {
+                        showRuntimeHealth.toggle()
+                    }
+                } label: {
+                    HStack(spacing: DesignTokens.Spacing.xs) {
+                        Image(systemName: "cpu")
+                            .foregroundStyle(theme.accent)
+                            .accessibilityHidden(true)
+                        Text("Runtime & Persistence Health")
+                            .font(DesignTokens.Typography.sectionTitle)
+                            .foregroundStyle(theme.textPrimary)
+                        Spacer()
+                        Image(systemName: showRuntimeHealth ? "chevron.up" : "chevron.down")
+                            .font(DesignTokens.Typography.caption.weight(.bold))
+                            .foregroundStyle(theme.textTertiary)
+                            .accessibilityHidden(true)
+                    }
+                    .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    showRuntimeHealth = true
+                    runtimeHealthTask?.cancel()
+                    runtimeHealthTask = Task { @MainActor in
+                        await refreshRuntimeHealthSnapshot()
+                    }
+                } label: {
+                    Group {
+                        if isRefreshingRuntimeHealth {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("Refresh")
+                                .font(DesignTokens.Typography.secondary.weight(.bold))
+                                .foregroundStyle(theme.accent)
+                        }
+                    }
+                    .compactPillChrome(fill: theme.accentSubtle, horizontalPadding: DesignTokens.Spacing.md)
+                }
+                .buttonStyle(.plain)
+                .disabled(isRefreshingRuntimeHealth)
+                .accessibilityLabel("Refresh runtime and persistence health telemetry")
+            }
+
+            if showRuntimeHealth {
+                if let snap {
+                    let storeBytesText: String = snap.persistence.storeSizeBytes.map {
+                        ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
+                    } ?? (snap.persistence.isInMemoryFallback ? "In-Memory" : "Unknown")
+
+                    let persistenceStatusColor: Color = (snap.persistence.didQuarantineCorruptStore || snap.persistence.failedSaveCount > 0 || snap.persistence.isInMemoryFallback)
+                        ? theme.warning
+                        : theme.positive
+
+                    let networkLabel: String = {
+                        guard snap.networkPath.isOnline else { return "Offline" }
+                        var parts = [snap.networkPath.usesWiFiOrWired ? "Wi-Fi / Wired" : "Cellular"]
+                        if snap.networkPath.isConstrained { parts.append("Low Data") }
+                        if snap.networkPath.isExpensive && !snap.networkPath.usesWiFiOrWired { parts.append("Metered") }
+                        return parts.joined(separator: " · ")
+                    }()
+
+                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                        healthKeyRow(
+                            icon: "internaldrive",
+                            iconColor: persistenceStatusColor,
+                            label: "SwiftData Store",
+                            value: "\(snap.persistence.schemaVersion) · \(storeBytesText)" + (snap.persistence.isInMemoryFallback ? " (Fallback)" : "")
+                        )
+
+                        if let counts = snap.persistence.tableCounts {
+                            healthKeyRow(
+                                icon: "tablecells",
+                                iconColor: theme.accent,
+                                label: "Stored Rows",
+                                value: "\(counts.totalRows) total (\(counts.signals) sig · \(counts.outcomes) out · \(counts.trackedJournal) jrn · \(counts.trapLogs) traps)"
+                            )
+                        }
+
+                        healthKeyRow(
+                            icon: snap.persistence.failedSaveCount > 0 ? "exclamationmark.triangle.fill" : "checkmark.shield.fill",
+                            iconColor: snap.persistence.failedSaveCount > 0 ? theme.negative : theme.positive,
+                            label: "Write Health",
+                            value: "Failed saves: \(snap.persistence.failedSaveCount) · Pending logs: \(snap.pendingDiagnosticLogs)"
+                                + (snap.persistence.didQuarantineCorruptStore ? " · Store quarantined" : "")
+                        )
+
+                        Divider().overlay(theme.hairline)
+
+                        healthKeyRow(
+                            icon: "antenna.radiowaves.left.and.right",
+                            iconColor: snap.livePrice.streamingQuoteCount > 0 ? theme.positive : theme.textSecondary,
+                            label: "Live Price Sockets",
+                            value: "\(snap.livePrice.activeSymbols.count)/8 slots · \(snap.livePrice.streamingQuoteCount) stream · \(snap.livePrice.polledQuoteCount) poll · \(snap.livePrice.staleOrOfflineQuoteCount) stale"
+                        )
+
+                        healthKeyRow(
+                            icon: "arrow.triangle.2.circlepath",
+                            iconColor: theme.neutralAccent,
+                            label: "Venues & Reconnects",
+                            value: "\(snap.livePrice.activeCryptoVenueLabel) / \(snap.livePrice.activeTradFiVenueLabel) · Reconn C:\(snap.livePrice.cryptoReconnectCount) T:\(snap.livePrice.tradFiReconnectCount) · Failover \(snap.livePrice.cryptoFailoverCount)"
+                        )
+
+                        healthKeyRow(
+                            icon: "waveform.path.ecg",
+                            iconColor: snap.liveOrderFlow.isStreaming ? theme.positive : theme.textSecondary,
+                            label: "Order Flow Stream",
+                            value: snap.liveOrderFlow.isEnabled
+                                ? "\(snap.liveOrderFlow.isStreaming ? "Streaming" : "Idle") · \(snap.liveOrderFlow.activeSymbol ?? "None") (\(snap.liveOrderFlow.activeVenue ?? "—"))\(snap.liveOrderFlow.isLowPowerMode ? " · LPM" : "")"
+                                : "Disabled (Off)"
+                        )
+
+                        Divider().overlay(theme.hairline)
+
+                        healthKeyRow(
+                            icon: snap.networkPath.isOnline ? "wifi" : "wifi.slash",
+                            iconColor: snap.networkPath.isOnline ? theme.positive : theme.negative,
+                            label: "Network & Budget",
+                            value: "\(networkLabel) · Scan \(snap.scanConcurrencyBudget.maxConcurrentAssets)x (\(snap.scanConcurrencyBudget.reason))"
+                        )
+
+                        healthKeyRow(
+                            icon: "memorychip",
+                            iconColor: theme.accent,
+                            label: "Caches & Boost",
+                            value: "Evidence LRU \(snap.strategyEvidenceCacheCount)/\(MarketDataCacheAndReplayService.maxStrategyEvidenceEntries) · Macro Boost \(snap.isReleasePollingBoostActive ? "Active (30s)" : "Standby")"
+                        )
+
+                        Text("Captured \(formatTimestamp(snap.capturedAt))")
+                            .font(DesignTokens.Typography.caption)
+                            .foregroundStyle(theme.textTertiary)
+                    }
+                } else {
+                    Text("Capturing runtime, SwiftData, WebSocket, and cache telemetry…")
+                        .font(DesignTokens.Typography.secondary)
+                        .foregroundStyle(theme.textSecondary)
+                }
+            }
+        }
+        .padding(DesignTokens.Spacing.md)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentCardSurface()
+    }
+
+    private func healthKeyRow(
+        icon: String,
+        iconColor: Color,
+        label: String,
+        value: String
+    ) -> some View {
+        HStack(alignment: .top, spacing: DesignTokens.Spacing.xs) {
+            Image(systemName: icon)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(iconColor)
+                .frame(width: 16, alignment: .center)
+                .padding(.top, 2)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label)
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                    .foregroundStyle(theme.textSecondary)
+                Text(value)
+                    .font(DesignTokens.Typography.compactValue)
+                    .foregroundStyle(theme.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func refreshRuntimeHealthSnapshot() async {
+        guard !isRefreshingRuntimeHealth else { return }
+        isRefreshingRuntimeHealth = true
+        defer { isRefreshingRuntimeHealth = false }
+        _ = await coordinator.captureDiagnosticsHealthSnapshot()
+    }
+
     private func showCopiedToast(_ message: String) {
         copiedToastTask?.cancel()
         copiedFeedback = message
@@ -988,3 +1188,4 @@ public struct DiagnosticsHubView: View {
         }
     }
 }
+

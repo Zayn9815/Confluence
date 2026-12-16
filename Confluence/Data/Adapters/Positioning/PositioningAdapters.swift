@@ -26,6 +26,7 @@ private final class PositioningDateParserPool: @unchecked Sendable {
 public actor OKXPositioningAdapter {
     private let http: any HTTPTransport
     private var cache: [String: (fetchedAt: Date, ttlSeconds: TimeInterval, snapshot: OKXDerivativesSnapshot)] = [:]
+    private var topTraderRatioCache: [String: (fetchedAt: Date, ratio: Double)] = [:]
     private let cacheTTLSeconds: TimeInterval = 300.0
     private let partialCacheTTLSeconds: TimeInterval = 60.0
 
@@ -33,15 +34,18 @@ public actor OKXPositioningAdapter {
         self.http = http
     }
 
-    public func fetchSnapshot(instId: String, period: String = "1H", forceRefresh: Bool = false) async throws -> OKXDerivativesSnapshot {
-        // Guard against OKX UTC+8 offset bug: normalize >= 6H periods to UTC suffix
-        let safePeriod: String
+    private nonisolated static func normalizeOKXPeriod(_ period: String) -> String {
         switch period {
         case "6H", "12H", "1D", "1W", "1M":
-            safePeriod = "\(period)utc"
+            return "\(period)utc"
         default:
-            safePeriod = period
+            return period
         }
+    }
+
+    public func fetchSnapshot(instId: String, period: String = "1H", forceRefresh: Bool = false) async throws -> OKXDerivativesSnapshot {
+        // Guard against OKX UTC+8 offset bug: normalize >= 6H periods to UTC suffix
+        let safePeriod = Self.normalizeOKXPeriod(period)
         let cacheKey = "\(instId)|\(safePeriod)"
         let now = Date()
         if !forceRefresh, let entry = cache[cacheKey], now.timeIntervalSince(entry.fetchedAt) < entry.ttlSeconds {
@@ -295,6 +299,62 @@ public actor OKXPositioningAdapter {
                 period: period
             )
         }.sorted { $0.timestampEpochSeconds < $1.timestampEpochSeconds }
+    }
+
+    /// Separate cached OKX rubik top-trader long/short account ratio fetch (300s TTL, graceful `nil` on error).
+    /// Intentionally decoupled from `fetchSnapshot(instId:period:forceRefresh:)` so core funding/OI stays strictly 4 requests.
+    public func fetchTopTraderLongShortRatio(
+        instId: String,
+        period: String = "1H",
+        forceRefresh: Bool = false
+    ) async -> Double? {
+        guard !Task.isCancelled else { return nil }
+        let safePeriod = Self.normalizeOKXPeriod(period)
+        let cacheKey = "\(instId)|\(safePeriod)"
+        let now = Date()
+        if !forceRefresh,
+           let entry = topTraderRatioCache[cacheKey],
+           now.timeIntervalSince(entry.fetchedAt) < cacheTTLSeconds {
+            return entry.ratio
+        }
+
+        do {
+            let url = try makeOKXURL(
+                path: "/api/v5/rubik/stat/contracts/long-short-account-ratio-contract-top-trader",
+                queryItems: [
+                    URLQueryItem(name: "instId", value: instId),
+                    URLQueryItem(name: "period", value: safePeriod),
+                    URLQueryItem(name: "limit", value: "24")
+                ]
+            )
+            let res = try await http.send(URLRequest(url: url), maxRetries: 1)
+            if Task.isCancelled { return nil }
+            struct Resp: Decodable {
+                let code: String?
+                let msg: String?
+                let data: [[String]]?
+            }
+            let decoded = try JSONDecoder().decode(Resp.self, from: res.data)
+            if let code = decoded.code, code != "0" {
+                return nil
+            }
+            let parsedPoints: [(tsMs: Double, ratio: Double)] = (decoded.data ?? []).compactMap { row in
+                guard row.count >= 2,
+                      let tsMs = Double(row[0]), tsMs.isFinite,
+                      let ratio = Double(row[1]), ratio.isFinite, ratio > 0
+                else { return nil }
+                return (tsMs, ratio)
+            }.sorted { $0.tsMs < $1.tsMs }
+            guard let latest = parsedPoints.last else { return nil }
+            topTraderRatioCache[cacheKey] = (Date(), latest.ratio)
+            return latest.ratio
+        } catch is CancellationError {
+            return nil
+        } catch let urlErr as URLError where urlErr.code == .cancelled {
+            return nil
+        } catch {
+            return nil
+        }
     }
 }
 

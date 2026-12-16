@@ -242,6 +242,43 @@ public struct StrategyChartEvidence: Codable, Sendable, Equatable, Hashable, Ide
     }
 }
 
+/// Pre-computed, timestamp-anchored snapshot of all strategy chart evidence for a signal,
+/// enabling instant replay/sheet inspection with zero re-run drift across paged candle frames.
+public struct StrategyChartEvidenceBundle: Codable, Sendable, Equatable, Hashable {
+    public let signalID: String
+    public let signalFingerprint: String
+    public let symbol: String
+    public let signalTimeframe: Timeframe
+    public let chartTimeframe: Timeframe
+    public let barCloseEpochSeconds: TimeInterval
+    public let chips: [StrategyChipItem]
+    public let evidenceByChipID: [String: StrategyChartEvidence]
+
+    public init(
+        signalID: String,
+        signalFingerprint: String,
+        symbol: String,
+        signalTimeframe: Timeframe,
+        chartTimeframe: Timeframe,
+        barCloseEpochSeconds: TimeInterval,
+        chips: [StrategyChipItem],
+        evidenceByChipID: [String: StrategyChartEvidence]
+    ) {
+        self.signalID = signalID
+        self.signalFingerprint = signalFingerprint
+        self.symbol = symbol
+        self.signalTimeframe = signalTimeframe
+        self.chartTimeframe = chartTimeframe
+        self.barCloseEpochSeconds = barCloseEpochSeconds
+        self.chips = chips
+        self.evidenceByChipID = evidenceByChipID
+    }
+
+    public func evidence(for chipID: String) -> StrategyChartEvidence? {
+        evidenceByChipID[chipID]
+    }
+}
+
 // MARK: - Deterministic On-The-Fly Evidence Builder (Works For New & Legacy Saved Signals)
 
 private struct StrategyICTCacheKey: Hashable, Sendable {
@@ -364,6 +401,38 @@ public enum StrategyChartEvidenceBuilder {
         case .positioningCot: return "COT Flow"
         case .macroSurpriseCatalyst: return "Macro News"
         }
+    }
+
+    /// Pre-computes a complete timestamp-anchored `StrategyChartEvidenceBundle` for all available chips
+    /// on `signal` using strictly causal closed candles up to `signal.barCloseEpochSeconds`.
+    public static func buildBundle(
+        for signal: TradeSignal,
+        chartCandles: [Candle],
+        chartTimeframe: Timeframe
+    ) -> StrategyChartEvidenceBundle {
+        let chips = availableChips(for: signal)
+        var byID: [String: StrategyChartEvidence] = [:]
+        byID.reserveCapacity(chips.count)
+        for chip in chips {
+            if let ev = build(
+                chip: chip,
+                signal: signal,
+                chartCandles: chartCandles,
+                chartTimeframe: chartTimeframe
+            ) {
+                byID[chip.id] = ev
+            }
+        }
+        return StrategyChartEvidenceBundle(
+            signalID: signal.id,
+            signalFingerprint: signal.fingerprint,
+            symbol: signal.symbol,
+            signalTimeframe: signal.timeframe,
+            chartTimeframe: chartTimeframe,
+            barCloseEpochSeconds: signal.barCloseEpochSeconds,
+            chips: chips,
+            evidenceByChipID: byID
+        )
     }
 
     /// Builds exact on-chart geometry and everyday-language explanation for `chip` on `signal`.
@@ -1998,10 +2067,20 @@ public enum StrategyChartEvidenceBuilder {
         return (nearest.offset, nearest.element)
     }
 
-    /// Locates the true origin candle of a persisted `PriceZoneOverlay` by matching its price geometry
-    /// across arbitrary candle array frames (48-bar snapshots vs 5,000-bar paged charts) instead of trusting raw `startBarIndex`.
+    /// Locates the true origin candle of a persisted `PriceZoneOverlay`, preferring its exact
+    /// timestamp anchor (`startEpochSeconds`) when present and in-frame before falling back to
+    /// price-geometry matching across arbitrary candle array frames (48-bar vs 5,000-bar charts).
     private static func matchPersistedZoneOriginBar(zone: PriceZoneOverlay, in candles: [Candle]) -> Candle? {
         guard !candles.isEmpty else { return nil }
+        if let startEpoch = zone.startEpochSeconds,
+           startEpoch.isFinite,
+           startEpoch > 0,
+           let matched = barMatchingOpenTime(startEpoch, in: candles) {
+            let barStep = max(matched.bar.closeTimeEpochSeconds - matched.bar.openTimeEpochSeconds, 60.0)
+            if abs(matched.bar.openTimeEpochSeconds - startEpoch) <= barStep {
+                return matched.bar
+            }
+        }
         let tol = max((zone.top + zone.bottom) * 0.0005, Double.leastNormalMagnitude)
         switch zone.kind {
         case .orderBlock:

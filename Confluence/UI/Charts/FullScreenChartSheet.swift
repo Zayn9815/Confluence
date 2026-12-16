@@ -177,7 +177,7 @@ public struct FullScreenChartSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage(ChartOverlayLayerSet.appStorageKey) private var overlayLayersRaw: Int = ChartOverlayLayerSet.all.rawValue
+    @AppStorage(ChartOverlayLayerSet.appStorageKey) private var overlayLayersRaw: Int = ChartOverlayLayerSet.defaultVisible.rawValue
 
     @State private var sheetInstanceId: String = UUID().uuidString
     @State private var session: ChartSessionController
@@ -185,6 +185,7 @@ public struct FullScreenChartSheet: View {
     @State private var proxySymbolUsed: String? = nil
     @State private var loadError: String? = nil
     @State private var showRiskStrip: Bool = true
+    @State private var isRulerModeActive: Bool = false
     @State private var surfaceMode: SurfaceMode
     @State private var lastLoadedNativeTimeframe: Timeframe? = nil
     @State private var loadTask: Task<Void, Never>? = nil
@@ -439,7 +440,7 @@ public struct FullScreenChartSheet: View {
         )
     }
 
-    private func refreshMemoizedDerivedState() {
+    private func refreshMemoizedDerivedStateAsync() async {
         let key = currentDerivedCacheKey
         lastDerivedCacheKey = key
 
@@ -448,6 +449,15 @@ public struct FullScreenChartSheet: View {
             ? session.closedCandles.map { Self.shiftCandle($0, by: delta) }
             : []
         memoizedShiftedClosedCandles = shiftedClosed
+
+        if let trade = replayContext?.trade {
+            memoizedReplayBuild = TradeReplayMarkerBuilder.buildMarkers(
+                for: trade,
+                candles: session.closedCandles
+            )
+        } else {
+            memoizedReplayBuild = nil
+        }
 
         if key.engine == .nativeLevels {
             let sampleSource = abs(delta) > 1e-12 ? shiftedClosed : session.closedCandles
@@ -468,31 +478,37 @@ public struct FullScreenChartSheet: View {
 
             if let chipID = selectedStrategyChipID,
                let sig = sourceSignal,
-               let chip = availableStrategyChips.first(where: { $0.id == chipID }),
-               let rawEvidence = StrategyChartEvidenceBuilder.build(
-                   chip: chip,
-                   signal: sig,
-                   chartCandles: session.closedCandles,
-                   chartTimeframe: session.timeframe
-               ) {
-                memoizedStrategyEvidence = (abs(delta) > 1e-12)
-                    ? Self.shiftStrategyEvidence(rawEvidence, by: delta)
-                    : rawEvidence
+               let chip = availableStrategyChips.first(where: { $0.id == chipID }) {
+                let rawEvidence: StrategyChartEvidence?
+                if let coordinator {
+                    rawEvidence = await coordinator.cachedOrBuildStrategyEvidence(
+                        chip: chip,
+                        signal: sig,
+                        chartCandles: session.closedCandles,
+                        chartTimeframe: session.timeframe
+                    )
+                } else {
+                    rawEvidence = StrategyChartEvidenceBuilder.build(
+                        chip: chip,
+                        signal: sig,
+                        chartCandles: session.closedCandles,
+                        chartTimeframe: session.timeframe
+                    )
+                }
+                guard !Task.isCancelled, currentDerivedCacheKey == key else { return }
+                if let rawEvidence {
+                    memoizedStrategyEvidence = (abs(delta) > 1e-12)
+                        ? Self.shiftStrategyEvidence(rawEvidence, by: delta)
+                        : rawEvidence
+                } else {
+                    memoizedStrategyEvidence = nil
+                }
             } else {
                 memoizedStrategyEvidence = nil
             }
         } else {
             memoizedScaleResult = nil
             memoizedStrategyEvidence = nil
-        }
-
-        if let trade = replayContext?.trade {
-            memoizedReplayBuild = TradeReplayMarkerBuilder.buildMarkers(
-                for: trade,
-                candles: session.closedCandles
-            )
-        } else {
-            memoizedReplayBuild = nil
         }
     }
 
@@ -580,7 +596,8 @@ public struct FullScreenChartSheet: View {
                 direction: z.direction,
                 top: t,
                 bottom: b,
-                startBarIndex: z.startBarIndex
+                startBarIndex: z.startBarIndex,
+                startEpochSeconds: z.startEpochSeconds
             )
         }
         let shiftedTraps = raw.traps.map { shiftTrap($0, by: delta) }
@@ -900,6 +917,16 @@ public struct FullScreenChartSheet: View {
                         timeframe: session.timeframe,
                         isDark: colorScheme == .dark,
                         showMovingAverages: activeLayers.contains(.movingAverages),
+                        showRiskRewardZones: activeLayers.contains(.riskRewardZones) && activeLayers.contains(.tradeLevels),
+                        showKillzoneBands: activeLayers.contains(.killzoneBands),
+                        isRulerModeActive: $isRulerModeActive,
+                        viewportJumpRequest: session.jumpRequest,
+                        isReplayMode: isReplayMode,
+                        onReturnToSetup: {
+                            if let ts = activeOverlayModel.entryTimestamp {
+                                session.requestJump(toEpoch: ts)
+                            }
+                        },
                         focusedStrategyEvidence: memoizedStrategyEvidence,
                         use24HourTime: use24HourTime,
                         useUTCTimeZone: useUTCTimeZone,
@@ -917,6 +944,14 @@ public struct FullScreenChartSheet: View {
                         )
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if isReplayMode,
+                       activeChartEngine == .nativeLevels,
+                       let trade = replayContext?.trade,
+                       let replayBuild = activeReplayBuild,
+                       (replayBuild.hasEntryBar || replayBuild.hasExitBar) {
+                        replayJumpPillsOverlay(trade: trade, build: replayBuild)
+                    }
 
                     if activeChartEngine == .nativeLevels && session.isLoadingInitial && session.closedCandles.isEmpty {
                         ChartLoadingSkeletonView(
@@ -1007,7 +1042,7 @@ public struct FullScreenChartSheet: View {
                 }
             }
             .task {
-                refreshMemoizedDerivedState()
+                await refreshMemoizedDerivedStateAsync()
                 if !isReplayMode {
                     coordinator?.livePriceService.acquire(owner: "chart_\(symbol)_\(sheetInstanceId)", symbols: [symbol])
                     if activeChartEngine == .nativeLevels {
@@ -1019,7 +1054,7 @@ public struct FullScreenChartSheet: View {
                 }
             }
             .task(id: currentDerivedCacheKey) {
-                refreshMemoizedDerivedState()
+                await refreshMemoizedDerivedStateAsync()
             }
             .onChange(of: surfaceMode) { _, newMode in
                 if newMode == .levels && !isReplayMode {
@@ -1028,6 +1063,7 @@ public struct FullScreenChartSheet: View {
                         scheduleReloadChartData()
                     }
                 } else if newMode == .tradingView && !isReplayMode {
+                    isRulerModeActive = false
                     inspectedStrategyEvidence = nil
                     loadTask?.cancel()
                     loadTask = nil
@@ -1182,6 +1218,15 @@ public struct FullScreenChartSheet: View {
 
                 if !chips.isEmpty {
                     strategyChipsRow(chips: chips)
+                }
+
+                if let mtfSnap = coordinator?.mtfSnapshot(
+                    for: symbol,
+                    referenceDirection: sourceSignal?.direction ?? replayContext?.trade.direction
+                ), !mtfSnap.timeframes.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        MTFAlignmentMatrixView(snapshot: mtfSnap, compact: true)
+                    }
                 }
 
                 if !nonCoreOffScale.isEmpty {
@@ -1403,18 +1448,38 @@ public struct FullScreenChartSheet: View {
                 }
             }
 
-            // Overlay Layers Toggle & Reset (Native Levels Canvas only)
+            // Overlay Layers Toggle, Ruler & Reset (Native Levels Canvas only)
             if activeChartEngine == .nativeLevels {
+                Button {
+                    isRulerModeActive.toggle()
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                } label: {
+                    Image(systemName: "ruler")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(isRulerModeActive ? theme.onAccent : theme.textPrimary)
+                        .compactPillChrome(
+                            fill: isRulerModeActive ? theme.accent : theme.surfaceElevated,
+                            horizontalPadding: DesignTokens.Spacing.xs
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isRulerModeActive ? "Disable 2-point ruler" : "Enable 2-point ruler")
+                .accessibilityAddTraits(isRulerModeActive ? .isSelected : [])
+
                 Menu {
                     layerToggleButton("Trade Levels", layer: .tradeLevels)
-                    layerToggleButton("FVG / OB Zones", layer: .zones)
+                    layerToggleButton("Risk / Reward Zones", layer: .riskRewardZones)
+                    layerToggleButton("FVG / OB & Liquidity", layer: .zones)
                     layerToggleButton("Behavioral Traps", layer: .traps)
                     layerToggleButton("Order Flow Walls", layer: .walls)
                     layerToggleButton("Moving Averages", layer: .movingAverages)
+                    if session.timeframe != .d1 {
+                        layerToggleButton("Killzone Bands", layer: .killzoneBands)
+                    }
                 } label: {
                     Image(systemName: "square.3.layers.3d")
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(activeLayers == .all ? theme.textPrimary : theme.accent)
+                        .foregroundStyle(activeLayers == .defaultVisible ? theme.textPrimary : theme.accent)
                         .compactPillChrome(fill: theme.surfaceElevated, horizontalPadding: DesignTokens.Spacing.xs)
                 }
                 .accessibilityLabel("Chart Overlay Layers")
@@ -1431,6 +1496,74 @@ public struct FullScreenChartSheet: View {
                 .accessibilityLabel("Reset chart zoom and pan")
             }
         }
+    }
+
+    @ViewBuilder
+    private func replayJumpPillsOverlay(
+        trade: StrategyTradeItem,
+        build: TradeReplayMarkerBuilder.BuildResult
+    ) -> some View {
+        let entryEpoch = build.markers.first(where: { $0.kind == .entry })?.timeEpochSeconds ?? trade.entryEpochSeconds
+        let exitEpoch: TimeInterval? = build.markers.last(where: { $0.kind != .entry })?.timeEpochSeconds ?? trade.exitEpochSeconds
+        let exitTone: Color = {
+            switch trade.status {
+            case .tp1Win, .tp2Win: return theme.positive
+            case .slLoss: return theme.negative
+            case .invalidated: return theme.warning
+            default: return theme.accent
+            }
+        }()
+
+        HStack(spacing: DesignTokens.Spacing.xs) {
+            if build.hasEntryBar {
+                Button {
+                    session.requestJump(toEpoch: entryEpoch)
+                } label: {
+                    HStack(spacing: DesignTokens.Spacing.xxs) {
+                        Image(systemName: "arrow.down.to.line")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(theme.accent)
+                        Text("Jump to Entry")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(theme.textPrimary)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, DesignTokens.Spacing.md)
+                    .frame(minHeight: DesignTokens.Spacing.controlVisualHeight)
+                    .liquidGlassControl(.regular, in: Capsule(), interactive: true, tint: theme.accent)
+                    .frame(minWidth: DesignTokens.Spacing.minHitTarget, minHeight: DesignTokens.Spacing.minHitTarget)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Jump chart viewport to trade entry candle")
+            }
+
+            if build.hasExitBar, let exitEpoch {
+                Button {
+                    session.requestJump(toEpoch: exitEpoch)
+                } label: {
+                    HStack(spacing: DesignTokens.Spacing.xxs) {
+                        Image(systemName: "flag.checkered")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(exitTone)
+                        Text("Jump to Exit")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(theme.textPrimary)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, DesignTokens.Spacing.md)
+                    .frame(minHeight: DesignTokens.Spacing.controlVisualHeight)
+                    .liquidGlassControl(.regular, in: Capsule(), interactive: true, tint: exitTone)
+                    .frame(minWidth: DesignTokens.Spacing.minHitTarget, minHeight: DesignTokens.Spacing.minHitTarget)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Jump chart viewport to trade exit candle")
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+        .padding(.leading, DesignTokens.Spacing.xs)
+        .padding(.bottom, 26)
     }
 
     @ViewBuilder

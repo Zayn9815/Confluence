@@ -1,5 +1,65 @@
 import Foundation
 
+public struct ReplayEquityPoint: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public var id: Int { barIndex }
+    public let barIndex: Int
+    public let epochSeconds: TimeInterval
+    public let strategyEquity: Double
+    public let buyAndHoldEquity: Double
+
+    public init(
+        barIndex: Int,
+        epochSeconds: TimeInterval,
+        strategyEquity: Double,
+        buyAndHoldEquity: Double
+    ) {
+        self.barIndex = barIndex
+        self.epochSeconds = epochSeconds
+        self.strategyEquity = strategyEquity.isFinite ? max(0.0, strategyEquity) : 0.0
+        self.buyAndHoldEquity = buyAndHoldEquity.isFinite ? max(0.0, buyAndHoldEquity) : 100.0
+    }
+}
+
+public struct ReplayTradeSummary: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public let id: String
+    public let direction: TradeDirection
+    public let entryEpochSeconds: TimeInterval
+    public let exitEpochSeconds: TimeInterval?
+    public let entryPrice: Double
+    public let stopLoss: Double
+    public let tp1: Double
+    public let tp2: Double
+    public let status: SignalOutcomeStatus
+    public let netRMultiple: Double
+    public let confidencePercent: Double
+
+    public init(
+        id: String,
+        direction: TradeDirection,
+        entryEpochSeconds: TimeInterval,
+        exitEpochSeconds: TimeInterval?,
+        entryPrice: Double,
+        stopLoss: Double,
+        tp1: Double,
+        tp2: Double,
+        status: SignalOutcomeStatus,
+        netRMultiple: Double,
+        confidencePercent: Double
+    ) {
+        self.id = id
+        self.direction = direction
+        self.entryEpochSeconds = entryEpochSeconds
+        self.exitEpochSeconds = exitEpochSeconds
+        self.entryPrice = entryPrice
+        self.stopLoss = stopLoss
+        self.tp1 = tp1
+        self.tp2 = tp2
+        self.status = status
+        self.netRMultiple = netRMultiple.isFinite ? netRMultiple : 0.0
+        self.confidencePercent = confidencePercent.isFinite ? confidencePercent : 0.0
+    }
+}
+
 public struct WalkForwardReplayReport: Codable, Sendable, Equatable {
     public let symbol: String
     public let timeframe: Timeframe
@@ -11,6 +71,12 @@ public struct WalkForwardReplayReport: Codable, Sendable, Equatable {
     public let maxDrawdownPercent: Double
     public let calibration: CalibrationSummary
     public let roundTripCostBps: Double
+    public let equityCurve: [ReplayEquityPoint]
+    public let trades: [ReplayTradeSummary]
+    public let profitFactor: Double?
+    public let sharpeRatio: Double?
+    public let sortinoRatio: Double?
+    public let fillRatePercent: Double?
 
     public init(
         symbol: String,
@@ -22,7 +88,13 @@ public struct WalkForwardReplayReport: Codable, Sendable, Equatable {
         buyAndHoldReturnPercent: Double,
         maxDrawdownPercent: Double,
         calibration: CalibrationSummary,
-        roundTripCostBps: Double
+        roundTripCostBps: Double,
+        equityCurve: [ReplayEquityPoint] = [],
+        trades: [ReplayTradeSummary] = [],
+        profitFactor: Double? = nil,
+        sharpeRatio: Double? = nil,
+        sortinoRatio: Double? = nil,
+        fillRatePercent: Double? = nil
     ) {
         self.symbol = symbol
         self.timeframe = timeframe
@@ -34,6 +106,41 @@ public struct WalkForwardReplayReport: Codable, Sendable, Equatable {
         self.maxDrawdownPercent = maxDrawdownPercent
         self.calibration = calibration
         self.roundTripCostBps = roundTripCostBps
+        self.equityCurve = equityCurve
+        self.trades = trades
+        self.profitFactor = (profitFactor?.isFinite == true && profitFactor! >= 0) ? profitFactor : nil
+        self.sharpeRatio = (sharpeRatio?.isFinite == true) ? sharpeRatio : nil
+        self.sortinoRatio = (sortinoRatio?.isFinite == true) ? sortinoRatio : nil
+        self.fillRatePercent = (fillRatePercent?.isFinite == true) ? min(100.0, max(0.0, fillRatePercent!)) : nil
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case symbol, timeframe, barsEvaluated, strongSignalsEmitted, trapsDetected
+        case strategyNetReturnPercent, buyAndHoldReturnPercent, maxDrawdownPercent
+        case calibration, roundTripCostBps
+        case equityCurve, trades, profitFactor, sharpeRatio, sortinoRatio, fillRatePercent
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            symbol: try c.decode(String.self, forKey: .symbol),
+            timeframe: try c.decode(Timeframe.self, forKey: .timeframe),
+            barsEvaluated: try c.decode(Int.self, forKey: .barsEvaluated),
+            strongSignalsEmitted: try c.decode(Int.self, forKey: .strongSignalsEmitted),
+            trapsDetected: try c.decode(Int.self, forKey: .trapsDetected),
+            strategyNetReturnPercent: try c.decode(Double.self, forKey: .strategyNetReturnPercent),
+            buyAndHoldReturnPercent: try c.decode(Double.self, forKey: .buyAndHoldReturnPercent),
+            maxDrawdownPercent: try c.decode(Double.self, forKey: .maxDrawdownPercent),
+            calibration: try c.decode(CalibrationSummary.self, forKey: .calibration),
+            roundTripCostBps: try c.decode(Double.self, forKey: .roundTripCostBps),
+            equityCurve: (try? c.decodeIfPresent([ReplayEquityPoint].self, forKey: .equityCurve)) ?? [],
+            trades: (try? c.decodeIfPresent([ReplayTradeSummary].self, forKey: .trades)) ?? [],
+            profitFactor: try c.decodeIfPresent(Double.self, forKey: .profitFactor),
+            sharpeRatio: try c.decodeIfPresent(Double.self, forKey: .sharpeRatio),
+            sortinoRatio: try c.decodeIfPresent(Double.self, forKey: .sortinoRatio),
+            fillRatePercent: try c.decodeIfPresent(Double.self, forKey: .fillRatePercent)
+        )
     }
 }
 
@@ -89,9 +196,21 @@ public enum WalkForwardReplayEngine {
         config: EngineConfig = EngineConfig(),
         warmupBars: Int = 45,
         roundTripCostBps: Double? = nil,
-        maxConcurrentPositionsPerSymbol: Int = 1
+        maxConcurrentPositionsPerSymbol: Int = 1,
+        feeBps: Double? = nil,
+        slippageBps: Double? = nil
     ) -> WalkForwardReplayReport {
-        let costBps = roundTripCostBps ?? asset.marketClass.defaultRoundTripCostBps
+        let costBps: Double = {
+            if let explicit = roundTripCostBps, explicit.isFinite {
+                return max(0.0, explicit)
+            }
+            if feeBps != nil || slippageBps != nil {
+                let f = (feeBps?.isFinite == true) ? feeBps! : 0.0
+                let s = (slippageBps?.isFinite == true) ? slippageBps! : 0.0
+                return max(0.0, f + s)
+            }
+            return asset.marketClass.defaultRoundTripCostBps
+        }()
         let effectiveMaxConcurrent = max(1, maxConcurrentPositionsPerSymbol)
 
         let replayServerNow: TimeInterval = entryCandles
@@ -155,6 +274,9 @@ public enum WalkForwardReplayEngine {
         let buyAndHoldPct = startPrice > 0 ? ((endPrice - startPrice) / startPrice) * 100.0 : 0.0
 
         var outcomes: [SignalOutcomeRecord] = []
+        var tradeSummaries: [ReplayTradeSummary] = []
+        var rawEquityPoints: [ReplayEquityPoint] = []
+        rawEquityPoints.reserveCapacity(max(0, sorted.count - warmupBars))
         var activePositions: [ActivePosition] = []
         var recentHistory: [(fingerprint: String, symbol: String, direction: TradeDirection, epochSeconds: TimeInterval)] = []
         var seenTrapKeys = Set<String>()
@@ -168,6 +290,27 @@ public enum WalkForwardReplayEngine {
         var strongCount = 0
         var trapCount = 0
         var htfCursor = 0
+
+        func recordTradeSummary(
+            for pos: ActivePosition,
+            status: SignalOutcomeStatus,
+            rMultiple: Double,
+            resolvedAt: TimeInterval?
+        ) {
+            tradeSummaries.append(ReplayTradeSummary(
+                id: pos.signal.id,
+                direction: pos.signal.direction,
+                entryEpochSeconds: pos.filledAt ?? pos.signal.barCloseEpochSeconds,
+                exitEpochSeconds: resolvedAt,
+                entryPrice: pos.filledAt != nil ? pos.fillAnchorPrice : pos.levels.entryMid,
+                stopLoss: pos.levels.stopLoss,
+                tp1: pos.levels.tp1,
+                tp2: pos.levels.tp2,
+                status: status,
+                netRMultiple: rMultiple,
+                confidencePercent: pos.signal.confidencePercent
+            ))
+        }
 
         func realizeEquity(deltaR: Double, baseEquity: Double) {
             guard deltaR.isFinite, baseEquity.isFinite, baseEquity > 0.0, equity > 0.0 else { return }
@@ -194,6 +337,7 @@ public enum WalkForwardReplayEngine {
         ) -> SignalOutcomeRecord {
             let sig = pos.signal
             let prob = min(0.99, max(0.01, sig.confidencePercent / 100.0))
+            recordTradeSummary(for: pos, status: status, rMultiple: rMultiple, resolvedAt: resolvedAt)
             return SignalOutcomeRecord(
                 signalId: sig.id,
                 symbol: sig.symbol,
@@ -484,6 +628,15 @@ public enum WalkForwardReplayEngine {
                 activePositions = nextPositions
             }
 
+            // Record causal equity point on bar `t` right after bar exits have been realized
+            let bhEquity = startPrice > 0 ? (100.0 * bar.close / startPrice) : 100.0
+            rawEquityPoints.append(ReplayEquityPoint(
+                barIndex: t,
+                epochSeconds: nowEpoch,
+                strategyEquity: equity,
+                buyAndHoldEquity: bhEquity
+            ))
+
             // 2. Causally advance tracked traps on newly closed `bar` via TrapEvaluationHelper
             if !pendingTraps.isEmpty {
                 var remainingTraps: [TrackedReplayTrap] = []
@@ -657,6 +810,51 @@ public enum WalkForwardReplayEngine {
             : nil
         let summary = PassiveOutcomeEvaluator.summarize(records: outcomes, trapStats: trapStats)
 
+        let downsampledCurve = downsampleEquityCurve(rawEquityPoints, maxPoints: 250)
+
+        let resolvedFilled = outcomes.filter {
+            $0.status == .hitTP1 || $0.status == .hitTP2 || $0.status == .hitSL
+        }
+        let rs = resolvedFilled.map(\.rMultiple).filter(\.isFinite)
+        let grossProfit = rs.reduce(0.0) { $0 + max(0.0, $1) }
+        let grossLoss = rs.reduce(0.0) { $0 + max(0.0, -$1) }
+        let profitFactor: Double? = (grossLoss > 1e-9) ? (grossProfit / grossLoss) : nil
+
+        let sharpeRatio: Double?
+        let sortinoRatio: Double?
+        if rs.count >= 2 {
+            let n = Double(rs.count)
+            let meanR = rs.reduce(0.0, +) / n
+            let sampleVar = rs.reduce(0.0) { $0 + ($1 - meanR) * ($1 - meanR) } / Double(rs.count - 1)
+            let stdR = sqrt(max(0.0, sampleVar))
+            sharpeRatio = (stdR > 1e-9 && (meanR / stdR).isFinite) ? (meanR / stdR) : nil
+
+            let downsideSq = rs.reduce(0.0) { acc, r in
+                let d = min(0.0, r)
+                return acc + d * d
+            }
+            let downsideDev = sqrt(max(0.0, downsideSq / n))
+            sortinoRatio = (downsideDev > 1e-9 && (meanR / downsideDev).isFinite) ? (meanR / downsideDev) : nil
+        } else {
+            sharpeRatio = nil
+            sortinoRatio = nil
+        }
+
+        let fillRatePercent: Double?
+        if !outcomes.isEmpty {
+            let filledCount = outcomes.filter { rec in
+                rec.filledAtEpochSeconds != nil
+                    || rec.status == .hitTP1
+                    || rec.status == .hitTP2
+                    || rec.status == .hitSL
+                    || rec.status == .open
+                    || rec.status == .expired
+            }.count
+            fillRatePercent = (Double(filledCount) / Double(outcomes.count)) * 100.0
+        } else {
+            fillRatePercent = nil
+        }
+
         return WalkForwardReplayReport(
             symbol: asset.symbol,
             timeframe: timeframe,
@@ -667,7 +865,54 @@ public enum WalkForwardReplayEngine {
             buyAndHoldReturnPercent: buyAndHoldPct,
             maxDrawdownPercent: maxDrawdown,
             calibration: summary,
-            roundTripCostBps: costBps
+            roundTripCostBps: costBps,
+            equityCurve: downsampledCurve,
+            trades: tradeSummaries,
+            profitFactor: profitFactor,
+            sharpeRatio: sharpeRatio,
+            sortinoRatio: sortinoRatio,
+            fillRatePercent: fillRatePercent
         )
+    }
+
+    /// Downsamples an equity curve to at most `maxPoints` (250) while strictly preserving
+    /// the first point, the last point, and realized equity-change (exit) inflections.
+    private static func downsampleEquityCurve(
+        _ points: [ReplayEquityPoint],
+        maxPoints: Int
+    ) -> [ReplayEquityPoint] {
+        guard maxPoints >= 2, points.count > maxPoints else { return points }
+
+        var mustKeep = Set<Int>([0, points.count - 1])
+        var changeIndices: [Int] = []
+        for i in 1..<(points.count - 1) {
+            if abs(points[i].strategyEquity - points[i - 1].strategyEquity) > 1e-9 {
+                changeIndices.append(i)
+            }
+        }
+
+        let interiorBudget = maxPoints - 2
+        if changeIndices.count <= interiorBudget {
+            for idx in changeIndices {
+                mustKeep.insert(idx)
+            }
+            let remaining = maxPoints - mustKeep.count
+            if remaining > 0 {
+                let strideStep = Double(points.count - 1) / Double(remaining + 1)
+                for k in 1...remaining {
+                    let candidate = min(points.count - 2, max(1, Int((Double(k) * strideStep).rounded())))
+                    mustKeep.insert(candidate)
+                }
+            }
+        } else {
+            // More equity-change bars than budget: keep evenly spaced change inflections + first/last
+            let step = Double(changeIndices.count - 1) / Double(max(1, interiorBudget - 1))
+            for k in 0..<interiorBudget {
+                let pos = min(changeIndices.count - 1, Int((Double(k) * step).rounded()))
+                mustKeep.insert(changeIndices[pos])
+            }
+        }
+
+        return mustKeep.sorted().prefix(maxPoints).map { points[$0] }
     }
 }

@@ -237,6 +237,12 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
     public let isDark: Bool
     public let resetTrigger: Int
     public let showMovingAverages: Bool
+    public let showRiskRewardZones: Bool
+    public let showKillzoneBands: Bool
+    @Binding public var isRulerModeActive: Bool
+    public let viewportJumpRequest: ChartViewportJumpRequest?
+    public let isReplayMode: Bool
+    public let onReturnToSetup: (() -> Void)?
     public let focusedStrategyEvidence: StrategyChartEvidence?
     public let use24HourTime: Bool
     public let useUTCTimeZone: Bool
@@ -271,6 +277,9 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
 
     @State private var inspectedBarIndex: Int? = nil
     @State private var isCrosshairActive: Bool = false
+    @State private var rulerPointA: ChartRulerPoint? = nil
+    @State private var rulerPointB: ChartRulerPoint? = nil
+    @State private var handledJumpRequestID: UUID? = nil
     @State private var inertia = SwiftTVInertiaController()
 
     private static let posixLocale = Locale(identifier: "en_US_POSIX")
@@ -312,6 +321,12 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
         isDark: Bool,
         resetTrigger: Int = 0,
         showMovingAverages: Bool = true,
+        showRiskRewardZones: Bool = true,
+        showKillzoneBands: Bool = false,
+        isRulerModeActive: Binding<Bool> = .constant(false),
+        viewportJumpRequest: ChartViewportJumpRequest? = nil,
+        isReplayMode: Bool = false,
+        onReturnToSetup: (() -> Void)? = nil,
         focusedStrategyEvidence: StrategyChartEvidence? = nil,
         use24HourTime: Bool = true,
         useUTCTimeZone: Bool = true,
@@ -329,6 +344,12 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
         self.isDark = isDark
         self.resetTrigger = resetTrigger
         self.showMovingAverages = showMovingAverages
+        self.showRiskRewardZones = showRiskRewardZones
+        self.showKillzoneBands = showKillzoneBands
+        self._isRulerModeActive = isRulerModeActive
+        self.viewportJumpRequest = viewportJumpRequest
+        self.isReplayMode = isReplayMode
+        self.onReturnToSetup = onReturnToSetup
         self.focusedStrategyEvidence = focusedStrategyEvidence
         self.use24HourTime = use24HourTime
         self.useUTCTimeZone = useUTCTimeZone
@@ -603,7 +624,9 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
                 gestureOverlay(frame: frame)
                 strategyInfoButtonOverlay(frame: frame)
                 offScreenStrategyEdgePillOverlay(frame: frame)
-                latestAutoFitButtonOverlay(frame: frame)
+                rulerHUDOverlay(frame: frame)
+                barCloseCountdownOverlay(frame: frame)
+                bottomTrailingControlsOverlay(frame: frame)
             }
         }
         .background(theme.chart.background.color)
@@ -636,11 +659,31 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
                     if let idx = inspectedBarIndex {
                         inspectedBarIndex = min(max(newCount - 1, 0), idx + prepended)
                     }
+                    if let ptA = rulerPointA {
+                        rulerPointA = ChartRulerPoint(
+                            barIndex: min(max(newCount - 1, 0), ptA.barIndex + prepended),
+                            epochSeconds: ptA.epochSeconds,
+                            price: ptA.price
+                        )
+                    }
+                    if let ptB = rulerPointB {
+                        rulerPointB = ChartRulerPoint(
+                            barIndex: min(max(newCount - 1, 0), ptB.barIndex + prepended),
+                            epochSeconds: ptB.epochSeconds,
+                            price: ptB.price
+                        )
+                    }
                 } else {
                     viewport = viewport.synced(forTotalBars: newCount)
                 }
             } else {
                 viewport = viewport.synced(forTotalBars: newCount)
+            }
+
+            if let pendingJump = viewportJumpRequest,
+               handledJumpRequestID != pendingJump.id,
+               !currentBars.isEmpty {
+                applyViewportJump(pendingJump, bars: currentBars)
             }
         }
         .onChange(of: resetTrigger) { _, _ in
@@ -651,6 +694,25 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
         }
         .onChange(of: timeframe) { _, _ in
             resetViewport(bars: allBars)
+        }
+        .onChange(of: isRulerModeActive) { _, isActive in
+            if isActive {
+                isCrosshairActive = false
+                inspectedBarIndex = nil
+                onCrosshairChange(nil)
+            } else {
+                rulerPointA = nil
+                rulerPointB = nil
+            }
+        }
+        .onChange(of: viewportJumpRequest?.id) { _, _ in
+            guard let req = viewportJumpRequest else { return }
+            applyViewportJump(req, bars: allBars)
+        }
+        .onAppear {
+            if let req = viewportJumpRequest, handledJumpRequestID != req.id {
+                applyViewportJump(req, bars: allBars)
+            }
         }
         .onChange(of: focusedStrategyEvidence?.id) { _, _ in
             guard let ev = focusedStrategyEvidence else { return }
@@ -816,6 +878,19 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
             },
             onPlotTap: { loc in
                 guard !frame.bars.isEmpty else { return }
+                if isRulerModeActive {
+                    if let point = makeRulerPoint(at: loc, frame: frame) {
+                        if rulerPointA == nil || rulerPointB != nil {
+                            rulerPointA = point
+                            rulerPointB = nil
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        } else {
+                            rulerPointB = point
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        }
+                    }
+                    return
+                }
                 if let ev = focusedStrategyEvidence,
                    let aGeo = frame.anchorGeo,
                    aGeo.combinedTapRect.contains(loc) {
@@ -834,7 +909,21 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
             },
             onAxisDoubleTap: {
                 restoreAutoFitY(withHaptic: true)
-            }
+            },
+            onTwoFingerTap: isRulerModeActive ? { p0, p1 in
+                guard !frame.bars.isEmpty,
+                      let ptA = makeRulerPoint(at: p0, frame: frame),
+                      let ptB = makeRulerPoint(at: p1, frame: frame)
+                else { return }
+                if ptA.barIndex <= ptB.barIndex {
+                    rulerPointA = ptA
+                    rulerPointB = ptB
+                } else {
+                    rulerPointA = ptB
+                    rulerPointB = ptA
+                }
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            } : nil
         )
         .frame(width: frame.canvasSize.width, height: frame.canvasSize.height)
     }
@@ -911,27 +1000,188 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
     }
 
     @ViewBuilder
-    private func latestAutoFitButtonOverlay(frame: ChartFrameMetrics) -> some View {
-        if !frame.viewport.isAnchoredAtLatest || !isAutoFitY {
-            let buttonLabel = frame.viewport.isAnchoredAtLatest ? "Auto-Fit" : "Latest"
-            Button {
-                snapToLatestAndAutoFit(totalBars: frame.total)
-            } label: {
-                HStack(spacing: DesignTokens.Spacing.xxs) {
-                    Text(buttonLabel)
-                        .font(.caption2.weight(.bold))
-                    Image(systemName: frame.viewport.isAnchoredAtLatest ? "arrow.up.and.down.text.horizontal" : "arrow.right.to.line")
-                        .font(.caption2.weight(.bold))
+    private func rulerHUDOverlay(frame: ChartFrameMetrics) -> some View {
+        if isRulerModeActive {
+            let measurement: ChartRulerMeasurement? = {
+                guard let a = rulerPointA, let b = rulerPointB else { return nil }
+                return ChartRulerMeasurement(start: a, end: b)
+            }()
+            let tone: Color = {
+                guard let m = measurement else { return theme.accent }
+                return m.priceDelta >= 0 ? theme.positive : theme.negative
+            }()
+
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                Group {
+                    if let m = measurement {
+                        let isUp = m.priceDelta >= 0
+                        let sign = isUp ? "+" : "-"
+                        let deltaFormatted = "\(sign)\(pricePrecision.format(abs(m.priceDelta)))"
+                        let pctFormatted = String(format: "%+.2f%%", m.percentDelta)
+                        let rText: String? = m.rMultiple(
+                            entryPrice: overlayModel.entryPrice,
+                            stopLoss: overlayModel.stopLoss,
+                            direction: overlayModel.direction
+                        ).map { String(format: "%+.2fR", $0) }
+
+                        HStack(spacing: DesignTokens.Spacing.xs) {
+                            Image(systemName: isUp ? "arrow.up.right" : "arrow.down.right")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(tone)
+                                .accessibilityHidden(true)
+                            Text(deltaFormatted)
+                                .font(DesignTokens.Typography.compactValue.weight(.bold))
+                                .foregroundStyle(tone)
+                            Text("(\(pctFormatted))")
+                                .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                                .foregroundStyle(theme.textPrimary)
+                            Text("·")
+                                .font(.caption2)
+                                .foregroundStyle(theme.textTertiary)
+                                .accessibilityHidden(true)
+                            Text("\(m.barCount) \(m.barCount == 1 ? "bar" : "bars")")
+                                .font(DesignTokens.Typography.compactValue)
+                                .foregroundStyle(theme.textSecondary)
+                            if let rText {
+                                Text("·")
+                                    .font(.caption2)
+                                    .foregroundStyle(theme.textTertiary)
+                                    .accessibilityHidden(true)
+                                Text(rText)
+                                    .font(DesignTokens.Typography.compactValue.weight(.bold))
+                                    .foregroundStyle(theme.accent)
+                            }
+                        }
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .accessibilityElement(children: .combine)
+                    } else if let a = rulerPointA {
+                        HStack(spacing: DesignTokens.Spacing.xxs) {
+                            Image(systemName: "ruler")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(theme.accent)
+                                .accessibilityHidden(true)
+                            Text("A \(pricePrecision.format(a.price)) · Tap point B")
+                                .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                                .foregroundStyle(theme.textPrimary)
+                                .lineLimit(1)
+                        }
+                    } else {
+                        HStack(spacing: DesignTokens.Spacing.xxs) {
+                            Image(systemName: "ruler")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(theme.accent)
+                                .accessibilityHidden(true)
+                            Text("Ruler · Tap A then B (or 2-finger tap)")
+                                .font(DesignTokens.Typography.caption.weight(.semibold))
+                                .foregroundStyle(theme.textPrimary)
+                                .lineLimit(1)
+                        }
+                    }
                 }
-                .foregroundStyle(theme.textPrimary)
                 .padding(.horizontal, DesignTokens.Spacing.md)
+                .padding(.vertical, DesignTokens.Spacing.xs)
                 .frame(minHeight: DesignTokens.Spacing.controlVisualHeight)
-                .liquidGlassControl(.regular, in: Capsule(), interactive: true, tint: theme.accent)
-                .frame(minWidth: DesignTokens.Spacing.minHitTarget, minHeight: DesignTokens.Spacing.minHitTarget)
-                .contentShape(Rectangle())
+                .liquidGlassControl(.regular, in: Capsule(), interactive: false, tint: tone)
+
+                Button {
+                    if rulerPointA != nil || rulerPointB != nil {
+                        rulerPointA = nil
+                        rulerPointB = nil
+                    } else {
+                        isRulerModeActive = false
+                    }
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                } label: {
+                    Image(systemName: (rulerPointA != nil || rulerPointB != nil) ? "arrow.counterclockwise" : "xmark")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(theme.textPrimary)
+                        .frame(width: DesignTokens.Spacing.controlVisualHeight, height: DesignTokens.Spacing.controlVisualHeight)
+                        .liquidGlassControl(.regular, in: Circle(), interactive: true, tint: tone)
+                        .minimumHitTarget()
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel((rulerPointA != nil || rulerPointB != nil) ? "Clear ruler points" : "Close ruler")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(frame.viewport.isAnchoredAtLatest ? "Restore vertical auto-fit" : "Jump to latest candle and auto-fit")
+            .frame(maxWidth: max(160, frame.plotWidth - DesignTokens.Spacing.md), alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .padding(.top, DesignTokens.Spacing.xs)
+            .padding(.leading, DesignTokens.Spacing.xs)
+        }
+    }
+
+    @ViewBuilder
+    private func barCloseCountdownOverlay(frame: ChartFrameMetrics) -> some View {
+        if !isReplayMode && !frame.bars.isEmpty {
+            ChartBarCloseCountdownPill(
+                symbol: overlayModel.symbol,
+                marketClass: overlayModel.marketClass,
+                timeframe: timeframe,
+                formingCloseEpochSeconds: formingCandle?.closeTimeEpochSeconds
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+            .padding(.leading, DesignTokens.Spacing.xs)
+            .padding(.bottom, frame.xAxisHeight + DesignTokens.Spacing.xs)
+        }
+    }
+
+    @ViewBuilder
+    private func bottomTrailingControlsOverlay(frame: ChartFrameMetrics) -> some View {
+        let entryBarIndex: Int? = overlayModel.entryTimestamp.flatMap {
+            resolveBarIndex(forEpoch: $0, in: frame.bars)
+        }
+        let showReturnToSetup = (entryBarIndex != nil && !frame.visibleRange.contains(entryBarIndex!))
+        let showLatestOrAutoFit = (!frame.viewport.isAnchoredAtLatest || !isAutoFitY)
+
+        if showReturnToSetup || showLatestOrAutoFit {
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                if showReturnToSetup, let targetIdx = entryBarIndex {
+                    Button {
+                        if let onReturnToSetup {
+                            onReturnToSetup()
+                        }
+                        jumpToBarIndex(targetIdx, totalBars: frame.total, focusPriceRange: nil)
+                    } label: {
+                        HStack(spacing: DesignTokens.Spacing.xxs) {
+                            Image(systemName: "bookmark.fill")
+                                .font(.caption2.weight(.bold))
+                            Text("Return to Setup")
+                                .font(.caption2.weight(.bold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(theme.textPrimary)
+                        .padding(.horizontal, DesignTokens.Spacing.md)
+                        .frame(minHeight: DesignTokens.Spacing.controlVisualHeight)
+                        .liquidGlassControl(.regular, in: Capsule(), interactive: true, tint: theme.accent)
+                        .frame(minWidth: DesignTokens.Spacing.minHitTarget, minHeight: DesignTokens.Spacing.minHitTarget)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Return to setup candle")
+                }
+
+                if showLatestOrAutoFit {
+                    let buttonLabel = frame.viewport.isAnchoredAtLatest ? "Auto-Fit" : "Latest"
+                    Button {
+                        snapToLatestAndAutoFit(totalBars: frame.total)
+                    } label: {
+                        HStack(spacing: DesignTokens.Spacing.xxs) {
+                            Text(buttonLabel)
+                                .font(.caption2.weight(.bold))
+                            Image(systemName: frame.viewport.isAnchoredAtLatest ? "arrow.up.and.down.text.horizontal" : "arrow.right.to.line")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .foregroundStyle(theme.textPrimary)
+                        .padding(.horizontal, DesignTokens.Spacing.md)
+                        .frame(minHeight: DesignTokens.Spacing.controlVisualHeight)
+                        .liquidGlassControl(.regular, in: Capsule(), interactive: true, tint: theme.accent)
+                        .frame(minWidth: DesignTokens.Spacing.minHitTarget, minHeight: DesignTokens.Spacing.minHitTarget)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(frame.viewport.isAnchoredAtLatest ? "Restore vertical auto-fit" : "Jump to latest candle and auto-fit")
+                }
+            }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
             .padding(.trailing, frame.axisWidth + DesignTokens.Spacing.xs)
             .padding(.bottom, frame.xAxisHeight + DesignTokens.Spacing.xxs)
@@ -957,11 +1207,18 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
         let placementByID = Dictionary(uniqueKeysWithValues: pillPlacements.map { ($0.id, $0) })
 
         drawGridAndAxes(context: &context, size: size, frame: frame, pillPlacements: pillPlacements)
+        if showKillzoneBands && timeframe != .d1 {
+            drawKillzoneBands(context: &context, frame: frame)
+        }
+        if showRiskRewardZones {
+            drawRiskRewardZones(context: &context, frame: frame)
+        }
         let causalBadges = drawZonesAndStrategyColumns(context: &context, frame: frame)
         drawCandlesAndVolume(context: &context, frame: frame, causalBadges: causalBadges)
         drawMovingAveragesAndStrategyLines(context: &context, frame: frame)
         drawLevelLinesAndPills(context: &context, frame: frame, levelLines: levelLines, placementByID: placementByID)
         drawStrategyAnchorAndMarkers(context: &context, frame: frame)
+        drawRulerOverlay(context: &context, frame: frame)
         drawCrosshair(context: &context, frame: frame)
     }
 
@@ -1159,20 +1416,195 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
         }
     }
 
+    private func killzoneVisual(for session: KillzoneSession) -> (label: String, color: Color)? {
+        switch session {
+        case .london: return ("LDN", theme.accent)
+        case .newYork: return ("NY", theme.neutralAccent)
+        case .londonClose: return ("LC", theme.warning)
+        case .asian: return ("ASIA", theme.textTertiary)
+        case .nyOpen: return ("OPEN", theme.accent)
+        case .usLunch: return ("LUNCH", theme.textTertiary)
+        case .usRTH: return ("RTH", theme.neutralAccent)
+        case .cryptoFunding: return ("FUND", theme.warning)
+        case .offSession: return nil
+        }
+    }
+
+    private func drawKillzoneBands(context: inout GraphicsContext, frame: ChartFrameMetrics) {
+        let visible = frame.prepared.visibleBars
+        guard !visible.isEmpty else { return }
+        let assetDesc = WatchlistDefaults.descriptor(for: overlayModel.symbol)
+        let bandAlpha: Double = theme.increaseContrast ? 0.08 : 0.045
+        let halfStep = frame.stepX * 0.5
+
+        var runSession: KillzoneSession? = nil
+        var runStartGlobal: Int = 0
+        var runEndGlobal: Int = 0
+
+        func flushBand() {
+            guard let session = runSession, let visual = killzoneVisual(for: session) else { return }
+            let xStart = max(0.0, min(frame.plotWidth, frame.xForBar(runStartGlobal) - halfStep))
+            let xEnd = max(0.0, min(frame.plotWidth, frame.xForBar(runEndGlobal) + halfStep))
+            let width = xEnd - xStart
+            guard width >= 1.5 else { return }
+
+            let bandRect = CGRect(x: xStart, y: 0, width: width, height: frame.pricePlotHeight)
+            context.fill(Path(bandRect), with: .color(visual.color.opacity(bandAlpha)))
+
+            if width >= 26.0 {
+                let microText = Text(visual.label)
+                    .font(.system(size: 7.5, weight: .semibold))
+                    .foregroundStyle(visual.color.opacity(theme.increaseContrast ? 0.85 : 0.65))
+                context.draw(microText, at: CGPoint(x: xStart + width * 0.5, y: 8.0), anchor: .center)
+            }
+        }
+
+        for (localIdx, bar) in visible.enumerated() {
+            let globalIdx = frame.prepared.startIndex + localIdx
+            let kz: KillzoneSession
+            if let assetDesc {
+                kz = SessionCalendar.killzone(for: assetDesc, candle: bar)
+            } else {
+                kz = SessionCalendar.killzone(for: overlayModel.marketClass, candle: bar)
+            }
+            if kz == .offSession {
+                flushBand()
+                runSession = nil
+            } else if runSession == kz {
+                runEndGlobal = globalIdx
+            } else {
+                flushBand()
+                runSession = kz
+                runStartGlobal = globalIdx
+                runEndGlobal = globalIdx
+            }
+        }
+        flushBand()
+    }
+
+    private func drawRiskRewardZones(context: inout GraphicsContext, frame: ChartFrameMetrics) {
+        guard let entry = overlayModel.entryPrice, entry.isFinite, entry > 0 else { return }
+        let spotlightDim: Double = (focusedStrategyEvidence != nil) ? 0.45 : 1.0
+
+        let zoneMinX: CGFloat = {
+            if let entryTS = overlayModel.entryTimestamp,
+               let entryIdx = resolveBarIndex(forEpoch: entryTS, in: frame.bars) {
+                let rawX = frame.xForBar(entryIdx) - frame.stepX * 0.5
+                return max(0.0, min(frame.plotWidth, rawX))
+            }
+            return 0.0
+        }()
+        let zoneWidth = frame.plotWidth - zoneMinX
+        guard zoneWidth > 2.0 else { return }
+
+        func drawShadedBand(
+            from priceA: Double,
+            to priceB: Double,
+            color: Color,
+            standardAlpha: Double,
+            highContrastAlpha: Double
+        ) {
+            guard priceA.isFinite, priceB.isFinite, priceA > 0, priceB > 0 else { return }
+            let loP = min(priceA, priceB)
+            let hiP = max(priceA, priceB)
+            guard hiP >= frame.lowBound && loP <= frame.highBound else { return }
+
+            let yTop = max(0.0, min(frame.pricePlotHeight, frame.yFor(hiP)))
+            let yBot = max(0.0, min(frame.pricePlotHeight, frame.yFor(loP)))
+            let h = abs(yBot - yTop)
+            guard h >= 1.0 else { return }
+
+            let rect = CGRect(x: zoneMinX, y: min(yTop, yBot), width: zoneWidth, height: h)
+            let alpha = (theme.increaseContrast ? highContrastAlpha : standardAlpha) * spotlightDim
+            let path = Path(rect)
+            context.fill(path, with: .color(color.opacity(alpha)))
+            if theme.increaseContrast {
+                context.stroke(path, with: .color(color.opacity(0.42 * spotlightDim)), lineWidth: 0.75)
+            }
+        }
+
+        if let sl = overlayModel.stopLoss {
+            drawShadedBand(
+                from: entry,
+                to: sl,
+                color: theme.chart.stopLoss.color,
+                standardAlpha: 0.09,
+                highContrastAlpha: 0.14
+            )
+        }
+        if let tp1 = overlayModel.takeProfit1 {
+            drawShadedBand(
+                from: entry,
+                to: tp1,
+                color: theme.chart.tp1.color,
+                standardAlpha: 0.09,
+                highContrastAlpha: 0.14
+            )
+            if overlayModel.isTP2Enabled, let tp2 = overlayModel.takeProfit2 {
+                drawShadedBand(
+                    from: tp1,
+                    to: tp2,
+                    color: theme.chart.tp2.color,
+                    standardAlpha: 0.05,
+                    highContrastAlpha: 0.08
+                )
+            }
+        }
+    }
+
     private func drawZonesAndStrategyColumns(
         context: inout GraphicsContext,
         frame: ChartFrameMetrics
     ) -> [Int: (badge: Int, color: Color)] {
         let isSpotlightActive = (focusedStrategyEvidence != nil)
         let baseZoneOpacityScale = isSpotlightActive ? 0.35 : 1.0
-        for zone in overlayModel.zones.prefix(3) {
+        let fvgAndOBZones = overlayModel.zones.filter { $0.kind != .liquidityLevel }
+        for zone in fvgAndOBZones.prefix(3) {
             guard zone.top >= frame.lowBound && zone.bottom <= frame.highBound else { continue }
+            let xStart: CGFloat = {
+                if let epoch = zone.startEpochSeconds,
+                   let idx = resolveBarIndex(forEpoch: epoch, in: frame.bars) {
+                    return max(0, min(frame.plotWidth, frame.xForBar(idx) - frame.stepX * 0.5))
+                }
+                return 0
+            }()
+            let w = frame.plotWidth - xStart
+            guard w > 2 else { continue }
             let yTop = max(0, min(frame.pricePlotHeight, frame.yFor(zone.top)))
             let yBot = max(0, min(frame.pricePlotHeight, frame.yFor(zone.bottom)))
-            let rect = CGRect(x: 0, y: min(yTop, yBot), width: frame.plotWidth, height: max(2, abs(yBot - yTop)))
+            let rect = CGRect(x: xStart, y: min(yTop, yBot), width: w, height: max(2, abs(yBot - yTop)))
             let fillColor: Color = (zone.direction == .long ? theme.chart.bullCandle.color : theme.chart.bearCandle.color)
                 .opacity((zone.kind == .orderBlock ? 0.14 : 0.08) * baseZoneOpacityScale)
             context.fill(Path(rect), with: .color(fillColor))
+        }
+
+        // Causal Liquidity Pool levels (PDH/PDL, Asia/London H/L, EQH/EQL)
+        for pool in overlayModel.liquidityPoolZones.prefix(4) {
+            let midPrice = (pool.top + pool.bottom) * 0.5
+            guard midPrice >= frame.lowBound && midPrice <= frame.highBound else { continue }
+            let xStart: CGFloat = {
+                if let epoch = pool.startEpochSeconds,
+                   let idx = resolveBarIndex(forEpoch: epoch, in: frame.bars) {
+                    return max(0, min(frame.plotWidth, frame.xForBar(idx)))
+                }
+                return 0
+            }()
+            guard frame.plotWidth - xStart > 12 else { continue }
+            let y = max(4, min(frame.pricePlotHeight - 4, frame.yFor(midPrice)))
+            let poolColor = (pool.direction == .long ? theme.chart.bullCandle.color : theme.chart.bearCandle.color)
+                .opacity(0.68 * baseZoneOpacityScale)
+            var line = Path()
+            line.move(to: CGPoint(x: xStart, y: y))
+            line.addLine(to: CGPoint(x: frame.plotWidth, y: y))
+            context.stroke(
+                line,
+                with: .color(poolColor),
+                style: StrokeStyle(lineWidth: 0.9, dash: [3, 3])
+            )
+            let tag = Text(pool.label)
+                .font(.system(size: 7.5, weight: .semibold))
+                .foregroundStyle(poolColor)
+            context.draw(tag, at: CGPoint(x: min(frame.plotWidth - 28, xStart + 4), y: max(8, y - 6)), anchor: .leading)
         }
 
         var causalBadgesByBarIndex: [Int: (badge: Int, color: Color)] = [:]
@@ -1558,6 +1990,65 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
         }
     }
 
+    private func drawRulerOverlay(context: inout GraphicsContext, frame: ChartFrameMetrics) {
+        guard isRulerModeActive, let ptA = rulerPointA else { return }
+        let xA = max(0.0, min(frame.plotWidth, frame.xForBar(ptA.barIndex)))
+        let yA = max(0.0, min(frame.pricePlotHeight, frame.yFor(ptA.price)))
+
+        if let ptB = rulerPointB {
+            let xB = max(0.0, min(frame.plotWidth, frame.xForBar(ptB.barIndex)))
+            let yB = max(0.0, min(frame.pricePlotHeight, frame.yFor(ptB.price)))
+            let isUp = ptB.price >= ptA.price
+            let tone = isUp ? theme.positive : theme.negative
+
+            let rect = CGRect(
+                x: min(xA, xB),
+                y: min(yA, yB),
+                width: max(2.0, abs(xB - xA)),
+                height: max(2.0, abs(yB - yA))
+            )
+            context.fill(Path(rect), with: .color(tone.opacity(theme.increaseContrast ? 0.18 : 0.12)))
+            context.stroke(Path(rect), with: .color(tone.opacity(0.85)), lineWidth: 1.15)
+
+            var diagonal = Path()
+            diagonal.move(to: CGPoint(x: xA, y: yA))
+            diagonal.addLine(to: CGPoint(x: xB, y: yB))
+            context.stroke(
+                diagonal,
+                with: .color(tone.opacity(0.95)),
+                style: StrokeStyle(lineWidth: 1.25, dash: [4, 3])
+            )
+
+            for pt in [CGPoint(x: xA, y: yA), CGPoint(x: xB, y: yB)] {
+                let dot = CGRect(x: pt.x - 4.0, y: pt.y - 4.0, width: 8.0, height: 8.0)
+                context.fill(Path(ellipseIn: dot), with: .color(tone))
+                context.stroke(Path(ellipseIn: dot), with: .color(theme.surface), lineWidth: 1.0)
+            }
+        } else {
+            var vGuide = Path()
+            vGuide.move(to: CGPoint(x: xA, y: 0))
+            vGuide.addLine(to: CGPoint(x: xA, y: frame.pricePlotHeight))
+            context.stroke(
+                vGuide,
+                with: .color(theme.accent.opacity(0.55)),
+                style: StrokeStyle(lineWidth: 0.9, dash: [3, 3])
+            )
+
+            var hGuide = Path()
+            hGuide.move(to: CGPoint(x: 0, y: yA))
+            hGuide.addLine(to: CGPoint(x: frame.plotWidth, y: yA))
+            context.stroke(
+                hGuide,
+                with: .color(theme.accent.opacity(0.55)),
+                style: StrokeStyle(lineWidth: 0.9, dash: [3, 3])
+            )
+
+            let dot = CGRect(x: xA - 4.5, y: yA - 4.5, width: 9.0, height: 9.0)
+            context.fill(Path(ellipseIn: dot), with: .color(theme.accent))
+            context.stroke(Path(ellipseIn: dot), with: .color(theme.surface), lineWidth: 1.2)
+        }
+    }
+
     private func drawCrosshair(context: inout GraphicsContext, frame: ChartFrameMetrics) {
         guard let idx = inspectedBarIndex, idx >= 0, idx < frame.total, frame.visibleRange.contains(idx) else { return }
         let bar = frame.bars[idx]
@@ -1575,7 +2066,70 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
         context.stroke(hLine, with: .color(theme.textSecondary.opacity(0.7)), style: StrokeStyle(lineWidth: 0.75, dash: [3, 3]))
     }
 
-    // MARK: - Viewport Actions
+    // MARK: - Viewport & Ruler Actions
+
+    private func makeRulerPoint(at location: CGPoint, frame: ChartFrameMetrics) -> ChartRulerPoint? {
+        guard !frame.bars.isEmpty, frame.plotWidth > 1, frame.pricePlotHeight > 1 else { return nil }
+        let clampedX = max(0.0, min(frame.plotWidth, location.x))
+        let clampedY = max(0.0, min(frame.pricePlotHeight, location.y))
+        guard let idx = frame.viewport.barIndex(
+            atX: Double(clampedX),
+            plotWidth: Double(frame.plotWidth),
+            totalBars: frame.total
+        ) else { return nil }
+        let norm = 1.0 - Double(clampedY / frame.pricePlotHeight)
+        let price = frame.lowBound + norm * frame.totalRange
+        guard price.isFinite, price > 0 else { return nil }
+        return ChartRulerPoint(
+            barIndex: idx,
+            epochSeconds: frame.bars[idx].openTimeEpochSeconds,
+            price: price
+        )
+    }
+
+    private func applyViewportJump(_ request: ChartViewportJumpRequest, bars: [Candle]) {
+        guard !bars.isEmpty else { return }
+        guard let targetIdx = resolveBarIndex(forEpoch: request.targetEpochSeconds, in: bars) else { return }
+        handledJumpRequestID = request.id
+        jumpToBarIndex(targetIdx, totalBars: bars.count, focusPriceRange: request.focusPriceRange)
+    }
+
+    private func jumpToBarIndex(
+        _ targetIdx: Int,
+        totalBars: Int,
+        focusPriceRange: ClosedRange<Double>?
+    ) {
+        guard totalBars > 0 else { return }
+        inertia.stop()
+        let vis = viewport.visibleBars
+        let maxRight = NativeChartHorizontalViewport.latestRightEdge(totalBars: totalBars, visibleBars: vis)
+        let minRight = NativeChartHorizontalViewport.minRightEdge(totalBars: totalBars, visibleBars: vis)
+        let proposedRight = Double(targetIdx) + 0.5 + vis * 0.5
+        let clampedRight = min(maxRight, max(minRight, proposedRight))
+        let anchored = (maxRight - clampedRight) <= 0.35
+        viewport = NativeChartHorizontalViewport(
+            visibleBars: vis,
+            rightEdgeIndex: anchored ? maxRight : clampedRight,
+            isAnchoredAtLatest: anchored
+        )
+        if let range = focusPriceRange,
+           range.lowerBound.isFinite,
+           range.upperBound.isFinite,
+           range.lowerBound > 0,
+           range.upperBound > range.lowerBound {
+            let span = range.upperBound - range.lowerBound
+            let pad = max(span * 0.14, range.lowerBound * 0.001)
+            let floorLow = max(Double.leastNormalMagnitude, range.lowerBound * 0.005)
+            isAutoFitY = false
+            manualLowBound = max(floorLow, range.lowerBound - pad)
+            manualHighBound = range.upperBound + pad
+        } else {
+            isAutoFitY = true
+            manualLowBound = nil
+            manualHighBound = nil
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
 
     private func resetViewport(bars: [Candle]) {
         let totalBars = bars.count
@@ -1596,6 +2150,8 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
         pinchStartViewport = nil
         inspectedBarIndex = nil
         isCrosshairActive = false
+        rulerPointA = nil
+        rulerPointB = nil
         onCrosshairChange(nil)
     }
 
@@ -1660,3 +2216,98 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
         }
     }
 }
+
+// MARK: - Isolated Battery-Safe Bar-Close Countdown Leaf (Zero TimelineView When Closed)
+
+private struct ChartBarCloseCountdownPill: View {
+    let symbol: String
+    let marketClass: MarketClass
+    let timeframe: Timeframe
+    let formingCloseEpochSeconds: TimeInterval?
+
+    @Environment(\.designTheme) private var theme
+
+    private func sessionIsOpen(at epochSeconds: TimeInterval) -> Bool {
+        if let asset = WatchlistDefaults.descriptor(for: symbol) {
+            return SessionCalendar.sessionStatus(asset: asset, at: epochSeconds).isOpen
+        }
+        return SessionCalendar.sessionStatus(marketClass: marketClass, at: epochSeconds).isOpen
+    }
+
+    var body: some View {
+        let initialNow = Date().timeIntervalSince1970
+        if sessionIsOpen(at: initialNow) {
+            TimelineView(.periodic(from: .now, by: 15)) { context in
+                pillBody(nowEpoch: context.date.timeIntervalSince1970)
+            }
+        } else {
+            staticClosedPill
+        }
+    }
+
+    @ViewBuilder
+    private func pillBody(nowEpoch: TimeInterval) -> some View {
+        if !sessionIsOpen(at: nowEpoch) {
+            staticClosedPill
+        } else {
+            let remaining = remainingBarCloseSeconds(nowEpoch: nowEpoch)
+            let label = formatBarCountdown(remaining)
+            HStack(spacing: DesignTokens.Spacing.xxs) {
+                Image(systemName: "clock")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(theme.accent)
+                    .accessibilityHidden(true)
+                Text("Bar \(label)")
+                    .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                    .foregroundStyle(theme.textPrimary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, DesignTokens.Spacing.sm)
+            .padding(.vertical, DesignTokens.Spacing.xxs)
+            .liquidGlassControl(.regular, in: Capsule(), interactive: false)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Current \(timeframe.displayLabel) bar closes in \(label)")
+        }
+    }
+
+    private var staticClosedPill: some View {
+        HStack(spacing: DesignTokens.Spacing.xxs) {
+            Image(systemName: "moon.zzz.fill")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(theme.textSecondary)
+                .accessibilityHidden(true)
+            Text("Closed")
+                .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                .foregroundStyle(theme.textSecondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, DesignTokens.Spacing.sm)
+        .padding(.vertical, DesignTokens.Spacing.xxs)
+        .liquidGlassControl(.regular, in: Capsule(), interactive: false)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Market closed")
+    }
+
+    private func remainingBarCloseSeconds(nowEpoch: TimeInterval) -> TimeInterval {
+        let tfSec = max(60.0, timeframe.seconds)
+        if let closeEpoch = formingCloseEpochSeconds, closeEpoch.isFinite, closeEpoch > nowEpoch {
+            return min(tfSec, closeEpoch - nowEpoch)
+        }
+        let elapsed = nowEpoch.truncatingRemainder(dividingBy: tfSec)
+        let rem = tfSec - (elapsed >= 0 ? elapsed : (elapsed + tfSec))
+        return max(0.0, min(tfSec, rem))
+    }
+
+    private func formatBarCountdown(_ seconds: TimeInterval) -> String {
+        guard seconds.isFinite else { return "<1m" }
+        let total = max(0, Int(seconds.rounded(.down)))
+        if total < 60 { return "<1m" }
+        let hours = total / 3_600
+        let mins = (total % 3_600) / 60
+        if hours > 0 {
+            return mins > 0 ? "\(hours)h \(mins)m" : "\(hours)h"
+        }
+        return "\(mins)m"
+    }
+}
+

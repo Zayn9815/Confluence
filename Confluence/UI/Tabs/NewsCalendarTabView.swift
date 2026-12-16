@@ -18,6 +18,7 @@ public struct NewsCalendarTabView: View {
     @State private var subTab: NewsSubTab = .calendar
     @State private var impactFilter: MacroImportance = .medium
     @State private var selectedCurrency: String = "ALL"
+    @State private var watchlistCurrenciesOnly: Bool = false
     @State private var searchQuery: String = ""
     @State private var selectedAnalysisTarget: NewsAnalysisTarget?
     @State private var pendingChartSignal: TradeSignal?
@@ -30,6 +31,14 @@ public struct NewsCalendarTabView: View {
 
     public init(coordinator: MarketScannerCoordinator) {
         self.coordinator = coordinator
+    }
+
+    private var watchlistMacroCurrencies: Set<String> {
+        Set(
+            coordinator.settings.activeWatchlistAssets
+                .flatMap(\.exposedMacroCurrencies)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
+        )
     }
 
     private var availableCurrencies: [String] {
@@ -54,8 +63,12 @@ public struct NewsCalendarTabView: View {
 
     private var filteredCalendar: [EconomicEvent] {
         let q = trimmedQuery
+        let watchlistCCYs = watchlistCurrenciesOnly ? watchlistMacroCurrencies : []
         return coordinator.calendarEvents.filter { ev in
             guard ev.importance >= impactFilter else { return false }
+            if watchlistCurrenciesOnly {
+                guard watchlistCCYs.contains(ev.currency.uppercased()) else { return false }
+            }
             guard selectedCurrency == "ALL" || ev.currency == selectedCurrency else { return false }
             guard !q.isEmpty else { return true }
             return ev.name.lowercased().contains(q)
@@ -193,6 +206,7 @@ public struct NewsCalendarTabView: View {
         guard let eventID, !eventID.isEmpty else { return }
         subTab = .calendar
         selectedCurrency = "ALL"
+        watchlistCurrenciesOnly = false
         impactFilter = .low
         searchQuery = ""
         highlightScrollTask?.cancel()
@@ -236,14 +250,45 @@ public struct NewsCalendarTabView: View {
                     }
                     .accessibilityLabel("Filter by event impact")
 
+                    Button {
+                        let toggleAction = {
+                            watchlistCurrenciesOnly.toggle()
+                            if watchlistCurrenciesOnly && selectedCurrency != "ALL" && !watchlistMacroCurrencies.contains(selectedCurrency) {
+                                selectedCurrency = "ALL"
+                            }
+                        }
+                        if reduceMotion {
+                            toggleAction()
+                        } else {
+                            withAnimation(DesignTokens.Motion.quick) {
+                                toggleAction()
+                            }
+                        }
+                    } label: {
+                        Label("My Watchlist", systemImage: watchlistCurrenciesOnly ? "star.fill" : "star")
+                            .font(DesignTokens.Typography.caption.weight(.semibold))
+                            .foregroundStyle(watchlistCurrenciesOnly ? theme.onAccent : theme.textSecondary)
+                            .lineLimit(1)
+                            .compactPillChrome(fill: watchlistCurrenciesOnly ? theme.accent : theme.surface)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(watchlistCurrenciesOnly ? .isSelected : [])
+                    .accessibilityLabel("Filter by my watchlist currencies")
+
                     ForEach(currencies, id: \.self) { ccy in
                         let isActive = (selectedCurrency == ccy)
                         Button {
-                            if reduceMotion {
+                            let selectAction = {
                                 selectedCurrency = ccy
+                                if ccy != "ALL" && watchlistCurrenciesOnly && !watchlistMacroCurrencies.contains(ccy) {
+                                    watchlistCurrenciesOnly = false
+                                }
+                            }
+                            if reduceMotion {
+                                selectAction()
                             } else {
                                 withAnimation(DesignTokens.Motion.quick) {
-                                    selectedCurrency = ccy
+                                    selectAction()
                                 }
                             }
                         } label: {
@@ -259,17 +304,30 @@ public struct NewsCalendarTabView: View {
                 }
             }
 
-            // Source & Pre-News Queue Metadata Strip
-            HStack(spacing: DesignTokens.Spacing.xs) {
-                Text("Feed: \(coordinator.calendarSourceLabel)")
-                    .font(DesignTokens.Typography.caption)
-                    .foregroundStyle(theme.textTertiary)
-                    .lineLimit(1)
-                Spacer(minLength: DesignTokens.Spacing.xs)
-                Text("\(coordinator.scheduledPreNewsCount) pre-news alerts")
-                    .font(DesignTokens.Typography.compactValue)
-                    .foregroundStyle(theme.accent)
-                    .lineLimit(1)
+            // Source, Release Boost & Pre-News Queue Metadata Strip
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                HStack(spacing: DesignTokens.Spacing.xs) {
+                    Text("Feed: \(coordinator.calendarSourceLabel)")
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(theme.textTertiary)
+                        .lineLimit(1)
+                    Spacer(minLength: DesignTokens.Spacing.xs)
+                    Text("\(coordinator.scheduledPreNewsCount) pre-news alerts")
+                        .font(DesignTokens.Typography.compactValue)
+                        .foregroundStyle(theme.accent)
+                        .lineLimit(1)
+                }
+
+                if coordinator.isReleasePollingBoostActive {
+                    Label("30s Release Boost (biquote.io)", systemImage: "bolt.horizontal.circle.fill")
+                        .font(DesignTokens.Typography.caption.weight(.semibold))
+                        .foregroundStyle(theme.accent)
+                        .lineLimit(1)
+                        .padding(.horizontal, DesignTokens.Spacing.xs)
+                        .padding(.vertical, DesignTokens.Spacing.xxs)
+                        .background(theme.accentSubtle, in: Capsule())
+                        .accessibilityLabel("30-second high-impact release polling boost active via biquote.io")
+                }
             }
             .padding(.horizontal, DesignTokens.Spacing.xxs)
 
@@ -284,11 +342,12 @@ public struct NewsCalendarTabView: View {
                         emptyStateCard(
                             icon: "line.3.horizontal.decrease.circle",
                             title: "No Matching Macro Events",
-                            message: "Adjust your impact, currency, or search filter to view scheduled releases.",
+                            message: "Adjust your impact, currency, watchlist, or search filter to view scheduled releases.",
                             actionTitle: "Reset Filters"
                         ) {
                             impactFilter = .low
                             selectedCurrency = "ALL"
+                            watchlistCurrenciesOnly = false
                             searchQuery = ""
                         }
                     } else {
@@ -446,6 +505,37 @@ public struct NewsCalendarTabView: View {
                     theme.surfaceElevated,
                     in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
                 )
+
+                // Published Revision Z-Score & Macro Regime Tag Pills (strictly gated on ev.actual != nil)
+                if ev.actual != nil, let surp = surprise,
+                   (surp.revisionZScore?.isFinite == true) || surp.regimeTag != nil {
+                    ConfluenceFlowLayout(horizontalSpacing: DesignTokens.Spacing.xs, verticalSpacing: DesignTokens.Spacing.xxs) {
+                        if let revZ = surp.revisionZScore, revZ.isFinite {
+                            let isSignificant = abs(revZ) >= 1.5
+                            let revColor = isSignificant ? theme.warning : theme.accent
+                            Label(
+                                String(format: "Rev Z %+.1fσ", revZ),
+                                systemImage: "arrow.triangle.2.circlepath"
+                            )
+                            .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                            .foregroundStyle(revColor)
+                            .lineLimit(1)
+                            .padding(.horizontal, DesignTokens.Spacing.xs)
+                            .padding(.vertical, DesignTokens.Spacing.xxs)
+                            .background(revColor.opacity(0.14), in: Capsule())
+                        }
+
+                        if let tag = surp.regimeTag {
+                            Label(tag.displayName, systemImage: "tag.fill")
+                                .font(DesignTokens.Typography.caption.weight(.semibold))
+                                .foregroundStyle(theme.accent)
+                                .lineLimit(1)
+                                .padding(.horizontal, DesignTokens.Spacing.xs)
+                                .padding(.vertical, DesignTokens.Spacing.xxs)
+                                .background(theme.accentSubtle, in: Capsule())
+                        }
+                    }
+                }
 
                 // Active 5-minute post-news whipsaw safety warning (only when live & exact clock)
                 if ev.isExactClock, let surp = surprise, surp.isInPostNewsWhipsawWindow {

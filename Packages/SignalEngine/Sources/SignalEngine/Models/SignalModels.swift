@@ -122,6 +122,7 @@ public struct PriceZoneOverlay: Codable, Sendable, Equatable, Hashable, Identifi
     public let top: Double
     public let bottom: Double
     public let startBarIndex: Int
+    public let startEpochSeconds: TimeInterval?
 
     public enum ZoneKind: String, Codable, Sendable, Equatable, Hashable {
         case fvg
@@ -136,7 +137,8 @@ public struct PriceZoneOverlay: Codable, Sendable, Equatable, Hashable, Identifi
         direction: TradeDirection,
         top: Double,
         bottom: Double,
-        startBarIndex: Int
+        startBarIndex: Int,
+        startEpochSeconds: TimeInterval? = nil
     ) {
         self.id = id
         self.label = label
@@ -145,6 +147,24 @@ public struct PriceZoneOverlay: Codable, Sendable, Equatable, Hashable, Identifi
         self.top = top
         self.bottom = bottom
         self.startBarIndex = startBarIndex
+        self.startEpochSeconds = (startEpochSeconds?.isFinite == true && startEpochSeconds! > 0) ? startEpochSeconds : nil
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, kind, direction, top, bottom, startBarIndex, startEpochSeconds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = try c.decode(String.self, forKey: .label)
+        kind = try c.decode(ZoneKind.self, forKey: .kind)
+        direction = try c.decode(TradeDirection.self, forKey: .direction)
+        top = try c.decode(Double.self, forKey: .top)
+        bottom = try c.decode(Double.self, forKey: .bottom)
+        startBarIndex = try c.decode(Int.self, forKey: .startBarIndex)
+        let rawEpoch = try c.decodeIfPresent(TimeInterval.self, forKey: .startEpochSeconds)
+        startEpochSeconds = (rawEpoch?.isFinite == true && rawEpoch! > 0) ? rawEpoch : nil
     }
 }
 
@@ -283,6 +303,52 @@ public struct StrategyModuleWeightEntry: Codable, Sendable, Equatable, Hashable,
     }
 }
 
+/// Deterministic pre-trade hard-gate proximity item attached to `SignalStrengthBreakdown`
+/// so Weak/Filtered cards reveal exact numeric distance to each hard gate without softening rules.
+public struct GateMarginItem: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public let id: String
+    public let label: String
+    public let actualDisplay: String
+    public let requiredDisplay: String
+    public let passed: Bool
+    public let marginRatio: Double
+
+    public init(
+        id: String,
+        label: String,
+        actualDisplay: String,
+        requiredDisplay: String,
+        passed: Bool,
+        marginRatio: Double
+    ) {
+        self.id = id
+        self.label = label
+        self.actualDisplay = actualDisplay
+        self.requiredDisplay = requiredDisplay
+        self.passed = passed
+        self.marginRatio = marginRatio.isFinite ? max(0.0, marginRatio) : 0.0
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, actualDisplay, requiredDisplay, passed, marginRatio
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = try c.decode(String.self, forKey: .label)
+        actualDisplay = try c.decode(String.self, forKey: .actualDisplay)
+        requiredDisplay = try c.decode(String.self, forKey: .requiredDisplay)
+        passed = try c.decode(Bool.self, forKey: .passed)
+        let rawRatio = try c.decode(Double.self, forKey: .marginRatio)
+        marginRatio = rawRatio.isFinite ? max(0.0, rawRatio) : 0.0
+    }
+
+    public var compactDisplay: String {
+        "\(label) \(actualDisplay)/\(requiredDisplay)"
+    }
+}
+
 public struct SignalStrengthBreakdown: Codable, Sendable, Equatable, Hashable {
     public let technicalScore: Double
     public let psychologyScore: Double
@@ -296,6 +362,7 @@ public struct SignalStrengthBreakdown: Codable, Sendable, Equatable, Hashable {
     public let totalApplicableModuleCount: Int
     public let orderFlowScore: Double?
     public let orderFlowStatus: String?
+    public let gateMargins: [GateMarginItem]?
 
     public init(
         technicalScore: Double,
@@ -309,7 +376,8 @@ public struct SignalStrengthBreakdown: Codable, Sendable, Equatable, Hashable {
         activeModuleCount: Int = 0,
         totalApplicableModuleCount: Int = 0,
         orderFlowScore: Double? = nil,
-        orderFlowStatus: String? = nil
+        orderFlowStatus: String? = nil,
+        gateMargins: [GateMarginItem]? = nil
     ) {
         self.technicalScore = technicalScore
         self.psychologyScore = psychologyScore
@@ -323,13 +391,14 @@ public struct SignalStrengthBreakdown: Codable, Sendable, Equatable, Hashable {
         self.totalApplicableModuleCount = totalApplicableModuleCount
         self.orderFlowScore = orderFlowScore
         self.orderFlowStatus = orderFlowStatus
+        self.gateMargins = gateMargins
     }
 
     enum CodingKeys: String, CodingKey {
         case technicalScore, psychologyScore, newsMacroScore, regimeRiskAdjustment
         case finalConfidencePercent, strengthLabel, notes
         case moduleContributions, activeModuleCount, totalApplicableModuleCount
-        case orderFlowScore, orderFlowStatus
+        case orderFlowScore, orderFlowStatus, gateMargins
     }
 
     public init(from decoder: Decoder) throws {
@@ -346,11 +415,40 @@ public struct SignalStrengthBreakdown: Codable, Sendable, Equatable, Hashable {
         totalApplicableModuleCount = (try? c.decodeIfPresent(Int.self, forKey: .totalApplicableModuleCount)) ?? 0
         orderFlowScore = try c.decodeIfPresent(Double.self, forKey: .orderFlowScore)
         orderFlowStatus = try c.decodeIfPresent(String.self, forKey: .orderFlowStatus)
+        gateMargins = try c.decodeIfPresent([GateMarginItem].self, forKey: .gateMargins)
     }
 
     public var confluenceBreadthLabel: String? {
         guard totalApplicableModuleCount > 0 else { return nil }
         return "\(activeModuleCount)/\(totalApplicableModuleCount) active"
+    }
+
+    public var failedGateMargins: [GateMarginItem] {
+        (gateMargins ?? []).filter { !$0.passed }
+    }
+
+    public var failedGateMarginSummary: String? {
+        let failed = failedGateMargins
+        guard !failed.isEmpty else { return nil }
+        return failed.map(\.compactDisplay).joined(separator: " · ")
+    }
+
+    public func withGateMargins(_ margins: [GateMarginItem]?) -> SignalStrengthBreakdown {
+        SignalStrengthBreakdown(
+            technicalScore: technicalScore,
+            psychologyScore: psychologyScore,
+            newsMacroScore: newsMacroScore,
+            regimeRiskAdjustment: regimeRiskAdjustment,
+            finalConfidencePercent: finalConfidencePercent,
+            strengthLabel: strengthLabel,
+            notes: notes,
+            moduleContributions: moduleContributions,
+            activeModuleCount: activeModuleCount,
+            totalApplicableModuleCount: totalApplicableModuleCount,
+            orderFlowScore: orderFlowScore,
+            orderFlowStatus: orderFlowStatus,
+            gateMargins: margins
+        )
     }
 }
 

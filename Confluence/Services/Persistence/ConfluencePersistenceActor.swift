@@ -22,6 +22,45 @@ public struct PersistenceTelemetry: Sendable, Equatable {
     }
 }
 
+public struct PersistenceTableCounts: Sendable, Equatable {
+    public let signals: Int
+    public let outcomes: Int
+    public let tradeLedger: Int
+    public let trackedJournal: Int
+    public let trapLogs: Int
+    public let notifications: Int
+    public let diagnosticLogs: Int
+    public let crashLogs: Int
+    public let replayCaches: Int
+
+    public var totalRows: Int {
+        signals + outcomes + tradeLedger + trackedJournal + trapLogs
+            + notifications + diagnosticLogs + crashLogs + replayCaches
+    }
+
+    public init(
+        signals: Int = 0,
+        outcomes: Int = 0,
+        tradeLedger: Int = 0,
+        trackedJournal: Int = 0,
+        trapLogs: Int = 0,
+        notifications: Int = 0,
+        diagnosticLogs: Int = 0,
+        crashLogs: Int = 0,
+        replayCaches: Int = 0
+    ) {
+        self.signals = signals
+        self.outcomes = outcomes
+        self.tradeLedger = tradeLedger
+        self.trackedJournal = trackedJournal
+        self.trapLogs = trapLogs
+        self.notifications = notifications
+        self.diagnosticLogs = diagnosticLogs
+        self.crashLogs = crashLogs
+        self.replayCaches = replayCaches
+    }
+}
+
 public struct PersistenceHealthSnapshot: Sendable, Equatable {
     public let didQuarantineCorruptStore: Bool
     public let failedSaveCount: Int
@@ -29,6 +68,9 @@ public struct PersistenceHealthSnapshot: Sendable, Equatable {
     public let lastSaveErrorAt: Date?
     public let didVerifyOutcomeBackfill: Bool
     public let schemaVersion: String
+    public let storeSizeBytes: Int64?
+    public let isInMemoryFallback: Bool
+    public let tableCounts: PersistenceTableCounts?
 
     public init(
         didQuarantineCorruptStore: Bool,
@@ -36,7 +78,10 @@ public struct PersistenceHealthSnapshot: Sendable, Equatable {
         lastSaveErrorDescription: String?,
         lastSaveErrorAt: Date?,
         didVerifyOutcomeBackfill: Bool,
-        schemaVersion: String
+        schemaVersion: String,
+        storeSizeBytes: Int64? = nil,
+        isInMemoryFallback: Bool = false,
+        tableCounts: PersistenceTableCounts? = nil
     ) {
         self.didQuarantineCorruptStore = didQuarantineCorruptStore
         self.failedSaveCount = failedSaveCount
@@ -44,6 +89,9 @@ public struct PersistenceHealthSnapshot: Sendable, Equatable {
         self.lastSaveErrorAt = lastSaveErrorAt
         self.didVerifyOutcomeBackfill = didVerifyOutcomeBackfill
         self.schemaVersion = schemaVersion
+        self.storeSizeBytes = storeSizeBytes
+        self.isInMemoryFallback = isInMemoryFallback
+        self.tableCounts = tableCounts
     }
 }
 
@@ -1884,6 +1932,20 @@ internal enum ConfluencePersistenceOperations {
         )
     }
 
+    internal static func fetchTableCounts(in context: ModelContext) -> PersistenceTableCounts {
+        PersistenceTableCounts(
+            signals: (try? context.fetchCount(FetchDescriptor<PersistedSignalRecord>())) ?? 0,
+            outcomes: (try? context.fetchCount(FetchDescriptor<PersistedOutcomeRecord>())) ?? 0,
+            tradeLedger: (try? context.fetchCount(FetchDescriptor<TradeLedgerEntry>())) ?? 0,
+            trackedJournal: (try? context.fetchCount(FetchDescriptor<TrackedSignalJournalEntry>())) ?? 0,
+            trapLogs: (try? context.fetchCount(FetchDescriptor<TrapLogEntry>())) ?? 0,
+            notifications: (try? context.fetchCount(FetchDescriptor<StoredNotificationItem>())) ?? 0,
+            diagnosticLogs: (try? context.fetchCount(FetchDescriptor<DiagnosticLogEntry>())) ?? 0,
+            crashLogs: (try? context.fetchCount(FetchDescriptor<CrashLogEntry>())) ?? 0,
+            replayCaches: (try? context.fetchCount(FetchDescriptor<TradeReplayCandleCache>())) ?? 0
+        )
+    }
+
     internal static func mirroredLedgerStatus(for status: SignalOutcomeStatus) -> TradeLedgerStatus {
         switch status {
         case .hitTP2: return .tp2Win
@@ -2587,8 +2649,22 @@ public actor ConfluencePersistenceActor {
 
     // MARK: Telemetry
 
+    internal nonisolated static func trapStateRank(_ raw: String) -> Int {
+        ConfluencePersistenceOperations.trapStateRank(raw)
+    }
+
+    internal nonisolated static func trapOutcomeRank(_ raw: String) -> Int {
+        ConfluencePersistenceOperations.trapOutcomeRank(raw)
+    }
+
     public func telemetrySnapshot() -> PersistenceTelemetry {
         sharedTelemetryBox?.withLock { $0 } ?? localTelemetry
+    }
+
+    public func fetchTableCounts() -> PersistenceTableCounts {
+        withSyncedRead {
+            ConfluencePersistenceOperations.fetchTableCounts(in: modelContext)
+        }
     }
 
     public func setDidVerifyOutcomeBackfill(_ verified: Bool) {

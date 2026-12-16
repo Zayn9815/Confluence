@@ -452,6 +452,12 @@
               },
               "startBarIndex": {
                 "type": "integer"
+              },
+              "startEpochSeconds": {
+                "type": [
+                  "number",
+                  "null"
+                ]
               }
             },
             "additionalProperties": false
@@ -777,6 +783,44 @@
             "unavailable",
             null
           ]
+        },
+        "gateMargins": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "label",
+              "actualDisplay",
+              "requiredDisplay",
+              "passed",
+              "marginRatio"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "actualDisplay": {
+                "type": "string"
+              },
+              "requiredDisplay": {
+                "type": "string"
+              },
+              "passed": {
+                "type": "boolean"
+              },
+              "marginRatio": {
+                "type": "number"
+              }
+            },
+            "additionalProperties": false
+          }
         }
       },
       "additionalProperties": false

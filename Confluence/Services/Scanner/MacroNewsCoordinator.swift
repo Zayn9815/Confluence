@@ -24,11 +24,31 @@ public struct NewsTradeCoordinatorResult: Sendable {
     public let diagnosticWarning: String?
 }
 
+public struct MacroReleasePollWindow: Sendable, Equatable {
+    public let targetEvent: EconomicEvent
+    public let nextPollDelaySeconds: TimeInterval
+    public let isActiveReleaseBoost: Bool
+    public let clusterKey: String
+
+    public init(
+        targetEvent: EconomicEvent,
+        nextPollDelaySeconds: TimeInterval,
+        isActiveReleaseBoost: Bool,
+        clusterKey: String
+    ) {
+        self.targetEvent = targetEvent
+        self.nextPollDelaySeconds = nextPollDelaySeconds
+        self.isActiveReleaseBoost = isActiveReleaseBoost
+        self.clusterKey = clusterKey
+    }
+}
+
 /// Actor owning token-guarded Economic Calendar & Breaking News refreshes, per-symbol positioning caches,
 /// interactive News + Math trade evaluations, and AI breaking-news impact summaries.
 public actor MacroNewsCoordinator {
     public static let refreshTTLSeconds: TimeInterval = 900.0
     public static let positioningCacheTTLSeconds: TimeInterval = 900.0
+    public static let maxPollsPerCluster: Int = 8
 
     private struct CalendarFetchOutput: Sendable {
         let events: [EconomicEvent]
@@ -51,6 +71,7 @@ public actor MacroNewsCoordinator {
     private let cryptoRouter: CryptoOHLCVRouter
     private let tradFiRouter: TradFiOHLCVRouter
     private let okxPositioning: OKXPositioningAdapter
+    private let cryptoPositioningRouter: CryptoPositioningRouter?
     private let cftcCOT: CFTCCOTAdapter
     private let orderFlowAdapter: CryptoOrderFlowAdapter
     private let geminiClient: GeminiJudgeClient
@@ -63,6 +84,7 @@ public actor MacroNewsCoordinator {
     private var activeRefreshToken: UInt64 = 0
     private var undeliveredResult: (generation: UInt64, result: MacroNewsRefreshResult)?
     private var cachedPositioningBySymbol: [String: CachedPositioningSnapshot] = [:]
+    private var releasePollsByCluster: [String: Int] = [:]
 
     public init(
         http: URLSessionHTTPClient,
@@ -75,7 +97,8 @@ public actor MacroNewsCoordinator {
         orderFlowAdapter: CryptoOrderFlowAdapter,
         geminiClient: GeminiJudgeClient,
         deepseekClient: OpenAICompatibleJudgeClient,
-        openRouterClient: OpenAICompatibleJudgeClient
+        openRouterClient: OpenAICompatibleJudgeClient,
+        cryptoPositioningRouter: CryptoPositioningRouter? = nil
     ) {
         self.http = http
         self.calendarService = calendarService
@@ -83,6 +106,7 @@ public actor MacroNewsCoordinator {
         self.cryptoRouter = cryptoRouter
         self.tradFiRouter = tradFiRouter
         self.okxPositioning = okxPositioning
+        self.cryptoPositioningRouter = cryptoPositioningRouter
         self.cftcCOT = cftcCOT
         self.orderFlowAdapter = orderFlowAdapter
         self.geminiClient = geminiClient
@@ -490,7 +514,9 @@ public actor MacroNewsCoordinator {
             positioningOn: positioningOn,
             enabledStrategies: engineConfig.enabledStrategies,
             okxPositioning: okxPositioning,
-            cftcCOT: cftcCOT
+            cftcCOT: cftcCOT,
+            cryptoPositioningRouter: cryptoPositioningRouter,
+            cryptoPreference: cryptoPrimary
         )
         let okxSnap = positioning.okx
         let cotRecords = positioning.cot
@@ -625,5 +651,143 @@ public actor MacroNewsCoordinator {
             }
         }
         return earliest
+    }
+
+    // MARK: - biquote.io-Only Post-Release Actuals Polling Booster (Zero Forex Factory Interaction)
+
+    /// Computes the next strictly `biquote.io`-only actuals polling window:
+    /// - `[T, T + 180s]`: 30s active release boost
+    /// - `(T + 180s, T + 600s]`: 60s tail release boost
+    /// - `(T - 3600s, T)`: silent sleep until `T + 5s` (`isActiveReleaseBoost == false`)
+    /// - `nil` for Forex Factory fallback events, non-exact clocks, already-published prints, or outside `[-60m, +10m]`.
+    public nonisolated static func nextReleasePollWindow(
+        events: [EconomicEvent],
+        nowEpochSeconds: TimeInterval,
+        minimumImportance: MacroImportance = .high
+    ) -> MacroReleasePollWindow? {
+        guard nowEpochSeconds.isFinite else { return nil }
+
+        var bestActive: MacroReleasePollWindow? = nil
+        var bestUpcoming: MacroReleasePollWindow? = nil
+
+        for ev in events {
+            guard ev.source == .biquote,
+                  ev.supportsActualRelease,
+                  ev.isExactClock,
+                  !ev.isPublished,
+                  ev.importance >= minimumImportance,
+                  ev.scheduledEpochSeconds.isFinite
+            else { continue }
+
+            let elapsed = nowEpochSeconds - ev.scheduledEpochSeconds
+            let clusterKey = "\(ev.currency)|\(Int(ev.scheduledEpochSeconds / 60.0))"
+
+            if elapsed >= 0.0 && elapsed <= 180.0 {
+                let candidate = MacroReleasePollWindow(
+                    targetEvent: ev,
+                    nextPollDelaySeconds: 30.0,
+                    isActiveReleaseBoost: true,
+                    clusterKey: clusterKey
+                )
+                if let current = bestActive {
+                    if candidate.nextPollDelaySeconds < current.nextPollDelaySeconds
+                        || (candidate.nextPollDelaySeconds == current.nextPollDelaySeconds
+                            && candidate.targetEvent.scheduledEpochSeconds < current.targetEvent.scheduledEpochSeconds) {
+                        bestActive = candidate
+                    }
+                } else {
+                    bestActive = candidate
+                }
+            } else if elapsed > 180.0 && elapsed <= 600.0 {
+                let candidate = MacroReleasePollWindow(
+                    targetEvent: ev,
+                    nextPollDelaySeconds: 60.0,
+                    isActiveReleaseBoost: true,
+                    clusterKey: clusterKey
+                )
+                if let current = bestActive {
+                    if candidate.nextPollDelaySeconds < current.nextPollDelaySeconds
+                        || (candidate.nextPollDelaySeconds == current.nextPollDelaySeconds
+                            && candidate.targetEvent.scheduledEpochSeconds < current.targetEvent.scheduledEpochSeconds) {
+                        bestActive = candidate
+                    }
+                } else {
+                    bestActive = candidate
+                }
+            } else if elapsed < 0.0 && (-elapsed) <= 3_600.0 {
+                let wakeDelay = max(1.0, (ev.scheduledEpochSeconds + 5.0) - nowEpochSeconds)
+                let candidate = MacroReleasePollWindow(
+                    targetEvent: ev,
+                    nextPollDelaySeconds: wakeDelay,
+                    isActiveReleaseBoost: false,
+                    clusterKey: clusterKey
+                )
+                if let current = bestUpcoming {
+                    if candidate.targetEvent.scheduledEpochSeconds < current.targetEvent.scheduledEpochSeconds {
+                        bestUpcoming = candidate
+                    }
+                } else {
+                    bestUpcoming = candidate
+                }
+            }
+        }
+
+        return bestActive ?? bestUpcoming
+    }
+
+    public func remainingPolls(forClusterKey key: String) -> Int {
+        max(0, Self.maxPollsPerCluster - releasePollsByCluster[key, default: 0])
+    }
+
+    public func resetReleasePollCounters() {
+        releasePollsByCluster.removeAll(keepingCapacity: false)
+    }
+
+    /// Polls `biquote.io` ONLY when inside an active post-release window (`[T, T + 600s]`) and under
+    /// `maxPollsPerCluster` (8). Never touches Forex Factory or its >= 60-minute cooldown.
+    public func pollForReleaseActualsIfDue(
+        currentEvents: [EconomicEvent],
+        nowEpochSeconds: TimeInterval = Date().timeIntervalSince1970,
+        minimumImportance: MacroImportance = .high
+    ) async -> (result: MacroNewsRefreshResult, didPublishNewActual: Bool, window: MacroReleasePollWindow)? {
+        guard !Task.isCancelled else { return nil }
+        guard let window = Self.nextReleasePollWindow(
+            events: currentEvents,
+            nowEpochSeconds: nowEpochSeconds,
+            minimumImportance: minimumImportance
+        ), window.isActiveReleaseBoost else {
+            return nil
+        }
+
+        let usedPolls = releasePollsByCluster[window.clusterKey, default: 0]
+        guard usedPolls < Self.maxPollsPerCluster else {
+            return nil
+        }
+        if releasePollsByCluster.count >= 64 {
+            releasePollsByCluster.removeAll(keepingCapacity: true)
+        }
+        releasePollsByCluster[window.clusterKey] = usedPolls + 1
+
+        let start = Date()
+        guard let update = await calendarService.fetchBiquoteActualsUpdate(minimumImportance: .medium),
+              !Task.isCancelled
+        else {
+            return nil
+        }
+        let latencyMs = Date().timeIntervalSince(start) * 1000.0
+        let clusters = MacroSurpriseEngine.buildClusters(events: update.events, nowEpochSeconds: nowEpochSeconds)
+        let refreshResult = MacroNewsRefreshResult(
+            calendarEvents: update.events,
+            calendarClusters: clusters,
+            calendarSourceLabel: update.sourceLabel,
+            calendarHealthy: !update.events.isEmpty,
+            calendarLatencyMs: latencyMs,
+            breakingNews: nil,
+            fearGreed: nil,
+            newsHealthy: nil,
+            newsLatencyMs: nil,
+            refreshedAt: Date(timeIntervalSince1970: nowEpochSeconds)
+        )
+        return (refreshResult, update.didPublishNewActual, window)
     }
 }

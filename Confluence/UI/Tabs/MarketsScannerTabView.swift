@@ -177,8 +177,20 @@ public struct MarketsScannerTabView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: DesignTokens.Spacing.md) {
-                    // 1. Live Multi-Market Scanner Control Card
-                    scannerControlCard
+                    // 1. Live Session/Killzone + Scanner Control + Compact Inline Feed Health Strip
+                    VStack(spacing: DesignTokens.Spacing.xs) {
+                        SessionStatusStripView(
+                            isScanning: coordinator.isScanning,
+                            completedAssets: coordinator.scanProgressCompletedCount,
+                            totalAssets: coordinator.scanProgressTotalCount,
+                            currentSymbol: coordinator.scanProgressCurrentSymbol,
+                            useUTCTimeZone: coordinator.settings.payload.useUTCTimeZone
+                        )
+
+                        scannerControlCard
+
+                        inlineFeedHealthStrip
+                    }
 
                     // 2. Scan Error + Retry State
                     if let err = coordinator.lastScanError, !coordinator.isScanning {
@@ -465,6 +477,98 @@ public struct MarketsScannerTabView: View {
         }
         .padding(DesignTokens.Spacing.md)
         .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
+    }
+
+    // MARK: - 1b. Compact Inline Feed Health Strip (<= 44pt Height, Zero Glass)
+
+    private var inlineFeedHealthStrip: some View {
+        let liveFeedsEnabled = (coordinator.settings.payload.cryptoLiveFeedMode != .off)
+            || (coordinator.settings.payload.tradFiLiveFeedMode != .off)
+        let wsActiveCount = coordinator.livePriceService.activeSymbols.count
+        let ofEnabled = coordinator.settings.payload.isOrderFlowEnabled
+        let ofStreaming = coordinator.liveOrderFlowService.isStreaming
+
+        return HStack(spacing: DesignTokens.Spacing.xs) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: DesignTokens.Spacing.xs) {
+                    feedStatusPill(
+                        label: liveFeedsEnabled ? "WS \(wsActiveCount)/8" : "WS Off",
+                        icon: liveFeedsEnabled ? "antenna.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right.slash",
+                        color: liveFeedsEnabled ? (wsActiveCount > 0 ? theme.positive : theme.accent) : theme.textTertiary
+                    )
+
+                    feedStatusPill(
+                        label: !ofEnabled
+                            ? "OF Off"
+                            : (ofStreaming ? "OF \(coordinator.liveOrderFlowService.activeVenue ?? "Live")" : "OF Ready"),
+                        icon: "waveform.path.ecg",
+                        color: !ofEnabled ? theme.textTertiary : (ofStreaming ? theme.positive : theme.accent)
+                    )
+
+                    if coordinator.feedHealthResults.isEmpty {
+                        feedStatusPill(
+                            label: "Feeds · Probe",
+                            icon: "heart.text.square",
+                            color: theme.textSecondary
+                        )
+                    } else {
+                        ForEach(coordinator.feedHealthResults) { entry in
+                            let msLabel = entry.latencyMs.isFinite && entry.latencyMs > 0
+                                ? " \(Int(entry.latencyMs.rounded()))ms"
+                                : ""
+                            feedStatusPill(
+                                label: "\(compactFeedProviderLabel(entry.name))\(msLabel)",
+                                icon: entry.healthy ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                                color: entry.healthy ? theme.positive : theme.negative
+                            )
+                        }
+                    }
+                }
+            }
+
+            Button {
+                Task { await coordinator.runFeedHealthCheck() }
+            } label: {
+                Group {
+                    if coordinator.isCheckingHealth {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(DesignTokens.Typography.secondary.weight(.semibold))
+                            .foregroundStyle(theme.accent)
+                    }
+                }
+                .minimumHitTarget()
+            }
+            .buttonStyle(.plain)
+            .disabled(coordinator.isCheckingHealth)
+            .accessibilityLabel(coordinator.isCheckingHealth ? "Checking feed health" : "Refresh feed health")
+        }
+        .padding(.leading, DesignTokens.Spacing.sm)
+        .padding(.trailing, DesignTokens.Spacing.xxs)
+        .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.minHitTarget)
+        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.inner)
+    }
+
+    private func feedStatusPill(label: String, icon: String, color: Color) -> some View {
+        Label(label, systemImage: icon)
+            .font(DesignTokens.Typography.compactValue.weight(.semibold))
+            .foregroundStyle(color)
+            .lineLimit(1)
+            .padding(.horizontal, DesignTokens.Spacing.xs)
+            .padding(.vertical, DesignTokens.Spacing.xxs)
+            .background(color.opacity(0.14), in: Capsule())
+    }
+
+    private func compactFeedProviderLabel(_ raw: String) -> String {
+        let trimmed = raw
+            .replacingOccurrences(of: "OHLCV · ", with: "")
+            .replacingOccurrences(of: "Economic Calendar", with: "Calendar")
+            .replacingOccurrences(of: "Breaking News & Sentiment", with: "News")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count <= 16 { return trimmed }
+        return String(trimmed.prefix(15)) + "…"
     }
 
     // MARK: - 2. Scan Error Banner

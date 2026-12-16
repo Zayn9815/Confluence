@@ -16,6 +16,12 @@ public struct ConfluenceChartContainerView: View {
     public let timeframe: Timeframe
     public let isDark: Bool
     public let showMovingAverages: Bool
+    public let showRiskRewardZones: Bool
+    public let showKillzoneBands: Bool
+    @Binding public var isRulerModeActive: Bool
+    public let viewportJumpRequest: ChartViewportJumpRequest?
+    public let isReplayMode: Bool
+    public let onReturnToSetup: (() -> Void)?
     public let focusedStrategyEvidence: StrategyChartEvidence?
     public let use24HourTime: Bool
     public let useUTCTimeZone: Bool
@@ -38,6 +44,12 @@ public struct ConfluenceChartContainerView: View {
         timeframe: Timeframe,
         isDark: Bool,
         showMovingAverages: Bool = true,
+        showRiskRewardZones: Bool = true,
+        showKillzoneBands: Bool = false,
+        isRulerModeActive: Binding<Bool> = .constant(false),
+        viewportJumpRequest: ChartViewportJumpRequest? = nil,
+        isReplayMode: Bool = false,
+        onReturnToSetup: (() -> Void)? = nil,
         focusedStrategyEvidence: StrategyChartEvidence? = nil,
         use24HourTime: Bool = true,
         useUTCTimeZone: Bool = true,
@@ -56,6 +68,12 @@ public struct ConfluenceChartContainerView: View {
         self.timeframe = timeframe
         self.isDark = isDark
         self.showMovingAverages = showMovingAverages
+        self.showRiskRewardZones = showRiskRewardZones
+        self.showKillzoneBands = showKillzoneBands
+        self._isRulerModeActive = isRulerModeActive
+        self.viewportJumpRequest = viewportJumpRequest
+        self.isReplayMode = isReplayMode
+        self.onReturnToSetup = onReturnToSetup
         self.focusedStrategyEvidence = focusedStrategyEvidence
         self.use24HourTime = use24HourTime
         self.useUTCTimeZone = useUTCTimeZone
@@ -101,6 +119,12 @@ public struct ConfluenceChartContainerView: View {
                     isDark: isDark,
                     resetTrigger: fitRequestToken,
                     showMovingAverages: showMovingAverages,
+                    showRiskRewardZones: showRiskRewardZones,
+                    showKillzoneBands: showKillzoneBands,
+                    isRulerModeActive: $isRulerModeActive,
+                    viewportJumpRequest: viewportJumpRequest,
+                    isReplayMode: isReplayMode,
+                    onReturnToSetup: onReturnToSetup,
                     focusedStrategyEvidence: focusedStrategyEvidence,
                     use24HourTime: use24HourTime,
                     useUTCTimeZone: useUTCTimeZone,

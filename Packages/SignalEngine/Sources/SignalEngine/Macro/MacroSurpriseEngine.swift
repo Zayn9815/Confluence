@@ -76,17 +76,21 @@ public enum MacroSurpriseEngine {
 
         // Null-safe prior-revision delta (strictly gated on actual != nil above):
         // netDelta = (actual - forecast) + 0.5 * (revisedPrevious - previous)
+        let hasRevisionPair: Bool
         let revisionDelta: Double
         if let rev = event.revisedPrevious, rev.isFinite,
            let prev = event.previous, prev.isFinite {
+            hasRevisionPair = true
             revisionDelta = rev - prev
         } else {
+            hasRevisionPair = false
             revisionDelta = 0.0
         }
         let netDelta = rawDelta + 0.5 * revisionDelta
 
         let stance: MacroStance
         let surpriseZScore: Double?
+        let revisionZScore: Double?
         let channel: MacroTransmissionChannel
 
         if let canonical {
@@ -95,6 +99,12 @@ public enum MacroSurpriseEngine {
             let sigma = calibratedSurpriseSigma(for: canonical, event: event, forecast: forecast)
             let z = (sigma.isFinite && sigma > 0) ? (netDelta / sigma) : 0.0
             surpriseZScore = z.isFinite ? z : nil
+            if hasRevisionPair && sigma.isFinite && sigma > 0 {
+                let rz = revisionDelta / sigma
+                revisionZScore = rz.isFinite ? rz : nil
+            } else {
+                revisionZScore = nil
+            }
             let isMaterialSurprise = abs(netDelta) >= 1e-6 && abs(z) >= 0.90
 
             if !isMaterialSurprise {
@@ -108,8 +118,22 @@ public enum MacroSurpriseEngine {
             // Unrecognized indicators NEVER default to hawkish — return neutral strictly.
             channel = .inflationAndRates
             surpriseZScore = nil
+            revisionZScore = nil
             stance = .neutral
         }
+
+        let singleRegimeTag: MacroRegimeTag? = {
+            if stance == .mixedWhipsaw { return .mixedWhipsaw }
+            guard let canonical, stance == .hawkish || stance == .dovish else { return nil }
+            switch canonical {
+            case .cpi, .coreCpi, .pce, .corePce, .ppi, .averageHourlyEarnings:
+                return stance == .hawkish ? .hawkishInflationShock : .goldilocksDisinflation
+            case .centralBankRate:
+                return stance == .hawkish ? .hawkishInflationShock : .dovishPivotSignal
+            case .gdp, .retailSales, .ismPmi, .nfp, .unemploymentRate, .initialJoblessClaims:
+                return stance == .hawkish ? .reflationBoom : .growthSlowdown
+            }
+        }()
 
         let ccy = event.currency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let impacts = MacroPolarityTable.directionalImpacts(currency: ccy, stance: stance, channel: channel)
@@ -137,8 +161,79 @@ public enum MacroSurpriseEngine {
             summaryLine: summary,
             isInPostNewsWhipsawWindow: inWhipsaw,
             surpriseZScore: surpriseZScore,
-            revisionAdjustedDelta: netDelta
+            revisionAdjustedDelta: netDelta,
+            revisionZScore: revisionZScore,
+            regimeTag: singleRegimeTag
         )
+    }
+
+    /// Classifies simultaneous macro release clusters into deterministic institutional regime tags
+    /// (e.g., `.stagflationShock`, `.goldilocksDisinflation`, `.hotGrowthCoolingWages`, `.mixedWhipsaw`).
+    public static func classifyRegimeTags(
+        results: [MacroSurpriseResult],
+        netStance: MacroStance
+    ) -> [MacroRegimeTag] {
+        var inflationHot = false
+        var inflationCool = false
+        var wagesHot = false
+        var wagesCool = false
+        var ratesHawkish = false
+        var ratesDovish = false
+        var growthHot = false
+        var growthWeak = false
+
+        for item in results {
+            guard item.currencyStance == .hawkish || item.currencyStance == .dovish else { continue }
+            guard let canonical = item.event.canonicalIndicator ?? MacroPolarityTable.canonicalIndicator(for: item.event.name) else { continue }
+            let isHawkish = (item.currencyStance == .hawkish)
+
+            switch canonical {
+            case .cpi, .coreCpi, .pce, .corePce, .ppi:
+                if isHawkish { inflationHot = true } else { inflationCool = true }
+            case .averageHourlyEarnings:
+                if isHawkish { wagesHot = true } else { wagesCool = true }
+            case .centralBankRate:
+                if isHawkish { ratesHawkish = true } else { ratesDovish = true }
+            case .gdp, .retailSales, .ismPmi, .nfp, .unemploymentRate, .initialJoblessClaims:
+                if isHawkish { growthHot = true } else { growthWeak = true }
+            }
+        }
+
+        var tags: [MacroRegimeTag] = []
+        func appendUnique(_ tag: MacroRegimeTag) {
+            if !tags.contains(tag) { tags.append(tag) }
+        }
+
+        if (inflationHot || wagesHot) && growthWeak {
+            appendUnique(.stagflationShock)
+        }
+        if growthHot && wagesCool {
+            appendUnique(.hotGrowthCoolingWages)
+        }
+        if inflationCool && !growthWeak {
+            appendUnique(.goldilocksDisinflation)
+        }
+        if growthHot && inflationHot {
+            appendUnique(.reflationBoom)
+        }
+        if ratesDovish || (inflationCool && growthWeak) {
+            appendUnique(.dovishPivotSignal)
+        }
+        if tags.isEmpty {
+            if inflationHot || ratesHawkish || wagesHot {
+                appendUnique(.hawkishInflationShock)
+            } else if growthHot {
+                appendUnique(.reflationBoom)
+            } else if growthWeak {
+                appendUnique(.growthSlowdown)
+            } else if wagesCool {
+                appendUnique(.goldilocksDisinflation)
+            }
+        }
+        if netStance == .mixedWhipsaw {
+            appendUnique(.mixedWhipsaw)
+        }
+        return tags
     }
 
     /// Aggregates simultaneous releases (within ±120s for the same currency, e.g., NFP + Unemployment + Wages)
@@ -234,6 +329,9 @@ public enum MacroSurpriseEngine {
                 strip = "\(adj) \(leadName) -> \(arrowParts.joined(separator: " · "))"
             }
 
+            let regimeTags = classifyRegimeTags(results: group, netStance: netStance)
+            let maxRevisionZ = group.compactMap(\.revisionZScore).max(by: { abs($0) < abs($1) })
+
             return MacroClusterImpulse(
                 currency: currency,
                 clusterEpochSeconds: ts,
@@ -241,7 +339,9 @@ public enum MacroSurpriseEngine {
                 netStance: netStance,
                 impacts: impacts,
                 headlineStrip: strip,
-                isWhipsawCautionActive: anyWhipsawWindow
+                isWhipsawCautionActive: anyWhipsawWindow,
+                regimeTags: regimeTags,
+                maxRevisionZScore: maxRevisionZ
             )
         }
     }

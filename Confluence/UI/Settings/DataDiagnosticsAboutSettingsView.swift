@@ -48,8 +48,16 @@ private struct SettingsCSVExportFile: Transferable, Sendable {
     }
 }
 
+private struct PendingBackupRestorePreviewItem: Identifiable {
+    let id = UUID()
+    let data: Data
+    let mode: BackupImportMode
+    let sourceLabel: String
+    let preview: BackupRestorePreview
+}
+
 /// Settings Category 5: Data, Diagnostics & About
-/// Hosts Versioned Backup & Restore (with 1-tap Clipboard JSON fallback for LiveContainer),
+/// Hosts Versioned Backup & Restore (with pre-restore diff preview + 1-tap Clipboard JSON fallback for LiveContainer),
 /// single-tap Transferable CSV exports, Diagnostics Hub, Searchable Glossary, Risk Disclosure & About.
 public struct DataDiagnosticsAboutSettingsView: View {
     @Bindable var coordinator: MarketScannerCoordinator
@@ -60,9 +68,10 @@ public struct DataDiagnosticsAboutSettingsView: View {
     @State private var showFileImporter = false
     @State private var backupStatusMessage: String?
     @State private var backupStatusIsError = false
-    @State private var pendingReplaceData: Data?
-    @State private var pendingReplaceSourceLabel: String = ""
-    @State private var showReplaceConfirm = false
+    @State private var pendingPreviewItem: PendingBackupRestorePreviewItem?
+    @State private var isPreviewingBackup = false
+    @State private var isRestoringBackup = false
+    @State private var previewTask: Task<Void, Never>?
     @State private var showOnboardingReplay = false
     @State private var exportFeedback = SettingsExportFeedbackState()
 
@@ -71,7 +80,7 @@ public struct DataDiagnosticsAboutSettingsView: View {
     }
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.0"
+        AppVersionMetadata.currentShortVersion
     }
 
     private func makeBackupJSONExport() -> SettingsJSONExportFile {
@@ -113,24 +122,67 @@ public struct DataDiagnosticsAboutSettingsView: View {
         }
     }
 
-    private func performRestore(data: Data, mode: BackupImportMode, sourceLabel: String) {
-        do {
-            let summary = try coordinator.importBackupArchive(from: data, mode: mode)
-            backupStatusIsError = false
-            backupStatusMessage = "Restored \(sourceLabel) v\(summary.schemaVersion) backup: \(summary.signalsImported) signals, \(summary.outcomesImported) outcomes, \(summary.journalImported) journal entries."
-        } catch {
-            backupStatusIsError = true
-            backupStatusMessage = SecretRedactor.redact(error.localizedDescription)
+    private func handleRestoreRequest(data: Data, sourceLabel: String) {
+        guard !isPreviewingBackup, !isRestoringBackup else { return }
+        let selectedMode = importMode
+        previewTask?.cancel()
+        isPreviewingBackup = true
+        backupStatusMessage = nil
+        backupStatusIsError = false
+
+        previewTask = Task { @MainActor in
+            defer {
+                isPreviewingBackup = false
+                previewTask = nil
+            }
+            do {
+                let preview = try await coordinator.previewBackupArchiveAsync(
+                    from: data,
+                    mode: selectedMode,
+                    restoreSettingsInMerge: false
+                )
+                guard !Task.isCancelled else { return }
+                pendingPreviewItem = PendingBackupRestorePreviewItem(
+                    data: data,
+                    mode: selectedMode,
+                    sourceLabel: sourceLabel,
+                    preview: preview
+                )
+            } catch is CancellationError {
+                return
+            } catch {
+                backupStatusIsError = true
+                backupStatusMessage = SecretRedactor.redact(error.localizedDescription)
+            }
         }
     }
 
-    private func handleRestoreRequest(data: Data, sourceLabel: String) {
-        if importMode == .replace {
-            pendingReplaceData = data
-            pendingReplaceSourceLabel = sourceLabel
-            showReplaceConfirm = true
-        } else {
-            performRestore(data: data, mode: .merge, sourceLabel: sourceLabel)
+    private func executeConfirmedRestore(
+        item: PendingBackupRestorePreviewItem,
+        restoreSettingsInMerge: Bool
+    ) {
+        pendingPreviewItem = nil
+        guard !isRestoringBackup else { return }
+        isRestoringBackup = true
+        backupStatusMessage = nil
+        backupStatusIsError = false
+
+        Task { @MainActor in
+            defer { isRestoringBackup = false }
+            do {
+                let summary = try await coordinator.importBackupArchiveAsync(
+                    from: item.data,
+                    mode: item.mode,
+                    restoreSettingsInMerge: restoreSettingsInMerge
+                )
+                backupStatusIsError = false
+                let trapSegment = summary.trapLogsImported > 0 ? ", \(summary.trapLogsImported) traps" : ""
+                let settingsSegment = summary.settingsRestored ? " · Settings restored" : " · Local settings kept"
+                backupStatusMessage = "Restored \(item.sourceLabel) v\(summary.schemaVersion) backup: \(summary.signalsImported) signals, \(summary.outcomesImported) outcomes, \(summary.journalImported) journal entries\(trapSegment)\(settingsSegment)."
+            } catch {
+                backupStatusIsError = true
+                backupStatusMessage = SecretRedactor.redact(error.localizedDescription)
+            }
         }
     }
 
@@ -204,10 +256,11 @@ public struct DataDiagnosticsAboutSettingsView: View {
                         Text(m.rawValue).tag(m)
                     }
                 }
+                .disabled(isPreviewingBackup || isRestoringBackup)
 
                 if importMode == .replace {
                     Label(
-                        "Replace mode overwrites all local signals, outcomes, automatic journal entries, trap logs, and settings after confirmation.",
+                        "Replace mode overwrites all local signals, outcomes, automatic journal entries, trap logs, and settings after diff preview confirmation.",
                         systemImage: "exclamationmark.triangle.fill"
                     )
                     .font(DesignTokens.Typography.secondary)
@@ -218,10 +271,17 @@ public struct DataDiagnosticsAboutSettingsView: View {
                 Button {
                     showFileImporter = true
                 } label: {
-                    Label("Restore Backup From File", systemImage: "square.and.arrow.down")
-                        .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.minHitTarget, alignment: .leading)
+                    HStack(spacing: DesignTokens.Spacing.xs) {
+                        Label("Restore Backup From File", systemImage: "square.and.arrow.down")
+                        Spacer(minLength: 0)
+                        if isPreviewingBackup || isRestoringBackup {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.minHitTarget, alignment: .leading)
                 }
                 .foregroundStyle(importMode == .replace ? theme.negative : theme.accent)
+                .disabled(isPreviewingBackup || isRestoringBackup)
 
                 Button {
                     guard let text = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -237,8 +297,16 @@ public struct DataDiagnosticsAboutSettingsView: View {
                         .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.minHitTarget, alignment: .leading)
                 }
                 .foregroundStyle(importMode == .replace ? theme.negative : theme.accent)
+                .disabled(isPreviewingBackup || isRestoringBackup)
 
-                if let msg = backupStatusMessage {
+                if isRestoringBackup {
+                    HStack(spacing: DesignTokens.Spacing.xs) {
+                        ProgressView().controlSize(.small)
+                        Text("Applying backup restore…")
+                            .font(DesignTokens.Typography.secondary)
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                } else if let msg = backupStatusMessage {
                     Label(msg, systemImage: backupStatusIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                         .font(DesignTokens.Typography.secondary)
                         .foregroundStyle(backupStatusIsError ? theme.negative : theme.positive)
@@ -247,7 +315,7 @@ public struct DataDiagnosticsAboutSettingsView: View {
             } header: {
                 SettingsSectionHeader(SettingHelpKey.backupAndRestore.copy.label, helpKey: .backupAndRestore)
             } footer: {
-                Text("Keychain API keys are never included in backups, CSV cells are formula-escaped, and every export is scrubbed by SecretRedactor.")
+                Text("Every restore opens a read-only diff & SHA-256 verification preview first. Keychain API keys are never included in backups, CSV cells are formula-escaped, and exports are scrubbed by SecretRedactor.")
             }
             .listRowBackground(theme.surface)
 
@@ -306,30 +374,32 @@ public struct DataDiagnosticsAboutSettingsView: View {
         .themedCanvasBackground()
         .navigationTitle("Data, Diagnostics & About")
         .navigationBarTitleDisplayMode(.inline)
+        .onDisappear {
+            previewTask?.cancel()
+            previewTask = nil
+            isPreviewingBackup = false
+        }
         .fullScreenCover(isPresented: $showOnboardingReplay) {
             OnboardingFlowView(isReplay: true) {
                 showOnboardingReplay = false
             }
             .environment(\.designTheme, theme)
         }
-        .confirmationDialog(
-            "Replace All Local Data?",
-            isPresented: $showReplaceConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("Replace All Local Data", role: .destructive) {
-                if let data = pendingReplaceData {
-                    performRestore(data: data, mode: .replace, sourceLabel: pendingReplaceSourceLabel)
+        .sheet(item: $pendingPreviewItem) { item in
+            BackupRestorePreviewSheet(
+                preview: item.preview,
+                mode: item.mode,
+                sourceLabel: item.sourceLabel,
+                onConfirm: { restoreSettingsInMerge in
+                    executeConfirmedRestore(item: item, restoreSettingsInMerge: restoreSettingsInMerge)
+                },
+                onCancel: {
+                    pendingPreviewItem = nil
                 }
-                pendingReplaceData = nil
-                pendingReplaceSourceLabel = ""
-            }
-            Button("Cancel", role: .cancel) {
-                pendingReplaceData = nil
-                pendingReplaceSourceLabel = ""
-            }
-        } message: {
-            Text("This will permanently replace all local signals, passive outcomes, automatic journal entries, trap logs, and app settings with the selected backup. Keychain API keys are not affected.")
+            )
+            .environment(\.designTheme, theme)
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
         }
         .fileImporter(
             isPresented: $showFileImporter,
@@ -355,3 +425,4 @@ public struct DataDiagnosticsAboutSettingsView: View {
         }
     }
 }
+

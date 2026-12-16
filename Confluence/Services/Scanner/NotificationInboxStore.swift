@@ -28,14 +28,112 @@ public struct FloatingAlertBanner: Identifiable, Sendable, Equatable {
     }
 }
 
+public struct QuietHoursMutedRecord: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let notificationID: String
+    public let type: NotificationItemType
+    public let title: String
+    public let symbol: String?
+    public let confidence: Double?
+    public let mutedAtEpochSeconds: TimeInterval
+    public let sessionKey: String
+
+    public init(
+        id: String = UUID().uuidString,
+        notificationID: String,
+        type: NotificationItemType,
+        title: String,
+        symbol: String? = nil,
+        confidence: Double? = nil,
+        mutedAtEpochSeconds: TimeInterval,
+        sessionKey: String
+    ) {
+        self.id = id
+        self.notificationID = notificationID
+        self.type = type
+        self.title = title
+        self.symbol = symbol
+        self.confidence = confidence
+        self.mutedAtEpochSeconds = mutedAtEpochSeconds
+        self.sessionKey = sessionKey
+    }
+}
+
+public struct QuietHoursDigestSummary: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { sessionKey }
+    public let sessionKey: String
+    public let windowLabel: String
+    public let totalMutedCount: Int
+    public let strongSignalCount: Int
+    public let trapAlertCount: Int
+    public let macroAndNewsCount: Int
+    public let topSymbols: [String]
+    public let mutedNotificationIDs: [String]
+    public let items: [QuietHoursMutedRecord]
+    public let earliestEpochSeconds: TimeInterval
+    public let latestEpochSeconds: TimeInterval
+    public let isRead: Bool
+
+    public init(
+        sessionKey: String,
+        windowLabel: String,
+        totalMutedCount: Int,
+        strongSignalCount: Int,
+        trapAlertCount: Int,
+        macroAndNewsCount: Int,
+        topSymbols: [String],
+        mutedNotificationIDs: [String],
+        items: [QuietHoursMutedRecord] = [],
+        earliestEpochSeconds: TimeInterval,
+        latestEpochSeconds: TimeInterval,
+        isRead: Bool
+    ) {
+        self.sessionKey = sessionKey
+        self.windowLabel = windowLabel
+        self.totalMutedCount = totalMutedCount
+        self.strongSignalCount = strongSignalCount
+        self.trapAlertCount = trapAlertCount
+        self.macroAndNewsCount = macroAndNewsCount
+        self.topSymbols = topSymbols
+        self.mutedNotificationIDs = mutedNotificationIDs
+        self.items = items
+        self.earliestEpochSeconds = earliestEpochSeconds
+        self.latestEpochSeconds = latestEpochSeconds
+        self.isRead = isRead
+    }
+
+    public var summaryLine: String {
+        var parts: [String] = []
+        if strongSignalCount > 0 {
+            parts.append("\(strongSignalCount) signal\(strongSignalCount == 1 ? "" : "s")")
+        }
+        if trapAlertCount > 0 {
+            parts.append("\(trapAlertCount) trap\(trapAlertCount == 1 ? "" : "s")")
+        }
+        if macroAndNewsCount > 0 {
+            parts.append("\(macroAndNewsCount) macro/news")
+        }
+        let breakdown = parts.isEmpty ? "\(totalMutedCount) alerts" : parts.joined(separator: " · ")
+        return "\(totalMutedCount) muted during Quiet Hours (\(breakdown))"
+    }
+}
+
 /// `@MainActor @Observable` store owning the persistent Bell notification inbox, unread badge sync,
 /// floating alert banners, deep-link routing, deduplicated pre-news inbox IDs, Quiet Hours badge gating,
-/// and decoupled trap alert audio dispatch.
+/// Smart Quiet-Hours Digest catch-up, and decoupled trap alert audio dispatch.
 @MainActor
 @Observable
 public final class NotificationInboxStore {
+    private nonisolated static let quietMutedRecordsKey = "confluence.quiet_digest.records.v1"
+    private nonisolated static let quietReadSessionsKey = "confluence.quiet_digest.read_sessions.v1"
+    private nonisolated static let quietDismissedSessionsKey = "confluence.quiet_digest.dismissed_sessions.v1"
+    private nonisolated static let maxQuietMutedRecords = 200
+    private nonisolated static let quietDigestMaxAgeSeconds: TimeInterval = 48 * 3_600
+    private nonisolated static let quietRecordRetentionSeconds: TimeInterval = 72 * 3_600
+
     private let store: ConfluenceDataStore
     private let diagnosticLog: DiagnosticLogStore
+    private let defaults: UserDefaults
 
     public var notifications: [NotificationItemSnapshot] = []
     public var unreadNotificationCount: Int = 0
@@ -46,10 +144,18 @@ public final class NotificationInboxStore {
     public var scheduledPreNewsCount: Int = 0
     public var notificationStatusDescription: String = "Checking..."
     public var activeBanner: FloatingAlertBanner?
+    public private(set) var quietHoursDigest: QuietHoursDigestSummary? = nil
 
-    public init(store: ConfluenceDataStore, diagnosticLog: DiagnosticLogStore) {
+    @ObservationIgnored private var lastQuietHoursConfig: QuietHoursConfig = QuietHoursConfig()
+
+    public init(
+        store: ConfluenceDataStore,
+        diagnosticLog: DiagnosticLogStore,
+        defaults: UserDefaults = .standard
+    ) {
         self.store = store
         self.diagnosticLog = diagnosticLog
+        self.defaults = defaults
     }
 
     /// Canonical Pre-News identifier matching `MacroSurpriseEngine.planPreNewsNotificationSlots` 1:1
@@ -134,11 +240,13 @@ public final class NotificationInboxStore {
 
     public func deleteNotification(id: String) {
         store.deleteNotification(id: id)
+        pruneQuietHoursMutedRecord(notificationID: id)
         reloadNotifications()
     }
 
     public func clearAllNotifications() {
         store.clearAllNotifications()
+        clearQuietHoursMutedRecords()
         reloadNotifications()
     }
 
@@ -247,6 +355,7 @@ public final class NotificationInboxStore {
                         isRead: true
                     )
                     _ = await recordNotificationsAsync([silentItem])
+                    recordQuietHoursMutedItem(silentItem, config: settings.alertRules.quietHours, at: now)
                 }
             }
             if let reason = decision.suppressedReason {
@@ -356,6 +465,14 @@ public final class NotificationInboxStore {
         }
 
         let insertedIDs = await recordNotificationsAsync(batchItems)
+        if isQuietHours && !insertedIDs.isEmpty {
+            let itemByID = Dictionary(batchItems.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            for id in insertedIDs {
+                if let mutedItem = itemByID[id] {
+                    recordQuietHoursMutedItem(mutedItem, config: settings.alertRules.quietHours, at: now)
+                }
+            }
+        }
         if isBackground && AlertRuleEvaluator.shouldAllowMacroRelease(rules: settings.alertRules, at: now) {
             for id in insertedIDs {
                 if let cluster = clusterByID[id] {
@@ -363,5 +480,262 @@ public final class NotificationInboxStore {
                 }
             }
         }
+    }
+
+    // MARK: - Smart Quiet-Hours Digest (Overnight Collapse & Zero Badge Leak)
+
+    /// Collapses alerts muted across an overnight Quiet Hours window (e.g. Mon 23:30 + Tue 02:15 for `22:00–07:00`)
+    /// into a single deterministic session key anchored to the calendar day the window started.
+    public nonisolated static func quietWindowSessionKey(
+        for config: QuietHoursConfig,
+        at date: Date,
+        calendar: Calendar = .current
+    ) -> String {
+        let comps = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+        let nowMinutes = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
+        let startMinutes = config.startHour * 60 + config.startMinute
+        let endMinutes = config.endHour * 60 + config.endMinute
+
+        var anchorDate = calendar.startOfDay(for: date)
+        if startMinutes > endMinutes && nowMinutes < endMinutes {
+            anchorDate = calendar.date(byAdding: .day, value: -1, to: anchorDate)
+                ?? anchorDate.addingTimeInterval(-86_400)
+        }
+        let anchorComps = calendar.dateComponents([.year, .month, .day], from: anchorDate)
+        let y = anchorComps.year ?? 1970
+        let m = anchorComps.month ?? 1
+        let d = anchorComps.day ?? 1
+        return String(
+            format: "%04d-%02d-%02d|%02d:%02d-%02d:%02d",
+            y, m, d,
+            config.startHour, config.startMinute,
+            config.endHour, config.endMinute
+        )
+    }
+
+    public nonisolated static func buildQuietHoursDigest(
+        records: [QuietHoursMutedRecord],
+        config: QuietHoursConfig,
+        at now: Date = Date(),
+        calendar: Calendar = .current,
+        dismissedSessionKeys: Set<String> = [],
+        readSessionKeys: Set<String> = []
+    ) -> QuietHoursDigestSummary? {
+        guard !records.isEmpty else { return nil }
+        let nowEpoch = now.timeIntervalSince1970
+        let minAllowedEpoch = nowEpoch - quietDigestMaxAgeSeconds
+
+        let activeSessionKey: String? = AlertRuleEvaluator.isInsideQuietHours(config, at: now, calendar: calendar)
+            ? quietWindowSessionKey(for: config, at: now, calendar: calendar)
+            : nil
+
+        let eligible = records.filter { rec in
+            guard rec.mutedAtEpochSeconds.isFinite,
+                  rec.mutedAtEpochSeconds >= minAllowedEpoch,
+                  !dismissedSessionKeys.contains(rec.sessionKey)
+            else { return false }
+            if let activeSessionKey, rec.sessionKey == activeSessionKey {
+                return false
+            }
+            return true
+        }
+        guard !eligible.isEmpty else { return nil }
+
+        let grouped = Dictionary(grouping: eligible, by: \.sessionKey)
+        guard let latestSession = grouped.max(by: { lhs, rhs in
+            let lMax = lhs.value.map(\.mutedAtEpochSeconds).max() ?? 0
+            let rMax = rhs.value.map(\.mutedAtEpochSeconds).max() ?? 0
+            if lMax != rMax { return lMax < rMax }
+            return lhs.key < rhs.key
+        }) else { return nil }
+
+        let sessionKey = latestSession.key
+        let sortedItems = latestSession.value.sorted { lhs, rhs in
+            if lhs.mutedAtEpochSeconds != rhs.mutedAtEpochSeconds {
+                return lhs.mutedAtEpochSeconds > rhs.mutedAtEpochSeconds
+            }
+            return lhs.notificationID < rhs.notificationID
+        }
+
+        var strongCount = 0
+        var trapCount = 0
+        var macroNewsCount = 0
+        var symbolCounts: [String: Int] = [:]
+        var symbolLatest: [String: TimeInterval] = [:]
+        var notifIDs: [String] = []
+        var seenNotifIDs: Set<String> = []
+
+        for item in sortedItems {
+            switch item.type {
+            case .strongSignal: strongCount += 1
+            case .trapAlert: trapCount += 1
+            case .preNewsCountdown, .newsReleaseImpact: macroNewsCount += 1
+            }
+            if let sym = item.symbol, !sym.isEmpty {
+                symbolCounts[sym, default: 0] += 1
+                symbolLatest[sym] = max(symbolLatest[sym] ?? 0, item.mutedAtEpochSeconds)
+            }
+            if seenNotifIDs.insert(item.notificationID).inserted {
+                notifIDs.append(item.notificationID)
+            }
+        }
+
+        let topSymbols = symbolCounts.keys.sorted { lhs, rhs in
+            let lc = symbolCounts[lhs, default: 0]
+            let rc = symbolCounts[rhs, default: 0]
+            if lc != rc { return lc > rc }
+            let lt = symbolLatest[lhs, default: 0]
+            let rt = symbolLatest[rhs, default: 0]
+            if lt != rt { return lt > rt }
+            return lhs < rhs
+        }.prefix(4)
+
+        let windowLabel: String = {
+            if let pipeIdx = sessionKey.firstIndex(of: "|") {
+                let rawWindow = String(sessionKey[sessionKey.index(after: pipeIdx)...])
+                let parts = rawWindow.split(separator: "-")
+                if parts.count == 2 {
+                    return "\(parts[0]) – \(parts[1])"
+                }
+            }
+            return config.formattedWindow
+        }()
+
+        let earliest = sortedItems.map(\.mutedAtEpochSeconds).min() ?? nowEpoch
+        let latest = sortedItems.map(\.mutedAtEpochSeconds).max() ?? nowEpoch
+
+        return QuietHoursDigestSummary(
+            sessionKey: sessionKey,
+            windowLabel: windowLabel,
+            totalMutedCount: sortedItems.count,
+            strongSignalCount: strongCount,
+            trapAlertCount: trapCount,
+            macroAndNewsCount: macroNewsCount,
+            topSymbols: Array(topSymbols),
+            mutedNotificationIDs: notifIDs,
+            items: sortedItems,
+            earliestEpochSeconds: earliest,
+            latestEpochSeconds: latest,
+            isRead: readSessionKeys.contains(sessionKey)
+        )
+    }
+
+    public func refreshQuietHoursDigest(
+        config: QuietHoursConfig,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) {
+        self.lastQuietHoursConfig = config
+        let records = loadQuietMutedRecords(pruningOlderThan: now.timeIntervalSince1970 - Self.quietRecordRetentionSeconds)
+        let dismissed = loadStringSet(forKey: Self.quietDismissedSessionsKey)
+        let read = loadStringSet(forKey: Self.quietReadSessionsKey)
+        self.quietHoursDigest = Self.buildQuietHoursDigest(
+            records: records,
+            config: config,
+            at: now,
+            calendar: calendar,
+            dismissedSessionKeys: dismissed,
+            readSessionKeys: read
+        )
+    }
+
+    public func markQuietHoursDigestRead() {
+        guard let current = quietHoursDigest else { return }
+        var read = loadStringSet(forKey: Self.quietReadSessionsKey)
+        read.insert(current.sessionKey)
+        saveStringSet(read, forKey: Self.quietReadSessionsKey)
+        self.quietHoursDigest = QuietHoursDigestSummary(
+            sessionKey: current.sessionKey,
+            windowLabel: current.windowLabel,
+            totalMutedCount: current.totalMutedCount,
+            strongSignalCount: current.strongSignalCount,
+            trapAlertCount: current.trapAlertCount,
+            macroAndNewsCount: current.macroAndNewsCount,
+            topSymbols: current.topSymbols,
+            mutedNotificationIDs: current.mutedNotificationIDs,
+            items: current.items,
+            earliestEpochSeconds: current.earliestEpochSeconds,
+            latestEpochSeconds: current.latestEpochSeconds,
+            isRead: true
+        )
+    }
+
+    public func dismissQuietHoursDigest() {
+        guard let current = quietHoursDigest else { return }
+        var dismissed = loadStringSet(forKey: Self.quietDismissedSessionsKey)
+        dismissed.insert(current.sessionKey)
+        saveStringSet(dismissed, forKey: Self.quietDismissedSessionsKey)
+        self.quietHoursDigest = nil
+    }
+
+    private func recordQuietHoursMutedItem(
+        _ item: NotificationItemSnapshot,
+        config: QuietHoursConfig,
+        at date: Date,
+        calendar: Calendar = .current
+    ) {
+        self.lastQuietHoursConfig = config
+        let sessionKey = Self.quietWindowSessionKey(for: config, at: date, calendar: calendar)
+        let cutoff = date.timeIntervalSince1970 - Self.quietRecordRetentionSeconds
+        var records = loadQuietMutedRecords(pruningOlderThan: cutoff)
+        if !records.contains(where: { $0.notificationID == item.id && $0.sessionKey == sessionKey }) {
+            records.append(QuietHoursMutedRecord(
+                id: "\(sessionKey)::\(item.id)",
+                notificationID: item.id,
+                type: item.type,
+                title: item.title,
+                symbol: item.symbol,
+                confidence: item.confidence,
+                mutedAtEpochSeconds: date.timeIntervalSince1970,
+                sessionKey: sessionKey
+            ))
+            if records.count > Self.maxQuietMutedRecords {
+                records = Array(records.suffix(Self.maxQuietMutedRecords))
+            }
+            saveQuietMutedRecords(records)
+        }
+        refreshQuietHoursDigest(config: config, now: date, calendar: calendar)
+    }
+
+    private func pruneQuietHoursMutedRecord(notificationID: String) {
+        var records = loadQuietMutedRecords(pruningOlderThan: nil)
+        let before = records.count
+        records.removeAll { $0.notificationID == notificationID }
+        guard records.count != before else { return }
+        saveQuietMutedRecords(records)
+        if quietHoursDigest != nil {
+            refreshQuietHoursDigest(config: lastQuietHoursConfig)
+        }
+    }
+
+    private func clearQuietHoursMutedRecords() {
+        defaults.removeObject(forKey: Self.quietMutedRecordsKey)
+        self.quietHoursDigest = nil
+    }
+
+    private func loadQuietMutedRecords(pruningOlderThan cutoff: TimeInterval?) -> [QuietHoursMutedRecord] {
+        guard let data = defaults.data(forKey: Self.quietMutedRecordsKey),
+              let decoded = try? JSONDecoder().decode([QuietHoursMutedRecord].self, from: data)
+        else { return [] }
+        guard let cutoff else { return decoded }
+        let kept = decoded.filter { $0.mutedAtEpochSeconds.isFinite && $0.mutedAtEpochSeconds >= cutoff }
+        if kept.count != decoded.count {
+            saveQuietMutedRecords(kept)
+        }
+        return kept
+    }
+
+    private func saveQuietMutedRecords(_ records: [QuietHoursMutedRecord]) {
+        if let encoded = try? JSONEncoder().encode(records) {
+            defaults.set(encoded, forKey: Self.quietMutedRecordsKey)
+        }
+    }
+
+    private func loadStringSet(forKey key: String) -> Set<String> {
+        Set(defaults.stringArray(forKey: key) ?? [])
+    }
+
+    private func saveStringSet(_ set: Set<String>, forKey key: String) {
+        defaults.set(Array(set).sorted().suffix(64).map { $0 }, forKey: key)
     }
 }

@@ -124,7 +124,7 @@ public enum SignalTier: String, Codable, Sendable, Hashable {
     }
 }
 
-public enum MarketRegime: String, Codable, Sendable, Hashable {
+public enum MarketRegime: String, Codable, Sendable, CaseIterable, Hashable {
     case trending
     case meanReverting
     case highVol
@@ -146,7 +146,7 @@ public enum RiskState: String, Codable, Sendable, Hashable {
     case reduce
 }
 
-public enum KillzoneSession: String, Codable, Sendable, Hashable {
+public enum KillzoneSession: String, Codable, Sendable, CaseIterable, Hashable {
     case london
     case newYork
     case londonClose

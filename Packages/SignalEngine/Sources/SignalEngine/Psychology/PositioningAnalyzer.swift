@@ -198,9 +198,62 @@ public enum PositioningAnalyzer {
             }
         }
 
+        // Causal Top-Trader & Retail Long/Short Account Ratio evaluation (strict anti-lookahead in historical evals)
+        let causalTopTraderPoints = (snapshot.topTraderRatioHistory ?? [])
+            .filter { $0.timestampEpochSeconds.isFinite && $0.timestampEpochSeconds <= cutoff && $0.longShortRatio.isFinite && $0.longShortRatio > 0 }
+            .sorted { $0.timestampEpochSeconds < $1.timestampEpochSeconds }
+
+        let resolvedTopTraderRatio: Double?
+        let resolvedRetailRatio: Double?
+        if isHistoricalEval {
+            resolvedTopTraderRatio = causalTopTraderPoints.last?.longShortRatio
+            resolvedRetailRatio = nil
+        } else {
+            if let liveTop = snapshot.topTraderLongShortRatio, liveTop.isFinite, liveTop > 0 {
+                resolvedTopTraderRatio = liveTop
+            } else {
+                resolvedTopTraderRatio = causalTopTraderPoints.last?.longShortRatio
+            }
+            if let liveRetail = snapshot.longShortRatio, liveRetail.isFinite, liveRetail > 0 {
+                resolvedRetailRatio = liveRetail
+            } else {
+                resolvedRetailRatio = nil
+            }
+        }
+
+        let isMixedSqueezeFundingConflict = (extremePositiveFunding && divergence == .shortSqueeze)
+            || (extremeNegativeFunding && divergence == .longLiquidation)
+        if let topRatio = resolvedTopTraderRatio {
+            if topRatio >= 1.35 {
+                badges.append("Top Traders Long (\(String(format: "%.2f", topRatio))x)")
+                if proDir == .neutral && !isMixedSqueezeFundingConflict {
+                    proDir = .long
+                }
+            } else if topRatio <= 0.74 {
+                badges.append("Top Traders Short (\(String(format: "%.2f", topRatio))x)")
+                if proDir == .neutral && !isMixedSqueezeFundingConflict {
+                    proDir = .short
+                }
+            }
+        }
+        if let retailRatio = resolvedRetailRatio, retailDir == .neutral {
+            if retailRatio >= 1.50 {
+                retailDir = .long
+            } else if retailRatio <= 0.67 {
+                retailDir = .short
+            }
+        }
+
+        let venueLabel: String = {
+            if let rawVenue = snapshot.venueName?.trimmingCharacters(in: .whitespacesAndNewlines), !rawVenue.isEmpty {
+                return rawVenue
+            }
+            return "OKX"
+        }()
         let fundingBps = currentFunding * 10_000.0
         let oiStr = oiChangePct.map { String(format: "%+.1f%% OI", $0) } ?? "OI N/A"
-        let summary = "OKX \(snapshot.instId): Funding \(String(format: "%+.2f", fundingBps)) bps (\(fundingPercentile.map { "P\(Int($0.rounded()))" } ?? "live")), \(oiStr) -> \(summaryDivergenceLabel)."
+        let topSuffix = resolvedTopTraderRatio.map { ", Top L/S \(String(format: "%.2f", $0))x" } ?? ""
+        let summary = "\(venueLabel) \(snapshot.instId): Funding \(String(format: "%+.2f", fundingBps)) bps (\(fundingPercentile.map { "P\(Int($0.rounded()))" } ?? "live")), \(oiStr)\(topSuffix) -> \(summaryDivergenceLabel)."
 
         return PositioningAssessment(
             provenance: .okxFundingOI,
@@ -211,7 +264,10 @@ public enum PositioningAnalyzer {
             fundingPercentile: fundingPercentile,
             oiChangePercent: oiChangePct,
             summary: summary,
-            badges: badges
+            badges: badges,
+            topTraderLongShortRatio: resolvedTopTraderRatio,
+            retailLongShortRatio: resolvedRetailRatio,
+            venueName: snapshot.venueName
         )
     }
 

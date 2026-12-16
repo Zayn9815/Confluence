@@ -288,10 +288,21 @@ public enum TradeLevelCalculator {
             let allOpposingHighs = (entryIntactHighs + htfIntactHighs).sorted()
             let htfTP2Highs = htfIntactHighs.filter { $0 > entryMid + minTargetDist }.sorted()
 
+            let entryPoolHighs = ict.liquidityPools
+                .filter { $0.isIntact && $0.kind.isBuySide && $0.price.isFinite && $0.price >= minTP1Price }
+                .map(\.price)
+            let htfPoolHighs = (htfICT?.liquidityPools ?? [])
+                .filter { $0.isIntact && $0.kind.isBuySide && $0.price.isFinite && $0.price >= minTP1Price }
+                .map(\.price)
+            let allPoolHighs = (entryPoolHighs + htfPoolHighs).sorted()
+
             // Respect real unbroken opposing liquidity (entry + HTF): anchor honestly to any intact swing >= 0.50R ahead
             // and strictly above the entry zone top so the R:R gate filters obstructed entries without inverting geometry.
+            // Intact liquidity pools serve strictly as fallback target magnets when no intact swing lies in [minTargetDist, maxTP1Dist].
             let blockingSwing = allOpposingHighs.first(where: { $0 >= minTP1Price && $0 < entryMid + minTargetDist })
-            let tp1Candidate = allOpposingHighs.first(where: { $0 >= max(entryMid + minTargetDist, minTP1Price) && $0 <= entryMid + maxTP1Dist })
+            let tp1SwingCandidate = allOpposingHighs.first(where: { $0 >= max(entryMid + minTargetDist, minTP1Price) && $0 <= entryMid + maxTP1Dist })
+            let tp1PoolCandidate = allPoolHighs.first(where: { $0 >= max(entryMid + minTargetDist, minTP1Price) && $0 <= entryMid + maxTP1Dist })
+            let tp1Candidate = tp1SwingCandidate ?? tp1PoolCandidate
             tp1 = max(blockingSwing ?? tp1Candidate ?? (entryMid + minTargetDist), minTP1Price)
 
             if enableTP2Target {
@@ -299,6 +310,7 @@ public enum TradeLevelCalculator {
                 let tp2Max = entryMid + maxTP2Dist
                 let tp2Candidate = htfTP2Highs.first(where: { $0 >= tp2Min && $0 <= tp2Max })
                     ?? allOpposingHighs.first(where: { $0 >= tp2Min && $0 <= tp2Max })
+                    ?? allPoolHighs.first(where: { $0 >= tp2Min && $0 <= tp2Max })
                 let rawTP2 = tp2Candidate ?? max(tp2Min, entryMid + defaultTP2Dist)
                 tp2 = min(rawTP2, max(tp2Min, tp2Max))
             } else {
@@ -318,8 +330,18 @@ public enum TradeLevelCalculator {
             let allOpposingLows = (entryIntactLows + htfIntactLows).sorted(by: >)
             let htfTP2Lows = htfIntactLows.filter { $0 < entryMid - minTargetDist }.sorted(by: >)
 
+            let entryPoolLows = ict.liquidityPools
+                .filter { $0.isIntact && !$0.kind.isBuySide && $0.price.isFinite && $0.price <= maxTP1Price && $0.price >= shortFloor }
+                .map(\.price)
+            let htfPoolLows = (htfICT?.liquidityPools ?? [])
+                .filter { $0.isIntact && !$0.kind.isBuySide && $0.price.isFinite && $0.price <= maxTP1Price && $0.price >= shortFloor }
+                .map(\.price)
+            let allPoolLows = (entryPoolLows + htfPoolLows).sorted(by: >)
+
             let blockingSwing = allOpposingLows.first(where: { $0 <= maxTP1Price && $0 > entryMid - minTargetDist })
-            let tp1Candidate = allOpposingLows.first(where: { $0 <= min(entryMid - minTargetDist, maxTP1Price) && $0 >= entryMid - maxTP1Dist })
+            let tp1SwingCandidate = allOpposingLows.first(where: { $0 <= min(entryMid - minTargetDist, maxTP1Price) && $0 >= entryMid - maxTP1Dist })
+            let tp1PoolCandidate = allPoolLows.first(where: { $0 <= min(entryMid - minTargetDist, maxTP1Price) && $0 >= entryMid - maxTP1Dist })
+            let tp1Candidate = tp1SwingCandidate ?? tp1PoolCandidate
             tp1 = min(max(blockingSwing ?? tp1Candidate ?? (entryMid - minTargetDist), shortFloor), orderedLow - minStopEps)
 
             if enableTP2Target {
@@ -327,6 +349,7 @@ public enum TradeLevelCalculator {
                 let tp2Max = max(entryMid - maxTP2Dist, shortFloor)
                 let tp2Candidate = htfTP2Lows.first(where: { $0 <= tp2Min && $0 >= tp2Max })
                     ?? allOpposingLows.first(where: { $0 <= tp2Min && $0 >= tp2Max })
+                    ?? allPoolLows.first(where: { $0 <= tp2Min && $0 >= tp2Max })
                 let rawTP2 = tp2Candidate ?? min(tp2Min, entryMid - defaultTP2Dist)
                 tp2 = max(shortFloor, min(tp1, max(rawTP2, min(tp2Min, tp2Max))))
             } else {

@@ -359,6 +359,11 @@ public struct ChartSignalOverlayModel: Codable, Sendable, Equatable, Hashable {
         entryPrice != nil || stopLoss != nil || takeProfit1 != nil || primaryTrap != nil || orderFlowSummary != nil
     }
 
+    /// Intact causal liquidity pool zones (`PDH`/`PDL`, Asia/London H/L, `EQH`/`EQL`).
+    public var liquidityPoolZones: [PriceZoneOverlay] {
+        zones.filter { $0.kind == .liquidityLevel }
+    }
+
     /// Builds a `ChartSignalOverlayModel` from raw signal/chart components.
     public static func build(
         symbol: String,

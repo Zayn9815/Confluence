@@ -70,6 +70,91 @@ public struct OutOfSampleCalibrationMetrics: Codable, Sendable, Equatable {
     }
 }
 
+/// Single bin of a reliability diagram comparing mean predicted probability vs empirical win rate
+/// with exact Wilson 95% CI.
+public struct ReliabilityBinStat: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public let id: String
+    public let label: String
+    public let binLower: Double
+    public let binUpper: Double
+    public let meanPredictedProbability: Double
+    public let empiricalWinRate: Double
+    public let sampleCount: Int
+    public let wins: Int
+    public let losses: Int
+    public let winRateCI: WilsonInterval?
+    /// Signed calibration gap (`empiricalWinRate - meanPredictedProbability`; negative = overconfident).
+    public let calibrationGap: Double
+
+    public init(
+        id: String,
+        label: String,
+        binLower: Double,
+        binUpper: Double,
+        meanPredictedProbability: Double,
+        empiricalWinRate: Double,
+        sampleCount: Int,
+        wins: Int,
+        losses: Int,
+        winRateCI: WilsonInterval?,
+        calibrationGap: Double
+    ) {
+        self.id = id
+        self.label = label
+        self.binLower = binLower.isFinite ? min(1.0, max(0.0, binLower)) : 0.0
+        self.binUpper = binUpper.isFinite ? min(1.0, max(0.0, binUpper)) : 1.0
+        self.meanPredictedProbability = meanPredictedProbability.isFinite ? min(1.0, max(0.0, meanPredictedProbability)) : 0.0
+        self.empiricalWinRate = empiricalWinRate.isFinite ? min(1.0, max(0.0, empiricalWinRate)) : 0.0
+        self.sampleCount = max(0, sampleCount)
+        self.wins = max(0, wins)
+        self.losses = max(0, losses)
+        self.winRateCI = winRateCI
+        self.calibrationGap = calibrationGap.isFinite ? min(1.0, max(-1.0, calibrationGap)) : 0.0
+    }
+}
+
+/// Chronological drift comparison contrasting recent rolling window vs earlier baseline performance.
+public struct CalibrationDriftReport: Codable, Sendable, Equatable, Hashable {
+    public let baselineSampleCount: Int
+    public let recentSampleCount: Int
+    public let baselineWinRate: Double
+    public let recentWinRate: Double
+    public let winRateDelta: Double
+    public let baselineBrierScore: Double
+    public let recentBrierScore: Double
+    /// Positive means Brier score worsened (higher error) in the recent window.
+    public let brierDelta: Double
+    public let isDrifting: Bool
+    public let statusLabel: String
+    public let summaryText: String
+
+    public init(
+        baselineSampleCount: Int,
+        recentSampleCount: Int,
+        baselineWinRate: Double,
+        recentWinRate: Double,
+        winRateDelta: Double,
+        baselineBrierScore: Double,
+        recentBrierScore: Double,
+        brierDelta: Double,
+        isDrifting: Bool,
+        statusLabel: String,
+        summaryText: String
+    ) {
+        self.baselineSampleCount = max(0, baselineSampleCount)
+        self.recentSampleCount = max(0, recentSampleCount)
+        self.baselineWinRate = baselineWinRate.isFinite ? min(1.0, max(0.0, baselineWinRate)) : 0.0
+        self.recentWinRate = recentWinRate.isFinite ? min(1.0, max(0.0, recentWinRate)) : 0.0
+        self.winRateDelta = winRateDelta.isFinite ? min(1.0, max(-1.0, winRateDelta)) : 0.0
+        self.baselineBrierScore = baselineBrierScore.isFinite ? max(0.0, baselineBrierScore) : 0.0
+        self.recentBrierScore = recentBrierScore.isFinite ? max(0.0, recentBrierScore) : 0.0
+        self.brierDelta = brierDelta.isFinite ? brierDelta : 0.0
+        self.isDrifting = isDrifting
+        self.statusLabel = statusLabel
+        self.summaryText = summaryText
+    }
+}
+
 /// Pure-Swift walk-forward Platt Scaling calibrator mapping raw confluence scores (`0...100`)
 /// to empirical win probabilities.
 ///
@@ -540,5 +625,129 @@ public struct ConfidenceCalibrator: Codable, Sendable, Equatable {
         let z = max(-30.0, min(30.0, slopeA * x + interceptB))
         let p = 1.0 / (1.0 + exp(-z))
         return max(0.01, min(0.99, p))
+    }
+
+    /// Computes equal-width reliability diagram bins comparing predicted probabilities (calibrated when
+    /// `calibrator` is active, else raw score / 100) against empirical win rates with Wilson 95% CIs.
+    public static func reliabilityDiagram(
+        records: [SignalOutcomeRecord],
+        filter: CalibrationFilterConfig = .headlineFixed,
+        calibrator: ConfidenceCalibrator? = nil,
+        binCount: Int = 10
+    ) -> [ReliabilityBinStat] {
+        let ordered = chronologicallySortedEligible(records: records, filter: filter)
+        guard !ordered.isEmpty else { return [] }
+
+        let safeBins = max(2, min(20, binCount))
+        let width = 1.0 / Double(safeBins)
+        var predSums = Array(repeating: 0.0, count: safeBins)
+        var wins = Array(repeating: 0, count: safeBins)
+        var counts = Array(repeating: 0, count: safeBins)
+
+        for rec in ordered {
+            let rawProb = rec.predictedProbability.isFinite ? min(1.0, max(0.0, rec.predictedProbability)) : 0.5
+            let predProb: Double
+            if let cal = calibrator, cal.isActive, let calP = cal.calibratedProbability(forRawScore: rawProb * 100.0) {
+                predProb = calP
+            } else {
+                predProb = rawProb
+            }
+            let binIdx = min(safeBins - 1, max(0, Int(floor(predProb / width))))
+            counts[binIdx] += 1
+            predSums[binIdx] += predProb
+            if filter.isCountedWin(rec.status) {
+                wins[binIdx] += 1
+            }
+        }
+
+        var output: [ReliabilityBinStat] = []
+        for idx in 0..<safeBins where counts[idx] > 0 {
+            let n = counts[idx]
+            let w = wins[idx]
+            let l = n - w
+            let lower = Double(idx) * width
+            let upper = min(1.0, Double(idx + 1) * width)
+            let meanPred = predSums[idx] / Double(n)
+            let empWR = Double(w) / Double(n)
+            let loPct = Int((lower * 100.0).rounded())
+            let hiPct = Int((upper * 100.0).rounded())
+            output.append(ReliabilityBinStat(
+                id: "rel_bin_\(loPct)_\(hiPct)",
+                label: "\(loPct)–\(hiPct)%",
+                binLower: lower,
+                binUpper: upper,
+                meanPredictedProbability: meanPred,
+                empiricalWinRate: empWR,
+                sampleCount: n,
+                wins: w,
+                losses: l,
+                winRateCI: WilsonInterval.compute(wins: w, total: n),
+                calibrationGap: empWR - meanPred
+            ))
+        }
+        return output
+    }
+
+    /// Detects chronological calibration & win-rate drift between earlier baseline history and the
+    /// most recent `recentWindow` resolved filled trades. Returns `nil` when fewer than `recentWindow + 10`
+    /// resolved trades exist.
+    public static func detectDrift(
+        records: [SignalOutcomeRecord],
+        filter: CalibrationFilterConfig = .headlineFixed,
+        recentWindow: Int = 30
+    ) -> CalibrationDriftReport? {
+        let ordered = chronologicallySortedEligible(records: records, filter: filter)
+        let window = max(10, recentWindow)
+        guard ordered.count >= window + 10 else { return nil }
+
+        let splitIndex = ordered.count - window
+        let baseline = ordered[0..<splitIndex]
+        let recent = ordered[splitIndex..<ordered.count]
+
+        func sliceMetrics(_ slice: ArraySlice<SignalOutcomeRecord>) -> (winRate: Double, brier: Double) {
+            var winCount = 0
+            var brierSum = 0.0
+            for rec in slice {
+                let p = rec.predictedProbability.isFinite ? min(1.0, max(0.0, rec.predictedProbability)) : 0.5
+                let y = filter.isCountedWin(rec.status) ? 1.0 : 0.0
+                if y > 0.5 { winCount += 1 }
+                let diff = p - y
+                brierSum += diff * diff
+            }
+            let n = Double(max(1, slice.count))
+            return (Double(winCount) / n, brierSum / n)
+        }
+
+        let baseM = sliceMetrics(baseline)
+        let recM = sliceMetrics(recent)
+        let wrDelta = recM.winRate - baseM.winRate
+        let brierDelta = recM.brier - baseM.brier
+
+        let isDrifting = (baseline.count >= 20 && recent.count >= 15) && (brierDelta >= 0.04 || wrDelta <= -0.12)
+        let isWatch = !isDrifting && (brierDelta >= 0.02 || wrDelta <= -0.07)
+        let statusLabel = isDrifting ? "Drift Alert" : (isWatch ? "Watch" : "Stable")
+        let wrDeltaPct = Int((wrDelta * 100.0).rounded())
+        let summaryText: String
+        if isDrifting {
+            summaryText = "Recent \(recent.count) trades drifted (\(wrDeltaPct >= 0 ? "+\(wrDeltaPct)" : "\(wrDeltaPct)")% WR, Brier \(String(format: "%+.3f", brierDelta)) vs prior \(baseline.count))."
+        } else if isWatch {
+            summaryText = "Mild shift in last \(recent.count) trades (\(wrDeltaPct >= 0 ? "+\(wrDeltaPct)" : "\(wrDeltaPct)")% WR, Brier \(String(format: "%+.3f", brierDelta)))."
+        } else {
+            summaryText = "Calibration stable across recent \(recent.count) trades vs \(baseline.count) baseline (Brier \(String(format: "%+.3f", brierDelta)))."
+        }
+
+        return CalibrationDriftReport(
+            baselineSampleCount: baseline.count,
+            recentSampleCount: recent.count,
+            baselineWinRate: baseM.winRate,
+            recentWinRate: recM.winRate,
+            winRateDelta: wrDelta,
+            baselineBrierScore: baseM.brier,
+            recentBrierScore: recM.brier,
+            brierDelta: brierDelta,
+            isDrifting: isDrifting,
+            statusLabel: statusLabel,
+            summaryText: summaryText
+        )
     }
 }

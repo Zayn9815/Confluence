@@ -1,6 +1,6 @@
 import Foundation
 
-public enum AccountCurrency: String, Codable, Sendable, CaseIterable, Identifiable {
+public enum AccountCurrency: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
     case usd = "USD"
     case eur = "EUR"
     case gbp = "GBP"
@@ -49,7 +49,7 @@ public struct InstrumentContractSpec: Codable, Sendable, Equatable, Hashable {
     }
 }
 
-public struct PositionSizeInput: Codable, Sendable, Equatable {
+public struct PositionSizeInput: Codable, Sendable, Equatable, Hashable {
     public let symbol: String
     public let marketClass: MarketClass
     public let entryPrice: Double
@@ -64,6 +64,10 @@ public struct PositionSizeInput: Codable, Sendable, Equatable {
     public let contractSpec: InstrumentContractSpec
     /// Distinguishes US cash equity ETFs (`SPY`, `QQQ`, `IWM`, etc.) from 23/5 index CFDs (`US500`, `NAS100`).
     public let isCashEquityETF: Bool
+    /// Optional Take Profit 2 target price for blended 2-leg sizing telemetry.
+    public let tp2Price: Double?
+    /// Fraction of position scaled out at TP1 when TP2 is enabled (`0.0...1.0`, default `0.50`).
+    public let tp1AllocationFraction: Double
 
     public init(
         symbol: String,
@@ -77,7 +81,9 @@ public struct PositionSizeInput: Codable, Sendable, Equatable {
         usdToAccountRate: Double = 1.0,
         quoteToUSDRate: Double? = nil,
         contractSpec: InstrumentContractSpec? = nil,
-        isCashEquityETF: Bool? = nil
+        isCashEquityETF: Bool? = nil,
+        tp2Price: Double? = nil,
+        tp1AllocationFraction: Double = 0.50
     ) {
         self.symbol = symbol
         self.marketClass = marketClass
@@ -91,12 +97,15 @@ public struct PositionSizeInput: Codable, Sendable, Equatable {
         self.quoteToUSDRate = quoteToUSDRate
         self.contractSpec = contractSpec ?? InstrumentContractSpec.defaultSpec(for: symbol, marketClass: marketClass)
         self.isCashEquityETF = isCashEquityETF ?? (WatchlistDefaults.descriptor(for: symbol)?.isCashEquityETF ?? false)
+        self.tp2Price = tp2Price
+        self.tp1AllocationFraction = tp1AllocationFraction.isFinite ? min(1.0, max(0.0, tp1AllocationFraction)) : 0.50
     }
 
     private enum CodingKeys: String, CodingKey {
         case symbol, marketClass, entryPrice, stopLossPrice, tp1Price
         case accountBalance, riskPercent, accountCurrency, usdToAccountRate
         case quoteToUSDRate, contractSpec, isCashEquityETF
+        case tp2Price, tp1AllocationFraction
     }
 
     public init(from decoder: Decoder) throws {
@@ -116,10 +125,70 @@ public struct PositionSizeInput: Codable, Sendable, Equatable {
         contractSpec = try c.decode(InstrumentContractSpec.self, forKey: .contractSpec)
         isCashEquityETF = (try? c.decodeIfPresent(Bool.self, forKey: .isCashEquityETF))
             ?? (WatchlistDefaults.descriptor(for: sym)?.isCashEquityETF ?? false)
+        tp2Price = try c.decodeIfPresent(Double.self, forKey: .tp2Price)
+        let rawFrac = (try? c.decodeIfPresent(Double.self, forKey: .tp1AllocationFraction)) ?? 0.50
+        tp1AllocationFraction = rawFrac.isFinite ? min(1.0, max(0.0, rawFrac)) : 0.50
     }
 }
 
-public struct PositionSizeResult: Codable, Sendable, Equatable {
+/// Deterministic two-leg TP1 / TP2 position sizing breakdown with blended R:R, breakeven lock-in,
+/// notional leverage estimate, and a 1-tap read-only copyable sizing plan.
+public struct MultiTargetSizingPlan: Codable, Sendable, Equatable, Hashable {
+    public let tp1AllocationFraction: Double
+    public let tp2AllocationFraction: Double
+    public let tp1Quantity: Double
+    public let tp2Quantity: Double
+    public let tp1SecondaryQuantity: Double?
+    public let tp2SecondaryQuantity: Double?
+    public let tp1RiskReward: Double
+    public let tp2RiskReward: Double?
+    public let blendedRiskReward: Double
+    public let tp1ProfitAccount: Double
+    public let tp2ProfitAccount: Double?
+    public let totalBlendedProfitAccount: Double
+    public let breakevenStopPrice: Double
+    public let lockedProfitAtBreakevenAccount: Double
+    public let estimatedLeverage: Double?
+    public let copyableSummaryText: String
+
+    public init(
+        tp1AllocationFraction: Double,
+        tp2AllocationFraction: Double,
+        tp1Quantity: Double,
+        tp2Quantity: Double,
+        tp1SecondaryQuantity: Double? = nil,
+        tp2SecondaryQuantity: Double? = nil,
+        tp1RiskReward: Double,
+        tp2RiskReward: Double? = nil,
+        blendedRiskReward: Double,
+        tp1ProfitAccount: Double,
+        tp2ProfitAccount: Double? = nil,
+        totalBlendedProfitAccount: Double,
+        breakevenStopPrice: Double,
+        lockedProfitAtBreakevenAccount: Double,
+        estimatedLeverage: Double? = nil,
+        copyableSummaryText: String
+    ) {
+        self.tp1AllocationFraction = tp1AllocationFraction.isFinite ? min(1.0, max(0.0, tp1AllocationFraction)) : 0.50
+        self.tp2AllocationFraction = tp2AllocationFraction.isFinite ? min(1.0, max(0.0, tp2AllocationFraction)) : 0.50
+        self.tp1Quantity = tp1Quantity.isFinite ? max(0.0, tp1Quantity) : 0.0
+        self.tp2Quantity = tp2Quantity.isFinite ? max(0.0, tp2Quantity) : 0.0
+        self.tp1SecondaryQuantity = (tp1SecondaryQuantity?.isFinite == true) ? max(0.0, tp1SecondaryQuantity!) : nil
+        self.tp2SecondaryQuantity = (tp2SecondaryQuantity?.isFinite == true) ? max(0.0, tp2SecondaryQuantity!) : nil
+        self.tp1RiskReward = tp1RiskReward.isFinite ? max(0.0, tp1RiskReward) : 0.0
+        self.tp2RiskReward = (tp2RiskReward?.isFinite == true) ? max(0.0, tp2RiskReward!) : nil
+        self.blendedRiskReward = blendedRiskReward.isFinite ? max(0.0, blendedRiskReward) : 0.0
+        self.tp1ProfitAccount = tp1ProfitAccount.isFinite ? max(0.0, tp1ProfitAccount) : 0.0
+        self.tp2ProfitAccount = (tp2ProfitAccount?.isFinite == true) ? max(0.0, tp2ProfitAccount!) : nil
+        self.totalBlendedProfitAccount = totalBlendedProfitAccount.isFinite ? max(0.0, totalBlendedProfitAccount) : 0.0
+        self.breakevenStopPrice = breakevenStopPrice.isFinite ? breakevenStopPrice : 0.0
+        self.lockedProfitAtBreakevenAccount = lockedProfitAtBreakevenAccount.isFinite ? max(0.0, lockedProfitAtBreakevenAccount) : 0.0
+        self.estimatedLeverage = (estimatedLeverage?.isFinite == true && estimatedLeverage! >= 0) ? estimatedLeverage : nil
+        self.copyableSummaryText = copyableSummaryText
+    }
+}
+
+public struct PositionSizeResult: Codable, Sendable, Equatable, Hashable {
     public let riskAmountAccount: Double
     public let riskAmountUSD: Double
     public let stopDistancePrice: Double
@@ -136,6 +205,10 @@ public struct PositionSizeResult: Codable, Sendable, Equatable {
     public let requiresQuoteToUSDRate: Bool
     /// Explicit warning when a fallback quote-to-USD conversion estimate had to be used.
     public let quoteRateWarning: String?
+    /// Optional multi-target sizing split when `tp1Price` (and optional `tp2Price`) is valid.
+    public let multiTargetPlan: MultiTargetSizingPlan?
+    /// Estimated effective notional leverage (`estimatedNotionalUSD / accountBalanceUSD`).
+    public let estimatedLeverage: Double?
 
     public init(
         riskAmountAccount: Double,
@@ -151,7 +224,9 @@ public struct PositionSizeResult: Codable, Sendable, Equatable {
         formulaSummary: String,
         disclaimer: String,
         requiresQuoteToUSDRate: Bool = false,
-        quoteRateWarning: String? = nil
+        quoteRateWarning: String? = nil,
+        multiTargetPlan: MultiTargetSizingPlan? = nil,
+        estimatedLeverage: Double? = nil
     ) {
         self.riskAmountAccount = riskAmountAccount
         self.riskAmountUSD = riskAmountUSD
@@ -167,6 +242,8 @@ public struct PositionSizeResult: Codable, Sendable, Equatable {
         self.disclaimer = disclaimer
         self.requiresQuoteToUSDRate = requiresQuoteToUSDRate
         self.quoteRateWarning = quoteRateWarning
+        self.multiTargetPlan = multiTargetPlan
+        self.estimatedLeverage = (estimatedLeverage?.isFinite == true && estimatedLeverage! >= 0) ? estimatedLeverage : nil
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -174,6 +251,7 @@ public struct PositionSizeResult: Codable, Sendable, Equatable {
         case primaryQuantity, primaryUnitLabel, secondaryQuantity, secondaryUnitLabel
         case estimatedNotionalUSD, estimatedReward1Account, formulaSummary, disclaimer
         case requiresQuoteToUSDRate, quoteRateWarning
+        case multiTargetPlan, estimatedLeverage
     }
 
     public init(from decoder: Decoder) throws {
@@ -192,6 +270,9 @@ public struct PositionSizeResult: Codable, Sendable, Equatable {
         disclaimer = try c.decode(String.self, forKey: .disclaimer)
         requiresQuoteToUSDRate = (try? c.decodeIfPresent(Bool.self, forKey: .requiresQuoteToUSDRate)) ?? false
         quoteRateWarning = try c.decodeIfPresent(String.self, forKey: .quoteRateWarning)
+        multiTargetPlan = try c.decodeIfPresent(MultiTargetSizingPlan.self, forKey: .multiTargetPlan)
+        let rawLev = try c.decodeIfPresent(Double.self, forKey: .estimatedLeverage)
+        estimatedLeverage = (rawLev?.isFinite == true && rawLev! >= 0) ? rawLev : nil
     }
 }
 
@@ -229,6 +310,7 @@ public enum PositionSizeCalculator {
         let upper = input.symbol.uppercased()
         let spec = input.contractSpec
 
+        let baseResult: PositionSizeResult
         switch input.marketClass {
         case .forex:
             let pipSize = upper.contains("JPY") ? 0.01 : 0.0001
@@ -276,7 +358,7 @@ public enum PositionSizeCalculator {
                 notionalUSD = units * input.entryPrice * quoteToUSD
             }
             guard stopPips.isFinite, lots.isFinite, units.isFinite, notionalUSD.isFinite else { return nil }
-            return PositionSizeResult(
+            baseResult = PositionSizeResult(
                 riskAmountAccount: riskAccount,
                 riskAmountUSD: riskUSD,
                 stopDistancePrice: stopDist,
@@ -301,7 +383,7 @@ public enum PositionSizeCalculator {
             let ounces = lots * ozPerLot
             let notionalUSD = lots * dollarPerLotPerDollar * input.entryPrice
             guard lots.isFinite, ounces.isFinite, notionalUSD.isFinite else { return nil }
-            return PositionSizeResult(
+            baseResult = PositionSizeResult(
                 riskAmountAccount: riskAccount,
                 riskAmountUSD: riskUSD,
                 stopDistancePrice: stopDist,
@@ -321,7 +403,7 @@ public enum PositionSizeCalculator {
                 let shares = riskUSD / stopDist
                 let notionalUSD = shares * input.entryPrice
                 guard shares.isFinite, notionalUSD.isFinite else { return nil }
-                return PositionSizeResult(
+                baseResult = PositionSizeResult(
                     riskAmountAccount: riskAccount,
                     riskAmountUSD: riskUSD,
                     stopDistancePrice: stopDist,
@@ -335,25 +417,26 @@ public enum PositionSizeCalculator {
                     formulaSummary: "Risk $\(String(format: "%.2f", riskUSD)) ÷ $\(String(format: "%.2f", stopDist))/share",
                     disclaimer: standardDisclaimer
                 )
+            } else {
+                let dollarPerPoint = max(spec.contractSize, 1e-6) * max(spec.pointValue, 1e-6)
+                let contracts = riskUSD / max(stopDist * dollarPerPoint, 1e-12)
+                let notionalUSD = contracts * input.entryPrice * dollarPerPoint
+                guard contracts.isFinite, notionalUSD.isFinite else { return nil }
+                baseResult = PositionSizeResult(
+                    riskAmountAccount: riskAccount,
+                    riskAmountUSD: riskUSD,
+                    stopDistancePrice: stopDist,
+                    stopDistancePips: nil,
+                    primaryQuantity: contracts,
+                    primaryUnitLabel: "Contracts",
+                    secondaryQuantity: nil,
+                    secondaryUnitLabel: nil,
+                    estimatedNotionalUSD: notionalUSD,
+                    estimatedReward1Account: reward1Account,
+                    formulaSummary: "\(String(format: "%.1f", stopDist)) pts × $\(String(format: "%.2f", dollarPerPoint))/pt/contract",
+                    disclaimer: standardDisclaimer
+                )
             }
-            let dollarPerPoint = max(spec.contractSize, 1e-6) * max(spec.pointValue, 1e-6)
-            let contracts = riskUSD / max(stopDist * dollarPerPoint, 1e-12)
-            let notionalUSD = contracts * input.entryPrice * dollarPerPoint
-            guard contracts.isFinite, notionalUSD.isFinite else { return nil }
-            return PositionSizeResult(
-                riskAmountAccount: riskAccount,
-                riskAmountUSD: riskUSD,
-                stopDistancePrice: stopDist,
-                stopDistancePips: nil,
-                primaryQuantity: contracts,
-                primaryUnitLabel: "Contracts",
-                secondaryQuantity: nil,
-                secondaryUnitLabel: nil,
-                estimatedNotionalUSD: notionalUSD,
-                estimatedReward1Account: reward1Account,
-                formulaSummary: "\(String(format: "%.1f", stopDist)) pts × $\(String(format: "%.2f", dollarPerPoint))/pt/contract",
-                disclaimer: standardDisclaimer
-            )
 
         case .crypto:
             let parts = upper.split(separator: "/")
@@ -380,7 +463,7 @@ public enum PositionSizeCalculator {
             let units = riskUSD / stopDistUSD
             let notionalUSD = units * input.entryPrice * quoteToUSD
             guard units.isFinite, notionalUSD.isFinite else { return nil }
-            return PositionSizeResult(
+            baseResult = PositionSizeResult(
                 riskAmountAccount: riskAccount,
                 riskAmountUSD: riskUSD,
                 stopDistancePrice: stopDist,
@@ -401,7 +484,7 @@ public enum PositionSizeCalculator {
             let shares = riskUSD / stopDist
             let notionalUSD = shares * input.entryPrice
             guard shares.isFinite, notionalUSD.isFinite else { return nil }
-            return PositionSizeResult(
+            baseResult = PositionSizeResult(
                 riskAmountAccount: riskAccount,
                 riskAmountUSD: riskUSD,
                 stopDistancePrice: stopDist,
@@ -416,6 +499,136 @@ public enum PositionSizeCalculator {
                 disclaimer: standardDisclaimer
             )
         }
+
+        let balanceUSD = input.accountBalance / fxRate
+        let leverage: Double? = (balanceUSD.isFinite && balanceUSD > 1e-12 && baseResult.estimatedNotionalUSD.isFinite && baseResult.estimatedNotionalUSD >= 0)
+            ? (baseResult.estimatedNotionalUSD / balanceUSD)
+            : nil
+        let plan = buildMultiTargetPlan(
+            input: input,
+            result: baseResult,
+            tp1AllocationFraction: input.tp1AllocationFraction
+        )
+
+        return PositionSizeResult(
+            riskAmountAccount: baseResult.riskAmountAccount,
+            riskAmountUSD: baseResult.riskAmountUSD,
+            stopDistancePrice: baseResult.stopDistancePrice,
+            stopDistancePips: baseResult.stopDistancePips,
+            primaryQuantity: baseResult.primaryQuantity,
+            primaryUnitLabel: baseResult.primaryUnitLabel,
+            secondaryQuantity: baseResult.secondaryQuantity,
+            secondaryUnitLabel: baseResult.secondaryUnitLabel,
+            estimatedNotionalUSD: baseResult.estimatedNotionalUSD,
+            estimatedReward1Account: baseResult.estimatedReward1Account,
+            formulaSummary: baseResult.formulaSummary,
+            disclaimer: baseResult.disclaimer,
+            requiresQuoteToUSDRate: baseResult.requiresQuoteToUSDRate,
+            quoteRateWarning: baseResult.quoteRateWarning,
+            multiTargetPlan: plan,
+            estimatedLeverage: leverage
+        )
+    }
+
+    /// Builds a deterministic two-leg TP1 / TP2 sizing plan with blended R:R, breakeven lock-in,
+    /// estimated leverage, and a copyable read-only summary. Returns `nil` if `tp1Price` is absent or invalid.
+    public static func buildMultiTargetPlan(
+        input: PositionSizeInput,
+        result: PositionSizeResult,
+        tp1AllocationFraction: Double? = nil
+    ) -> MultiTargetSizingPlan? {
+        guard let tp1 = input.tp1Price,
+              tp1.isFinite, tp1 > 0,
+              input.entryPrice.isFinite, input.entryPrice > 0,
+              input.stopLossPrice.isFinite, input.stopLossPrice > 0
+        else { return nil }
+
+        let stopDist = abs(input.entryPrice - input.stopLossPrice)
+        guard stopDist.isFinite, stopDist > 1e-12 else { return nil }
+
+        let isLong = input.entryPrice > input.stopLossPrice
+        guard isLong ? (tp1 > input.entryPrice) : (tp1 < input.entryPrice) else { return nil }
+
+        let tp1RR = abs(tp1 - input.entryPrice) / stopDist
+        guard tp1RR.isFinite, tp1RR > 0 else { return nil }
+
+        let validTP2: Double? = input.tp2Price.flatMap { tp2 in
+            guard tp2.isFinite, tp2 > 0 else { return nil }
+            let beyondTP1 = isLong ? (tp2 > tp1 + 1e-12) : (tp2 < tp1 - 1e-12)
+            return beyondTP1 ? tp2 : nil
+        }
+
+        let requestedFrac = tp1AllocationFraction ?? input.tp1AllocationFraction
+        let clampedRequested = requestedFrac.isFinite ? min(1.0, max(0.0, requestedFrac)) : 0.50
+
+        let tp1Frac: Double
+        let tp2Frac: Double
+        let tp2RR: Double?
+        if let tp2 = validTP2 {
+            let rr2 = abs(tp2 - input.entryPrice) / stopDist
+            guard rr2.isFinite, rr2 > 0 else { return nil }
+            tp1Frac = clampedRequested
+            tp2Frac = 1.0 - tp1Frac
+            tp2RR = rr2
+        } else {
+            tp1Frac = 1.0
+            tp2Frac = 0.0
+            tp2RR = nil
+        }
+
+        let tp1Qty = result.primaryQuantity * tp1Frac
+        let tp2Qty = result.primaryQuantity * tp2Frac
+        let tp1Sec = result.secondaryQuantity.map { $0 * tp1Frac }
+        let tp2Sec = result.secondaryQuantity.map { $0 * tp2Frac }
+
+        let tp1Profit = result.riskAmountAccount * tp1RR * tp1Frac
+        let tp2Profit: Double? = tp2RR.map { result.riskAmountAccount * $0 * tp2Frac }
+        let blendedRR = tp1Frac * tp1RR + tp2Frac * (tp2RR ?? tp1RR)
+        let totalProfit = tp1Profit + (tp2Profit ?? 0.0)
+        let breakevenPrice = input.entryPrice
+        let lockedAtBE = tp1Profit
+
+        let fxRate: Double = (input.accountCurrency == .usd) ? 1.0 : input.usdToAccountRate
+        let balanceUSD = (fxRate.isFinite && fxRate > 0) ? (input.accountBalance / fxRate) : 0.0
+        let leverage: Double? = (balanceUSD.isFinite && balanceUSD > 1e-12 && result.estimatedNotionalUSD.isFinite && result.estimatedNotionalUSD >= 0)
+            ? (result.estimatedNotionalUSD / balanceUSD)
+            : nil
+
+        let ccyPrefix = input.accountCurrency.symbolPrefix
+        let prec = ChartPricePrecision.resolve(symbol: input.symbol, marketClass: input.marketClass, referencePrice: input.entryPrice)
+        let dirLabel = isLong ? "LONG" : "SHORT"
+        let qtyFormat: String = (result.primaryQuantity >= 100.0) ? "%.2f" : "%.4f"
+        var lines: [String] = [
+            "CONFLUENCE SIZING PLAN (READ-ONLY) | \(input.symbol) \(dirLabel)",
+            "Risk: \(ccyPrefix)\(String(format: "%.2f", result.riskAmountAccount)) (\(String(format: "%.2f%%", input.riskPercent)) of \(ccyPrefix)\(String(format: "%.2f", input.accountBalance)))",
+            "Total Size: \(String(format: qtyFormat, result.primaryQuantity)) \(result.primaryUnitLabel) (Notional $\(String(format: "%.0f", result.estimatedNotionalUSD))\(leverage.map { " · \(String(format: "%.2fx", $0)) lev" } ?? ""))",
+            "Entry: \(prec.format(input.entryPrice)) | Stop Loss: \(prec.format(input.stopLossPrice))",
+            "Leg 1 (TP1 \(Int((tp1Frac * 100.0).rounded()))%): \(String(format: qtyFormat, tp1Qty)) \(result.primaryUnitLabel) @ \(prec.format(tp1)) -> +\(ccyPrefix)\(String(format: "%.2f", tp1Profit)) (1:\(String(format: "%.2f", tp1RR)))"
+        ]
+        if let tp2 = validTP2, let rr2 = tp2RR, let p2 = tp2Profit {
+            lines.append("Leg 2 (TP2 \(Int((tp2Frac * 100.0).rounded()))%): \(String(format: qtyFormat, tp2Qty)) \(result.primaryUnitLabel) @ \(prec.format(tp2)) -> +\(ccyPrefix)\(String(format: "%.2f", p2)) (1:\(String(format: "%.2f", rr2)))")
+            lines.append("Blended Target: +\(ccyPrefix)\(String(format: "%.2f", totalProfit)) (Blended R:R 1:\(String(format: "%.2f", blendedRR))) | BE Stop: \(prec.format(breakevenPrice)) (Locks +\(ccyPrefix)\(String(format: "%.2f", lockedAtBE)))")
+        }
+        lines.append(standardDisclaimer)
+
+        return MultiTargetSizingPlan(
+            tp1AllocationFraction: tp1Frac,
+            tp2AllocationFraction: tp2Frac,
+            tp1Quantity: tp1Qty,
+            tp2Quantity: tp2Qty,
+            tp1SecondaryQuantity: tp1Sec,
+            tp2SecondaryQuantity: tp2Sec,
+            tp1RiskReward: tp1RR,
+            tp2RiskReward: tp2RR,
+            blendedRiskReward: blendedRR,
+            tp1ProfitAccount: tp1Profit,
+            tp2ProfitAccount: tp2Profit,
+            totalBlendedProfitAccount: totalProfit,
+            breakevenStopPrice: breakevenPrice,
+            lockedProfitAtBreakevenAccount: lockedAtBE,
+            estimatedLeverage: leverage,
+            copyableSummaryText: lines.joined(separator: "\n")
+        )
     }
 }
 

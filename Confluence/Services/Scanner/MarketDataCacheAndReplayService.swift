@@ -12,11 +12,37 @@ public struct SymbolTimeframeKey: Hashable, Sendable {
     }
 }
 
+/// Composite LRU cache key uniquely identifying precomputed causal `StrategyChartEvidence`
+/// for a specific signal, strategy chip, chart timeframe, and closed-candle window.
+public struct StrategyEvidenceCacheKey: Hashable, Sendable {
+    public let signalFingerprint: String
+    public let chipID: String
+    public let chartTimeframe: Timeframe
+    public let candleCount: Int
+    public let firstBarOpenEpoch: Int
+    public let lastBarCloseEpoch: Int
+
+    public init(
+        signalFingerprint: String,
+        chipID: String,
+        chartTimeframe: Timeframe,
+        chartCandles: [Candle]
+    ) {
+        self.signalFingerprint = signalFingerprint
+        self.chipID = chipID
+        self.chartTimeframe = chartTimeframe
+        self.candleCount = chartCandles.count
+        self.firstBarOpenEpoch = Int((chartCandles.first?.openTimeEpochSeconds ?? 0).rounded())
+        self.lastBarCloseEpoch = Int((chartCandles.last?.closeTimeEpochSeconds ?? 0).rounded())
+    }
+}
+
 /// Actor owning per-`(symbol, timeframe)` closed candle caches, provider provenance, order-flow caches,
-/// chart OHLCV fetching, and anchored Trade Outcome Chart Replay window construction.
+/// bounded 96-entry `StrategyChartEvidence` LRU cache, chart OHLCV fetching, and anchored Trade Replay windows.
 public actor MarketDataCacheAndReplayService {
-    public static let maxCachedBarsPerKey: Int = 300
-    public static let trimmedBarsPerKey: Int = 120
+    public nonisolated static let maxCachedBarsPerKey: Int = 300
+    public nonisolated static let trimmedBarsPerKey: Int = 120
+    public nonisolated static let maxStrategyEvidenceEntries: Int = 96
 
     private let http: URLSessionHTTPClient
     private let cryptoRouter: CryptoOHLCVRouter
@@ -25,6 +51,9 @@ public actor MarketDataCacheAndReplayService {
     private var closedCandlesByKey: [SymbolTimeframeKey: [Candle]] = [:]
     private var providerByKey: [SymbolTimeframeKey: String] = [:]
     private var orderFlowBySymbol: [String: OrderFlowSnapshot] = [:]
+    private var strategyEvidenceByKey: [StrategyEvidenceCacheKey: StrategyChartEvidence] = [:]
+    private var strategyEvidenceSymbolByKey: [StrategyEvidenceCacheKey: String] = [:]
+    private var strategyEvidenceLRUOrder: [StrategyEvidenceCacheKey] = []
 
     public init(
         http: URLSessionHTTPClient,
@@ -85,6 +114,14 @@ public actor MarketDataCacheAndReplayService {
         return result
     }
 
+    public func cachedCandlesByTimeframe(for symbol: String) -> [Timeframe: [Candle]] {
+        var result: [Timeframe: [Candle]] = [:]
+        for (key, bars) in closedCandlesByKey where key.symbol == symbol && !bars.isEmpty {
+            result[key.timeframe] = bars
+        }
+        return result
+    }
+
     public func provider(for symbol: String, timeframe: Timeframe) -> String? {
         providerByKey[SymbolTimeframeKey(symbol: symbol, timeframe: timeframe)]
     }
@@ -119,7 +156,92 @@ public actor MarketDataCacheAndReplayService {
         orderFlowBySymbol
     }
 
-    /// Trims non-visible in-memory candle and order-flow caches under iOS memory pressure.
+    // MARK: - Bounded 96-Entry Off-MainActor StrategyChartEvidence LRU Cache
+
+    public func strategyEvidenceCacheCount() -> Int {
+        strategyEvidenceByKey.count
+    }
+
+    public func cachedStrategyEvidence(for key: StrategyEvidenceCacheKey) -> StrategyChartEvidence? {
+        guard let hit = strategyEvidenceByKey[key] else { return nil }
+        touchStrategyEvidenceLRU(key)
+        return hit
+    }
+
+    public func strategyEvidence(
+        chip: StrategyChipItem,
+        signal: TradeSignal,
+        chartCandles: [Candle],
+        chartTimeframe: Timeframe
+    ) -> StrategyChartEvidence? {
+        let key = StrategyEvidenceCacheKey(
+            signalFingerprint: signal.fingerprint,
+            chipID: chip.id,
+            chartTimeframe: chartTimeframe,
+            chartCandles: chartCandles
+        )
+        if let hit = cachedStrategyEvidence(for: key) {
+            return hit
+        }
+        guard let built = StrategyChartEvidenceBuilder.build(
+            chip: chip,
+            signal: signal,
+            chartCandles: chartCandles,
+            chartTimeframe: chartTimeframe
+        ) else {
+            return nil
+        }
+        insertStrategyEvidence(built, for: key, symbol: signal.symbol)
+        return built
+    }
+
+    public func prefetchStrategyEvidence(
+        for signals: [TradeSignal],
+        maxSignals: Int = 6
+    ) {
+        let cap = max(0, maxSignals)
+        guard cap > 0 else { return }
+        for signal in signals.prefix(cap) {
+            if Task.isCancelled { break }
+            let cached = candles(for: signal.symbol, timeframe: signal.timeframe)
+            let evalCandles = cached.isEmpty ? signal.recentCandles : cached
+            guard !evalCandles.isEmpty else { continue }
+            let chips = StrategyChartEvidenceBuilder.availableChips(for: signal)
+            for chip in chips {
+                if Task.isCancelled { break }
+                _ = strategyEvidence(
+                    chip: chip,
+                    signal: signal,
+                    chartCandles: evalCandles,
+                    chartTimeframe: signal.timeframe
+                )
+            }
+        }
+    }
+
+    private func touchStrategyEvidenceLRU(_ key: StrategyEvidenceCacheKey) {
+        if let idx = strategyEvidenceLRUOrder.firstIndex(of: key) {
+            strategyEvidenceLRUOrder.remove(at: idx)
+        }
+        strategyEvidenceLRUOrder.append(key)
+    }
+
+    private func insertStrategyEvidence(
+        _ evidence: StrategyChartEvidence,
+        for key: StrategyEvidenceCacheKey,
+        symbol: String
+    ) {
+        strategyEvidenceByKey[key] = evidence
+        strategyEvidenceSymbolByKey[key] = symbol
+        touchStrategyEvidenceLRU(key)
+        while strategyEvidenceLRUOrder.count > Self.maxStrategyEvidenceEntries {
+            let oldest = strategyEvidenceLRUOrder.removeFirst()
+            strategyEvidenceByKey.removeValue(forKey: oldest)
+            strategyEvidenceSymbolByKey.removeValue(forKey: oldest)
+        }
+    }
+
+    /// Trims non-visible in-memory candle, order-flow, and strategy evidence caches under iOS memory pressure.
     public func trimNonVisibleCaches(keepSymbols: Set<String>) {
         closedCandlesByKey = closedCandlesByKey.reduce(into: [:]) { acc, pair in
             if keepSymbols.contains(pair.key.symbol) {
@@ -128,6 +250,18 @@ public actor MarketDataCacheAndReplayService {
         }
         providerByKey = providerByKey.filter { keepSymbols.contains($0.key.symbol) }
         orderFlowBySymbol.removeAll(keepingCapacity: false)
+
+        let keysToEvict = strategyEvidenceSymbolByKey.compactMap { pair -> StrategyEvidenceCacheKey? in
+            keepSymbols.contains(pair.value) ? nil : pair.key
+        }
+        if !keysToEvict.isEmpty {
+            let evictSet = Set(keysToEvict)
+            for k in evictSet {
+                strategyEvidenceByKey.removeValue(forKey: k)
+                strategyEvidenceSymbolByKey.removeValue(forKey: k)
+            }
+            strategyEvidenceLRUOrder.removeAll { evictSet.contains($0) }
+        }
     }
 
     // MARK: - Anchored Trade Replay Window Construction

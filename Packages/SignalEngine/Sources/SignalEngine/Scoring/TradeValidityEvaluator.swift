@@ -165,6 +165,35 @@ public struct TradeValidityContext: Codable, Sendable, Equatable {
     }
 }
 
+/// Display-only session-paused countdown state surfaced on TradFi signal cards and journal runners
+/// over weekends, daily rollovers, and algorithmic market holidays.
+public struct SessionCountdownSnapshot: Codable, Sendable, Equatable, Hashable {
+    public let isPausedForMarketClose: Bool
+    public let closedReason: String?
+    public let nextSessionOpenEpochSeconds: TimeInterval?
+    public let secondsUntilReopen: TimeInterval?
+    public let remainingValiditySeconds: TimeInterval
+    public let label: String
+
+    public init(
+        isPausedForMarketClose: Bool,
+        closedReason: String? = nil,
+        nextSessionOpenEpochSeconds: TimeInterval? = nil,
+        secondsUntilReopen: TimeInterval? = nil,
+        remainingValiditySeconds: TimeInterval,
+        label: String
+    ) {
+        self.isPausedForMarketClose = isPausedForMarketClose
+        self.closedReason = closedReason
+        self.nextSessionOpenEpochSeconds = (nextSessionOpenEpochSeconds?.isFinite == true && nextSessionOpenEpochSeconds! > 0)
+            ? nextSessionOpenEpochSeconds
+            : nil
+        self.secondsUntilReopen = (secondsUntilReopen?.isFinite == true) ? max(0.0, secondsUntilReopen!) : nil
+        self.remainingValiditySeconds = remainingValiditySeconds.isFinite ? max(0.0, remainingValiditySeconds) : 0.0
+        self.label = label
+    }
+}
+
 public struct TradeValidityAssessment: Codable, Sendable, Equatable {
     public let status: TradeValidityStatus
     public let primaryReason: String
@@ -185,6 +214,12 @@ public struct TradeValidityAssessment: Codable, Sendable, Equatable {
     /// Adverse drawdown fraction (`0.0` inside/favorable to entry zone, `1.0` at stop loss).
     public let entryToSLDrawdown: Double?
     public let isPriceInsideEntryZone: Bool
+    /// `true` when validity timer is paused for a closed TradFi weekend/holiday/rollover session.
+    public let isTimerPausedForMarketClose: Bool
+    /// Exact UTC epoch of next TradFi market reopen when `isTimerPausedForMarketClose == true`.
+    public let nextSessionOpenEpochSeconds: TimeInterval?
+    /// Human-readable countdown or paused-session label (e.g., `"Paused · Market Closed (Resumes Sun 17:00 ET)"`).
+    public let sessionCountdownLabel: String?
 
     public init(
         status: TradeValidityStatus,
@@ -202,7 +237,10 @@ public struct TradeValidityAssessment: Codable, Sendable, Equatable {
         liveRiskReward: Double? = nil,
         entryToTP1Progress: Double? = nil,
         entryToSLDrawdown: Double? = nil,
-        isPriceInsideEntryZone: Bool = false
+        isPriceInsideEntryZone: Bool = false,
+        isTimerPausedForMarketClose: Bool = false,
+        nextSessionOpenEpochSeconds: TimeInterval? = nil,
+        sessionCountdownLabel: String? = nil
     ) {
         self.status = status
         self.primaryReason = primaryReason
@@ -220,6 +258,45 @@ public struct TradeValidityAssessment: Codable, Sendable, Equatable {
         self.entryToTP1Progress = entryToTP1Progress
         self.entryToSLDrawdown = entryToSLDrawdown
         self.isPriceInsideEntryZone = isPriceInsideEntryZone
+        self.isTimerPausedForMarketClose = isTimerPausedForMarketClose
+        self.nextSessionOpenEpochSeconds = (nextSessionOpenEpochSeconds?.isFinite == true && nextSessionOpenEpochSeconds! > 0)
+            ? nextSessionOpenEpochSeconds
+            : nil
+        self.sessionCountdownLabel = sessionCountdownLabel
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case status, primaryReason, primaryReasonCode, secondaryReasons
+        case signalAnchorEpochSeconds, validityWindowSeconds, expiresAtEpochSeconds
+        case ageSeconds, remainingSeconds, remainingFraction
+        case livePrice, quoteAgeSeconds, liveRiskReward
+        case entryToTP1Progress, entryToSLDrawdown, isPriceInsideEntryZone
+        case isTimerPausedForMarketClose, nextSessionOpenEpochSeconds, sessionCountdownLabel
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            status: try c.decode(TradeValidityStatus.self, forKey: .status),
+            primaryReason: try c.decode(String.self, forKey: .primaryReason),
+            primaryReasonCode: try c.decode(TradeValidityReasonCode.self, forKey: .primaryReasonCode),
+            secondaryReasons: (try? c.decodeIfPresent([String].self, forKey: .secondaryReasons)) ?? [],
+            signalAnchorEpochSeconds: try c.decode(TimeInterval.self, forKey: .signalAnchorEpochSeconds),
+            validityWindowSeconds: try c.decode(TimeInterval.self, forKey: .validityWindowSeconds),
+            expiresAtEpochSeconds: try c.decode(TimeInterval.self, forKey: .expiresAtEpochSeconds),
+            ageSeconds: try c.decode(TimeInterval.self, forKey: .ageSeconds),
+            remainingSeconds: try c.decode(TimeInterval.self, forKey: .remainingSeconds),
+            remainingFraction: try c.decode(Double.self, forKey: .remainingFraction),
+            livePrice: try c.decodeIfPresent(Double.self, forKey: .livePrice),
+            quoteAgeSeconds: try c.decodeIfPresent(TimeInterval.self, forKey: .quoteAgeSeconds),
+            liveRiskReward: try c.decodeIfPresent(Double.self, forKey: .liveRiskReward),
+            entryToTP1Progress: try c.decodeIfPresent(Double.self, forKey: .entryToTP1Progress),
+            entryToSLDrawdown: try c.decodeIfPresent(Double.self, forKey: .entryToSLDrawdown),
+            isPriceInsideEntryZone: (try? c.decodeIfPresent(Bool.self, forKey: .isPriceInsideEntryZone)) ?? false,
+            isTimerPausedForMarketClose: (try? c.decodeIfPresent(Bool.self, forKey: .isTimerPausedForMarketClose)) ?? false,
+            nextSessionOpenEpochSeconds: try c.decodeIfPresent(TimeInterval.self, forKey: .nextSessionOpenEpochSeconds),
+            sessionCountdownLabel: try c.decodeIfPresent(String.self, forKey: .sessionCountdownLabel)
+        )
     }
 
     public var isExpired: Bool {
@@ -355,6 +432,65 @@ public enum TradeValidityEvaluator {
         return "\(minutes)m"
     }
 
+    /// Computes a session-aware countdown snapshot for TradFi cards and journal runners.
+    /// Pauses non-crypto countdowns cleanly during weekends, rollovers, and holidays with exact ET reopen label.
+    public static func sessionCountdown(
+        symbol: String,
+        marketClass: MarketClass,
+        isUSCashEquityETF: Bool? = nil,
+        remainingValiditySeconds: TimeInterval,
+        nowEpochSeconds: TimeInterval,
+        isMarketOpenOverride: Bool? = nil,
+        marketClosedReasonOverride: String? = nil
+    ) -> SessionCountdownSnapshot {
+        let upper = symbol.uppercased()
+        let resolvedETF = isUSCashEquityETF
+            ?? WatchlistDefaults.descriptor(for: symbol)?.isCashEquityETF
+            ?? (marketClass == .indices && (upper == "SPY" || upper == "QQQ"))
+        let safeNow = nowEpochSeconds.isFinite ? nowEpochSeconds : 0.0
+        let calStatus = MarketHolidayCalendar.sessionStatus(
+            marketClass: marketClass,
+            isUSCashEquityETF: resolvedETF,
+            at: safeNow
+        )
+        let isOpen = isMarketOpenOverride ?? calStatus.isOpen
+        let clampedRemaining = max(0.0, remainingValiditySeconds.isFinite ? remainingValiditySeconds : 0.0)
+
+        if marketClass != .crypto && !isOpen {
+            let nextOpen = MarketHolidayCalendar.nextSessionOpen(
+                marketClass: marketClass,
+                isUSCashEquityETF: resolvedETF,
+                after: safeNow
+            )
+            let secsUntil = nextOpen.map { max(0.0, $0 - safeNow) }
+            let reason = marketClosedReasonOverride ?? calStatus.closedReason
+            let label: String
+            if let nextOpen {
+                label = "Paused · Market Closed (Resumes \(MarketHolidayCalendar.formatNextReopenLabel(epochSeconds: nextOpen)))"
+            } else {
+                label = "Paused · Market Closed"
+            }
+            return SessionCountdownSnapshot(
+                isPausedForMarketClose: true,
+                closedReason: reason,
+                nextSessionOpenEpochSeconds: nextOpen,
+                secondsUntilReopen: secsUntil,
+                remainingValiditySeconds: clampedRemaining,
+                label: label
+            )
+        }
+
+        let label = clampedRemaining > 0.0 ? "\(formatCompactDuration(clampedRemaining)) left" : "Expired"
+        return SessionCountdownSnapshot(
+            isPausedForMarketClose: false,
+            closedReason: nil,
+            nextSessionOpenEpochSeconds: nil,
+            secondsUntilReopen: nil,
+            remainingValiditySeconds: clampedRemaining,
+            label: label
+        )
+    }
+
     /// Evaluates live trade validity in strict priority order:
     /// 1. Non-quote hard `Invalid · Do Not Trade` (resolved journal/outcome, crisis/reduce, market closed,
     ///    high-impact exact-clock pre-news blackout OR post-news whipsaw even before `actual` publishes,
@@ -409,6 +545,16 @@ public enum TradeValidityEvaluator {
         let remainingFraction = max(0.0, min(1.0, remainingSeconds / window))
         let exposed = context.exposedMacroCurrencies ?? resolvedExposedCurrencies(for: signal)
 
+        let countdownSnap = sessionCountdown(
+            symbol: signal.symbol,
+            marketClass: signal.marketClass,
+            isUSCashEquityETF: isUSCashEquity,
+            remainingValiditySeconds: remainingSeconds,
+            nowEpochSeconds: now,
+            isMarketOpenOverride: context.isMarketOpen,
+            marketClosedReasonOverride: context.marketClosedReason
+        )
+
         func makeAssessment(
             status: TradeValidityStatus,
             reason: String,
@@ -437,7 +583,10 @@ public enum TradeValidityEvaluator {
                 liveRiskReward: liveRR,
                 entryToTP1Progress: progress,
                 entryToSLDrawdown: drawdown,
-                isPriceInsideEntryZone: insideEntry
+                isPriceInsideEntryZone: insideEntry,
+                isTimerPausedForMarketClose: countdownSnap.isPausedForMarketClose,
+                nextSessionOpenEpochSeconds: countdownSnap.nextSessionOpenEpochSeconds,
+                sessionCountdownLabel: countdownSnap.label
             )
         }
 

@@ -109,6 +109,103 @@ public struct BackupImportSummary: Sendable, Equatable {
     }
 }
 
+/// Strictly read-only pre-restore diff summary computed before any SwiftData or `UserDefaults` write.
+public struct BackupRestorePreview: Sendable, Equatable {
+    public let archiveSchemaVersion: Int
+    public let exportedAtISO8601: String
+    public let appVersion: String
+    public let mode: BackupImportMode
+    public let integrityVerified: Bool
+    public let isLegacyUnverifiedSchema: Bool
+
+    public let archiveSignalCount: Int
+    public let archiveOutcomeCount: Int
+    public let archiveTrackedJournalCount: Int
+    public let archiveLegacyJournalCount: Int
+    public let archiveTrapLogCount: Int
+
+    public let localSignalCount: Int
+    public let localOutcomeCount: Int
+    public let localTrackedJournalCount: Int
+    public let localLegacyJournalCount: Int
+    public let localTrapLogCount: Int
+
+    public let archiveHasValidTVChartURL: Bool
+
+    public let signalsToAdd: Int
+    public let signalsToUpdate: Int
+    public let outcomesToImport: Int
+    public let outcomesSkippedByMonotonicGuard: Int
+    public let journalEntriesToImport: Int
+    public let journalEntriesSkipped: Int
+    public let trapLogsToImport: Int
+    public let trapLogsSkipped: Int
+
+    public let willOverwriteLocalData: Bool
+    public let willRestoreSettings: Bool
+    public let settingsDiffSummary: [String]
+
+    public init(
+        archiveSchemaVersion: Int,
+        exportedAtISO8601: String,
+        appVersion: String,
+        mode: BackupImportMode,
+        integrityVerified: Bool,
+        isLegacyUnverifiedSchema: Bool,
+        archiveSignalCount: Int,
+        archiveOutcomeCount: Int,
+        archiveTrackedJournalCount: Int,
+        archiveLegacyJournalCount: Int,
+        archiveTrapLogCount: Int,
+        localSignalCount: Int,
+        localOutcomeCount: Int,
+        localTrackedJournalCount: Int,
+        localLegacyJournalCount: Int,
+        localTrapLogCount: Int,
+        archiveHasValidTVChartURL: Bool,
+        signalsToAdd: Int,
+        signalsToUpdate: Int,
+        outcomesToImport: Int,
+        outcomesSkippedByMonotonicGuard: Int,
+        journalEntriesToImport: Int,
+        journalEntriesSkipped: Int,
+        trapLogsToImport: Int,
+        trapLogsSkipped: Int,
+        willOverwriteLocalData: Bool,
+        willRestoreSettings: Bool,
+        settingsDiffSummary: [String]
+    ) {
+        self.archiveSchemaVersion = archiveSchemaVersion
+        self.exportedAtISO8601 = exportedAtISO8601
+        self.appVersion = appVersion
+        self.mode = mode
+        self.integrityVerified = integrityVerified
+        self.isLegacyUnverifiedSchema = isLegacyUnverifiedSchema
+        self.archiveSignalCount = archiveSignalCount
+        self.archiveOutcomeCount = archiveOutcomeCount
+        self.archiveTrackedJournalCount = archiveTrackedJournalCount
+        self.archiveLegacyJournalCount = archiveLegacyJournalCount
+        self.archiveTrapLogCount = archiveTrapLogCount
+        self.localSignalCount = localSignalCount
+        self.localOutcomeCount = localOutcomeCount
+        self.localTrackedJournalCount = localTrackedJournalCount
+        self.localLegacyJournalCount = localLegacyJournalCount
+        self.localTrapLogCount = localTrapLogCount
+        self.archiveHasValidTVChartURL = archiveHasValidTVChartURL
+        self.signalsToAdd = signalsToAdd
+        self.signalsToUpdate = signalsToUpdate
+        self.outcomesToImport = outcomesToImport
+        self.outcomesSkippedByMonotonicGuard = outcomesSkippedByMonotonicGuard
+        self.journalEntriesToImport = journalEntriesToImport
+        self.journalEntriesSkipped = journalEntriesSkipped
+        self.trapLogsToImport = trapLogsToImport
+        self.trapLogsSkipped = trapLogsSkipped
+        self.willOverwriteLocalData = willOverwriteLocalData
+        self.willRestoreSettings = willRestoreSettings
+        self.settingsDiffSummary = settingsDiffSummary
+    }
+}
+
 public enum BackupArchiveError: Error, LocalizedError, Sendable {
     case unsupportedSchemaVersion(Int)
     case invalidBundleIdentifier(String)
@@ -474,6 +571,341 @@ public enum BackupArchiveService {
             schemaVersion: archive.schemaVersion,
             trapLogsImported: persisted.trapLogsImported
         )
+    }
+
+    // MARK: - Strictly Read-Only Pre-Restore Diff Preview
+
+    internal static func computeSettingsDiffSummary(
+        local: PersistedSettingsPayload,
+        archive: PersistedSettingsPayload
+    ) -> [String] {
+        guard local != archive else { return [] }
+        var diffs: [String] = []
+        if local.entryTimeframe != archive.entryTimeframe || local.htfTimeframe != archive.htfTimeframe {
+            diffs.append("Timeframes: \(local.entryTimeframe.displayLabel)/\(local.htfTimeframe.displayLabel) -> \(archive.entryTimeframe.displayLabel)/\(archive.htfTimeframe.displayLabel)")
+        }
+        if local.enabledMarkets != archive.enabledMarkets || local.watchlistSymbols != archive.watchlistSymbols {
+            diffs.append("Watchlist: \(local.watchlistSymbols.count) -> \(archive.watchlistSymbols.count) symbols (\(archive.enabledMarkets.count) markets)")
+        }
+        if local.minimumConfidencePercent != archive.minimumConfidencePercent
+            || local.minimumRiskReward != archive.minimumRiskReward
+            || local.minimumAlignedStrategies != archive.minimumAlignedStrategies {
+            diffs.append(
+                "Signal rules: min score \(Int(archive.minimumConfidencePercent.rounded())), R:R \(String(format: "%.1f", archive.minimumRiskReward)), \(archive.minimumAlignedStrategies)+ strategies"
+            )
+        }
+        if local.enabledStrategies != archive.enabledStrategies {
+            diffs.append("Enabled strategies: \(local.enabledStrategies.count) -> \(archive.enabledStrategies.count)")
+        }
+        if local.isOrderFlowEnabled != archive.isOrderFlowEnabled {
+            diffs.append("Crypto Order Flow: \(local.isOrderFlowEnabled ? "On" : "Off") -> \(archive.isOrderFlowEnabled ? "On" : "Off")")
+        }
+        if local.terminalThemePreset != archive.terminalThemePreset
+            || local.appearanceMode != archive.appearanceMode
+            || local.usePureBlackAMOLED != archive.usePureBlackAMOLED
+            || local.liquidGlassIntensity != archive.liquidGlassIntensity {
+            diffs.append("Appearance: \(archive.terminalThemePreset.displayName) · \(archive.appearanceMode.rawValue)")
+        }
+        if local.cryptoPrimaryExchange != archive.cryptoPrimaryExchange
+            || local.tradFiProviderPreference != archive.tradFiProviderPreference
+            || local.cryptoLiveFeedMode != archive.cryptoLiveFeedMode
+            || local.tradFiLiveFeedMode != archive.tradFiLiveFeedMode {
+            diffs.append("Data feeds: \(archive.cryptoPrimaryExchange.shortLabel) / \(archive.tradFiProviderPreference.rawValue)")
+        }
+        if local.chartEngine != archive.chartEngine || local.showTradingViewOption != archive.showTradingViewOption {
+            diffs.append("Chart engine: \(archive.chartEngine.rawValue)")
+        }
+        if local.geminiEnabled != archive.geminiEnabled
+            || local.aiProvider != archive.aiProvider
+            || local.aiModelID != archive.aiModelID {
+            diffs.append("AI second-opinion: \(archive.geminiEnabled ? archive.aiProvider.shortLabel : "Off")")
+        }
+        if local.brokerPriceOffsets != archive.brokerPriceOffsets
+            || local.showBrokerAdjustedLevels != archive.showBrokerAdjustedLevels {
+            diffs.append("Broker price offsets: \(local.brokerPriceOffsets.count) -> \(archive.brokerPriceOffsets.count)")
+        }
+        if local.alertRules != archive.alertRules {
+            diffs.append("Alert rules & Quiet Hours updated")
+        }
+        if local.autoScanIntervalMinutes != archive.autoScanIntervalMinutes
+            || local.backgroundRefreshEnabled != archive.backgroundRefreshEnabled {
+            let intervalLabel = archive.autoScanIntervalMinutes == 0 ? "Manual" : "\(archive.autoScanIntervalMinutes)m"
+            diffs.append("Auto-scan cadence: \(intervalLabel)")
+        }
+        if diffs.isEmpty {
+            diffs.append("Other display or risk-sizing preferences updated")
+        }
+        return diffs
+    }
+
+    /// Pure deterministic dry-run mirror of `ConfluencePersistenceOperations.restoreBackupArchive`.
+    /// Mutates ZERO database rows, ZERO `AppSettingsStore` properties, and ZERO `UserDefaults` keys.
+    internal static func computeRestorePreview(
+        archive: ConfluenceBackupArchive,
+        mode: BackupImportMode,
+        localSnapshot: BackupExportDataSnapshot,
+        localSettings: PersistedSettingsPayload,
+        restoreSettingsInMerge: Bool = false
+    ) -> BackupRestorePreview {
+        let integrityVerified = (archive.schemaVersion >= 3) || (archive.integritySHA256 != nil)
+        let isLegacyUnverifiedSchema = !integrityVerified
+        let hasValidTVURL = archive.tvLastChartURL.map(isStrictTradingViewChartURL) ?? false
+
+        // 1. Signals + default ledger seeding simulation
+        var knownSignalFPs: Set<String> = (mode == .merge) ? Set(localSnapshot.signals.map(\.fingerprint)) : []
+        var signalsToAdd = 0
+        var signalsToUpdate = 0
+
+        var preExistingLocalLedgerRankById: [String: Int] = [:]
+        var existingLedgerById: [String: TradeLedgerStatus] = [:]
+        if mode == .merge {
+            for snap in localSnapshot.tradeLedger {
+                let rank = ledgerPrecedence(snap.status)
+                preExistingLocalLedgerRankById[snap.fingerprint] = max(preExistingLocalLedgerRankById[snap.fingerprint] ?? -1, rank)
+                if existingLedgerById[snap.fingerprint] == nil {
+                    existingLedgerById[snap.fingerprint] = snap.status
+                }
+            }
+        }
+
+        var existingOutcomesById: [String: SignalOutcomeRecord] = [:]
+        if mode == .merge {
+            for rec in localSnapshot.outcomes {
+                existingOutcomesById[rec.signalId] = rec
+            }
+        }
+
+        for sig in archive.signals {
+            if knownSignalFPs.contains(sig.fingerprint) {
+                signalsToUpdate += 1
+            } else {
+                signalsToAdd += 1
+                knownSignalFPs.insert(sig.fingerprint)
+            }
+            if mode == .merge,
+               sig.levels != nil,
+               sig.regime != .crisis,
+               (sig.category == .strongSignal || sig.category == .trapAlert),
+               existingLedgerById[sig.fingerprint] == nil {
+                existingLedgerById[sig.fingerprint] = .pending
+            }
+        }
+
+        // 2. Trade Ledger monotonic merge simulation (affects outcome guard)
+        if mode == .merge {
+            for ledger in archive.tradeLedger {
+                let candRank = ledgerPrecedence(ledger.status)
+                if let localStatus = existingLedgerById[ledger.fingerprint] {
+                    let localRank = ledgerPrecedence(localStatus)
+                    if candRank < localRank { continue }
+                    if candRank <= localRank && localRank >= 2 { continue }
+                }
+                if let localOutcome = existingOutcomesById[ledger.fingerprint] {
+                    let localOutcomeRank = outcomePrecedence(localOutcome.status)
+                    if candRank < localOutcomeRank { continue }
+                    if candRank <= localOutcomeRank && localOutcomeRank >= 2 { continue }
+                }
+                existingLedgerById[ledger.fingerprint] = ledger.status
+            }
+        }
+
+        // 3. Outcomes monotonic merge simulation
+        var outcomesToImport = 0
+        var outcomesSkipped = 0
+        for outcome in archive.outcomes {
+            if mode == .merge {
+                let candRank = outcomePrecedence(outcome.status)
+                let mirroredStatus = ConfluencePersistenceOperations.mirroredLedgerStatus(for: outcome.status)
+                var shouldSkip = false
+                if let localOutcome = existingOutcomesById[outcome.signalId] {
+                    let localRank = outcomePrecedence(localOutcome.status)
+                    if candRank < localRank { shouldSkip = true }
+                    if candRank <= localRank && localRank >= 2 { shouldSkip = true }
+                    if candRank == localRank && localOutcome.filledAtEpochSeconds != nil && outcome.filledAtEpochSeconds == nil {
+                        shouldSkip = true
+                    }
+                }
+                if !shouldSkip, let localLedgerStatus = existingLedgerById[outcome.signalId] {
+                    let localLedgerRank = ledgerPrecedence(localLedgerStatus)
+                    if candRank < localLedgerRank {
+                        shouldSkip = true
+                    } else if candRank <= localLedgerRank && localLedgerRank >= 2 {
+                        let preExistingRank = preExistingLocalLedgerRankById[outcome.signalId] ?? -1
+                        let isSameArchiveMatchingStatus = (candRank > preExistingRank)
+                            && (localLedgerStatus == mirroredStatus)
+                        if !isSameArchiveMatchingStatus {
+                            shouldSkip = true
+                        }
+                    }
+                }
+                if shouldSkip {
+                    outcomesSkipped += 1
+                    continue
+                }
+                existingOutcomesById[outcome.signalId] = outcome
+                if existingLedgerById[outcome.signalId] != nil {
+                    existingLedgerById[outcome.signalId] = mirroredStatus
+                }
+            }
+            outcomesToImport += 1
+        }
+
+        // 4. Legacy Journal Entries simulation
+        var existingJournalById: [String: JournalEntrySnapshot] = (mode == .merge)
+            ? Dictionary(localSnapshot.journalEntries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            : [:]
+        var journalEntriesToImport = 0
+        var journalEntriesSkipped = 0
+        for entry in archive.journalEntries {
+            if mode == .merge, let local = existingJournalById[entry.id] {
+                let canAdvanceOpenToResolved = (local.outcome == .open && entry.outcome != .open)
+                if !canAdvanceOpenToResolved {
+                    journalEntriesSkipped += 1
+                    continue
+                }
+            }
+            journalEntriesToImport += 1
+            if mode == .merge {
+                existingJournalById[entry.id] = entry
+            }
+        }
+
+        // 5. Tracked Signal Journal Entries simulation
+        var existingTrackedById: [String: TrackedJournalTrade] = (mode == .merge)
+            ? Dictionary(localSnapshot.trackedJournalEntries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            : [:]
+        for candidate in archive.trackedJournalEntries {
+            if mode == .merge, let local = existingTrackedById[candidate.id] {
+                if !local.status.isOpen && candidate.status.isOpen { journalEntriesSkipped += 1; continue }
+                if local.isWinLocked && !candidate.isWinLocked { journalEntriesSkipped += 1; continue }
+                if local.isWinLocked && candidate.status == .loss { journalEntriesSkipped += 1; continue }
+                if local.filledAt != nil && candidate.filledAt == nil { journalEntriesSkipped += 1; continue }
+                let localRank = trackedPrecedence(local.status)
+                let candRank = trackedPrecedence(candidate.status)
+                if candRank < localRank { journalEntriesSkipped += 1; continue }
+                if candRank <= localRank && !local.status.isOpen { journalEntriesSkipped += 1; continue }
+            }
+            if !candidate.isLookaheadQuarantined,
+               SignalJournalEngine.validateTimestampInvariants(candidate) != nil {
+                journalEntriesSkipped += 1
+                continue
+            }
+            journalEntriesToImport += 1
+            if mode == .merge {
+                existingTrackedById[candidate.id] = candidate
+            }
+        }
+
+        // 6. Trap Logs monotonic merge simulation
+        var existingTrapsByKey: [String: (stateRaw: String, outcomeRaw: String)] = (mode == .merge)
+            ? Dictionary(
+                localSnapshot.trapLogs.map { ($0.trapKey, ($0.currentState.rawValue, $0.postTrapOutcome.rawValue)) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            : [:]
+        var trapLogsToImport = 0
+        var trapLogsSkipped = 0
+        for snapshot in archive.trapLogs {
+            if mode == .merge, let existing = existingTrapsByKey[snapshot.trapKey] {
+                let localOutRank = ConfluencePersistenceOperations.trapOutcomeRank(existing.outcomeRaw)
+                let candOutRank = ConfluencePersistenceOperations.trapOutcomeRank(snapshot.postTrapOutcome.rawValue)
+                let localStateRank = ConfluencePersistenceOperations.trapStateRank(existing.stateRaw)
+                let candStateRank = ConfluencePersistenceOperations.trapStateRank(snapshot.currentState.rawValue)
+                if candOutRank < localOutRank || candStateRank < localStateRank {
+                    trapLogsSkipped += 1
+                    continue
+                }
+                let nextState = candStateRank > localStateRank ? snapshot.currentState.rawValue : existing.stateRaw
+                let nextOut = candOutRank > localOutRank ? snapshot.postTrapOutcome.rawValue : existing.outcomeRaw
+                existingTrapsByKey[snapshot.trapKey] = (nextState, nextOut)
+            } else if mode == .merge {
+                existingTrapsByKey[snapshot.trapKey] = (snapshot.currentState.rawValue, snapshot.postTrapOutcome.rawValue)
+            }
+            trapLogsToImport += 1
+        }
+
+        let willRestoreSettings = (mode == .replace) || restoreSettingsInMerge
+        let settingsDiff = computeSettingsDiffSummary(local: localSettings, archive: archive.settings)
+
+        return BackupRestorePreview(
+            archiveSchemaVersion: archive.schemaVersion,
+            exportedAtISO8601: archive.exportedAtISO8601,
+            appVersion: archive.appVersion,
+            mode: mode,
+            integrityVerified: integrityVerified,
+            isLegacyUnverifiedSchema: isLegacyUnverifiedSchema,
+            archiveSignalCount: archive.signals.count,
+            archiveOutcomeCount: archive.outcomes.count,
+            archiveTrackedJournalCount: archive.trackedJournalEntries.count,
+            archiveLegacyJournalCount: archive.journalEntries.count,
+            archiveTrapLogCount: archive.trapLogs.count,
+            localSignalCount: localSnapshot.signals.count,
+            localOutcomeCount: localSnapshot.outcomes.count,
+            localTrackedJournalCount: localSnapshot.trackedJournalEntries.count,
+            localLegacyJournalCount: localSnapshot.journalEntries.count,
+            localTrapLogCount: localSnapshot.trapLogs.count,
+            archiveHasValidTVChartURL: hasValidTVURL,
+            signalsToAdd: signalsToAdd,
+            signalsToUpdate: signalsToUpdate,
+            outcomesToImport: outcomesToImport,
+            outcomesSkippedByMonotonicGuard: outcomesSkipped,
+            journalEntriesToImport: journalEntriesToImport,
+            journalEntriesSkipped: journalEntriesSkipped,
+            trapLogsToImport: trapLogsToImport,
+            trapLogsSkipped: trapLogsSkipped,
+            willOverwriteLocalData: (mode == .replace),
+            willRestoreSettings: willRestoreSettings,
+            settingsDiffSummary: settingsDiff
+        )
+    }
+
+    @MainActor
+    public static func previewRestore(
+        from data: Data,
+        mode: BackupImportMode,
+        localSettings: PersistedSettingsPayload,
+        dataStore: ConfluenceDataStore,
+        restoreSettingsInMerge: Bool = false
+    ) throws -> BackupRestorePreview {
+        let archive = try decodeAndValidateArchive(from: data)
+        let localSnapshot = BackupExportDataSnapshot(
+            signals: dataStore.fetchAllSignals(includeDismissed: true),
+            outcomes: dataStore.fetchOutcomeRecords(),
+            tradeLedger: dataStore.fetchTradeLedger(limit: 0),
+            journalEntries: dataStore.fetchJournalEntries(limit: 0),
+            trackedJournalEntries: dataStore.loadTrackedJournalEntries(),
+            trapLogs: dataStore.fetchTrapLogs(limit: 0)
+        )
+        return computeRestorePreview(
+            archive: archive,
+            mode: mode,
+            localSnapshot: localSnapshot,
+            localSettings: localSettings,
+            restoreSettingsInMerge: restoreSettingsInMerge
+        )
+    }
+
+    @MainActor
+    public static func previewRestoreAsync(
+        from data: Data,
+        mode: BackupImportMode,
+        localSettings: PersistedSettingsPayload,
+        dataStore: ConfluenceDataStore,
+        restoreSettingsInMerge: Bool = false
+    ) async throws -> BackupRestorePreview {
+        let archive = try await Task.detached(priority: .userInitiated) {
+            try Self.decodeAndValidateArchive(from: data)
+        }.value
+        let localSnapshot = await dataStore.loadBackupExportSnapshotAsync()
+        return await Task.detached(priority: .userInitiated) {
+            Self.computeRestorePreview(
+                archive: archive,
+                mode: mode,
+                localSnapshot: localSnapshot,
+                localSettings: localSettings,
+                restoreSettingsInMerge: restoreSettingsInMerge
+            )
+        }.value
     }
 
     @MainActor

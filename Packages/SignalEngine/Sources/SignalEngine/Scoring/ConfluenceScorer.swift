@@ -620,7 +620,8 @@ public enum ConfluenceScorer {
                 activeModuleCount: base.activeModuleCount,
                 totalApplicableModuleCount: base.totalApplicableModuleCount,
                 orderFlowScore: base.orderFlowScore,
-                orderFlowStatus: base.orderFlowStatus
+                orderFlowStatus: base.orderFlowStatus,
+                gateMargins: base.gateMargins
             )
             return (updatedBreakdown, lifted)
         }
@@ -836,6 +837,63 @@ public enum ConfluenceScorer {
             return nil
         }
 
+        // Attach deterministic pre-trade hard-gate proximity telemetry for both normal & post-flip paths
+        let finalDistinctPillars = Set(finalAligned.map(\.pillar)).count
+        let requiredPillars = requireTwoPillars ? 2 : 1
+        let maxSL = config.maxStopLossPercent(for: asset.marketClass)
+        let computedGateMargins: [GateMarginItem] = [
+            GateMarginItem(
+                id: "strategies",
+                label: "Strategies",
+                actualDisplay: "\(finalAligned.count)",
+                requiredDisplay: "\(requiredAlignedCount)",
+                passed: finalDirection != .neutral && finalAligned.count >= requiredAlignedCount,
+                marginRatio: Double(finalAligned.count) / Double(max(1, requiredAlignedCount))
+            ),
+            GateMarginItem(
+                id: "pillars",
+                label: "Pillars",
+                actualDisplay: "\(finalDistinctPillars)",
+                requiredDisplay: "\(requiredPillars)",
+                passed: !requireTwoPillars || finalDistinctPillars >= 2,
+                marginRatio: Double(finalDistinctPillars) / Double(max(1, requiredPillars))
+            ),
+            GateMarginItem(
+                id: "score",
+                label: "Score",
+                actualDisplay: String(format: "%.1f", finalConfidence),
+                requiredDisplay: String(format: "%.0f", config.minimumConfidencePercent),
+                passed: finalConfidence >= config.minimumConfidencePercent,
+                marginRatio: config.minimumConfidencePercent > 1e-9
+                    ? (finalConfidence / config.minimumConfidencePercent)
+                    : 1.0
+            ),
+            GateMarginItem(
+                id: "risk_reward",
+                label: "R:R",
+                actualDisplay: finalLevels.map { String(format: "%.2f", $0.riskRewardRatio) } ?? "N/A",
+                requiredDisplay: String(format: "%.2f", config.minimumRiskReward),
+                passed: finalLevels.map { $0.riskRewardRatio >= config.minimumRiskReward - 1e-6 } ?? false,
+                marginRatio: finalLevels.map {
+                    config.minimumRiskReward > 1e-9 ? ($0.riskRewardRatio / config.minimumRiskReward) : 1.0
+                } ?? 0.0
+            ),
+            GateMarginItem(
+                id: "stop_loss",
+                label: "SL",
+                actualDisplay: finalLevels.map { String(format: "%.2f%%", $0.riskPercent) } ?? "N/A",
+                requiredDisplay: String(format: "%.1f%%", maxSL),
+                passed: finalLevels.map { $0.riskPercent <= maxSL } ?? false,
+                marginRatio: finalLevels.map { lv in
+                    if lv.riskPercent > 1e-9 && maxSL > 0 {
+                        return maxSL / lv.riskPercent
+                    }
+                    return lv.riskPercent <= maxSL ? 1.0 : 0.0
+                } ?? 0.0
+            )
+        ]
+        let enrichedBreakdown = finalBreakdown.withGateMargins(computedGateMargins)
+
         let psychReport = PsychologyReportBuilder.build(
             category: category,
             signalDirection: finalDirection,
@@ -852,9 +910,13 @@ public enum ConfluenceScorer {
             orderFlow: finalOrderFlowEval
         )
 
-        // Chart overlay data (unmitigated FVGs, OBs, active traps, EQ, EMAs)
+        // Chart overlay data (unmitigated FVGs, OBs, nearest intact liquidity pools, active traps, EQ, EMAs)
         var zones: [PriceZoneOverlay] = []
         for (idx, fvg) in ict.fvgs.filter(\.isUnmitigated).suffix(3).enumerated() {
+            let originIdx = max(0, fvg.formedAtIndex - 2)
+            let originEpoch: TimeInterval? = (originIdx >= 0 && originIdx < candles.count)
+                ? candles[originIdx].openTimeEpochSeconds
+                : nil
             zones.append(PriceZoneOverlay(
                 id: "fvg-\(fvg.formedAtIndex)-\(idx)",
                 label: fvg.direction == .long ? "Bull FVG" : "Bear FVG",
@@ -862,10 +924,14 @@ public enum ConfluenceScorer {
                 direction: fvg.direction,
                 top: fvg.top,
                 bottom: fvg.bottom,
-                startBarIndex: fvg.formedAtIndex
+                startBarIndex: fvg.formedAtIndex,
+                startEpochSeconds: originEpoch
             ))
         }
         for (idx, ob) in ict.orderBlocks.filter(\.isUnmitigated).suffix(2).enumerated() {
+            let originEpoch: TimeInterval? = (ob.originBarIndex >= 0 && ob.originBarIndex < candles.count)
+                ? candles[ob.originBarIndex].openTimeEpochSeconds
+                : nil
             zones.append(PriceZoneOverlay(
                 id: "ob-\(ob.originBarIndex)-\(idx)",
                 label: ob.direction == .long ? "Bull OB" : "Bear OB",
@@ -873,7 +939,29 @@ public enum ConfluenceScorer {
                 direction: ob.direction,
                 top: ob.top,
                 bottom: ob.bottom,
-                startBarIndex: ob.originBarIndex
+                startBarIndex: ob.originBarIndex,
+                startEpochSeconds: originEpoch
+            ))
+        }
+        let nearestIntactPools = ict.liquidityPools
+            .filter { $0.isIntact && $0.price.isFinite && $0.price > 0 && $0.bandLow.isFinite && $0.bandHigh.isFinite && $0.bandLow > 0 }
+            .sorted { lhs, rhs in
+                let dL = abs(lhs.price - lastBar.close)
+                let dR = abs(rhs.price - lastBar.close)
+                if abs(dL - dR) > 1e-12 { return dL < dR }
+                return lhs.id < rhs.id
+            }
+            .prefix(4)
+        for pool in nearestIntactPools {
+            zones.append(PriceZoneOverlay(
+                id: pool.id,
+                label: pool.kind.shortLabel,
+                kind: .liquidityLevel,
+                direction: pool.direction,
+                top: max(pool.bandHigh, pool.bandLow),
+                bottom: min(pool.bandHigh, pool.bandLow),
+                startBarIndex: pool.formedAtBarIndex,
+                startEpochSeconds: pool.formedAtEpochSeconds
             ))
         }
 
@@ -959,7 +1047,7 @@ public enum ConfluenceScorer {
             dataProvider: dataProvider,
             isMarketClosedSnapshot: isMarketClosed,
             marketClosedReason: marketClosedReason,
-            strengthBreakdown: finalBreakdown,
+            strengthBreakdown: enrichedBreakdown,
             matchedStrategyIDs: StrategyID.resolveMatched(
                 alignedStrategies: finalAligned,
                 category: category,

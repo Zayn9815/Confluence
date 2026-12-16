@@ -2,12 +2,32 @@ import Foundation
 import Network
 import os
 
-/// Thread-safe network reachability monitor wrapping `NWPathMonitor` for instant offline scan preflight
-/// and in-flight `-1009` / `-1005` circuit breaking so offline scans exit in `< 0.1s` with 1 `WARN` log.
+public struct NetworkPathProfile: Sendable, Equatable {
+    public let isOnline: Bool
+    public let isConstrained: Bool
+    public let isExpensive: Bool
+    public let usesWiFiOrWired: Bool
+
+    public init(
+        isOnline: Bool = true,
+        isConstrained: Bool = false,
+        isExpensive: Bool = false,
+        usesWiFiOrWired: Bool = true
+    ) {
+        self.isOnline = isOnline
+        self.isConstrained = isConstrained
+        self.isExpensive = isExpensive
+        self.usesWiFiOrWired = usesWiFiOrWired
+    }
+}
+
+/// Thread-safe network reachability monitor wrapping `NWPathMonitor` for instant offline scan preflight,
+/// adaptive concurrency path profiling, and in-flight `-1009` / `-1005` circuit breaking so offline scans exit in `< 0.1s`.
 public final class NetworkReachabilityMonitor: Sendable {
     private let monitor: NWPathMonitor
     private let queue: DispatchQueue
-    private let stateLock = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+    private let stateLock = OSAllocatedUnfairLock<NetworkPathProfile?>(initialState: nil)
+    private let onNetworkRestoredLock = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
 
     public init() {
         let m = NWPathMonitor()
@@ -15,7 +35,22 @@ public final class NetworkReachabilityMonitor: Sendable {
         self.monitor = m
         self.queue = q
         m.pathUpdateHandler = { [weak self] path in
-            self?.stateLock.withLock { $0 = (path.status == .satisfied) }
+            guard let self else { return }
+            let nextProfile = NetworkPathProfile(
+                isOnline: path.status == .satisfied,
+                isConstrained: path.isConstrained,
+                isExpensive: path.isExpensive,
+                usesWiFiOrWired: path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet)
+            )
+            let transitionedOfflineToOnline = self.stateLock.withLock { current -> Bool in
+                let wasOffline = (current?.isOnline == false)
+                current = nextProfile
+                return wasOffline && nextProfile.isOnline
+            }
+            if transitionedOfflineToOnline {
+                let handler = self.onNetworkRestoredLock.withLock { $0 }
+                handler?()
+            }
         }
         m.start(queue: q)
     }
@@ -24,10 +59,18 @@ public final class NetworkReachabilityMonitor: Sendable {
         monitor.cancel()
     }
 
+    public func setOnNetworkRestored(_ handler: (@Sendable () -> Void)?) {
+        onNetworkRestoredLock.withLock { $0 = handler }
+    }
+
     /// Returns `false` only when `NWPathMonitor` has definitively reported `.unsatisfied` / offline.
     /// Before the first path callback arrives (e.g. cold launch / unit test), returns `true` so scans never falsely abort.
     public var isOnline: Bool {
-        stateLock.withLock { $0 ?? true }
+        stateLock.withLock { $0?.isOnline ?? true }
+    }
+
+    public var currentPathProfile: NetworkPathProfile {
+        stateLock.withLock { $0 ?? NetworkPathProfile() }
     }
 
     /// True for transport-level offline / connection-lost errors (`-1009`, `-1005`, `-1020`),

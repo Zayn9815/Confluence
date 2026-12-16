@@ -238,6 +238,7 @@ public final class ChartSessionController {
     public private(set) var hasReachedHistoryEnd: Bool = false
     public private(set) var fitRequestToken: Int = 1
     public private(set) var candlesRevision: Int = 0
+    public private(set) var jumpRequest: ChartViewportJumpRequest? = nil
 
     private var aggregator: LiveCandleAggregator
 
@@ -285,6 +286,7 @@ public final class ChartSessionController {
         isLoadingOlder = false
         hasReachedHistoryEnd = false
         formingCandle = nil
+        jumpRequest = nil
         aggregator = LiveCandleAggregator(
             timeframe: newTimeframe,
             seed: nil,
@@ -341,7 +343,20 @@ public final class ChartSessionController {
     }
 
     public func requestResetView() {
+        jumpRequest = nil
         fitRequestToken += 1
+    }
+
+    /// Emits a one-shot viewport jump request to center a target candle timestamp and optional price range.
+    public func requestJump(
+        toEpoch epochSeconds: TimeInterval,
+        focusPriceRange: ClosedRange<Double>? = nil
+    ) {
+        guard epochSeconds.isFinite, epochSeconds > 0 else { return }
+        jumpRequest = ChartViewportJumpRequest(
+            targetEpochSeconds: epochSeconds,
+            focusPriceRange: focusPriceRange
+        )
     }
 
     /// Ingests a foreground live quote into the display-only `LiveCandleAggregator`

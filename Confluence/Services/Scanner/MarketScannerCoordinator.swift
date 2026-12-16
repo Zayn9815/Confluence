@@ -3,6 +3,46 @@ import Observation
 import SwiftUI
 import SignalEngine
 
+public struct RuntimeDiagnosticsHealthSnapshot: Sendable, Equatable {
+    public let capturedAt: Date
+    public let persistence: PersistenceHealthSnapshot
+    public let pendingDiagnosticLogs: Int
+    public let livePrice: LivePriceTelemetrySnapshot
+    public let liveOrderFlow: LiveOrderFlowTelemetrySnapshot
+    public let networkPath: NetworkPathProfile
+    public let scanConcurrencyBudget: ScanConcurrencyBudget
+    public let strategyEvidenceCacheCount: Int
+    public let isReleasePollingBoostActive: Bool
+    public let healthyFeedCount: Int
+    public let totalFeedCount: Int
+
+    public init(
+        capturedAt: Date = Date(),
+        persistence: PersistenceHealthSnapshot,
+        pendingDiagnosticLogs: Int,
+        livePrice: LivePriceTelemetrySnapshot,
+        liveOrderFlow: LiveOrderFlowTelemetrySnapshot,
+        networkPath: NetworkPathProfile,
+        scanConcurrencyBudget: ScanConcurrencyBudget,
+        strategyEvidenceCacheCount: Int,
+        isReleasePollingBoostActive: Bool,
+        healthyFeedCount: Int,
+        totalFeedCount: Int
+    ) {
+        self.capturedAt = capturedAt
+        self.persistence = persistence
+        self.pendingDiagnosticLogs = pendingDiagnosticLogs
+        self.livePrice = livePrice
+        self.liveOrderFlow = liveOrderFlow
+        self.networkPath = networkPath
+        self.scanConcurrencyBudget = scanConcurrencyBudget
+        self.strategyEvidenceCacheCount = strategyEvidenceCacheCount
+        self.isReleasePollingBoostActive = isReleasePollingBoostActive
+        self.healthyFeedCount = healthyFeedCount
+        self.totalFeedCount = totalFeedCount
+    }
+}
+
 /// Thin `@MainActor @Observable` facade coordinating the 6 single-responsibility scanner modules
 /// (`ScanExecutionEngine`, `CalibrationAnalyticsStore`, `MacroNewsCoordinator`, `NotificationInboxStore`,
 /// `MarketDataCacheAndReplayService`, `BackgroundScanScheduler`) while preserving 100% UI/App/Test API compatibility.
@@ -47,6 +87,13 @@ public final class MarketScannerCoordinator {
 
     public var isScanning: Bool = false
     public var scanProgressByMarket: [MarketClass: String] = [:]
+    public private(set) var scanProgressCompletedCount: Int = 0
+    public private(set) var scanProgressTotalCount: Int = 0
+    public private(set) var scanProgressCurrentSymbol: String? = nil
+    public private(set) var isReleasePollingBoostActive: Bool = false
+    public private(set) var mtfSnapshotsBySymbol: [String: MTFConfluenceSnapshot] = [:]
+    public private(set) var latestDiagnosticsHealth: RuntimeDiagnosticsHealthSnapshot? = nil
+
     public var lastScanError: String?
     public var scanBlockedMessage: String?
     public var newlyArrivedSignalIds: Set<String> = []
@@ -67,10 +114,15 @@ public final class MarketScannerCoordinator {
     @ObservationIgnored private var cachedDisplaySignalsVersion: Int = -1
     @ObservationIgnored private var dismissedSignalFingerprints: Set<String> = []
     @ObservationIgnored internal var cachedClosedCandlesBySymbol: [String: [Candle]] = [:] { didSet { signalsMutationVersion &+= 1 } }
-    @ObservationIgnored private var activeScanTask: Task<Void, Never>?
+    @ObservationIgnored private var isSceneForegroundActive: Bool = false
+    @ObservationIgnored private nonisolated(unsafe) var activeScanTask: Task<Void, Never>?
     @ObservationIgnored private var scanGeneration: UInt64 = 0
-    @ObservationIgnored private var reevaluationTask: Task<Void, Never>?
-    @ObservationIgnored private var macroObserverTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var reevaluationTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var macroObserverTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var releaseActualsPollTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var mtfWatchdogTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var evidencePrefetchTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var mtfRefreshTask: Task<Void, Never>?
 
     // MARK: - Forwarded Observable Properties (Preserves Fine-Grained Sub-Store Tracking & @Bindable)
 
@@ -89,6 +141,9 @@ public final class MarketScannerCoordinator {
     public var profileWinRateComparison: ProfileWinRateComparison { get { calibrationStore.profileWinRateComparison } set { calibrationStore.profileWinRateComparison = newValue } }
     public var cryptoOrderFlowEdgeDelta: CryptoOrderFlowEdgeDelta { get { calibrationStore.cryptoOrderFlowEdgeDelta } set { calibrationStore.cryptoOrderFlowEdgeDelta = newValue } }
     public var traderPsychologyReport: TraderPsychologyCoachReport { get { calibrationStore.traderPsychologyReport } set { calibrationStore.traderPsychologyReport = newValue } }
+    public var reliabilityBins: [ReliabilityBinStat] { calibrationStore.reliabilityBins }
+    public var calibrationDriftReport: CalibrationDriftReport? { calibrationStore.calibrationDriftReport }
+    public var regimeKillzoneHeatmap: [RegimeKillzoneCellStat] { calibrationStore.regimeKillzoneHeatmap }
 
     public var notifications: [NotificationItemSnapshot] { get { notificationInbox.notifications } set { notificationInbox.notifications = newValue } }
     public var unreadNotificationCount: Int { get { notificationInbox.unreadNotificationCount } set { notificationInbox.unreadNotificationCount = newValue } }
@@ -99,6 +154,7 @@ public final class MarketScannerCoordinator {
     public var scheduledPreNewsCount: Int { get { notificationInbox.scheduledPreNewsCount } set { notificationInbox.scheduledPreNewsCount = newValue } }
     public var notificationStatusDescription: String { get { notificationInbox.notificationStatusDescription } set { notificationInbox.notificationStatusDescription = newValue } }
     public var activeBanner: FloatingAlertBanner? { get { notificationInbox.activeBanner } set { notificationInbox.activeBanner = newValue } }
+    public var quietHoursDigest: QuietHoursDigestSummary? { notificationInbox.quietHoursDigest }
 
     public var lastScanDate: Date? { get { backgroundScheduler.lastScanDate } set { backgroundScheduler.lastScanDate = newValue } }
     public var nextScheduledScanEpochSeconds: TimeInterval? { get { backgroundScheduler.nextScheduledScanEpochSeconds } set { backgroundScheduler.nextScheduledScanEpochSeconds = newValue } }
@@ -125,6 +181,7 @@ public final class MarketScannerCoordinator {
         let cryptoRouter = CryptoOHLCVRouter(http: http)
         let tradFiRouter = TradFiOHLCVRouter(http: http)
         let okxPositioning = OKXPositioningAdapter(http: http)
+        let cryptoPositioningRouter = CryptoPositioningRouter(http: http, okxAdapter: okxPositioning)
         let cftcCOT = CFTCCOTAdapter(http: http)
         let ofAdapter = CryptoOrderFlowAdapter(http: http)
         let calendarService = EconomicCalendarService(http: http)
@@ -142,14 +199,16 @@ public final class MarketScannerCoordinator {
             http: http, reachability: reachability, cryptoRouter: cryptoRouter, tradFiRouter: tradFiRouter,
             okxPositioning: okxPositioning, cftcCOT: cftcCOT, orderFlowAdapter: ofAdapter,
             geminiClient: geminiClient, deepseekClient: deepseekClient, openRouterClient: openRouterClient,
-            calendarService: calendarService, newsService: newsService
+            calendarService: calendarService, newsService: newsService,
+            cryptoPositioningRouter: cryptoPositioningRouter
         )
         self.calibrationStore = CalibrationAnalyticsStore()
         self.macroNewsCoordinator = MacroNewsCoordinator(
             http: http, calendarService: calendarService, newsService: newsService,
             cryptoRouter: cryptoRouter, tradFiRouter: tradFiRouter, okxPositioning: okxPositioning,
             cftcCOT: cftcCOT, orderFlowAdapter: ofAdapter, geminiClient: geminiClient,
-            deepseekClient: deepseekClient, openRouterClient: openRouterClient
+            deepseekClient: deepseekClient, openRouterClient: openRouterClient,
+            cryptoPositioningRouter: cryptoPositioningRouter
         )
         self.notificationInbox = NotificationInboxStore(store: store, diagnosticLog: diagLog)
         self.marketDataCache = MarketDataCacheAndReplayService(http: http, cryptoRouter: cryptoRouter, tradFiRouter: tradFiRouter)
@@ -167,7 +226,22 @@ public final class MarketScannerCoordinator {
         self.notificationInbox.wireNotificationRouter()
         syncLiveFeedModesFromSettings()
         livePriceService.onQuoteReceived = { [weak self] quote in self?.handleLivePriceTick(quote) }
+        reachability.setOnNetworkRestored { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.livePriceService.notifyNetworkRestored()
+            }
+        }
         loadPersistedState()
+    }
+
+    deinit {
+        activeScanTask?.cancel()
+        reevaluationTask?.cancel()
+        macroObserverTask?.cancel()
+        releaseActualsPollTask?.cancel()
+        mtfWatchdogTask?.cancel()
+        evidencePrefetchTask?.cancel()
+        mtfRefreshTask?.cancel()
     }
 
     // MARK: - Preserved Static Forwarding Helpers
@@ -225,12 +299,14 @@ public final class MarketScannerCoordinator {
         recomputeCalibration()
         recomputeCorrelations()
         reloadNotifications()
+        notificationInbox.refreshQuietHoursDigest(config: settings.payload.alertRules.quietHours)
         for sig in signals {
             if let lastClose = sig.recentCandles.last?.close {
                 livePriceService.seedReferenceClose(lastClose, for: sig.symbol)
             }
         }
         acquireActivePositionsLiveFeed()
+        scheduleMTFRefresh()
         Task { [weak self] in
             guard let self else { return }
             self.geminiDailyCallsUsed = await self.scanEngine.dailyAIUsageCount()
@@ -246,6 +322,7 @@ public final class MarketScannerCoordinator {
         self.calibrationStore.trapLogs = snapshot.trapLogs
         self.journalCoordinator.applyLoadedEntries(snapshot.trackedJournalEntries)
         self.notificationInbox.applySnapshot(items: snapshot.notifications, unreadCount: snapshot.unreadNotificationCount)
+        self.notificationInbox.refreshQuietHoursDigest(config: settings.payload.alertRules.quietHours)
         self.calibrationStore.recompute(
             signalsByFingerprint: snapshot.allSignalsByFingerprint,
             trackedEntries: snapshot.trackedJournalEntries,
@@ -262,6 +339,7 @@ public final class MarketScannerCoordinator {
     }
 
     public func handleScenePhaseActive(_ isActive: Bool) {
+        isSceneForegroundActive = isActive
         SignalSoundEngine.shared.setForegroundActive(isActive)
         livePriceService.setForegroundActive(isActive)
         liveOrderFlowService.setEnabled(settings.payload.isOrderFlowEnabled)
@@ -269,6 +347,9 @@ public final class MarketScannerCoordinator {
         if isActive {
             syncLiveFeedModesFromSettings()
             acquireActivePositionsLiveFeed()
+            notificationInbox.refreshQuietHoursDigest(config: settings.payload.alertRules.quietHours)
+            scheduleReleaseActualsPollingIfNeeded()
+            restartMTFWatchdogLoopIfNeeded()
             Task { [weak self] in
                 guard let self else { return }
                 let liveMap = self.currentLivePricesMap()
@@ -285,6 +366,13 @@ public final class MarketScannerCoordinator {
             restartAutoScanLoop()
         } else {
             stopAutoScanLoop()
+            releaseActualsPollTask?.cancel()
+            releaseActualsPollTask = nil
+            isReleasePollingBoostActive = false
+            mtfWatchdogTask?.cancel()
+            mtfWatchdogTask = nil
+            evidencePrefetchTask?.cancel()
+            evidencePrefetchTask = nil
             diagnosticLog.flushPendingLogs()
             TradingViewWebSessionManager.shared.flushCookieVaultOnBackground()
         }
@@ -375,7 +463,12 @@ public final class MarketScannerCoordinator {
             guard let reserved = reserveScanGeneration(forceRestart: false) else { return false }
             generation = reserved
         }
-        defer { if generation == scanGeneration { isScanning = false } }
+        defer {
+            if generation == scanGeneration {
+                isScanning = false
+                scanProgressCurrentSymbol = nil
+            }
+        }
 
         guard !settings.payload.enabledStrategies.isEmpty else {
             lastScanError = Self.noStrategiesEnabledMessage
@@ -390,6 +483,7 @@ public final class MarketScannerCoordinator {
         }
 
         lastScanError = nil; newlyArrivedSignalIds = []; scanProgressByMarket = [:]
+        scanProgressCompletedCount = 0; scanProgressTotalCount = 0; scanProgressCurrentSymbol = nil
         let scanStart = Date()
         let assets = settings.activeWatchlistAssets
         diagnosticLog.log(.info, category: isBackground ? .background : .engine, message: "Started \(isBackground ? "background" : "foreground") scan (\(assets.count) assets).")
@@ -436,6 +530,10 @@ public final class MarketScannerCoordinator {
             aiDailyLimit: settings.payload.geminiDailyCallLimit, aiConfirmThreshold: settings.payload.geminiConfirmationThreshold
         )
 
+        scanProgressCompletedCount = 0
+        scanProgressTotalCount = enabledAssets.count
+        scanProgressCurrentSymbol = enabledAssets.first?.symbol
+
         let logHook = makeProviderLogHook(prefix: nil)
         let result = await scanEngine.executeScan(
             request,
@@ -445,7 +543,15 @@ public final class MarketScannerCoordinator {
                     self.scanProgressByMarket[market] = done == 0 ? "Scanning 0/\(total)..." : "\(done)/\(total) done"
                 }
             },
-            onLog: logHook
+            onLog: logHook,
+            onAssetProgress: { [weak self] completed, total, symbol in
+                Task { @MainActor [weak self] in
+                    guard let self, self.scanGeneration == generation else { return }
+                    self.scanProgressCompletedCount = completed
+                    self.scanProgressTotalCount = total
+                    self.scanProgressCurrentSymbol = symbol
+                }
+            }
         )
 
         feedHealthResults = result.feedHealthSnapshot
@@ -501,6 +607,10 @@ public final class MarketScannerCoordinator {
 
         self.activeTraps = result.activeTraps
         applyDashboardSnapshot(await store.loadDashboardSnapshotAsync())
+        await refreshMTFSnapshotsAsync()
+        if !isBackground {
+            prefetchVisibleSignalEvidence(for: displaySignals)
+        }
 
         let completedCleanly = result.completedCleanly(requestedAssetCount: enabledAssets.count)
         if completedCleanly { backgroundScheduler.recordCleanScanCompletion(at: Date()) }
@@ -642,9 +752,225 @@ public final class MarketScannerCoordinator {
 
     public func cachedCandles(for symbol: String) -> [Candle] { cachedClosedCandlesBySymbol[symbol] ?? [] }
 
+    public func cachedCandlesSnapshot() -> [String: [Candle]] { cachedClosedCandlesBySymbol }
+
     public func lastKnownPrice(for symbol: String) -> Double? {
         if let bar = cachedClosedCandlesBySymbol[symbol]?.last { return bar.close }
         return signals.first(where: { $0.symbol == symbol }).flatMap { $0.recentCandles.last?.close ?? $0.levels?.entryMid }
+    }
+
+    // MARK: - MTF Alignment Snapshots, Strategy Evidence LRU & Open-Position Watchdog
+
+    public func mtfSnapshot(for symbol: String, referenceDirection: TradeDirection? = nil) -> MTFConfluenceSnapshot? {
+        if let cached = mtfSnapshotsBySymbol[symbol] {
+            guard let reqDir = referenceDirection, reqDir != cached.referenceDirection else {
+                return cached
+            }
+            return Self.projectMTFSnapshot(cached, forReferenceDirection: reqDir)
+        }
+        guard let asset = WatchlistDefaults.descriptor(for: symbol) else { return nil }
+        let entryTF = settings.payload.entryTimeframe
+        var byTF: [Timeframe: [Candle]] = [:]
+        if let bars = cachedClosedCandlesBySymbol[symbol], !bars.isEmpty {
+            byTF[entryTF] = bars
+        } else if let sig = signals.first(where: { $0.symbol == symbol && !$0.recentCandles.isEmpty }) {
+            byTF[sig.timeframe] = sig.recentCandles
+        }
+        guard !byTF.isEmpty else { return nil }
+        return MTFConfluenceAnalyzer.analyze(
+            symbol: asset.symbol,
+            marketClass: asset.marketClass,
+            isCashEquityETF: asset.isCashEquityETF,
+            candlesByTimeframe: byTF,
+            referenceDirection: referenceDirection ?? .neutral
+        )
+    }
+
+    private nonisolated static func projectMTFSnapshot(
+        _ base: MTFConfluenceSnapshot,
+        forReferenceDirection referenceDirection: TradeDirection
+    ) -> MTFConfluenceSnapshot {
+        let available = base.timeframes.filter(\.isAvailable)
+        let totalWeight = available.reduce(0.0) { $0 + MTFConfluenceAnalyzer.weight(for: $1.timeframe) }
+        let targetDir = (referenceDirection != .neutral) ? referenceDirection : base.consensusDirection
+        let alignedCount: Int
+        let opposingCount: Int
+        let score: Double
+        if targetDir == .neutral || available.isEmpty || totalWeight <= 1e-12 {
+            alignedCount = 0
+            opposingCount = 0
+            score = 0.0
+        } else {
+            alignedCount = available.filter { $0.direction == targetDir }.count
+            opposingCount = available.filter { $0.direction == targetDir.opposite }.count
+            let alignedWeight = available
+                .filter { $0.direction == targetDir }
+                .reduce(0.0) { $0 + MTFConfluenceAnalyzer.weight(for: $1.timeframe) }
+            score = min(100.0, max(0.0, (alignedWeight / totalWeight) * 100.0))
+        }
+        let summaryText: String
+        if available.isEmpty {
+            summaryText = base.summaryText
+        } else if targetDir == .neutral {
+            summaryText = "MTF mixed (\(available.count)/\(base.timeframes.count) TFs active · no directional consensus)"
+        } else {
+            let suffix = base.usedHTFFallback ? " · HTF Fallback" : ""
+            summaryText = "\(alignedCount)/\(available.count) TFs aligned \(targetDir.rawValue.uppercased()) (\(Int(score.rounded()))/100)\(suffix)"
+        }
+        return MTFConfluenceSnapshot(
+            symbol: base.symbol,
+            referenceDirection: referenceDirection,
+            timeframes: base.timeframes,
+            alignedCount: alignedCount,
+            opposingCount: opposingCount,
+            availableCount: base.availableCount,
+            alignmentScore: score,
+            consensusDirection: base.consensusDirection,
+            usedHTFFallback: base.usedHTFFallback,
+            summaryText: summaryText
+        )
+    }
+
+    private func scheduleMTFRefresh() {
+        mtfRefreshTask?.cancel()
+        mtfRefreshTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            await self.refreshMTFSnapshotsAsync()
+        }
+    }
+
+    internal func refreshMTFSnapshotsAsync() async {
+        let allByTF = await marketDataCache.allCandlesByTimeframe()
+        guard !Task.isCancelled else { return }
+        let entryTF = settings.payload.entryTimeframe
+        var bySymbol: [String: [Timeframe: [Candle]]] = [:]
+        for (tf, map) in allByTF {
+            for (sym, bars) in map where !bars.isEmpty {
+                bySymbol[sym, default: [:]][tf] = bars
+            }
+        }
+        for (sym, bars) in cachedClosedCandlesBySymbol where !bars.isEmpty {
+            bySymbol[sym, default: [:]][entryTF] = bars
+        }
+        for sig in signals where !sig.recentCandles.isEmpty {
+            if bySymbol[sig.symbol]?[sig.timeframe] == nil {
+                bySymbol[sig.symbol, default: [:]][sig.timeframe] = sig.recentCandles
+            }
+        }
+        guard !bySymbol.isEmpty else { return }
+
+        let dirBySymbol = Dictionary(
+            signals.map { ($0.symbol, $0.direction) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let inputBySymbol = bySymbol
+        let computed: [String: MTFConfluenceSnapshot] = await Task.detached(priority: .utility) {
+            var out: [String: MTFConfluenceSnapshot] = [:]
+            out.reserveCapacity(inputBySymbol.count)
+            for (sym, tfMap) in inputBySymbol {
+                if Task.isCancelled { break }
+                guard let asset = WatchlistDefaults.descriptor(for: sym) else { continue }
+                let refDir = dirBySymbol[sym] ?? .neutral
+                out[sym] = MTFConfluenceAnalyzer.analyze(
+                    symbol: asset.symbol,
+                    marketClass: asset.marketClass,
+                    isCashEquityETF: asset.isCashEquityETF,
+                    candlesByTimeframe: tfMap,
+                    referenceDirection: refDir
+                )
+            }
+            return out
+        }.value
+        guard !Task.isCancelled else { return }
+        self.mtfSnapshotsBySymbol = computed
+    }
+
+    public func cachedOrBuildStrategyEvidence(
+        chip: StrategyChipItem,
+        signal: TradeSignal,
+        chartCandles: [Candle],
+        chartTimeframe: Timeframe
+    ) async -> StrategyChartEvidence? {
+        await marketDataCache.strategyEvidence(
+            chip: chip,
+            signal: signal,
+            chartCandles: chartCandles,
+            chartTimeframe: chartTimeframe
+        )
+    }
+
+    public func prefetchVisibleSignalEvidence(for signals: [TradeSignal]) {
+        guard !signals.isEmpty else { return }
+        evidencePrefetchTask?.cancel()
+        let cache = self.marketDataCache
+        evidencePrefetchTask = Task(priority: .utility) {
+            await cache.prefetchStrategyEvidence(for: signals, maxSignals: 6)
+        }
+    }
+
+    @discardableResult
+    public func reconcileOpenPositionsWatchdog(forceFetch: Bool = false) async -> Int {
+        guard scanEngine.isOnline, !Task.isCancelled else { return 0 }
+        let neededKeys = await calibrationStore.collectAllOpenTimeframeKeys(
+            store: store,
+            journalEntries: journalCoordinator.allEntries
+        )
+        guard !neededKeys.isEmpty, !Task.isCancelled else { return 0 }
+
+        let entryTF = settings.payload.entryTimeframe
+        let htfTF = AppSettingsStore.effectiveHTFTimeframe(for: entryTF, configured: settings.payload.htfTimeframe)
+        let htfCached = await marketDataCache.candlesBySymbol(for: htfTF)
+        let skew = await scanEngine.estimatedClockSkewSeconds()
+        let serverNow = Date().timeIntervalSince1970 + (skew.isFinite ? skew : 0.0)
+
+        let candlesByTF = await scanEngine.fetchCandlesForSecondaryTimeframes(
+            neededKeys: neededKeys,
+            primaryEntryTF: entryTF,
+            primaryHTFTF: htfTF,
+            primaryClosedBySymbol: cachedClosedCandlesBySymbol,
+            primaryHTFBySymbol: htfCached,
+            cryptoPrimary: settings.payload.cryptoPrimaryExchange,
+            tradFiPref: settings.payload.tradFiProviderPreference,
+            serverNow: serverNow,
+            cache: marketDataCache,
+            onLog: makeProviderLogHook(prefix: "[Watchdog] "),
+            includePrimaryTimeframe: true,
+            forceFetch: forceFetch
+        )
+        guard !candlesByTF.isEmpty, !Task.isCancelled else { return 0 }
+
+        await calibrationStore.evaluatePersistedOutcomesAsync(store: store, candlesByTimeframe: candlesByTF)
+        let liveMap = currentLivePricesMap()
+        let nowEpoch = Date().timeIntervalSince1970
+        var reconciledPairs = 0
+        for (tf, barsMap) in candlesByTF where !barsMap.isEmpty {
+            reconciledPairs += barsMap.count
+            await journalCoordinator.reconcileClosedCandles(
+                candlesBySymbol: barsMap,
+                candlesTimeframe: tf,
+                livePrices: liveMap,
+                now: nowEpoch
+            )
+        }
+        if reconciledPairs > 0 {
+            applyDashboardSnapshot(await store.loadDashboardSnapshotAsync())
+            await refreshMTFSnapshotsAsync()
+        }
+        return reconciledPairs
+    }
+
+    private func restartMTFWatchdogLoopIfNeeded() {
+        mtfWatchdogTask?.cancel()
+        guard isSceneForegroundActive else { return }
+        mtfWatchdogTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(90))
+                guard let self, !Task.isCancelled, self.isSceneForegroundActive else { return }
+                if !self.isScanning && !self.journalCoordinator.openTrackedSymbols.isEmpty {
+                    _ = await self.reconcileOpenPositionsWatchdog(forceFetch: false)
+                }
+            }
+        }
     }
 
     public func deleteSignal(fingerprint: String) {
@@ -701,7 +1027,11 @@ public final class MarketScannerCoordinator {
         MacroNewsCoordinator.imminentPreNewsEvent(for: settings.activeWatchlistAssets, events: calendarEvents)
     }
 
-    private func applyMacroRefreshResult(_ result: MacroNewsRefreshResult, isBackground: Bool) async {
+    private func applyMacroRefreshResult(
+        _ result: MacroNewsRefreshResult,
+        isBackground: Bool,
+        rescheduleReleaseBooster: Bool = true
+    ) async {
         if let events = result.calendarEvents {
             self.calendarEvents = events
             if let source = result.calendarSourceLabel { self.calendarSourceLabel = source }
@@ -714,6 +1044,9 @@ public final class MarketScannerCoordinator {
             }
             await notificationInbox.reschedulePreNewsCountdownsNow(events: events, settings: settings.payload, nowEpochSeconds: result.refreshedAt.timeIntervalSince1970)
             await notificationInbox.recordMacroAndPreNewsNotifications(clusters: result.calendarClusters ?? [], imminentShield: imminentPreNewsEvent, settings: settings.payload, isBackground: isBackground, now: result.refreshedAt)
+            if rescheduleReleaseBooster && !isBackground {
+                scheduleReleaseActualsPollingIfNeeded()
+            }
         }
         if let items = result.breakingNews {
             self.breakingNews = items; self.fearGreed = result.fearGreed
@@ -722,6 +1055,93 @@ public final class MarketScannerCoordinator {
                     key: "news", displayName: "Breaking News & Sentiment",
                     success: healthy, latencyMs: ms, detail: "\(items.count) headlines", errorText: healthy ? nil : "No headlines returned"
                 )
+            }
+        }
+    }
+
+    private func scheduleReleaseActualsPollingIfNeeded() {
+        releaseActualsPollTask?.cancel()
+        releaseActualsPollTask = nil
+        guard isSceneForegroundActive,
+              settings.payload.economicCalendarEnabled,
+              !calendarEvents.isEmpty
+        else {
+            isReleasePollingBoostActive = false
+            return
+        }
+
+        guard let initialWindow = MacroNewsCoordinator.nextReleasePollWindow(
+            events: calendarEvents,
+            nowEpochSeconds: Date().timeIntervalSince1970,
+            minimumImportance: .high
+        ) else {
+            isReleasePollingBoostActive = false
+            return
+        }
+        isReleasePollingBoostActive = initialWindow.isActiveReleaseBoost
+
+        releaseActualsPollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                guard self.isSceneForegroundActive, self.settings.payload.economicCalendarEnabled else {
+                    self.isReleasePollingBoostActive = false
+                    return
+                }
+                let nowEpoch = Date().timeIntervalSince1970
+                guard let window = MacroNewsCoordinator.nextReleasePollWindow(
+                    events: self.calendarEvents,
+                    nowEpochSeconds: nowEpoch,
+                    minimumImportance: .high
+                ) else {
+                    self.isReleasePollingBoostActive = false
+                    return
+                }
+                let remaining = await self.macroNewsCoordinator.remainingPolls(forClusterKey: window.clusterKey)
+                guard remaining > 0 else {
+                    self.isReleasePollingBoostActive = false
+                    return
+                }
+
+                self.isReleasePollingBoostActive = window.isActiveReleaseBoost
+                if window.isActiveReleaseBoost {
+                    if let polled = await self.macroNewsCoordinator.pollForReleaseActualsIfDue(
+                        currentEvents: self.calendarEvents,
+                        nowEpochSeconds: nowEpoch,
+                        minimumImportance: .high
+                    ) {
+                        await self.applyMacroRefreshResult(
+                            polled.result,
+                            isBackground: false,
+                            rescheduleReleaseBooster: false
+                        )
+                        if polled.didPublishNewActual {
+                            self.diagnosticLog.log(
+                                .info,
+                                category: .feed,
+                                message: "biquote.io release booster captured published actual(s) for \(polled.window.targetEvent.name)."
+                            )
+                        }
+                    }
+                    guard !Task.isCancelled else { return }
+                    let postNow = Date().timeIntervalSince1970
+                    guard let nextWindow = MacroNewsCoordinator.nextReleasePollWindow(
+                        events: self.calendarEvents,
+                        nowEpochSeconds: postNow,
+                        minimumImportance: .high
+                    ) else {
+                        self.isReleasePollingBoostActive = false
+                        return
+                    }
+                    let nextRemaining = await self.macroNewsCoordinator.remainingPolls(forClusterKey: nextWindow.clusterKey)
+                    guard nextRemaining > 0 else {
+                        self.isReleasePollingBoostActive = false
+                        return
+                    }
+                    self.isReleasePollingBoostActive = nextWindow.isActiveReleaseBoost
+                    try? await Task.sleep(for: .seconds(max(1.0, nextWindow.nextPollDelaySeconds)))
+                } else {
+                    try? await Task.sleep(for: .seconds(max(1.0, window.nextPollDelaySeconds)))
+                }
             }
         }
     }
@@ -818,8 +1238,10 @@ public final class MarketScannerCoordinator {
     public func refreshNotificationStatus() async { await notificationInbox.refreshNotificationStatus() }
     public func requestNotifications() async { await notificationInbox.requestNotifications() }
     public func reschedulePreNewsCountdownsNow() async { await notificationInbox.reschedulePreNewsCountdownsNow(events: calendarEvents, settings: settings.payload) }
+    public func markQuietHoursDigestRead() { notificationInbox.markQuietHoursDigestRead() }
+    public func dismissQuietHoursDigest() { notificationInbox.dismissQuietHoursDigest() }
 
-    // MARK: - Charts, Replay, Health & Exports
+    // MARK: - Charts, Replay, Health, Diagnostics & Exports
 
     public func fetchChartCandles(symbol: String, timeframe: Timeframe, limit: Int = 500, endTimeEpochSeconds: TimeInterval? = nil) async throws -> OHLCVFetchResult {
         let fetched = try await marketDataCache.fetchChartCandles(
@@ -828,7 +1250,12 @@ public final class MarketScannerCoordinator {
             onLog: makeProviderLogHook(prefix: "[Chart] ")
         )
         let res = fetched.result
-        if let latestClose = res.candles.last?.close, endTimeEpochSeconds == nil { livePriceService.seedReferenceClose(latestClose, for: symbol) }
+        if endTimeEpochSeconds == nil {
+            if let latestClose = res.candles.last?.close {
+                livePriceService.seedReferenceClose(latestClose, for: symbol)
+            }
+            scheduleMTFRefresh()
+        }
         feedHealthResults = await scanEngine.recordExternalFeedHealth(
             key: "ohlcv_\(res.providerName)", displayName: "OHLCV · \(res.providerName)",
             success: true, didFallback: res.didFallback, latencyMs: res.latencyMs,
@@ -860,6 +1287,34 @@ public final class MarketScannerCoordinator {
         diagnosticLog.log(.info, category: .feed, message: "Feed health check completed: \(feedHealthResults.filter(\.healthy).count)/\(feedHealthResults.count) healthy.")
     }
 
+    @discardableResult
+    public func captureDiagnosticsHealthSnapshot() async -> RuntimeDiagnosticsHealthSnapshot {
+        async let persistenceTask = store.persistenceHealthSnapshot()
+        async let livePriceTask = livePriceService.telemetrySnapshot()
+        async let budgetTask = scanEngine.currentConcurrencyBudget(isBackground: false)
+        async let evidenceCountTask = marketDataCache.strategyEvidenceCacheCount()
+
+        let (persistence, livePrice, budget, evidenceCount) = await (
+            persistenceTask, livePriceTask, budgetTask, evidenceCountTask
+        )
+        let liveOF = liveOrderFlowService.telemetrySnapshot()
+        let snapshot = RuntimeDiagnosticsHealthSnapshot(
+            capturedAt: Date(),
+            persistence: persistence,
+            pendingDiagnosticLogs: store.pendingDiagnosticLogCount,
+            livePrice: livePrice,
+            liveOrderFlow: liveOF,
+            networkPath: scanEngine.currentPathProfile,
+            scanConcurrencyBudget: budget,
+            strategyEvidenceCacheCount: evidenceCount,
+            isReleasePollingBoostActive: isReleasePollingBoostActive,
+            healthyFeedCount: feedHealthResults.filter(\.healthy).count,
+            totalFeedCount: feedHealthResults.count
+        )
+        self.latestDiagnosticsHealth = snapshot
+        return snapshot
+    }
+
     public func exportBackupArchiveURL() -> URL? {
         BackupArchiveService.exportBackupFile(settings: settings.payload, store: store, appVersion: AppVersionMetadata.currentShortVersion)
     }
@@ -868,11 +1323,59 @@ public final class MarketScannerCoordinator {
         BackupArchiveService.exportBackupJSONString(settings: settings.payload, store: store, appVersion: AppVersionMetadata.currentShortVersion)
     }
 
+    public func previewBackupArchive(
+        from data: Data,
+        mode: BackupImportMode,
+        restoreSettingsInMerge: Bool = false
+    ) throws -> BackupRestorePreview {
+        try BackupArchiveService.previewRestore(
+            from: data,
+            mode: mode,
+            localSettings: settings.payload,
+            dataStore: store,
+            restoreSettingsInMerge: restoreSettingsInMerge
+        )
+    }
+
+    public func previewBackupArchiveAsync(
+        from data: Data,
+        mode: BackupImportMode,
+        restoreSettingsInMerge: Bool = false
+    ) async throws -> BackupRestorePreview {
+        try await BackupArchiveService.previewRestoreAsync(
+            from: data,
+            mode: mode,
+            localSettings: settings.payload,
+            dataStore: store,
+            restoreSettingsInMerge: restoreSettingsInMerge
+        )
+    }
+
     public func importBackupArchive(from data: Data, mode: BackupImportMode, restoreSettingsInMerge: Bool = false) throws -> BackupImportSummary {
         let summary = try BackupArchiveService.restoreArchive(from: data, mode: mode, settingsStore: settings, dataStore: store, restoreSettingsInMerge: restoreSettingsInMerge)
         liveOrderFlowService.setEnabled(settings.payload.isOrderFlowEnabled)
         journalCoordinator.runLookaheadQuarantineMigrationIfNeeded(force: true)
         loadPersistedState()
+        diagnosticLog.log(.info, category: .engine, message: "Restored backup (\(mode.rawValue)): \(summary.signalsImported) signals, \(summary.outcomesImported) outcomes, \(summary.journalImported) journal entries, \(summary.trapLogsImported) traps.")
+        return summary
+    }
+
+    public func importBackupArchiveAsync(
+        from data: Data,
+        mode: BackupImportMode,
+        restoreSettingsInMerge: Bool = false
+    ) async throws -> BackupImportSummary {
+        let summary = try await BackupArchiveService.restoreArchiveAsync(
+            from: data,
+            mode: mode,
+            settingsStore: settings,
+            dataStore: store,
+            restoreSettingsInMerge: restoreSettingsInMerge
+        )
+        liveOrderFlowService.setEnabled(settings.payload.isOrderFlowEnabled)
+        _ = await store.runLookaheadQuarantineMigrationAsync(force: true)
+        applyDashboardSnapshot(await store.loadDashboardSnapshotAsync())
+        await refreshMTFSnapshotsAsync()
         diagnosticLog.log(.info, category: .engine, message: "Restored backup (\(mode.rawValue)): \(summary.signalsImported) signals, \(summary.outcomesImported) outcomes, \(summary.journalImported) journal entries, \(summary.trapLogsImported) traps.")
         return summary
     }

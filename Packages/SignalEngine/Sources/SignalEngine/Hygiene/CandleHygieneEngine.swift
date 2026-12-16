@@ -141,6 +141,28 @@ public enum SessionCalendar {
     public static func isMarketOpen(asset: AssetDescriptor, at epochSeconds: TimeInterval) -> Bool {
         sessionStatus(asset: asset, at: epochSeconds).isOpen
     }
+
+    /// Exact UTC epoch of the next open session after `epochSeconds` when `asset` is currently closed (`nil` if open or 24/7 crypto).
+    public static func nextSessionOpen(for asset: AssetDescriptor, after epochSeconds: TimeInterval) -> TimeInterval? {
+        MarketHolidayCalendar.nextSessionOpen(
+            marketClass: asset.marketClass,
+            isUSCashEquityETF: asset.isCashEquityETF,
+            after: epochSeconds
+        )
+    }
+
+    /// Exact UTC epoch of the next open session after `epochSeconds` by market class (`nil` if open or 24/7 crypto).
+    public static func nextSessionOpen(
+        for marketClass: MarketClass,
+        isUSCashEquityETF: Bool = false,
+        after epochSeconds: TimeInterval
+    ) -> TimeInterval? {
+        MarketHolidayCalendar.nextSessionOpen(
+            marketClass: marketClass,
+            isUSCashEquityETF: isUSCashEquityETF,
+            after: epochSeconds
+        )
+    }
 }
 
 public enum CandleHygieneEngine {

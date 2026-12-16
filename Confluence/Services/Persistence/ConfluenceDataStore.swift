@@ -77,6 +77,8 @@ public final class ConfluenceDataStore {
 
     public private(set) var didQuarantineCorruptStore: Bool = false
     public private(set) var didVerifyOutcomeBackfill: Bool = false
+    public private(set) var isInMemoryFallback: Bool = false
+    private let activeStoreURL: URL?
 
     private var cachedBackgroundActorTask: Task<ConfluencePersistenceActor, Never>?
     private var pendingDiagnosticLogs: [DiagnosticLogSnapshot] = []
@@ -87,6 +89,10 @@ public final class ConfluenceDataStore {
 
     public var failedSaveCount: Int {
         sharedTelemetry.withLock { $0.failedSaveCount }
+    }
+
+    public var pendingDiagnosticLogCount: Int {
+        pendingDiagnosticLogs.count + (inFlightDiagnosticBatch?.logs.count ?? 0)
     }
 
     public init(
@@ -104,26 +110,35 @@ public final class ConfluenceDataStore {
             config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: inMemory)
         }
 
+        let isDiskBackedRequested = (customStoreURL != nil) || !inMemory
         do {
             // Open without `migrationPlan:` while `ConfluenceMigrationPlan.stages.isEmpty` so
             // existing unversioned v1.0–v1.6 SQLite stores upgrade via lightweight migration
             // without triggering Core Data staged-migration error 134504.
             self.container = try ModelContainer(for: schema, configurations: [config])
+            self.activeStoreURL = isDiskBackedRequested ? config.url : nil
+            self.isInMemoryFallback = false
         } catch {
             let isCorruptionOrMigration = Self.isLikelySchemaOrCorruptionError(error)
-                || (!inMemory && Self.isCorruptSQLiteStoreFile(at: config.url))
-            if !inMemory && isCorruptionOrMigration {
+                || (isDiskBackedRequested && Self.isCorruptSQLiteStoreFile(at: config.url))
+            if isDiskBackedRequested && isCorruptionOrMigration {
                 // Quarantine corrupted/incompatible SQLite trio (.store, -wal, -shm) and recreate a clean store.
                 Self.quarantineStoreFiles(at: config.url)
                 self.didQuarantineCorruptStore = true
                 if let recovered = try? ModelContainer(for: schema, configurations: [config]) {
                     self.container = recovered
+                    self.activeStoreURL = config.url
+                    self.isInMemoryFallback = false
                 } else {
                     self.container = Self.makeSafeInMemoryContainer(schema: schema)
+                    self.activeStoreURL = nil
+                    self.isInMemoryFallback = true
                 }
             } else {
                 // Transient lock/permission/disk-full error: do NOT destroy on-disk user data.
                 self.container = Self.makeSafeInMemoryContainer(schema: schema)
+                self.activeStoreURL = nil
+                self.isInMemoryFallback = isDiskBackedRequested
             }
         }
         backfillPersistedOutcomesIfNeeded(isCustomOrMemory: inMemory || customStoreURL != nil)
@@ -345,16 +360,47 @@ public final class ConfluenceDataStore {
         return await task.value
     }
 
+    private nonisolated static func measureStoreSizeBytes(at storeURL: URL?) -> Int64? {
+        guard let storeURL else { return nil }
+        let fm = FileManager.default
+        var totalBytes: Int64 = 0
+        var foundAnyFile = false
+        for suffix in ["", "-wal", "-shm"] {
+            let path = storeURL.path + suffix
+            if fm.fileExists(atPath: path),
+               let attrs = try? fm.attributesOfItem(atPath: path),
+               let size = (attrs[.size] as? NSNumber)?.int64Value {
+                totalBytes += max(0, size)
+                foundAnyFile = true
+            }
+        }
+        return foundAnyFile ? totalBytes : nil
+    }
+
+    public func fetchTableCountsAsync() async -> PersistenceTableCounts {
+        let actor = await persistenceActor()
+        return await actor.fetchTableCounts()
+    }
+
     public func persistenceHealthSnapshot() async -> PersistenceHealthSnapshot {
         let telemetry = sharedTelemetry.withLock { $0 }
         let version = ConfluenceSchemaV2_3.versionIdentifier
+        let storeURL = self.activeStoreURL
+        async let countsTask = fetchTableCountsAsync()
+        async let sizeTask: Int64? = Task.detached(priority: .utility) {
+            Self.measureStoreSizeBytes(at: storeURL)
+        }.value
+        let (counts, sizeBytes) = await (countsTask, sizeTask)
         return PersistenceHealthSnapshot(
             didQuarantineCorruptStore: didQuarantineCorruptStore,
             failedSaveCount: telemetry.failedSaveCount,
             lastSaveErrorDescription: telemetry.lastSaveErrorDescription,
             lastSaveErrorAt: telemetry.lastSaveErrorAt,
             didVerifyOutcomeBackfill: didVerifyOutcomeBackfill,
-            schemaVersion: "\(version.major).\(version.minor).\(version.patch)"
+            schemaVersion: "\(version.major).\(version.minor).\(version.patch)",
+            storeSizeBytes: sizeBytes,
+            isInMemoryFallback: isInMemoryFallback,
+            tableCounts: counts
         )
     }
 

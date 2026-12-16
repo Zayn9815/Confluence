@@ -46,6 +46,91 @@ public enum SignalFeedSortOrder: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum SignalValidityFilter: String, CaseIterable, Identifiable, Sendable {
+    case all
+    case actionable
+    case waitPullback
+    case caution
+
+    public var id: String { rawValue }
+
+    public var displayLabel: String {
+        switch self {
+        case .all: return "All Validity"
+        case .actionable: return "Take Now"
+        case .waitPullback: return "Wait Pullback"
+        case .caution: return "Caution"
+        }
+    }
+
+    public var shortChipLabel: String {
+        switch self {
+        case .all: return "Validity"
+        case .actionable: return "Take Now"
+        case .waitPullback: return "Pullback"
+        case .caution: return "Caution"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .all: return "checkmark.shield"
+        case .actionable: return "checkmark.circle.fill"
+        case .waitPullback: return "arrow.uturn.backward.circle.fill"
+        case .caution: return "exclamationmark.triangle.fill"
+        }
+    }
+
+    public func matches(_ status: TradeValidityStatus) -> Bool {
+        switch self {
+        case .all: return true
+        case .actionable: return status == .validTakeNow
+        case .waitPullback: return status == .waitPullback
+        case .caution: return status == .cautionRisk
+        }
+    }
+}
+
+public enum SignalDirectionFilter: String, CaseIterable, Identifiable, Sendable {
+    case all
+    case long
+    case short
+
+    public var id: String { rawValue }
+
+    public var displayLabel: String {
+        switch self {
+        case .all: return "All Directions"
+        case .long: return "Long Only"
+        case .short: return "Short Only"
+        }
+    }
+
+    public var shortChipLabel: String {
+        switch self {
+        case .all: return "Direction"
+        case .long: return "Long"
+        case .short: return "Short"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .all: return "arrow.up.arrow.down"
+        case .long: return "arrow.up.right"
+        case .short: return "arrow.down.right"
+        }
+    }
+
+    public func matches(_ direction: TradeDirection) -> Bool {
+        switch self {
+        case .all: return true
+        case .long: return direction == .long
+        case .short: return direction == .short
+        }
+    }
+}
+
 // MARK: - Pure, Deterministic Feed Organizer (Latest/Validity Sorting, Search, Active Only, Group by Pair, Macro Ticker & Deep-Link)
 
 public struct SignalFeedEntry: Identifiable, Sendable {
@@ -142,7 +227,8 @@ public enum SignalFeedOrganizer {
         groupByPair: Bool,
         selectedTimeframeBySymbol: [String: Timeframe],
         nowEpochSeconds: TimeInterval,
-        sortOrder: SignalFeedSortOrder = .validity
+        sortOrder: SignalFeedSortOrder = .validity,
+        validityFilter: SignalValidityFilter = .all
     ) -> SignalFeedOrganizedResult {
         var assessed: [(signal: TradeSignal, status: TradeValidityStatus)] = []
         assessed.reserveCapacity(signals.count)
@@ -233,15 +319,18 @@ public enum SignalFeedOrganizer {
             }
         }
 
-        let visible: [(signal: TradeSignal, status: TradeValidityStatus)]
+        let activeFiltered: [(signal: TradeSignal, status: TradeValidityStatus)]
         let hiddenInvalidCount: Int
         if activeOnly {
-            visible = assessed.filter { !$0.status.isInvalid }
+            activeFiltered = assessed.filter { !$0.status.isInvalid }
             hiddenInvalidCount = invalidCount
         } else {
-            visible = assessed
+            activeFiltered = assessed
             hiddenInvalidCount = 0
         }
+        let visible: [(signal: TradeSignal, status: TradeValidityStatus)] = validityFilter == .all
+            ? activeFiltered
+            : activeFiltered.filter { validityFilter.matches($0.status) }
 
         if !groupByPair {
             let entries = visible.map { item in
@@ -553,6 +642,8 @@ private struct SignalFeedCacheKey: Equatable {
     let calendarMutationVersion: Int
     let selectedMarket: MarketClass?
     let feedFilter: SignalFeedFilter
+    let validityFilter: SignalValidityFilter
+    let directionFilter: SignalDirectionFilter
     let activeOnly: Bool
     let sortOrderRawValue: String
     let groupByPair: Bool
@@ -561,6 +652,7 @@ private struct SignalFeedCacheKey: Equatable {
     let feedValidityTick: Date
     let minimumConfidencePercent: Double
     let minimumRiskReward: Double
+    let defaultRiskPercentBucket: Int
     let pausePreNews: Bool
     let entryTimeframe: Timeframe
     let calendarEventIDs: [String]
@@ -584,6 +676,7 @@ private struct SignalFeedCachedSnapshot {
     let preNewsBlackoutMinutes: Int
     let postNewsWhipsawMinutes: Int
     let hasActiveCrisis: Bool
+    let portfolioHeat: PortfolioHeatReport?
 }
 
 private struct PositionSizerSheetPayload: Identifiable {
@@ -613,6 +706,8 @@ public struct SignalsTabView: View {
 
     @State private var selectedMarket: MarketClass? = nil // nil == All
     @State private var feedFilter: SignalFeedFilter = .strong
+    @State private var validityFilter: SignalValidityFilter = .all
+    @State private var directionFilter: SignalDirectionFilter = .all
     /// Keeps `Invalid · Do Not Trade` cards visible & sunk by default (`false`).
     @State private var activeOnly: Bool = false
     /// Default `.latest` puts the newest generated signals first; switchable anytime to `.validity`.
@@ -750,6 +845,8 @@ public struct SignalsTabView: View {
             calendarMutationVersion: coordinator.calendarMutationVersion,
             selectedMarket: selectedMarket,
             feedFilter: feedFilter,
+            validityFilter: validityFilter,
+            directionFilter: directionFilter,
             activeOnly: activeOnly,
             sortOrderRawValue: sortOrderRawValue,
             groupByPair: groupByPair,
@@ -758,6 +855,7 @@ public struct SignalsTabView: View {
             feedValidityTick: feedValidityTick,
             minimumConfidencePercent: coordinator.settings.payload.minimumConfidencePercent,
             minimumRiskReward: coordinator.settings.payload.minimumRiskReward,
+            defaultRiskPercentBucket: Int((coordinator.settings.payload.defaultRiskPercent * 100.0).rounded()),
             pausePreNews: coordinator.settings.payload.pauseSignalsDuringPreNewsWindow,
             entryTimeframe: coordinator.settings.payload.entryTimeframe,
             calendarEventIDs: coordinator.calendarEvents.map(\.id),
@@ -780,6 +878,7 @@ public struct SignalsTabView: View {
         var strongCount = 0
         var trapCount = 0
         var weakCount = 0
+        var strongSignals: [TradeSignal] = []
         var baseFiltered: [TradeSignal] = []
         baseFiltered.reserveCapacity(allDisplaySignals.count)
 
@@ -790,10 +889,12 @@ public struct SignalsTabView: View {
             if !activeSearchQuery.isEmpty && !SignalFeedOrganizer.matchesPairQuery(activeSearchQuery, signal: sig) {
                 continue
             }
+            if !directionFilter.matches(sig.direction) { continue }
             switch sig.category {
             case .strongSignal:
                 guard sig.confidencePercent >= strongFloor else { continue }
                 strongCount += 1
+                strongSignals.append(sig)
                 if feedFilter == .strong { baseFiltered.append(sig) }
             case .trapAlert:
                 trapCount += 1
@@ -822,7 +923,8 @@ public struct SignalsTabView: View {
             groupByPair: groupByPair,
             selectedTimeframeBySymbol: selectedGroupedTimeframeByPair,
             nowEpochSeconds: now,
-            sortOrder: sortOrder
+            sortOrder: sortOrder,
+            validityFilter: validityFilter
         )
         let macroItems = SignalFeedOrganizer.buildMacroCatalystItems(
             signals: baseFiltered,
@@ -837,6 +939,13 @@ public struct SignalsTabView: View {
             && sig.timeframe == activeTF
             && (now - sig.barCloseEpochSeconds) <= max(activeTF.seconds * 3.0, 7_200.0)
         }
+        let portfolioHeat: PortfolioHeatReport? = strongSignals.count >= 2
+            ? PortfolioHeatEstimator.estimate(
+                signals: strongSignals,
+                riskPercentPerTrade: coordinator.settings.payload.defaultRiskPercent,
+                candlesBySymbol: coordinator.cachedCandlesSnapshot()
+            )
+            : nil
 
         return SignalFeedCachedSnapshot(
             strongCount: strongCount,
@@ -847,7 +956,8 @@ public struct SignalsTabView: View {
             macroItems: macroItems,
             preNewsBlackoutMinutes: preNewsMins,
             postNewsWhipsawMinutes: postNewsMins,
-            hasActiveCrisis: hasActiveCrisis
+            hasActiveCrisis: hasActiveCrisis,
+            portfolioHeat: portfolioHeat
         )
     }
 
@@ -863,12 +973,21 @@ public struct SignalsTabView: View {
         let macroItems = snapshot.macroItems
         let visibleEntries = organized.entries
         let journalStatusByCanonical = coordinator.journalCoordinator.statusByCanonicalKey
-        let isSubFiltered = (selectedMarket != nil || !activeSearchQuery.isEmpty)
+        let isSubFiltered = (selectedMarket != nil || !activeSearchQuery.isEmpty || validityFilter != .all || directionFilter != .all)
 
         NavigationStack {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(spacing: DesignTokens.Spacing.md) {
+                        // 0. Live Session / Killzone, Holiday & Scan Progress Strip
+                        SessionStatusStripView(
+                            isScanning: coordinator.isScanning,
+                            completedAssets: coordinator.scanProgressCompletedCount,
+                            totalAssets: coordinator.scanProgressTotalCount,
+                            currentSymbol: coordinator.scanProgressCurrentSymbol,
+                            useUTCTimeZone: coordinator.settings.payload.useUTCTimeZone
+                        )
+
                         // 1. Live Watchlist Ticker Strip (isolated per-symbol leaves)
                         watchlistTickerStrip
 
@@ -890,7 +1009,7 @@ public struct SignalsTabView: View {
                             deepLinkNoticeBanner(message: notice)
                         }
 
-                        // 4. Contextual Warnings (Macro Catalysts, Crisis Regime, Net Exposure)
+                        // 4. Contextual Warnings (Macro Catalysts, Crisis Regime, Correlated Heat, Net Exposure)
                         if !macroItems.isEmpty {
                             macroCatalystStrip(items: macroItems)
                         }
@@ -901,6 +1020,10 @@ public struct SignalsTabView: View {
                                 text: "Crisis volatility regime active — new strong entries paused.",
                                 accent: theme.negative
                             )
+                        }
+
+                        if feedFilter == .strong, let heat = snapshot.portfolioHeat, heat.positionCount >= 2 {
+                            portfolioHeatBanner(report: heat)
                         }
 
                         if feedFilter == .strong && coordinator.netExposureSummary.hasConcentratedRisk {
@@ -1020,7 +1143,9 @@ public struct SignalsTabView: View {
                                         postNewsWhipsawMinutes: snapshot.postNewsWhipsawMinutes,
                                         groupedTimeframeOptions: tfOptions,
                                         referenceNowEpochSeconds: now,
-                                        initialIsInvalid: entry.validityStatus.isInvalid
+                                        initialIsInvalid: entry.validityStatus.isInvalid,
+                                        mtfSnapshot: coordinator.mtfSnapshot(for: sig.symbol, referenceDirection: sig.direction),
+                                        minimumConfidenceThreshold: coordinator.settings.payload.minimumConfidencePercent
                                     )
                                     .id(sig.fingerprint)
                                     .overlay(
@@ -1483,6 +1608,48 @@ public struct SignalsTabView: View {
                     .buttonStyle(.plain)
 
                     Menu {
+                        ForEach(SignalValidityFilter.allCases) { option in
+                            Button {
+                                validityFilter = option
+                            } label: {
+                                if validityFilter == option {
+                                    Label(option.displayLabel, systemImage: "checkmark")
+                                } else {
+                                    Label(option.displayLabel, systemImage: option.iconName)
+                                }
+                            }
+                        }
+                    } label: {
+                        filterChipLabel(
+                            title: validityFilter.shortChipLabel,
+                            icon: validityFilter.iconName,
+                            isActive: validityFilter != .all
+                        )
+                    }
+                    .accessibilityLabel("Filter by setup validity: \(validityFilter.displayLabel)")
+
+                    Menu {
+                        ForEach(SignalDirectionFilter.allCases) { option in
+                            Button {
+                                directionFilter = option
+                            } label: {
+                                if directionFilter == option {
+                                    Label(option.displayLabel, systemImage: "checkmark")
+                                } else {
+                                    Label(option.displayLabel, systemImage: option.iconName)
+                                }
+                            }
+                        }
+                    } label: {
+                        filterChipLabel(
+                            title: directionFilter.shortChipLabel,
+                            icon: directionFilter.iconName,
+                            isActive: directionFilter != .all
+                        )
+                    }
+                    .accessibilityLabel("Filter by trade direction: \(directionFilter.displayLabel)")
+
+                    Menu {
                         Button {
                             selectedMarket = nil
                         } label: {
@@ -1671,6 +1838,67 @@ public struct SignalsTabView: View {
         }
         .padding(DesignTokens.Spacing.sm)
         .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.inner)
+    }
+
+    private func portfolioHeatBanner(report: PortfolioHeatReport) -> some View {
+        let style: (icon: String, color: Color) = {
+            switch report.heatLevel {
+            case .low: return ("checkmark.shield.fill", theme.positive)
+            case .moderate: return ("flame", theme.accent)
+            case .elevated: return ("flame.fill", theme.warning)
+            case .critical: return ("exclamationmark.triangle.fill", theme.negative)
+            }
+        }()
+        let corrText = String(format: "%.1f%%", report.correlatedHeatPercent)
+        let naiveText = String(format: "Naive %.1f%%", report.undiversifiedRiskPercent)
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                Label("Correlated Heat", systemImage: style.icon)
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                    .foregroundStyle(style.color)
+                    .lineLimit(1)
+
+                Text("\(corrText) · \(naiveText)")
+                    .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                    .foregroundStyle(theme.textPrimary)
+                    .lineLimit(1)
+
+                Spacer(minLength: DesignTokens.Spacing.xxs)
+
+                Text(report.heatLevel.displayLabel)
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                    .foregroundStyle(style.color)
+                    .lineLimit(1)
+                    .padding(.horizontal, DesignTokens.Spacing.xs)
+                    .padding(.vertical, 2)
+                    .background(style.color.opacity(0.14), in: Capsule())
+            }
+
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                HStack(spacing: DesignTokens.Spacing.xs) {
+                    Label("Correlated Heat", systemImage: style.icon)
+                        .font(DesignTokens.Typography.caption.weight(.semibold))
+                        .foregroundStyle(style.color)
+                    Spacer()
+                    Text(report.heatLevel.displayLabel)
+                        .font(DesignTokens.Typography.caption.weight(.semibold))
+                        .foregroundStyle(style.color)
+                        .padding(.horizontal, DesignTokens.Spacing.xs)
+                        .padding(.vertical, 2)
+                        .background(style.color.opacity(0.14), in: Capsule())
+                }
+                Text("\(corrText) effective vs \(naiveText) across \(report.positionCount) strong setups")
+                    .font(DesignTokens.Typography.compactValue)
+                    .foregroundStyle(theme.textSecondary)
+            }
+        }
+        .padding(.horizontal, DesignTokens.Spacing.sm)
+        .padding(.vertical, DesignTokens.Spacing.xs)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.inner)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(report.summaryText)
     }
 
     private var netExposureBanner: some View {
@@ -2047,33 +2275,42 @@ public struct SignalsTabView: View {
 
     private var emptyStateView: some View {
         let filteredMarket = selectedMarket
+        let hasActiveSubFilter = (filteredMarket != nil || validityFilter != .all || directionFilter != .all)
         return VStack(spacing: DesignTokens.Spacing.sm) {
-            Image(systemName: filteredMarket != nil ? "line.3.horizontal.decrease.circle" : "dot.radiowaves.left.and.right")
+            Image(systemName: hasActiveSubFilter ? "line.3.horizontal.decrease.circle" : "dot.radiowaves.left.and.right")
                 .font(.largeTitle)
                 .foregroundStyle(theme.accent)
                 .accessibilityHidden(true)
 
-            if let market = filteredMarket {
-                Text("No \(feedFilter.rawValue) Signals in \(market.displayName)")
-                    .font(DesignTokens.Typography.sectionTitle)
-                    .foregroundStyle(theme.textPrimary)
-                    .multilineTextAlignment(.center)
-                Text("Switch back to All Markets to view live setups across the rest of your watchlist, or run a fresh scan.")
+            if hasActiveSubFilter {
+                Text(
+                    filteredMarket.map { "No \(feedFilter.rawValue) Signals in \($0.displayName)" }
+                        ?? "No Matching \(feedFilter.rawValue) Signals"
+                )
+                .font(DesignTokens.Typography.sectionTitle)
+                .foregroundStyle(theme.textPrimary)
+                .multilineTextAlignment(.center)
+                Text("Reset your active market, validity, or direction filters to view all live setups, or run a fresh scan.")
                     .font(DesignTokens.Typography.secondary)
                     .foregroundStyle(theme.textSecondary)
                     .multilineTextAlignment(.center)
 
                 HStack(spacing: DesignTokens.Spacing.xs) {
                     Button {
-                        if reduceMotion {
+                        let resetAction = {
                             selectedMarket = nil
+                            validityFilter = .all
+                            directionFilter = .all
+                        }
+                        if reduceMotion {
+                            resetAction()
                         } else {
                             withAnimation(DesignTokens.Motion.quick) {
-                                selectedMarket = nil
+                                resetAction()
                             }
                         }
                     } label: {
-                        Text("Show All Markets")
+                        Text("Reset Filters")
                             .font(DesignTokens.Typography.secondary.weight(.semibold))
                             .foregroundStyle(theme.onAccent)
                             .padding(.horizontal, DesignTokens.Spacing.lg)
@@ -2155,6 +2392,8 @@ public struct SignalsTabView: View {
         )
 
         selectedMarket = nil
+        validityFilter = .all
+        directionFilter = .all
         searchQuery = ""
         if resolution.shouldDisableActiveOnly {
             activeOnly = false

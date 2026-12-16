@@ -122,18 +122,30 @@ public struct ScanBatchResult: Sendable {
     }
 }
 
+public struct ScanConcurrencyBudget: Sendable, Equatable {
+    public let maxConcurrentAssets: Int
+    public let reason: String
+
+    public init(maxConcurrentAssets: Int, reason: String) {
+        self.maxConcurrentAssets = max(1, min(4, maxConcurrentAssets))
+        self.reason = reason
+    }
+}
+
 /// Actor owning bounded parallel multi-market OHLCV/positioning/order-flow/engine scanning,
 /// multi-timeframe secondary reconciliation candle resolution, AI second-opinion/key discovery,
 /// and force-unwrap-free parallel feed health diagnostics.
 public actor ScanExecutionEngine {
-    public static let maxScanAssetConcurrency: Int = 3
-    public static let maxCachedBarsPerSymbol: Int = 300
+    public nonisolated static let maxScanAssetConcurrency: Int = 3
+    public nonisolated static let maxCachedBarsPerSymbol: Int = 300
+    public nonisolated static let rateLimitDecaySeconds: TimeInterval = 300.0
 
     private let http: URLSessionHTTPClient
     private let reachability: NetworkReachabilityMonitor
     private let cryptoRouter: CryptoOHLCVRouter
     private let tradFiRouter: TradFiOHLCVRouter
     private let okxPositioning: OKXPositioningAdapter
+    private let cryptoPositioningRouter: CryptoPositioningRouter?
     private let cftcCOT: CFTCCOTAdapter
     private let orderFlowAdapter: CryptoOrderFlowAdapter
     private let geminiClient: GeminiJudgeClient
@@ -145,6 +157,7 @@ public actor ScanExecutionEngine {
     private var feedHealthMap: [String: FeedHealthEntry] = [:]
     private var activeGeneration: UInt64 = 0
     private var lastSecondaryFetchByKey: [SymbolTimeframeKey: TimeInterval] = [:]
+    private var recentRateLimitTimestamps: [TimeInterval] = []
 
     public init(
         http: URLSessionHTTPClient,
@@ -158,13 +171,15 @@ public actor ScanExecutionEngine {
         deepseekClient: OpenAICompatibleJudgeClient,
         openRouterClient: OpenAICompatibleJudgeClient,
         calendarService: EconomicCalendarService,
-        newsService: BreakingNewsService
+        newsService: BreakingNewsService,
+        cryptoPositioningRouter: CryptoPositioningRouter? = nil
     ) {
         self.http = http
         self.reachability = reachability
         self.cryptoRouter = cryptoRouter
         self.tradFiRouter = tradFiRouter
         self.okxPositioning = okxPositioning
+        self.cryptoPositioningRouter = cryptoPositioningRouter
         self.cftcCOT = cftcCOT
         self.orderFlowAdapter = orderFlowAdapter
         self.geminiClient = geminiClient
@@ -178,8 +193,60 @@ public actor ScanExecutionEngine {
         reachability.isOnline
     }
 
+    public nonisolated var currentPathProfile: NetworkPathProfile {
+        reachability.currentPathProfile
+    }
+
     public func estimatedClockSkewSeconds() async -> TimeInterval {
         await http.estimatedClockSkewSeconds()
+    }
+
+    public nonisolated static func resolveConcurrencyBudget(
+        isBackground: Bool,
+        isLowPowerMode: Bool,
+        pathProfile: NetworkPathProfile,
+        recentRateLimitCount: Int
+    ) -> ScanConcurrencyBudget {
+        if isLowPowerMode {
+            return ScanConcurrencyBudget(maxConcurrentAssets: 1, reason: "Low Power Mode")
+        }
+        if pathProfile.isConstrained {
+            return ScanConcurrencyBudget(maxConcurrentAssets: 1, reason: "Low Data Mode")
+        }
+        if recentRateLimitCount >= 2 {
+            return ScanConcurrencyBudget(maxConcurrentAssets: 1, reason: "Upstream 429 backoff")
+        }
+        if isBackground {
+            return ScanConcurrencyBudget(maxConcurrentAssets: 2, reason: "Background refresh")
+        }
+        if recentRateLimitCount == 1 {
+            return ScanConcurrencyBudget(maxConcurrentAssets: 2, reason: "Recent upstream 429")
+        }
+        if pathProfile.usesWiFiOrWired && !pathProfile.isExpensive {
+            return ScanConcurrencyBudget(maxConcurrentAssets: 4, reason: "Wi-Fi / Wired")
+        }
+        return ScanConcurrencyBudget(maxConcurrentAssets: 3, reason: "Standard cellular")
+    }
+
+    public func recordRateLimitEvent(at epochSeconds: TimeInterval = Date().timeIntervalSince1970) {
+        let cutoff = epochSeconds - Self.rateLimitDecaySeconds
+        recentRateLimitTimestamps.removeAll { $0 < cutoff }
+        recentRateLimitTimestamps.append(epochSeconds)
+    }
+
+    public func currentConcurrencyBudget(
+        isBackground: Bool,
+        isLowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled,
+        now: TimeInterval = Date().timeIntervalSince1970
+    ) -> ScanConcurrencyBudget {
+        let cutoff = now - Self.rateLimitDecaySeconds
+        recentRateLimitTimestamps.removeAll { $0 < cutoff }
+        return Self.resolveConcurrencyBudget(
+            isBackground: isBackground,
+            isLowPowerMode: isLowPowerMode,
+            pathProfile: reachability.currentPathProfile,
+            recentRateLimitCount: recentRateLimitTimestamps.count
+        )
     }
 
     public func dailyAIUsageCount() async -> Int {
@@ -227,27 +294,41 @@ public actor ScanExecutionEngine {
 
     // MARK: - Pure Static Helpers (Preserved for Direct Unit Tests)
 
-    /// Fetches OKX derivatives and cached CFTC COT positioning independently based on enabled strategies
-    /// so assets declaring both (e.g. `BTC/USDT` with OKX swap + CME `133741`) always receive COT fallback
-    /// whenever OKX is unavailable, geoblocked, neutral, or disabled.
+    /// Fetches Crypto derivatives positioning (via multi-venue `CryptoPositioningRouter` when provided,
+    /// else `OKXPositioningAdapter`) and cached CFTC COT positioning independently based on enabled strategies
+    /// so assets declaring both (e.g. `BTC/USDT` CME `133741`, `ETH/USDT` CME `146021`) always receive COT fallback
+    /// whenever derivatives venues are unavailable, geoblocked, neutral, or disabled.
     public nonisolated static func fetchPositioningFeeds(
         asset: AssetDescriptor,
         entryTF: Timeframe,
         positioningOn: Bool,
         enabledStrategies: Set<StrategyID>,
         okxPositioning: OKXPositioningAdapter,
-        cftcCOT: CFTCCOTAdapter
+        cftcCOT: CFTCCOTAdapter,
+        cryptoPositioningRouter: CryptoPositioningRouter? = nil,
+        cryptoPreference: CryptoExchangePreference = .auto
     ) async -> (okx: OKXDerivativesSnapshot?, cot: [CFTCCOTRecord]) {
         guard positioningOn else { return (nil, []) }
 
-        let shouldFetchOKX = enabledStrategies.contains(.positioningOkx) && asset.okxSwapInstId != nil
+        let shouldFetchCryptoDerivatives = enabledStrategies.contains(.positioningOkx)
+            && (asset.okxSwapInstId != nil || (cryptoPositioningRouter != nil && asset.marketClass == .crypto))
         let shouldFetchCOT = enabledStrategies.contains(.positioningCot) && asset.cftcContractCode != nil
 
-        if shouldFetchOKX && shouldFetchCOT,
-           let swapId = asset.okxSwapInstId,
-           let code = asset.cftcContractCode {
+        @Sendable func fetchCryptoSnap() async -> OKXDerivativesSnapshot? {
+            if let router = cryptoPositioningRouter, asset.marketClass == .crypto {
+                return (try? await router.fetchSnapshot(
+                    asset: asset,
+                    timeframe: entryTF,
+                    preference: cryptoPreference
+                ))?.snapshot
+            }
+            guard let swapId = asset.okxSwapInstId else { return nil }
             let oiPeriod = (entryTF == .d1) ? "1Dutc" : (entryTF == .h4 ? "4H" : "1H")
-            async let okxTask: OKXDerivativesSnapshot? = try? await okxPositioning.fetchSnapshot(instId: swapId, period: oiPeriod)
+            return try? await okxPositioning.fetchSnapshot(instId: swapId, period: oiPeriod)
+        }
+
+        if shouldFetchCryptoDerivatives && shouldFetchCOT, let code = asset.cftcContractCode {
+            async let okxTask: OKXDerivativesSnapshot? = fetchCryptoSnap()
             async let cotTask: [CFTCCOTRecord] = (try? await cftcCOT.records(for: code)) ?? []
             let (okx, cot) = await (okxTask, cotTask)
             return (okx, cot)
@@ -255,9 +336,8 @@ public actor ScanExecutionEngine {
 
         var okxSnap: OKXDerivativesSnapshot? = nil
         var cotRecords: [CFTCCOTRecord] = []
-        if shouldFetchOKX, let swapId = asset.okxSwapInstId {
-            let oiPeriod = (entryTF == .d1) ? "1Dutc" : (entryTF == .h4 ? "4H" : "1H")
-            okxSnap = try? await okxPositioning.fetchSnapshot(instId: swapId, period: oiPeriod)
+        if shouldFetchCryptoDerivatives {
+            okxSnap = await fetchCryptoSnap()
         }
         if shouldFetchCOT, let code = asset.cftcContractCode {
             cotRecords = (try? await cftcCOT.records(for: code)) ?? []
@@ -296,7 +376,7 @@ public actor ScanExecutionEngine {
         case success(AssetScanResult)
         case offline(AssetDescriptor, String)
         case cancelled
-        case failure(AssetDescriptor, String, Double)
+        case failure(AssetDescriptor, String, Double, Bool)
     }
 
     private func isGenerationSuperseded(_ generation: UInt64) -> Bool {
@@ -306,7 +386,8 @@ public actor ScanExecutionEngine {
     public func executeScan(
         _ request: ScanBatchRequest,
         onProgress: @escaping @Sendable (MarketClass, Int, Int) -> Void,
-        onLog: @escaping ProviderLogHook
+        onLog: @escaping ProviderLogHook,
+        onAssetProgress: (@Sendable (Int, Int, String) -> Void)? = nil
     ) async -> ScanBatchResult {
         activeGeneration = max(activeGeneration, request.generation)
 
@@ -319,6 +400,11 @@ public actor ScanExecutionEngine {
         for (market, count) in totalByMarket {
             onProgress(market, 0, count)
         }
+        if !assets.isEmpty {
+            onAssetProgress?(0, assets.count, assets[0].symbol)
+        }
+
+        let concurrencyBudget = currentConcurrencyBudget(isBackground: request.isBackground)
 
         let dedupTuples: [(fingerprint: String, symbol: String, direction: TradeDirection, epochSeconds: TimeInterval)] =
             request.dedupHistory.map { ($0.fingerprint, $0.symbol, $0.direction, $0.epochSeconds) }
@@ -336,6 +422,7 @@ public actor ScanExecutionEngine {
         var errors: [String] = []
         var diagnosticLogs: [(DiagnosticSeverity, DiagnosticCategory, String)] = []
         var succeededAssetCount = 0
+        var completedAssetsCount = 0
         var abortedOffline = false
         var wasCancelled = false
         var latestServerNow = Date().timeIntervalSince1970
@@ -346,6 +433,7 @@ public actor ScanExecutionEngine {
         let cRouter = self.cryptoRouter
         let tRouter = self.tradFiRouter
         let okxAdapter = self.okxPositioning
+        let posRouter = self.cryptoPositioningRouter
         let cotAdapter = self.cftcCOT
         let ofAdapter = self.orderFlowAdapter
 
@@ -373,6 +461,7 @@ public actor ScanExecutionEngine {
                         cryptoRouter: cRouter,
                         tradFiRouter: tRouter,
                         okxPositioning: okxAdapter,
+                        cryptoPositioningRouter: posRouter,
                         cftcCOT: cotAdapter,
                         orderFlowAdapter: ofAdapter,
                         logHook: onLog
@@ -380,7 +469,7 @@ public actor ScanExecutionEngine {
                 }
             }
 
-            let initialCount = min(Self.maxScanAssetConcurrency, assets.count)
+            let initialCount = min(concurrencyBudget.maxConcurrentAssets, assets.count)
             for _ in 0..<initialCount {
                 enqueueNext()
             }
@@ -420,7 +509,10 @@ public actor ScanExecutionEngine {
                         group.cancelAll()
                     }
 
-                case .failure(let asset, let errText, let elapsedMs):
+                case .failure(let asset, let errText, let elapsedMs, let isRateLimited):
+                    if isRateLimited {
+                        recordRateLimitEvent()
+                    }
                     let msg = "\(asset.symbol): \(errText)"
                     errors.append(msg)
                     diagnosticLogs.append((.error, .feed, msg))
@@ -433,7 +525,9 @@ public actor ScanExecutionEngine {
                         errorText: errText
                     )
                     doneByMarket[asset.marketClass, default: 0] += 1
+                    completedAssetsCount += 1
                     onProgress(asset.marketClass, doneByMarket[asset.marketClass, default: 0], totalByMarket[asset.marketClass, default: 1])
+                    onAssetProgress?(completedAssetsCount, assets.count, asset.symbol)
                     enqueueNext()
 
                 case .success(let res):
@@ -495,8 +589,9 @@ public actor ScanExecutionEngine {
 
                     let atrApprox = res.sanitizedEntry.candles.suffix(14).map { $0.high - $0.low }.reduce(0, +)
                         / Double(max(1, min(14, res.sanitizedEntry.candles.count)))
-                    let posContext = res.okxSnap.map { "OKX Funding \(String(format: "%.4f%%", $0.currentFundingRate * 100))" }
-                        ?? (!res.cotRecords.isEmpty ? "CFTC COT Active" : "Price-Action Only")
+                    let posContext = res.okxSnap.map {
+                        "\($0.venueName ?? "OKX") Funding \(String(format: "%.4f%%", $0.currentFundingRate * 100))"
+                    } ?? (!res.cotRecords.isEmpty ? "CFTC COT Active" : "Price-Action Only")
 
                     for trap in res.output.activeTraps {
                         let trapKey = "\(trap.symbol)|\(request.entryTF.rawValue)|\(trap.direction.rawValue)|\(Int(trap.triggerEpochSeconds))"
@@ -567,7 +662,9 @@ public actor ScanExecutionEngine {
                     }
 
                     doneByMarket[asset.marketClass, default: 0] += 1
+                    completedAssetsCount += 1
                     onProgress(asset.marketClass, doneByMarket[asset.marketClass, default: 0], totalByMarket[asset.marketClass, default: 1])
+                    onAssetProgress?(completedAssetsCount, assets.count, asset.symbol)
                     enqueueNext()
                 }
             }
@@ -602,11 +699,43 @@ public actor ScanExecutionEngine {
 
     // MARK: - Multi-Timeframe Secondary Candle Resolution
 
+    /// Bar-boundary-aware secondary timeframe fetch predicate:
+    /// - Returns `true` immediately when `forceFetch`, `cachedBars.isEmpty`, or a newer UTC bar boundary
+    ///   has closed since `cachedBars.last.closeTimeEpochSeconds` (eliminating up to 59m stale-delay bugs).
+    /// - When a newer boundary elapsed AND we already attempted fetching after that boundary (e.g. TradFi weekend),
+    ///   bounds retry cadence to `min(timeframe.seconds, 300s)` so closed markets never trigger request storms.
+    public nonisolated static func shouldFetchSecondaryTimeframe(
+        timeframe: Timeframe,
+        cachedBars: [Candle],
+        lastFetchEpochSeconds: TimeInterval?,
+        serverNowEpochSeconds: TimeInterval,
+        forceFetch: Bool = false
+    ) -> Bool {
+        if forceFetch || cachedBars.isEmpty {
+            return true
+        }
+        guard serverNowEpochSeconds.isFinite, timeframe.seconds > 0 else {
+            return false
+        }
+        let latestCachedClose = cachedBars.last?.closeTimeEpochSeconds ?? 0.0
+        let expectedClosedBoundary = floor(serverNowEpochSeconds / timeframe.seconds) * timeframe.seconds
+        guard latestCachedClose + 1.0 < expectedClosedBoundary else {
+            return false
+        }
+        if let lastFetch = lastFetchEpochSeconds,
+           lastFetch.isFinite,
+           lastFetch >= expectedClosedBoundary + 5.0 {
+            let retryCooldown = min(timeframe.seconds, 300.0)
+            return (serverNowEpochSeconds - lastFetch) >= retryCooldown
+        }
+        return true
+    }
+
     /// Resolves closed candles for open trades/outcomes on non-primary timeframes (`15m`/`30m`/`1H`/`4H`/`1D`)
     /// so switching `entryTimeframe` never freezes outcome resolution on older-timeframe setups:
-    /// 1. Reuse already-fetched HTF bars (`0` network).
+    /// 1. Reuse already-fetched HTF/primary bars (`0` network).
     /// 2. Exact local causal resampling (`15m -> 30m`, `1H -> 4H`, `0` network).
-    /// 3. Throttled per-`(symbol, timeframe)` secondary OHLCV fetch (at most once per closed bar of `tf`).
+    /// 3. Bar-boundary-aware secondary OHLCV fetch resolving immediately on newly closed bars.
     public func fetchCandlesForSecondaryTimeframes(
         neededKeys: Set<SymbolTimeframeKey>,
         primaryEntryTF: Timeframe,
@@ -617,30 +746,59 @@ public actor ScanExecutionEngine {
         tradFiPref: TradFiProviderPreference,
         serverNow: TimeInterval,
         cache: MarketDataCacheAndReplayService,
-        onLog: @escaping ProviderLogHook
+        onLog: @escaping ProviderLogHook,
+        includePrimaryTimeframe: Bool = false,
+        forceFetch: Bool = false
     ) async -> [Timeframe: [String: [Candle]]] {
         var resolved: [Timeframe: [String: [Candle]]] = [:]
         var keysToFetch: [(key: SymbolTimeframeKey, asset: AssetDescriptor)] = []
 
-        for key in neededKeys where key.timeframe != primaryEntryTF {
+        for key in neededKeys where includePrimaryTimeframe || key.timeframe != primaryEntryTF {
             guard let asset = WatchlistDefaults.descriptor(for: key.symbol) else { continue }
 
-            // 1. Reuse already-fetched HTF bars (0 network)
+            // 1. Reuse already-fetched primary/HTF bars when not forced and already current for boundary
+            if key.timeframe == primaryEntryTF,
+               let primBars = primaryClosedBySymbol[key.symbol], !primBars.isEmpty,
+               !Self.shouldFetchSecondaryTimeframe(
+                   timeframe: key.timeframe,
+                   cachedBars: primBars,
+                   lastFetchEpochSeconds: lastSecondaryFetchByKey[key],
+                   serverNowEpochSeconds: serverNow,
+                   forceFetch: forceFetch
+               ) {
+                resolved[key.timeframe, default: [:]][key.symbol] = primBars
+                continue
+            }
+
             if key.timeframe == primaryHTFTF,
-               let htfBars = primaryHTFBySymbol[key.symbol], !htfBars.isEmpty {
+               let htfBars = primaryHTFBySymbol[key.symbol], !htfBars.isEmpty,
+               !Self.shouldFetchSecondaryTimeframe(
+                   timeframe: key.timeframe,
+                   cachedBars: htfBars,
+                   lastFetchEpochSeconds: lastSecondaryFetchByKey[key],
+                   serverNowEpochSeconds: serverNow,
+                   forceFetch: forceFetch
+               ) {
                 resolved[key.timeframe, default: [:]][key.symbol] = htfBars
                 await cache.storeCandles(htfBars, for: key.symbol, timeframe: key.timeframe)
                 continue
             }
 
-            // 2. Exact local causal resampling (0 network)
-            if let primaryBars = primaryClosedBySymbol[key.symbol], !primaryBars.isEmpty {
+            // 2. Exact local causal resampling (0 network) when up-to-date for bar boundary
+            if !forceFetch, let primaryBars = primaryClosedBySymbol[key.symbol], !primaryBars.isEmpty {
                 if key.timeframe == .m30 && primaryEntryTF == .m15 {
                     let resampled = CandleHygieneEngine.resample15MTo30M(
                         m15Candles: primaryBars,
                         serverNowEpochSeconds: serverNow
                     )
-                    if !resampled.isEmpty {
+                    if !resampled.isEmpty,
+                       !Self.shouldFetchSecondaryTimeframe(
+                           timeframe: .m30,
+                           cachedBars: resampled,
+                           lastFetchEpochSeconds: lastSecondaryFetchByKey[key],
+                           serverNowEpochSeconds: serverNow,
+                           forceFetch: false
+                       ) {
                         resolved[key.timeframe, default: [:]][key.symbol] = resampled
                         await cache.storeCandles(resampled, for: key.symbol, timeframe: key.timeframe)
                         continue
@@ -651,7 +809,14 @@ public actor ScanExecutionEngine {
                         serverNowEpochSeconds: serverNow,
                         marketClass: asset.marketClass
                     )
-                    if !resampled.isEmpty {
+                    if !resampled.isEmpty,
+                       !Self.shouldFetchSecondaryTimeframe(
+                           timeframe: .h4,
+                           cachedBars: resampled,
+                           lastFetchEpochSeconds: lastSecondaryFetchByKey[key],
+                           serverNowEpochSeconds: serverNow,
+                           forceFetch: false
+                       ) {
                         resolved[key.timeframe, default: [:]][key.symbol] = resampled
                         await cache.storeCandles(resampled, for: key.symbol, timeframe: key.timeframe)
                         continue
@@ -659,10 +824,16 @@ public actor ScanExecutionEngine {
                 }
             }
 
-            // 3. Throttled secondary cache check (<= 1 network fetch per closed bar of `tf`)
+            // 3. Bar-boundary-aware secondary cache check
             let cachedBars = await cache.candles(for: key.symbol, timeframe: key.timeframe)
-            let lastFetch = lastSecondaryFetchByKey[key] ?? 0
-            if !cachedBars.isEmpty && (serverNow - lastFetch) < key.timeframe.seconds {
+            let lastFetch = lastSecondaryFetchByKey[key]
+            if !Self.shouldFetchSecondaryTimeframe(
+                timeframe: key.timeframe,
+                cachedBars: cachedBars,
+                lastFetchEpochSeconds: lastFetch,
+                serverNowEpochSeconds: serverNow,
+                forceFetch: forceFetch
+            ) {
                 resolved[key.timeframe, default: [:]][key.symbol] = cachedBars
                 continue
             }
@@ -675,9 +846,10 @@ public actor ScanExecutionEngine {
         let cRouter = self.cryptoRouter
         let tRouter = self.tradFiRouter
         let fallbackSkew = await http.estimatedClockSkewSeconds()
+        let concurrencyLimit = currentConcurrencyBudget(isBackground: false).maxConcurrentAssets
 
         var nextIndex = 0
-        await withTaskGroup(of: (SymbolTimeframeKey, [Candle], String?)?.self) { group in
+        await withTaskGroup(of: (SymbolTimeframeKey, [Candle], String?).self) { group in
             func enqueue() {
                 guard nextIndex < keysToFetch.count, !Task.isCancelled else { return }
                 let item = keysToFetch[nextIndex]
@@ -718,18 +890,18 @@ public actor ScanExecutionEngine {
                         )
                         return (item.key, Array(sanitized.candles.suffix(Self.maxCachedBarsPerSymbol)), res.providerName)
                     } catch {
-                        return nil
+                        return (item.key, [], nil)
                     }
                 }
             }
 
-            let initial = min(Self.maxScanAssetConcurrency, keysToFetch.count)
+            let initial = min(concurrencyLimit, keysToFetch.count)
             for _ in 0..<initial { enqueue() }
 
-            while let fetched = await group.next() {
-                if let (key, bars, providerName) = fetched, !bars.isEmpty {
+            while let (key, bars, providerName) = await group.next() {
+                lastSecondaryFetchByKey[key] = serverNow
+                if !bars.isEmpty {
                     resolved[key.timeframe, default: [:]][key.symbol] = bars
-                    lastSecondaryFetchByKey[key] = serverNow
                     await cache.storeCandles(bars, for: key.symbol, timeframe: key.timeframe, providerName: providerName)
                 }
                 enqueue()
@@ -774,6 +946,7 @@ public actor ScanExecutionEngine {
         let cRouter = self.cryptoRouter
         let tRouter = self.tradFiRouter
         let okxAdapter = self.okxPositioning
+        let posRouter = self.cryptoPositioningRouter
         let cotAdapter = self.cftcCOT
         let calSvc = self.calendarService
         let newsSvc = self.newsService
@@ -848,6 +1021,25 @@ public actor ScanExecutionEngine {
         async let okxProbe: ProbeResult = {
             let start = Date()
             do {
+                if let posRouter {
+                    let res = try await posRouter.fetchSnapshot(
+                        asset: btc,
+                        timeframe: .h1,
+                        preference: cryptoPrimary,
+                        forceRefresh: true
+                    )
+                    return ProbeResult(
+                        key: "health_okx",
+                        displayName: "Crypto Funding & OI (\(res.venue.rawValue))",
+                        success: true,
+                        didFallback: res.didFallback,
+                        latencyMs: res.latencyMs,
+                        detail: "Funding \(String(format: "%.4f%%", res.snapshot.currentFundingRate * 100))",
+                        closedBarCount: 0,
+                        lastBarEpochSeconds: nil,
+                        errorText: nil
+                    )
+                }
                 let snap = try await okxAdapter.fetchSnapshot(instId: "BTC-USDT-SWAP", period: "1H", forceRefresh: true)
                 let ms = Date().timeIntervalSince(start) * 1000.0
                 return ProbeResult(
@@ -864,7 +1056,7 @@ public actor ScanExecutionEngine {
             } catch {
                 return ProbeResult(
                     key: "health_okx",
-                    displayName: "OKX Funding & OI",
+                    displayName: "Crypto Funding & OI",
                     success: false,
                     didFallback: false,
                     latencyMs: 0,
@@ -1010,6 +1202,19 @@ public actor ScanExecutionEngine {
         feedHealthMap.values.sorted { $0.name < $1.name }
     }
 
+    private nonisolated static func isRateLimitFailure(_ error: Error) -> Bool {
+        if let netErr = error as? NetworkAdapterError {
+            switch netErr {
+            case .rateLimited: return true
+            case .httpStatus(429, _): return true
+            case .allProvidersFailed(let reasons, _):
+                return reasons.contains { $0.contains("429") || $0.localizedCaseInsensitiveContains("rate limit") }
+            default: return false
+            }
+        }
+        return false
+    }
+
     private nonisolated static func scanSingleAsset(
         asset: AssetDescriptor,
         entryTF: Timeframe,
@@ -1025,6 +1230,7 @@ public actor ScanExecutionEngine {
         cryptoRouter: CryptoOHLCVRouter,
         tradFiRouter: TradFiOHLCVRouter,
         okxPositioning: OKXPositioningAdapter,
+        cryptoPositioningRouter: CryptoPositioningRouter?,
         cftcCOT: CFTCCOTAdapter,
         orderFlowAdapter: CryptoOrderFlowAdapter,
         logHook: @escaping ProviderLogHook
@@ -1097,7 +1303,9 @@ public actor ScanExecutionEngine {
                 positioningOn: positioningOn,
                 enabledStrategies: engineConfig.enabledStrategies,
                 okxPositioning: okxPositioning,
-                cftcCOT: cftcCOT
+                cftcCOT: cftcCOT,
+                cryptoPositioningRouter: cryptoPositioningRouter,
+                cryptoPreference: cryptoPrimary
             )
             let okxSnap = positioning.okx
             let cotRecords = positioning.cot
@@ -1167,7 +1375,7 @@ public actor ScanExecutionEngine {
                 return .offline(asset, error.localizedDescription)
             }
             let elapsedMs = Date().timeIntervalSince(start) * 1000.0
-            return .failure(asset, error.localizedDescription, elapsedMs)
+            return .failure(asset, error.localizedDescription, elapsedMs, isRateLimitFailure(error))
         }
     }
 

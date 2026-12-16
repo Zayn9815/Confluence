@@ -1229,8 +1229,9 @@ final class ZeroCoverageEngineUnitTests: XCTestCase {
         )
         let overlays = ChartOverlayData(
             zones: [
-                PriceZoneOverlay(id: "fvg-46-0", label: "Bull FVG", kind: .fvg, direction: .long, top: 61_350.0, bottom: 61_150.0, startBarIndex: 46),
-                PriceZoneOverlay(id: "ob-45-0", label: "Bull OB", kind: .orderBlock, direction: .long, top: 61_180.0, bottom: 60_920.0, startBarIndex: 45)
+                PriceZoneOverlay(id: "fvg-46-0", label: "Bull FVG", kind: .fvg, direction: .long, top: 61_350.0, bottom: 61_150.0, startBarIndex: 46, startEpochSeconds: base + 44 * 3_600),
+                PriceZoneOverlay(id: "ob-45-0", label: "Bull OB", kind: .orderBlock, direction: .long, top: 61_180.0, bottom: 60_920.0, startBarIndex: 45, startEpochSeconds: base + 45 * 3_600),
+                PriceZoneOverlay(id: "liq-pdh-20260706", label: "PDH", kind: .liquidityLevel, direction: .short, top: 62_120.0, bottom: 62_080.0, startBarIndex: 20, startEpochSeconds: base + 20 * 3_600)
             ],
             traps: [trap],
             structureEvents: [
@@ -1256,7 +1257,13 @@ final class ZeroCoverageEngineUnitTests: XCTestCase {
             activeModuleCount: 2,
             totalApplicableModuleCount: 2,
             orderFlowScore: 0.62,
-            orderFlowStatus: "aligned"
+            orderFlowStatus: "aligned",
+            gateMargins: [
+                GateMarginItem(id: "strategies", label: "Strategies", actualDisplay: "3", requiredDisplay: "3", passed: true, marginRatio: 1.0),
+                GateMarginItem(id: "score", label: "Score", actualDisplay: "84.0", requiredDisplay: "70", passed: true, marginRatio: 1.2),
+                GateMarginItem(id: "risk_reward", label: "R:R", actualDisplay: "2.00", requiredDisplay: "2.00", passed: true, marginRatio: 1.0),
+                GateMarginItem(id: "stop_loss", label: "SL", actualDisplay: "2.00%", requiredDisplay: "3.0%", passed: true, marginRatio: 1.5)
+            ]
         )
         let ofSummary = ChartOrderFlowSummary(
             obiWeighted: 0.58,

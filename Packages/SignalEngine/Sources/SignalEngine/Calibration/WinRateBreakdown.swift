@@ -548,6 +548,138 @@ public enum WinRateBreakdown {
         )
     }
 
+    /// 2D `Regime × Killzone` expectancy & win-rate heatmap over historical `SignalOutcomeRecord` rows.
+    public static func byRegimeAndKillzone(
+        records: [SignalOutcomeRecord],
+        filter: CalibrationFilterConfig = .headlineFixed
+    ) -> [RegimeKillzoneCellStat] {
+        struct Key: Hashable {
+            let regime: MarketRegime
+            let killzone: KillzoneSession
+        }
+
+        let eligible = records.filter { rec in
+            filter.matchesRecord(rec) && filter.isCountedInWinRateDenominator(rec.status)
+        }
+        var grouped: [Key: [SignalOutcomeRecord]] = [:]
+        for rec in eligible {
+            guard let regime = rec.regime, let kz = rec.killzone else { continue }
+            grouped[Key(regime: regime, killzone: kz), default: []].append(rec)
+        }
+
+        return grouped.map { key, items in
+            let wins = items.filter { filter.isCountedWin($0.status) }.count
+            let total = items.count
+            let losses = total - wins
+            let avgR = total == 0 ? 0.0 : (items.reduce(0.0) { $0 + ($1.rMultiple.isFinite ? $1.rMultiple : 0.0) } / Double(total))
+            return RegimeKillzoneCellStat(
+                regime: key.regime,
+                killzone: key.killzone,
+                wins: wins,
+                losses: losses,
+                totalResolved: total,
+                winRate: total == 0 ? 0.0 : Double(wins) / Double(total),
+                averageR: avgR,
+                winRateCI: WilsonInterval.compute(wins: wins, total: total)
+            )
+        }.sorted { lhs, rhs in
+            if lhs.regime.rawValue != rhs.regime.rawValue {
+                return lhs.regime.rawValue < rhs.regime.rawValue
+            }
+            return lhs.killzone.rawValue < rhs.killzone.rawValue
+        }
+    }
+
+    /// 2D `Regime × Killzone` expectancy & win-rate heatmap directly over automatic `TrackedJournalTrade` rows.
+    /// Strictly excludes lookahead-quarantined trades and live-tick resolutions unless `includeLiveTicks == true`.
+    public static func byRegimeAndKillzone(
+        entries: [TrackedJournalTrade],
+        section: JournalSection? = .strongSignals,
+        includeLiveTicks: Bool = false
+    ) -> [RegimeKillzoneCellStat] {
+        struct Key: Hashable {
+            let regime: MarketRegime
+            let killzone: KillzoneSession
+        }
+
+        let eligible = entries.filter { entry in
+            guard !entry.isLookaheadQuarantined else { return false }
+            guard includeLiveTicks || !entry.isLiveTickDrivenResolution else { return false }
+            if let reqSection = section, entry.section != reqSection { return false }
+            return entry.status.isCountedWin || entry.status.isCountedLoss
+        }
+
+        var grouped: [Key: [TrackedJournalTrade]] = [:]
+        for entry in eligible {
+            guard let regime = entry.forensics?.regime, let kz = entry.forensics?.killzone else { continue }
+            grouped[Key(regime: regime, killzone: kz), default: []].append(entry)
+        }
+
+        return grouped.map { key, items in
+            let wins = items.filter { $0.status.isCountedWin }.count
+            let total = items.count
+            let losses = total - wins
+            let avgR = total == 0 ? 0.0 : (items.reduce(0.0) { $0 + $1.effectiveRMultiple } / Double(total))
+            return RegimeKillzoneCellStat(
+                regime: key.regime,
+                killzone: key.killzone,
+                wins: wins,
+                losses: losses,
+                totalResolved: total,
+                winRate: total == 0 ? 0.0 : Double(wins) / Double(total),
+                averageR: avgR,
+                winRateCI: WilsonInterval.compute(wins: wins, total: total)
+            )
+        }.sorted { lhs, rhs in
+            if lhs.regime.rawValue != rhs.regime.rawValue {
+                return lhs.regime.rawValue < rhs.regime.rawValue
+            }
+            return lhs.killzone.rawValue < rhs.killzone.rawValue
+        }
+    }
+
+    /// 2D `MarketClass × Timeframe` expectancy & win-rate breakdown over historical `SignalOutcomeRecord` rows.
+    public static func byMarketAndTimeframe(
+        records: [SignalOutcomeRecord],
+        filter: CalibrationFilterConfig = .headlineFixed
+    ) -> [MarketTimeframeCellStat] {
+        struct Key: Hashable {
+            let marketClass: MarketClass
+            let timeframe: Timeframe
+        }
+
+        let eligible = records.filter { rec in
+            filter.matchesRecord(rec) && filter.isCountedInWinRateDenominator(rec.status)
+        }
+        var grouped: [Key: [SignalOutcomeRecord]] = [:]
+        for rec in eligible {
+            guard let tf = rec.timeframe else { continue }
+            grouped[Key(marketClass: rec.marketClass, timeframe: tf), default: []].append(rec)
+        }
+
+        return grouped.map { key, items in
+            let wins = items.filter { filter.isCountedWin($0.status) }.count
+            let total = items.count
+            let losses = total - wins
+            let avgR = total == 0 ? 0.0 : (items.reduce(0.0) { $0 + ($1.rMultiple.isFinite ? $1.rMultiple : 0.0) } / Double(total))
+            return MarketTimeframeCellStat(
+                marketClass: key.marketClass,
+                timeframe: key.timeframe,
+                wins: wins,
+                losses: losses,
+                totalResolved: total,
+                winRate: total == 0 ? 0.0 : Double(wins) / Double(total),
+                averageR: avgR,
+                winRateCI: WilsonInterval.compute(wins: wins, total: total)
+            )
+        }.sorted { lhs, rhs in
+            if lhs.marketClass.rawValue != rhs.marketClass.rawValue {
+                return lhs.marketClass.rawValue < rhs.marketClass.rawValue
+            }
+            return lhs.timeframe.minutes < rhs.timeframe.minutes
+        }
+    }
+
     private static func computeSliceStat(
         label: String,
         records: [SignalOutcomeRecord],
@@ -700,5 +832,79 @@ public struct CryptoOrderFlowEdgeDelta: Codable, Sendable, Equatable, Hashable {
         avgRDeltaAlignedVsConflicting = try c.decodeIfPresent(Double.self, forKey: .avgRDeltaAlignedVsConflicting)
         differenceCI95Low = try c.decodeIfPresent(Double.self, forKey: .differenceCI95Low)
         differenceCI95High = try c.decodeIfPresent(Double.self, forKey: .differenceCI95High)
+    }
+}
+
+/// Single 2D heatmap cell for `MarketRegime × KillzoneSession` win rate & expectancy.
+public struct RegimeKillzoneCellStat: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public var id: String { "\(regime.rawValue)|\(killzone.rawValue)" }
+    public let regime: MarketRegime
+    public let killzone: KillzoneSession
+    public let wins: Int
+    public let losses: Int
+    public let totalResolved: Int
+    public let winRate: Double
+    public let averageR: Double
+    public let winRateCI: WilsonInterval?
+
+    public var isLowConfidence: Bool {
+        totalResolved < 15
+    }
+
+    public init(
+        regime: MarketRegime,
+        killzone: KillzoneSession,
+        wins: Int,
+        losses: Int,
+        totalResolved: Int,
+        winRate: Double,
+        averageR: Double,
+        winRateCI: WilsonInterval?
+    ) {
+        self.regime = regime
+        self.killzone = killzone
+        self.wins = max(0, wins)
+        self.losses = max(0, losses)
+        self.totalResolved = max(0, totalResolved)
+        self.winRate = winRate.isFinite ? min(1.0, max(0.0, winRate)) : 0.0
+        self.averageR = averageR.isFinite ? averageR : 0.0
+        self.winRateCI = winRateCI
+    }
+}
+
+/// Single 2D matrix cell for `MarketClass × Timeframe` win rate & expectancy.
+public struct MarketTimeframeCellStat: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public var id: String { "\(marketClass.rawValue)|\(timeframe.rawValue)" }
+    public let marketClass: MarketClass
+    public let timeframe: Timeframe
+    public let wins: Int
+    public let losses: Int
+    public let totalResolved: Int
+    public let winRate: Double
+    public let averageR: Double
+    public let winRateCI: WilsonInterval?
+
+    public var isLowConfidence: Bool {
+        totalResolved < 15
+    }
+
+    public init(
+        marketClass: MarketClass,
+        timeframe: Timeframe,
+        wins: Int,
+        losses: Int,
+        totalResolved: Int,
+        winRate: Double,
+        averageR: Double,
+        winRateCI: WilsonInterval?
+    ) {
+        self.marketClass = marketClass
+        self.timeframe = timeframe
+        self.wins = max(0, wins)
+        self.losses = max(0, losses)
+        self.totalResolved = max(0, totalResolved)
+        self.winRate = winRate.isFinite ? min(1.0, max(0.0, winRate)) : 0.0
+        self.averageR = averageR.isFinite ? averageR : 0.0
+        self.winRateCI = winRateCI
     }
 }

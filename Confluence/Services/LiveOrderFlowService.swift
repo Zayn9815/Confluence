@@ -1197,6 +1197,37 @@ private struct OrderFlowPendingCommandRegistry: Sendable {
 
 /// Foreground-only, focused single-symbol Crypto-Only live Order Flow WebSocket service.
 /// - **Hard Crypto-Only Gate:** Never opens sockets or network requests for non-crypto markets or when OFF.
+public struct LiveOrderFlowTelemetrySnapshot: Sendable, Equatable {
+    public let isEnabled: Bool
+    public let isForegroundActive: Bool
+    public let isStreaming: Bool
+    public let activeSymbol: String?
+    public let activeVenue: String?
+    public let isLowPowerMode: Bool
+    public let hasLatestSnapshot: Bool
+    public let lastSnapshotAgeSeconds: TimeInterval?
+
+    public init(
+        isEnabled: Bool,
+        isForegroundActive: Bool,
+        isStreaming: Bool,
+        activeSymbol: String?,
+        activeVenue: String?,
+        isLowPowerMode: Bool,
+        hasLatestSnapshot: Bool,
+        lastSnapshotAgeSeconds: TimeInterval?
+    ) {
+        self.isEnabled = isEnabled
+        self.isForegroundActive = isForegroundActive
+        self.isStreaming = isStreaming
+        self.activeSymbol = activeSymbol
+        self.activeVenue = activeVenue
+        self.isLowPowerMode = isLowPowerMode
+        self.hasLatestSnapshot = hasLatestSnapshot
+        self.lastSnapshotAgeSeconds = lastSnapshotAgeSeconds
+    }
+}
+
 /// - **Off-MainActor Processing:** All WebSocket JSON parsing, orderbook sorting, wall persistence, and
 ///   `OrderFlowAnalyzer` computations run inside background actor `OrderFlowStreamProcessor`; `@MainActor`
 ///   receives only coalesced `(OrderFlowSnapshot, OrderFlowAssessment)` results (`<= 4 Hz` / `<= 1.5 Hz` LPM).
@@ -1454,5 +1485,24 @@ public final class LiveOrderFlowService {
         enqueueProcessorCommand {
             await proc.start(symbol: symbol, config: cfg, generation: myGen)
         }
+    }
+
+    public func telemetrySnapshot(
+        nowEpochSeconds: TimeInterval = Date().timeIntervalSince1970
+    ) -> LiveOrderFlowTelemetrySnapshot {
+        let age: TimeInterval? = latestSnapshot.flatMap { snap in
+            guard snap.timestampEpochSeconds.isFinite, nowEpochSeconds.isFinite else { return nil }
+            return max(0.0, nowEpochSeconds - snap.timestampEpochSeconds)
+        }
+        return LiveOrderFlowTelemetrySnapshot(
+            isEnabled: isEnabled,
+            isForegroundActive: isForegroundActive,
+            isStreaming: isStreaming,
+            activeSymbol: activeSymbol,
+            activeVenue: activeVenue,
+            isLowPowerMode: isLowPowerMode,
+            hasLatestSnapshot: latestSnapshot != nil,
+            lastSnapshotAgeSeconds: age
+        )
     }
 }

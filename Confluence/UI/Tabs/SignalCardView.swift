@@ -301,18 +301,30 @@ private struct SignalValidityHeaderLeafView: View {
 
                 Spacer(minLength: DesignTokens.Spacing.xs)
 
-                HStack(spacing: DesignTokens.Spacing.xxs) {
-                    Image(systemName: assessment.isExpired ? "clock.badge.xmark" : "timer")
-                        .font(DesignTokens.Typography.caption)
-                        .foregroundStyle(assessment.isExpired ? theme.negative : style.accent)
-                        .accessibilityHidden(true)
-                    Text(countdownText)
-                        .font(DesignTokens.Typography.compactValue)
-                        .foregroundStyle(assessment.isExpired ? theme.negative : theme.textSecondary)
+                if assessment.isTimerPausedForMarketClose {
+                    let pausedText = assessment.sessionCountdownLabel ?? "Paused — Market Closed"
+                    Label(pausedText, systemImage: "pause.circle.fill")
+                        .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                        .foregroundStyle(theme.warning)
                         .lineLimit(1)
+                        .padding(.horizontal, DesignTokens.Spacing.xs)
+                        .padding(.vertical, DesignTokens.Spacing.xxs)
+                        .background(theme.warning.opacity(0.14), in: Capsule())
+                        .accessibilityLabel(pausedText)
+                } else {
+                    HStack(spacing: DesignTokens.Spacing.xxs) {
+                        Image(systemName: assessment.isExpired ? "clock.badge.xmark" : "timer")
+                            .font(DesignTokens.Typography.caption)
+                            .foregroundStyle(assessment.isExpired ? theme.negative : style.accent)
+                            .accessibilityHidden(true)
+                        Text(countdownText)
+                            .font(DesignTokens.Typography.compactValue)
+                            .foregroundStyle(assessment.isExpired ? theme.negative : theme.textSecondary)
+                            .lineLimit(1)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Validity remaining \(countdownText)")
                 }
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("Validity remaining \(countdownText)")
             }
 
             if isInvalid {
@@ -375,6 +387,8 @@ public struct SignalCardView: View {
     let postNewsWhipsawMinutes: Int
     let groupedTimeframeOptions: [SignalTimeframeOption]
     let referenceNowEpochSeconds: TimeInterval?
+    let mtfSnapshot: MTFConfluenceSnapshot?
+    let minimumConfidenceThreshold: Double
 
     @Environment(\.designTheme) private var theme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -413,7 +427,9 @@ public struct SignalCardView: View {
         postNewsWhipsawMinutes: Int = 5,
         groupedTimeframeOptions: [SignalTimeframeOption] = [],
         referenceNowEpochSeconds: TimeInterval? = nil,
-        initialIsInvalid: Bool? = nil
+        initialIsInvalid: Bool? = nil,
+        mtfSnapshot: MTFConfluenceSnapshot? = nil,
+        minimumConfidenceThreshold: Double = 70.0
     ) {
         self.signal = signal
         self.outcome = outcome
@@ -443,6 +459,8 @@ public struct SignalCardView: View {
         self.postNewsWhipsawMinutes = postNewsWhipsawMinutes
         self.groupedTimeframeOptions = groupedTimeframeOptions
         self.referenceNowEpochSeconds = referenceNowEpochSeconds
+        self.mtfSnapshot = mtfSnapshot
+        self.minimumConfidenceThreshold = max(70.0, minimumConfidenceThreshold)
         _isCardInvalid = State(initialValue: initialIsInvalid ?? false)
     }
 
@@ -545,6 +563,10 @@ public struct SignalCardView: View {
                     .accessibilityLabel("Open \(signal.symbol) interactive chart")
                 }
 
+                if hasMTFOrGateFooter {
+                    compactMTFAndGateFooter
+                }
+
                 cardActionRow
             }
             .opacity(isCardInvalid ? 0.58 : 1.0)
@@ -635,6 +657,7 @@ public struct SignalCardView: View {
                 hapticsEnabled: hapticsEnabled,
                 livePriceService: livePriceService,
                 formattedCopyText: formattedSetupCopyText(decimals: dec),
+                mtfSnapshot: mtfSnapshot,
                 onToggleBrokerAdjusted: onToggleBrokerAdjusted,
                 onOpenChart: {
                     dismissThen { onOpenChart() }
@@ -819,6 +842,75 @@ public struct SignalCardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    // MARK: - Compact Single-Row Footer (MTF Matrix + Pre-Trade Gate Margin Pill)
+
+    private var hasMTFOrGateFooter: Bool {
+        let hasMTF = (mtfSnapshot?.timeframes.isEmpty == false)
+        return hasMTF || gateMarginFooterPill != nil
+    }
+
+    private var gateMarginFooterPill: (text: String, icon: String, color: Color, a11y: String)? {
+        if let failedSummary = signal.strengthBreakdown?.failedGateMarginSummary, !failedSummary.isEmpty {
+            return (
+                text: failedSummary,
+                icon: "exclamationmark.circle.fill",
+                color: theme.warning,
+                a11y: "Failed gate margin: \(failedSummary), \(WinRateBadgeView.rawScoreLabel(signal.confidencePercent))"
+            )
+        }
+        if signal.category == .strongSignal {
+            let delta = Int((signal.confidencePercent - minimumConfidenceThreshold).rounded())
+            let sign = delta >= 0 ? "+" : ""
+            return (
+                text: "\(sign)\(delta) pts",
+                icon: "checkmark.circle.fill",
+                color: theme.positive,
+                a11y: "\(sign)\(delta) points above gate, \(WinRateBadgeView.rawScoreLabel(signal.confidencePercent))"
+            )
+        }
+        return nil
+    }
+
+    @ViewBuilder
+    private var compactMTFAndGateFooter: some View {
+        let hasMTF = (mtfSnapshot?.timeframes.isEmpty == false)
+        let pill = gateMarginFooterPill
+
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: DesignTokens.Spacing.xs) {
+                if hasMTF {
+                    MTFAlignmentMatrixView(snapshot: mtfSnapshot, compact: true)
+                }
+                Spacer(minLength: DesignTokens.Spacing.xxs)
+                if let pill {
+                    compactGatePillView(pill)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                if hasMTF {
+                    MTFAlignmentMatrixView(snapshot: mtfSnapshot, compact: true)
+                }
+                if let pill {
+                    compactGatePillView(pill)
+                }
+            }
+        }
+    }
+
+    private func compactGatePillView(
+        _ pill: (text: String, icon: String, color: Color, a11y: String)
+    ) -> some View {
+        Label(pill.text, systemImage: pill.icon)
+            .font(DesignTokens.Typography.compactValue.weight(.semibold))
+            .foregroundStyle(pill.color)
+            .lineLimit(1)
+            .padding(.horizontal, DesignTokens.Spacing.xs)
+            .padding(.vertical, DesignTokens.Spacing.xxs)
+            .background(pill.color.opacity(0.14), in: Capsule())
+            .accessibilityLabel(pill.a11y)
+    }
+
     // MARK: - Clean 2-Button Action Row (32pt Visible · 44pt Invisible Hit Target)
 
     private var cardActionRow: some View {
@@ -889,6 +981,7 @@ private struct SignalDetailSheet: View {
     let hapticsEnabled: Bool
     let livePriceService: LivePriceService
     let formattedCopyText: String
+    let mtfSnapshot: MTFConfluenceSnapshot?
     let onToggleBrokerAdjusted: (() -> Void)?
     let onOpenChart: () -> Void
     let onOpenPositionSizer: (() -> Void)?
@@ -1261,7 +1354,7 @@ private struct SignalDetailSheet: View {
                             .font(DesignTokens.Typography.secondary.weight(.semibold))
                             .foregroundStyle(theme.textPrimary)
                         Spacer()
-                        Text("\(Int(bd.finalConfidencePercent.rounded()))/100")
+                        Text(WinRateBadgeView.rawScoreLabel(bd.finalConfidencePercent))
                             .font(DesignTokens.Typography.primaryValue)
                             .foregroundStyle(theme.accent)
                     }
@@ -1292,7 +1385,7 @@ private struct SignalDetailSheet: View {
                             .font(DesignTokens.Typography.primaryLabel)
                             .foregroundStyle(theme.textPrimary)
                         Spacer()
-                        Text("\(Int(signal.confidencePercent.rounded()))/100 · \(signal.tier.displayName)")
+                        Text("\(WinRateBadgeView.rawScoreLabel(signal.confidencePercent)) · \(signal.tier.displayName)")
                             .font(DesignTokens.Typography.primaryValue)
                             .foregroundStyle(theme.accent)
                     }
@@ -1300,6 +1393,12 @@ private struct SignalDetailSheet: View {
             }
             .padding(DesignTokens.Spacing.md)
             .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
+
+            if let margins = signal.strengthBreakdown?.gateMargins, !margins.isEmpty {
+                gateMarginsTableCard(margins: margins)
+            }
+
+            MTFAlignmentMatrixView(snapshot: mtfSnapshot, compact: false)
 
             if !signal.alignedStrategies.isEmpty || !signal.matchedStrategyIDs.isEmpty {
                 let matchedCount = !signal.matchedStrategyIDs.isEmpty ? signal.matchedStrategyIDs.count : signal.alignedStrategies.count
@@ -1544,6 +1643,70 @@ private struct SignalDetailSheet: View {
         case .invalidated: return ("Invalidated", theme.warning)
         case .expired: return ("Expired", theme.textTertiary)
         }
+    }
+
+    private func gateMarginsTableCard(margins: [GateMarginItem]) -> some View {
+        let passedCount = margins.filter(\.passed).count
+        let allPassed = (passedCount == margins.count)
+
+        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                Label("Pre-Trade Hard Gates", systemImage: "checklist")
+                    .font(DesignTokens.Typography.primaryLabel)
+                    .foregroundStyle(theme.textPrimary)
+                Spacer()
+                Text("\(passedCount)/\(margins.count) Passed")
+                    .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                    .foregroundStyle(allPassed ? theme.positive : theme.warning)
+                    .padding(.horizontal, DesignTokens.Spacing.xs)
+                    .padding(.vertical, DesignTokens.Spacing.xxs)
+                    .background((allPassed ? theme.positive : theme.warning).opacity(0.14), in: Capsule())
+            }
+
+            VStack(spacing: DesignTokens.Spacing.xs) {
+                ForEach(margins) { item in
+                    let statusColor = item.passed ? theme.positive : theme.negative
+                    let fillFraction = item.passed ? 1.0 : min(0.95, max(0.0, item.marginRatio))
+
+                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                        HStack(spacing: DesignTokens.Spacing.xs) {
+                            Image(systemName: item.passed ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                .font(DesignTokens.Typography.caption.weight(.semibold))
+                                .foregroundStyle(statusColor)
+                                .accessibilityHidden(true)
+
+                            Text(item.label)
+                                .font(DesignTokens.Typography.caption.weight(.semibold))
+                                .foregroundStyle(theme.textPrimary)
+                                .lineLimit(1)
+
+                            Spacer(minLength: DesignTokens.Spacing.xs)
+
+                            Text("\(item.actualDisplay) / \(item.requiredDisplay)")
+                                .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                                .foregroundStyle(statusColor)
+                                .lineLimit(1)
+                        }
+
+                        ProgressView(value: fillFraction, total: 1.0)
+                            .progressViewStyle(.linear)
+                            .tint(statusColor)
+                            .accessibilityHidden(true)
+                    }
+                    .padding(.horizontal, DesignTokens.Spacing.sm)
+                    .padding(.vertical, DesignTokens.Spacing.xs)
+                    .background(
+                        theme.surfaceElevated,
+                        in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
+                    )
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("\(item.label), \(item.passed ? "passed" : "failed"), actual \(item.actualDisplay), required \(item.requiredDisplay)")
+                }
+            }
+        }
+        .padding(DesignTokens.Spacing.md)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
     }
 
     private func breakdownRow(_ title: String, score: Double) -> some View {

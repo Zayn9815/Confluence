@@ -689,7 +689,7 @@ def check_all_schemas_swift_parity(schemas: dict[str, dict[str, Any]]) -> list[s
         if not any(isinstance(b, dict) and b.get("type") == "null" for b in ai_any_of):
             errors.append("signal.schema.json: aiJudgment.anyOf must allow 'null'")
 
-    # 2. Exact 1:1 Swift struct CodingKeys / stored property & required/optional parity for ALL 16 structs
+    # 2. Exact 1:1 Swift struct CodingKeys / stored property & required/optional parity for ALL 17 structs
     struct_bindings: tuple[tuple[str, tuple[str, ...], str, str], ...] = (
         ("candle.schema.json", (), "Models/Candle.swift", "Candle"),
         ("economic_event.schema.json", (), "Models/MacroModels.swift", "EconomicEvent"),
@@ -705,6 +705,7 @@ def check_all_schemas_swift_parity(schemas: dict[str, dict[str, Any]]) -> list[s
         ("signal.schema.json", ("properties", "overlays", "properties", "structureEvents", "items"), "Models/ChartSignalOverlayModel.swift", "StructureOverlayEvent"),
         ("signal.schema.json", ("properties", "strengthBreakdown"), "Models/SignalModels.swift", "SignalStrengthBreakdown"),
         ("signal.schema.json", ("properties", "strengthBreakdown", "properties", "moduleContributions", "items"), "Models/SignalModels.swift", "StrategyModuleWeightEntry"),
+        ("signal.schema.json", ("properties", "strengthBreakdown", "properties", "gateMargins", "items"), "Models/SignalModels.swift", "GateMarginItem"),
         ("signal.schema.json", ("properties", "orderFlowSummary"), "Models/ChartSignalOverlayModel.swift", "ChartOrderFlowSummary"),
         ("signal.schema.json", ("properties", "narrative"), "Narrative/SignalNarrativeBuilder.swift", "SignalNarrative"),
     )
@@ -1003,7 +1004,7 @@ def main(argv: list[str] | None = None) -> int:
     fixture_note = f", {validated_fixtures} fixtures validated" if args.fixtures_dir is not None else ""
     print(
         "CI Hygiene & Schema Parity Verification PASSED "
-        f"(Foundation-only SignalEngine, 16 structs & 23 enums across 4 schemas, .caf/asset/secret hygiene{fixture_note})."
+        f"(Foundation-only SignalEngine, 17 structs & 23 enums across 4 schemas, .caf/asset/secret hygiene{fixture_note})."
     )
     return 0
 

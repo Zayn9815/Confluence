@@ -26,6 +26,9 @@ public final class CalibrationAnalyticsStore {
     public var profileWinRateComparison: ProfileWinRateComparison = WinRateBreakdown.byActiveProfile(records: [], activeProfileKey: "")
     public var cryptoOrderFlowEdgeDelta: CryptoOrderFlowEdgeDelta = WinRateBreakdown.cryptoOrderFlowEdgeDelta(records: [])
     public var traderPsychologyReport: TraderPsychologyCoachReport = PsychologyReportBuilder.buildBehavioralAudit(outcomes: [], activeProfile: ActiveStrategyProfile())
+    public private(set) var reliabilityBins: [ReliabilityBinStat] = []
+    public private(set) var calibrationDriftReport: CalibrationDriftReport? = nil
+    public private(set) var regimeKillzoneHeatmap: [RegimeKillzoneCellStat] = []
 
     @ObservationIgnored private var reconciledOutcomes: [SignalOutcomeRecord] = []
 
@@ -184,6 +187,27 @@ public final class CalibrationAnalyticsStore {
             activeProfile: activeProfile,
             entryTimeframe: entryTimeframe
         )
+        self.reliabilityBins = ConfidenceCalibrator.reliabilityDiagram(
+            records: reconciled,
+            filter: .headlineFixed,
+            calibrator: self.confidenceCalibrator
+        )
+        self.calibrationDriftReport = ConfidenceCalibrator.detectDrift(
+            records: reconciled,
+            filter: .headlineFixed
+        )
+        let recordHeatmap = WinRateBreakdown.byRegimeAndKillzone(
+            records: reconciled,
+            filter: .headlineFixed
+        )
+        let journalHeatmap = WinRateBreakdown.byRegimeAndKillzone(
+            entries: trackedEntries,
+            section: .strongSignals,
+            includeLiveTicks: false
+        )
+        let recordHeatmapTotal = recordHeatmap.reduce(0) { $0 + $1.totalResolved }
+        let journalHeatmapTotal = journalHeatmap.reduce(0) { $0 + $1.totalResolved }
+        self.regimeKillzoneHeatmap = journalHeatmapTotal > recordHeatmapTotal ? journalHeatmap : recordHeatmap
     }
 
     /// Returns the exact strategy breakdown for `strategyId` under any `CalibrationFilterConfig`
@@ -609,6 +633,27 @@ public final class CalibrationAnalyticsStore {
             uniquingKeysWith: { _, latest in latest }
         )
         for prior in await store.fetchAllSignalsAsync(includeDismissed: true) where prior.levels != nil && prior.timeframe != primaryTF {
+            if let existing = existingById[prior.fingerprint], existing.isTerminal { continue }
+            keys.insert(SymbolTimeframeKey(symbol: prior.symbol, timeframe: prior.timeframe))
+        }
+        return keys
+    }
+
+    /// Collects every open `(symbol, timeframe)` pair across BOTH automatic journal entries and unresolved
+    /// passive outcome signals (including the active primary timeframe) for the MTF reconciliation watchdog.
+    public func collectAllOpenTimeframeKeys(
+        store: ConfluenceDataStore,
+        journalEntries: [TrackedJournalTrade]
+    ) async -> Set<SymbolTimeframeKey> {
+        var keys = Set<SymbolTimeframeKey>()
+        for entry in journalEntries where !entry.isLookaheadQuarantined && entry.status.isOpen {
+            keys.insert(SymbolTimeframeKey(symbol: entry.symbol, timeframe: entry.timeframe))
+        }
+        let existingById = Dictionary(
+            (await store.fetchOutcomeRecordsAsync()).map { ($0.signalId, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        for prior in await store.fetchAllSignalsAsync(includeDismissed: true) where prior.levels != nil {
             if let existing = existingById[prior.fingerprint], existing.isTerminal { continue }
             keys.insert(SymbolTimeframeKey(symbol: prior.symbol, timeframe: prior.timeframe))
         }

@@ -221,6 +221,80 @@ public actor EconomicCalendarService {
         return try Self.parseBiquoteCalendarJSON(data: res.data)
     }
 
+    /// Strictly `biquote.io`-only actuals refresh used by the post-release polling booster.
+    /// NEVER invokes Forex Factory or touches its >= 60-minute persisted cooldown.
+    /// Merges `actual` and `revisedPrevious` by `semanticKey` without ever coercing `nil` to `0`.
+    public func fetchBiquoteActualsUpdate(
+        countries: [String] = ["US", "EU", "GB", "JP"],
+        minimumImportance: MacroImportance = .medium
+    ) async -> (events: [EconomicEvent], didPublishNewActual: Bool, sourceLabel: String)? {
+        guard !Task.isCancelled else { return nil }
+        let now = nowProvider()
+        let freshEvents: [EconomicEvent]
+        do {
+            freshEvents = try await fetchBiquoteCalendar(countries: countries, minimumImportance: minimumImportance)
+        } catch {
+            return nil
+        }
+        guard !Task.isCancelled else { return nil }
+
+        ensureBiquoteCacheLoaded()
+        var mergedByKey: [String: EconomicEvent] = Dictionary(
+            cachedBiquoteEvents.map { ($0.semanticKey, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+
+        var didPublishNewActual = false
+        for fresh in freshEvents {
+            if let existing = mergedByKey[fresh.semanticKey] {
+                if existing.actual == nil && fresh.actual != nil {
+                    didPublishNewActual = true
+                }
+                let mergedEvent = EconomicEvent(
+                    semanticKey: fresh.semanticKey,
+                    source: .biquote,
+                    upstreamEventId: fresh.upstreamEventId ?? existing.upstreamEventId,
+                    countryCode: fresh.countryCode,
+                    currency: fresh.currency,
+                    name: fresh.name,
+                    canonicalIndicator: fresh.canonicalIndicator ?? existing.canonicalIndicator,
+                    importance: fresh.importance,
+                    timeMode: fresh.timeMode,
+                    scheduledEpochSeconds: fresh.scheduledEpochSeconds,
+                    unit: fresh.unit ?? existing.unit,
+                    multiplier: fresh.multiplier ?? existing.multiplier,
+                    actual: fresh.actual ?? existing.actual,
+                    forecast: fresh.forecast ?? existing.forecast,
+                    previous: fresh.previous ?? existing.previous,
+                    revisedPrevious: fresh.revisedPrevious ?? existing.revisedPrevious,
+                    supportsActualRelease: true
+                )
+                mergedByKey[fresh.semanticKey] = mergedEvent
+            } else {
+                if fresh.actual != nil {
+                    didPublishNewActual = true
+                }
+                mergedByKey[fresh.semanticKey] = fresh
+            }
+        }
+
+        let mergedSorted = mergedByKey.values.sorted { lhs, rhs in
+            if lhs.scheduledEpochSeconds != rhs.scheduledEpochSeconds {
+                return lhs.scheduledEpochSeconds < rhs.scheduledEpochSeconds
+            }
+            return lhs.semanticKey < rhs.semanticKey
+        }
+
+        if !mergedSorted.isEmpty {
+            self.cachedBiquoteEvents = mergedSorted
+            self.lastBiquoteFetchDate = now
+            Self.saveBiquoteCache(BiquoteDiskCache(fetchedAt: now, events: mergedSorted), to: biquoteCacheURL)
+        }
+
+        let visible = filteredEvents(mergedSorted, countries: countries, minimumImportance: minimumImportance)
+        return (visible, didPublishNewActual, "biquote.io")
+    }
+
     private struct FlexibleOptionalDouble: Decodable {
         let value: Double?
 

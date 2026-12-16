@@ -239,7 +239,108 @@ public struct ChartOverlayLayerSet: OptionSet, Sendable, Equatable, Hashable {
     public static let traps = ChartOverlayLayerSet(rawValue: 1 << 2)
     public static let walls = ChartOverlayLayerSet(rawValue: 1 << 3)
     public static let movingAverages = ChartOverlayLayerSet(rawValue: 1 << 4)
+    public static let riskRewardZones = ChartOverlayLayerSet(rawValue: 1 << 5)
+    public static let killzoneBands = ChartOverlayLayerSet(rawValue: 1 << 6)
 
-    public static let all: ChartOverlayLayerSet = [.tradeLevels, .zones, .traps, .walls, .movingAverages]
+    public static let defaultVisible: ChartOverlayLayerSet = [
+        .tradeLevels,
+        .zones,
+        .traps,
+        .walls,
+        .movingAverages,
+        .riskRewardZones
+    ]
+    public static let all: ChartOverlayLayerSet = [
+        .tradeLevels,
+        .zones,
+        .traps,
+        .walls,
+        .movingAverages,
+        .riskRewardZones,
+        .killzoneBands
+    ]
     public static let appStorageKey = "com.bilal.confluence.chartOverlayLayers"
 }
+
+/// One-shot viewport jump command centering the native canvas on a target candle timestamp
+/// and optional focused price range (used by Replay Jump pills and Return-to-Setup bookmark).
+public struct ChartViewportJumpRequest: Sendable, Equatable, Identifiable {
+    public let id: UUID
+    public let targetEpochSeconds: TimeInterval
+    public let focusPriceRange: ClosedRange<Double>?
+
+    public init(
+        id: UUID = UUID(),
+        targetEpochSeconds: TimeInterval,
+        focusPriceRange: ClosedRange<Double>? = nil
+    ) {
+        self.id = id
+        self.targetEpochSeconds = targetEpochSeconds
+        self.focusPriceRange = focusPriceRange
+    }
+}
+
+/// Single anchor vertex for the interactive 2-point native chart ruler.
+public struct ChartRulerPoint: Sendable, Equatable {
+    public let barIndex: Int
+    public let epochSeconds: TimeInterval
+    public let price: Double
+
+    public init(barIndex: Int, epochSeconds: TimeInterval, price: Double) {
+        self.barIndex = barIndex
+        self.epochSeconds = epochSeconds
+        self.price = price
+    }
+}
+
+/// Deterministic distance, percentage, bar-count, and R-multiple readout between two chart ruler anchors.
+public struct ChartRulerMeasurement: Sendable, Equatable {
+    public let start: ChartRulerPoint
+    public let end: ChartRulerPoint
+
+    public init(start: ChartRulerPoint, end: ChartRulerPoint) {
+        self.start = start
+        self.end = end
+    }
+
+    public var priceDelta: Double {
+        end.price - start.price
+    }
+
+    public var percentDelta: Double {
+        guard start.price.isFinite, start.price > 0, end.price.isFinite else { return 0.0 }
+        let pct = ((end.price - start.price) / start.price) * 100.0
+        return pct.isFinite ? pct : 0.0
+    }
+
+    public var barCount: Int {
+        abs(end.barIndex - start.barIndex)
+    }
+
+    public var durationSeconds: TimeInterval {
+        let delta = abs(end.epochSeconds - start.epochSeconds)
+        return delta.isFinite ? delta : 0.0
+    }
+
+    /// Signed R-multiple relative to the active setup's stop distance (`|entry - stopLoss|`).
+    /// Positive when price delta moves favorably with `direction` (or upward when `direction` is `nil`/`.long`).
+    public func rMultiple(
+        entryPrice: Double?,
+        stopLoss: Double?,
+        direction: TradeDirection? = nil
+    ) -> Double? {
+        guard let entry = entryPrice,
+              let sl = stopLoss,
+              entry.isFinite,
+              sl.isFinite,
+              priceDelta.isFinite
+        else { return nil }
+        let risk = abs(entry - sl)
+        let minRisk = max(abs(entry) * 1e-12, Double.leastNormalMagnitude)
+        guard risk.isFinite, risk > minRisk else { return nil }
+        let sign = (direction == .short) ? -1.0 : 1.0
+        let r = (priceDelta * sign) / risk
+        return r.isFinite ? r : nil
+    }
+}
+

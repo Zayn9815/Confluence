@@ -157,6 +157,112 @@ public enum BinanceLiveStreamParser {
     }
 }
 
+// MARK: - Pure OKX Public WS Ticker Parser (Testable Failover)
+
+public struct OKXTickerStreamTick: Sendable, Equatable {
+    public let instId: String
+    public let price: Double
+    public let epochSeconds: TimeInterval
+    public let changePercent: Double?
+
+    public init(
+        instId: String,
+        price: Double,
+        epochSeconds: TimeInterval,
+        changePercent: Double? = nil
+    ) {
+        self.instId = instId
+        self.price = price
+        self.epochSeconds = epochSeconds
+        self.changePercent = changePercent
+    }
+}
+
+public enum OKXLiveStreamParser {
+    /// Parses an OKX public v5 WebSocket `tickers` channel frame (`wss://ws.okx.com:8443/ws/v5/public`).
+    public static func parseTickerFrame(_ text: String) -> OKXTickerStreamTick? {
+        if text == "pong" { return nil }
+        guard let data = text.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let arg = root["arg"] as? [String: Any],
+              (arg["channel"] as? String) == "tickers",
+              let rows = root["data"] as? [[String: Any]],
+              let first = rows.first,
+              let instId = (first["instId"] as? String) ?? (arg["instId"] as? String),
+              let lastStr = first["last"] as? String,
+              let lastPrice = Double(lastStr),
+              lastPrice.isFinite, lastPrice > 0
+        else { return nil }
+
+        let tsMs: Double? = (first["ts"] as? String).flatMap(Double.init) ?? (first["ts"] as? Double)
+        let epochSec = tsMs.flatMap { $0.isFinite && $0 > 0 ? $0 / 1000.0 : nil } ?? Date().timeIntervalSince1970
+
+        let changePct: Double? = {
+            guard let openStr = first["open24h"] as? String,
+                  let openPx = Double(openStr),
+                  openPx.isFinite, openPx > 0
+            else { return nil }
+            let pct = ((lastPrice - openPx) / openPx) * 100.0
+            return pct.isFinite ? pct : nil
+        }()
+
+        return OKXTickerStreamTick(
+            instId: instId.uppercased(),
+            price: lastPrice,
+            epochSeconds: epochSec,
+            changePercent: changePct
+        )
+    }
+}
+
+// MARK: - Live Price Diagnostics Telemetry Snapshot
+
+public struct LivePriceTelemetrySnapshot: Sendable, Equatable {
+    public let isForegroundActive: Bool
+    public let activeSymbols: [String]
+    public let activeCryptoVenueLabel: String
+    public let activeTradFiVenueLabel: String
+    public let cryptoFailoverCount: Int
+    public let cryptoReconnectCount: Int
+    public let tradFiReconnectCount: Int
+    public let forcedPollTradFiSymbols: [String]
+    public let streamingQuoteCount: Int
+    public let polledQuoteCount: Int
+    public let staleOrOfflineQuoteCount: Int
+    public let cryptoMode: CryptoLiveFeedMode
+    public let tradFiMode: TradFiLiveFeedMode
+
+    public init(
+        isForegroundActive: Bool,
+        activeSymbols: [String],
+        activeCryptoVenueLabel: String,
+        activeTradFiVenueLabel: String,
+        cryptoFailoverCount: Int,
+        cryptoReconnectCount: Int,
+        tradFiReconnectCount: Int,
+        forcedPollTradFiSymbols: [String],
+        streamingQuoteCount: Int,
+        polledQuoteCount: Int,
+        staleOrOfflineQuoteCount: Int,
+        cryptoMode: CryptoLiveFeedMode,
+        tradFiMode: TradFiLiveFeedMode
+    ) {
+        self.isForegroundActive = isForegroundActive
+        self.activeSymbols = activeSymbols
+        self.activeCryptoVenueLabel = activeCryptoVenueLabel
+        self.activeTradFiVenueLabel = activeTradFiVenueLabel
+        self.cryptoFailoverCount = cryptoFailoverCount
+        self.cryptoReconnectCount = cryptoReconnectCount
+        self.tradFiReconnectCount = tradFiReconnectCount
+        self.forcedPollTradFiSymbols = forcedPollTradFiSymbols
+        self.streamingQuoteCount = streamingQuoteCount
+        self.polledQuoteCount = polledQuoteCount
+        self.staleOrOfflineQuoteCount = staleOrOfflineQuoteCount
+        self.cryptoMode = cryptoMode
+        self.tradFiMode = tradFiMode
+    }
+}
+
 // MARK: - LivePriceEngine (Actor)
 
 /// Foreground-only, owner-scoped live price engine enforcing an 8-symbol LRU cap.
@@ -171,6 +277,7 @@ public actor LivePriceEngine {
     private let session: URLSession
     private let yahooStream: YahooLiveStreamAdapter
     private let onQuote: @Sendable (LivePriceQuote) async -> Void
+    private let onVenueStatus: (@Sendable (_ cryptoVenue: String, _ tradFiVenue: String, _ failoverCount: Int) async -> Void)?
 
     private struct StreamingGapState: Sendable {
         let initialReferencePrice: Double
@@ -183,6 +290,15 @@ public actor LivePriceEngine {
         let price: Double
         let asOfEpochSeconds: TimeInterval
         let sourceLabel: String
+    }
+
+    private struct PolledCryptoSample: Sendable {
+        let asset: AssetDescriptor
+        let price: Double
+        let asOfEpochSeconds: TimeInterval
+        let sourceLabel: String
+        let changePercent: Double?
+        let usedOKXFailover: Bool
     }
 
     private var owners: [String: [String]] = [:]
@@ -202,35 +318,118 @@ public actor LivePriceEngine {
     private var isForegroundActive: Bool = false
     private var streamsRunning: Bool = false
 
+    private var activeCryptoVenueLabel: String = "Idle"
+    private var activeTradFiVenueLabel: String = "Idle"
+    private var cryptoFailoverCount: Int = 0
+    private var cryptoReconnectCount: Int = 0
+    private var tradFiReconnectCount: Int = 0
+    private var binanceConsecutiveFailures: Int = 0
+
     private var binanceWS: URLSessionWebSocketTask?
+    private var okxWS: URLSessionWebSocketTask?
     private var binanceWSTask: Task<Void, Never>?
     private var binancePingTask: Task<Void, Never>?
+    private var okxHeartbeatTask: Task<Void, Never>?
     private var cryptoPollTask: Task<Void, Never>?
     private var tradFiPollTask: Task<Void, Never>?
     private var yahooReconnectTask: Task<Void, Never>?
-    private var yahooReconnectBackoffSeconds: Double = 3.0
+    private var yahooReconnectAttempt: Int = 0
 
     public init(
         http: any HTTPTransport = URLSessionHTTPClient(),
         session: URLSession = .shared,
-        onQuote: @escaping @Sendable (LivePriceQuote) async -> Void
+        onQuote: @escaping @Sendable (LivePriceQuote) async -> Void,
+        onVenueStatus: (@Sendable (_ cryptoVenue: String, _ tradFiVenue: String, _ failoverCount: Int) async -> Void)? = nil
     ) {
         self.http = http
         self.session = session
         self.yahooStream = YahooLiveStreamAdapter(session: session)
         self.onQuote = onQuote
+        self.onVenueStatus = onVenueStatus
+    }
+
+    public nonisolated static func jitteredBackoff(
+        baseSeconds: Double,
+        attempt: Int,
+        maxSeconds: Double = 30.0,
+        jitterUnit: Double? = nil
+    ) -> Double {
+        let safeBase = (baseSeconds.isFinite && baseSeconds > 0) ? baseSeconds : 2.0
+        let safeMax = (maxSeconds.isFinite && maxSeconds >= safeBase) ? maxSeconds : 30.0
+        let exponent = Double(max(0, min(attempt, 8)))
+        let raw = min(safeMax, safeBase * pow(2.0, exponent))
+        let unit: Double = {
+            if let u = jitterUnit, u.isFinite {
+                return min(1.0, max(0.0, u))
+            }
+            return Double.random(in: 0.0...1.0)
+        }()
+        let multiplier = 0.8 + (0.4 * unit) // ±20% jitter
+        return max(0.5, min(safeMax, raw * multiplier))
     }
 
     public func currentActiveSymbols() -> [String] {
         activeSymbols
     }
 
+    internal func isTradFiForcedToPollForTesting(_ symbol: String) -> Bool {
+        forcePollTradFiSymbols.contains(symbol)
+    }
+
     public func seedReferenceClose(_ price: Double, for symbol: String) {
         guard price.isFinite, price > 0 else { return }
         referenceCloseBySymbol[symbol] = price
         yahooBadTickCountBySymbol.removeValue(forKey: symbol)
+        forcePollTradFiSymbols.remove(symbol)
         pollGapConfirmBySymbol.removeValue(forKey: symbol)
         streamingGapBySymbol.removeValue(forKey: symbol)
+    }
+
+    public func notifyNetworkRestored() async {
+        yahooReconnectAttempt = 0
+        binanceConsecutiveFailures = 0
+        guard isForegroundActive, !activeSymbols.isEmpty else { return }
+        await restartStreamsIfActive()
+    }
+
+    public func telemetrySnapshot(nowEpochSeconds: TimeInterval = Date().timeIntervalSince1970) -> LivePriceTelemetrySnapshot {
+        var streamingCount = 0
+        var polledCount = 0
+        var staleOrOfflineCount = 0
+        for sym in activeSymbols {
+            guard let q = lastQuoteBySymbol[sym] else {
+                staleOrOfflineCount += 1
+                continue
+            }
+            if q.freshness(nowEpochSeconds: nowEpochSeconds) == .live {
+                if q.isStreaming {
+                    streamingCount += 1
+                } else {
+                    polledCount += 1
+                }
+            } else {
+                staleOrOfflineCount += 1
+            }
+        }
+        return LivePriceTelemetrySnapshot(
+            isForegroundActive: isForegroundActive,
+            activeSymbols: activeSymbols,
+            activeCryptoVenueLabel: activeCryptoVenueLabel,
+            activeTradFiVenueLabel: activeTradFiVenueLabel,
+            cryptoFailoverCount: cryptoFailoverCount,
+            cryptoReconnectCount: cryptoReconnectCount,
+            tradFiReconnectCount: tradFiReconnectCount,
+            forcedPollTradFiSymbols: forcePollTradFiSymbols.sorted(),
+            streamingQuoteCount: streamingCount,
+            polledQuoteCount: polledCount,
+            staleOrOfflineQuoteCount: staleOrOfflineCount,
+            cryptoMode: cryptoMode,
+            tradFiMode: tradFiMode
+        )
+    }
+
+    private func publishVenueStatus() async {
+        await onVenueStatus?(activeCryptoVenueLabel, activeTradFiVenueLabel, cryptoFailoverCount)
     }
 
     public func updateModes(tradFi: TradFiLiveFeedMode, crypto: CryptoLiveFeedMode) async {
@@ -306,6 +505,11 @@ public actor LivePriceEngine {
         binanceWS?.cancel(with: .normalClosure, reason: nil)
         binanceWS = nil
 
+        okxHeartbeatTask?.cancel()
+        okxHeartbeatTask = nil
+        okxWS?.cancel(with: .normalClosure, reason: nil)
+        okxWS = nil
+
         cryptoPollTask?.cancel()
         cryptoPollTask = nil
         tradFiPollTask?.cancel()
@@ -314,6 +518,9 @@ public actor LivePriceEngine {
         yahooReconnectTask = nil
 
         await yahooStream.disconnect()
+        activeCryptoVenueLabel = "Idle"
+        activeTradFiVenueLabel = "Idle"
+        await publishVenueStatus()
     }
 
     private var streamGeneration: UInt64 = 0
@@ -325,7 +532,7 @@ public actor LivePriceEngine {
         guard myGen == streamGeneration, isForegroundActive, !activeSymbols.isEmpty else { return }
 
         streamsRunning = true
-        yahooReconnectBackoffSeconds = 3.0
+        yahooReconnectAttempt = 0
         let descriptors = activeSymbols.compactMap { WatchlistDefaults.descriptor(for: $0) }
         let cryptoAssets = descriptors.filter { $0.marketClass == .crypto }
         let tradFiAssets = descriptors.filter { $0.marketClass != .crypto }
@@ -333,17 +540,24 @@ public actor LivePriceEngine {
         if !cryptoAssets.isEmpty {
             switch cryptoMode {
             case .liveStream:
-                startBinanceWebSocket(assets: cryptoAssets, generation: myGen)
+                activeCryptoVenueLabel = "Binance Vision"
+                await publishVenueStatus()
+                startCryptoWebSocketWithFailover(assets: cryptoAssets, generation: myGen)
             case .poll3s:
+                activeCryptoVenueLabel = "REST Poll"
+                await publishVenueStatus()
                 startCryptoPolling(assets: cryptoAssets, intervalSeconds: 3.0)
             case .off:
-                break
+                activeCryptoVenueLabel = "Off"
+                await publishVenueStatus()
             }
         }
 
         if !tradFiAssets.isEmpty {
             switch tradFiMode {
             case .autoStreamWithBackup:
+                activeTradFiVenueLabel = "Yahoo Live"
+                await publishVenueStatus()
                 await startYahooStream(assets: tradFiAssets, allowPollBackup: true, generation: myGen)
                 if !isForegroundActive || !streamsRunning {
                     await yahooStream.disconnect()
@@ -352,6 +566,8 @@ public actor LivePriceEngine {
                 if myGen != streamGeneration { return }
                 startTradFiPolling(assets: tradFiAssets, backupOnly: true)
             case .liveStreamOnly:
+                activeTradFiVenueLabel = "Yahoo Live"
+                await publishVenueStatus()
                 await startYahooStream(assets: tradFiAssets, allowPollBackup: false, generation: myGen)
                 if !isForegroundActive || !streamsRunning {
                     await yahooStream.disconnect()
@@ -359,20 +575,24 @@ public actor LivePriceEngine {
                 }
                 if myGen != streamGeneration { return }
             case .poll10s:
+                activeTradFiVenueLabel = "biquote.io Poll"
+                await publishVenueStatus()
                 startTradFiPolling(assets: tradFiAssets, backupOnly: false)
             case .off:
-                break
+                activeTradFiVenueLabel = "Off"
+                await publishVenueStatus()
             }
         }
     }
 
-    // MARK: - Crypto Binance Vision WebSocket & 3s REST Fallback
+    // MARK: - Crypto Binance Vision -> OKX Public WS Failover & Parallel REST Fallback
 
-    private func startBinanceWebSocket(assets: [AssetDescriptor], generation myGen: UInt64) {
-        let streams = assets.compactMap { $0.binanceSymbol?.lowercased() }.map { "\($0)@kline_1m" }
-        guard !streams.isEmpty,
-              let url = URL(string: "wss://data-stream.binance.vision/stream?streams=\(streams.joined(separator: "/"))")
-        else { return }
+    private func startCryptoWebSocketWithFailover(assets: [AssetDescriptor], generation myGen: UInt64) {
+        let binanceStreams = assets.compactMap { $0.binanceSymbol?.lowercased() }.map { "\($0)@kline_1m" }
+        let binanceURL = binanceStreams.isEmpty
+            ? nil
+            : URL(string: "wss://data-stream.binance.vision/stream?streams=\(binanceStreams.joined(separator: "/"))")
+        let okxURL = URL(string: "wss://ws.okx.com:8443/ws/v5/public")
 
         let binanceToCanonical: [String: AssetDescriptor] = Dictionary(
             assets.compactMap { asset -> (String, AssetDescriptor)? in
@@ -381,53 +601,174 @@ public actor LivePriceEngine {
             },
             uniquingKeysWith: { first, _ in first }
         )
+        let okxToCanonical: [String: AssetDescriptor] = Dictionary(
+            assets.map { asset in
+                (CryptoOrderFlowVenueSymbols.resolve(symbol: asset.symbol).okxSpotInstId.uppercased(), asset)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
 
         binanceWSTask?.cancel()
         binanceWSTask = Task { [weak self] in
-            var backoff: Double = 2.0
+            var reconnectAttempt = 0
+            var preferOKXFailover = (binanceURL == nil)
+
             while !Task.isCancelled {
                 guard let self else { return }
-                let connectedAt = Date().timeIntervalSince1970
-                guard let ws = await self.openBinanceSocket(url: url, generation: myGen) else { return }
-                await self.startBinancePingLoop(ws: ws, generation: myGen)
-
-                var failed = false
-                while !Task.isCancelled {
-                    if Date().timeIntervalSince1970 - connectedAt >= Self.binanceReconnectMaxAgeSeconds {
-                        break
+                if preferOKXFailover, let okxURL {
+                    let receivedAny = await self.runOKXCryptoWebSocketSession(
+                        url: okxURL,
+                        okxToCanonical: okxToCanonical,
+                        generation: myGen
+                    )
+                    if Task.isCancelled { return }
+                    if receivedAny {
+                        reconnectAttempt = 0
+                    } else {
+                        reconnectAttempt += 1
                     }
-                    do {
-                        let msg = try await ws.receive()
-                        backoff = 2.0
-                        if case .string(let text) = msg,
-                           let tick = BinanceLiveStreamParser.parseKlineFrame(text),
-                           let asset = binanceToCanonical[tick.binanceSymbol] {
-                            await self.handleCandidateQuote(
-                                asset: asset,
-                                price: tick.price,
-                                epochSeconds: tick.epochSeconds,
-                                sourceLabel: "Binance Live",
-                                isStreaming: true,
-                                changePercent: nil
-                            )
+                    await self.recordCryptoReconnect(generation: myGen)
+                    await self.pollCryptoOnce(assets: assets)
+                    // After OKX drops, alternate back to Binance Vision on next attempt if available
+                    if binanceURL != nil {
+                        preferOKXFailover = false
+                    }
+                } else if let binanceURL {
+                    let outcome = await self.runBinanceCryptoWebSocketSession(
+                        url: binanceURL,
+                        binanceToCanonical: binanceToCanonical,
+                        generation: myGen
+                    )
+                    if Task.isCancelled { return }
+                    if outcome.receivedAny {
+                        reconnectAttempt = 0
+                        await self.resetBinanceFailures(generation: myGen)
+                    } else {
+                        reconnectAttempt += 1
+                        let consecutive = await self.incrementBinanceFailures(generation: myGen)
+                        if consecutive >= 2 && okxURL != nil {
+                            preferOKXFailover = true
+                            await self.markCryptoOKXFailoverActivated(generation: myGen)
                         }
-                    } catch {
-                        failed = true
-                        break
                     }
-                }
-
-                await self.stopBinancePingLoop(generation: myGen)
-                ws.cancel(with: .goingAway, reason: nil)
-                if Task.isCancelled { return }
-                if failed {
-                    // Brief REST fallback poll during socket outage
+                    if outcome.failed {
+                        await self.recordCryptoReconnect(generation: myGen)
+                        await self.pollCryptoOnce(assets: assets)
+                    }
+                } else {
                     await self.pollCryptoOnce(assets: assets)
                 }
-                try? await Task.sleep(for: .seconds(backoff))
-                backoff = min(backoff * 2.0, 30.0)
+
+                let sleepSec = Self.jitteredBackoff(baseSeconds: 2.0, attempt: reconnectAttempt, maxSeconds: 30.0)
+                try? await Task.sleep(for: .seconds(sleepSec))
             }
         }
+    }
+
+    private func runBinanceCryptoWebSocketSession(
+        url: URL,
+        binanceToCanonical: [String: AssetDescriptor],
+        generation myGen: UInt64
+    ) async -> (receivedAny: Bool, failed: Bool) {
+        let connectedAt = Date().timeIntervalSince1970
+        guard let ws = openBinanceSocket(url: url, generation: myGen) else {
+            return (false, false)
+        }
+        activeCryptoVenueLabel = "Binance Vision"
+        await publishVenueStatus()
+        startBinancePingLoop(ws: ws, generation: myGen)
+
+        var receivedAny = false
+        var failed = false
+        while !Task.isCancelled {
+            if Date().timeIntervalSince1970 - connectedAt >= Self.binanceReconnectMaxAgeSeconds {
+                break
+            }
+            do {
+                let msg = try await ws.receive()
+                if case .string(let text) = msg,
+                   let tick = BinanceLiveStreamParser.parseKlineFrame(text),
+                   let asset = binanceToCanonical[tick.binanceSymbol] {
+                    receivedAny = true
+                    await handleCandidateQuote(
+                        asset: asset,
+                        price: tick.price,
+                        epochSeconds: tick.epochSeconds,
+                        sourceLabel: "Binance Live",
+                        isStreaming: true,
+                        changePercent: nil
+                    )
+                }
+            } catch {
+                failed = true
+                break
+            }
+        }
+
+        stopBinancePingLoop(generation: myGen)
+        ws.cancel(with: .goingAway, reason: nil)
+        return (receivedAny, failed)
+    }
+
+    private func runOKXCryptoWebSocketSession(
+        url: URL,
+        okxToCanonical: [String: AssetDescriptor],
+        generation myGen: UInt64
+    ) async -> Bool {
+        guard let ws = openOKXSocket(url: url, generation: myGen) else { return false }
+        activeCryptoVenueLabel = "OKX Failover"
+        await publishVenueStatus()
+
+        let subArgs: [[String: String]] = okxToCanonical.keys.sorted().map { instId in
+            ["channel": "tickers", "instId": instId]
+        }
+        let subPayload: [String: Any] = ["op": "subscribe", "args": subArgs]
+        if let subData = try? JSONSerialization.data(withJSONObject: subPayload),
+           let subText = String(data: subData, encoding: .utf8) {
+            do {
+                try await ws.send(.string(subText))
+            } catch {
+                ws.cancel(with: .goingAway, reason: nil)
+                return false
+            }
+        }
+
+        startOKXHeartbeatLoop(ws: ws, generation: myGen)
+        let connectedAt = Date().timeIntervalSince1970
+        var receivedAny = false
+
+        while !Task.isCancelled {
+            if Date().timeIntervalSince1970 - connectedAt >= Self.binanceReconnectMaxAgeSeconds {
+                break
+            }
+            do {
+                let msg = try await ws.receive()
+                let text: String
+                switch msg {
+                case .string(let s): text = s
+                case .data(let d): text = String(data: d, encoding: .utf8) ?? ""
+                @unknown default: continue
+                }
+                if let tick = OKXLiveStreamParser.parseTickerFrame(text),
+                   let asset = okxToCanonical[tick.instId] {
+                    receivedAny = true
+                    await handleCandidateQuote(
+                        asset: asset,
+                        price: tick.price,
+                        epochSeconds: tick.epochSeconds,
+                        sourceLabel: "OKX Live",
+                        isStreaming: true,
+                        changePercent: tick.changePercent
+                    )
+                }
+            } catch {
+                break
+            }
+        }
+
+        stopOKXHeartbeatLoop(generation: myGen)
+        ws.cancel(with: .goingAway, reason: nil)
+        return receivedAny
     }
 
     private func openBinanceSocket(url: URL, generation myGen: UInt64) -> URLSessionWebSocketTask? {
@@ -435,6 +776,15 @@ public actor LivePriceEngine {
         binanceWS?.cancel(with: .normalClosure, reason: nil)
         let ws = session.webSocketTask(with: url)
         binanceWS = ws
+        ws.resume()
+        return ws
+    }
+
+    private func openOKXSocket(url: URL, generation myGen: UInt64) -> URLSessionWebSocketTask? {
+        guard isForegroundActive, streamsRunning, streamGeneration == myGen else { return nil }
+        okxWS?.cancel(with: .normalClosure, reason: nil)
+        let ws = session.webSocketTask(with: url)
+        okxWS = ws
         ws.resume()
         return ws
     }
@@ -462,6 +812,52 @@ public actor LivePriceEngine {
         binancePingTask = nil
     }
 
+    private func startOKXHeartbeatLoop(ws: URLSessionWebSocketTask, generation myGen: UInt64) {
+        guard isForegroundActive, streamsRunning, streamGeneration == myGen else { return }
+        okxHeartbeatTask?.cancel()
+        okxHeartbeatTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(20))
+                if Task.isCancelled { return }
+                do {
+                    try await ws.send(.string("ping"))
+                } catch {
+                    ws.cancel(with: .goingAway, reason: nil)
+                    return
+                }
+            }
+        }
+    }
+
+    private func stopOKXHeartbeatLoop(generation myGen: UInt64) {
+        guard streamGeneration == myGen else { return }
+        okxHeartbeatTask?.cancel()
+        okxHeartbeatTask = nil
+    }
+
+    private func incrementBinanceFailures(generation myGen: UInt64) -> Int {
+        guard streamGeneration == myGen else { return 0 }
+        binanceConsecutiveFailures += 1
+        return binanceConsecutiveFailures
+    }
+
+    private func resetBinanceFailures(generation myGen: UInt64) {
+        guard streamGeneration == myGen else { return }
+        binanceConsecutiveFailures = 0
+    }
+
+    private func markCryptoOKXFailoverActivated(generation myGen: UInt64) async {
+        guard streamGeneration == myGen else { return }
+        cryptoFailoverCount += 1
+        activeCryptoVenueLabel = "OKX Failover"
+        await publishVenueStatus()
+    }
+
+    private func recordCryptoReconnect(generation myGen: UInt64) {
+        guard streamGeneration == myGen else { return }
+        cryptoReconnectCount += 1
+    }
+
     private func startCryptoPolling(assets: [AssetDescriptor], intervalSeconds: TimeInterval) {
         cryptoPollTask?.cancel()
         let pollIntervalInt = max(1, Int(intervalSeconds.rounded()))
@@ -473,12 +869,61 @@ public actor LivePriceEngine {
         }
     }
 
-    private func pollCryptoOnce(assets: [AssetDescriptor], pollIntervalSeconds: Int = 3) async {
-        for asset in assets {
+    /// Parallel crypto REST ticker poll (`withTaskGroup`) with automatic keyless OKX spot ticker failover (`"OKX Poll"`).
+    internal func pollCryptoOnce(assets: [AssetDescriptor], pollIntervalSeconds: Int = 3) async {
+        guard !assets.isEmpty else { return }
+        let transport = self.http
+        let samples: [PolledCryptoSample] = await withTaskGroup(of: PolledCryptoSample?.self) { group in
+            for asset in assets {
+                group.addTask {
+                    await Self.fetchCryptoTickerWithOKXFailover(http: transport, asset: asset)
+                }
+            }
+            var collected: [PolledCryptoSample] = []
+            collected.reserveCapacity(assets.count)
+            for await sample in group {
+                if let sample {
+                    collected.append(sample)
+                }
+            }
+            return collected
+        }
+
+        var usedAnyOKXFailover = false
+        for sample in samples {
             if Task.isCancelled { return }
-            guard let sym = asset.binanceSymbol,
-                  let url = URL(string: "https://data-api.binance.vision/api/v3/ticker/price?symbol=\(sym)")
-            else { continue }
+            if sample.usedOKXFailover {
+                usedAnyOKXFailover = true
+            }
+            await handleCandidateQuote(
+                asset: sample.asset,
+                price: sample.price,
+                epochSeconds: sample.asOfEpochSeconds,
+                sourceLabel: sample.sourceLabel,
+                isStreaming: false,
+                changePercent: sample.changePercent,
+                pollIntervalSeconds: pollIntervalSeconds
+            )
+        }
+        if !samples.isEmpty {
+            if usedAnyOKXFailover {
+                cryptoFailoverCount += 1
+                activeCryptoVenueLabel = "OKX Poll"
+            } else if cryptoMode == .poll3s {
+                activeCryptoVenueLabel = "REST Poll"
+            }
+            await publishVenueStatus()
+        }
+    }
+
+    private static func fetchCryptoTickerWithOKXFailover(
+        http: any HTTPTransport,
+        asset: AssetDescriptor
+    ) async -> PolledCryptoSample? {
+        if Task.isCancelled { return nil }
+        // 1. Primary: Binance Vision keyless spot ticker
+        if let sym = asset.binanceSymbol,
+           let url = URL(string: "https://data-api.binance.vision/api/v3/ticker/price?symbol=\(sym)") {
             do {
                 var req = URLRequest(url: url)
                 req.timeoutInterval = 5.0
@@ -489,19 +934,72 @@ public actor LivePriceEngine {
                     let rawSkew = await http.estimatedClockSkewSeconds()
                     let safeSkew = rawSkew.isFinite ? rawSkew : 0.0
                     let asOf = res.effectiveServerNowEpochSeconds(fallbackSkewSeconds: safeSkew)
-                    await handleCandidateQuote(
+                    return PolledCryptoSample(
                         asset: asset,
                         price: p,
-                        epochSeconds: asOf,
+                        asOfEpochSeconds: asOf,
                         sourceLabel: "Binance Poll",
-                        isStreaming: false,
                         changePercent: nil,
-                        pollIntervalSeconds: pollIntervalSeconds
+                        usedOKXFailover: false
                     )
                 }
+            } catch is CancellationError {
+                return nil
+            } catch let urlErr as URLError where urlErr.code == .cancelled {
+                return nil
             } catch {
-                continue
+                if NetworkReachabilityMonitor.isOfflineError(error) {
+                    return nil
+                }
+                // Fall through cleanly to keyless OKX spot ticker
             }
+        }
+
+        if Task.isCancelled { return nil }
+        // 2. Failover: keyless OKX v5 spot ticker
+        let okxSpot = CryptoOrderFlowVenueSymbols.resolve(symbol: asset.symbol).okxSpotInstId
+        guard let okxURL = URL(string: "https://www.okx.com/api/v5/market/ticker?instId=\(okxSpot)") else {
+            return nil
+        }
+        do {
+            var req = URLRequest(url: okxURL)
+            req.timeoutInterval = 5.0
+            let res = try await http.send(req, maxRetries: 0)
+            struct OKXTickerResp: Decodable {
+                struct Item: Decodable {
+                    let last: String?
+                    let open24h: String?
+                    let ts: String?
+                }
+                let code: String?
+                let data: [Item]?
+            }
+            let decoded = try JSONDecoder().decode(OKXTickerResp.self, from: res.data)
+            guard decoded.code == nil || decoded.code == "0",
+                  let item = decoded.data?.first,
+                  let lastStr = item.last,
+                  let p = Double(lastStr), p.isFinite, p > 0
+            else { return nil }
+            let rawSkew = await http.estimatedClockSkewSeconds()
+            let safeSkew = rawSkew.isFinite ? rawSkew : 0.0
+            let serverNow = res.effectiveServerNowEpochSeconds(fallbackSkewSeconds: safeSkew)
+            let tsSec = item.ts.flatMap(Double.init).flatMap { $0.isFinite && $0 > 0 ? $0 / 1000.0 : nil }
+            let asOf = Self.sanitizeUpstreamTimestamp(tsSec, now: serverNow)
+            let changePct: Double? = item.open24h.flatMap(Double.init).flatMap { openPx in
+                guard openPx.isFinite, openPx > 0 else { return nil }
+                let pct = ((p - openPx) / openPx) * 100.0
+                return pct.isFinite ? pct : nil
+            }
+            return PolledCryptoSample(
+                asset: asset,
+                price: p,
+                asOfEpochSeconds: asOf,
+                sourceLabel: "OKX Poll",
+                changePercent: changePct,
+                usedOKXFailover: true
+            )
+        } catch {
+            return nil
         }
     }
 
@@ -561,8 +1059,9 @@ public actor LivePriceEngine {
               tradFiMode == .autoStreamWithBackup || tradFiMode == .liveStreamOnly
         else { return }
 
-        let delay = yahooReconnectBackoffSeconds
-        yahooReconnectBackoffSeconds = min(yahooReconnectBackoffSeconds * 2.0, 30.0)
+        let delay = Self.jitteredBackoff(baseSeconds: 3.0, attempt: yahooReconnectAttempt, maxSeconds: 30.0)
+        yahooReconnectAttempt += 1
+        tradFiReconnectCount += 1
         yahooReconnectTask?.cancel()
         yahooReconnectTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
@@ -587,7 +1086,7 @@ public actor LivePriceEngine {
         await startYahooStream(assets: assets, allowPollBackup: allowPollBackup, generation: generation)
     }
 
-    private func handleYahooTick(asset: AssetDescriptor, tick: YahooPricingTick, allowPollBackup: Bool) async {
+    internal func handleYahooTick(asset: AssetDescriptor, tick: YahooPricingTick, allowPollBackup: Bool) async {
         let ref = referenceCloseBySymbol[asset.symbol]
         let now = Date().timeIntervalSince1970
         let honestEpoch = Self.sanitizeUpstreamTimestamp(tick.timestampEpochSeconds, now: now)
@@ -619,7 +1118,11 @@ public actor LivePriceEngine {
         }
         yahooBadTickCountBySymbol[asset.symbol] = 0
         forcePollTradFiSymbols.remove(asset.symbol)
-        yahooReconnectBackoffSeconds = 3.0
+        yahooReconnectAttempt = 0
+        if activeTradFiVenueLabel != "Yahoo Live" {
+            activeTradFiVenueLabel = "Yahoo Live"
+            await publishVenueStatus()
+        }
         await handleCandidateQuote(
             asset: asset,
             price: tick.price,
@@ -694,6 +1197,13 @@ public actor LivePriceEngine {
                 changePercent: nil,
                 pollIntervalSeconds: 10
             )
+        }
+        if let firstLabel = samples.first?.sourceLabel, (!backupOnly || !forcePollTradFiSymbols.isEmpty) {
+            let venueLabel = (firstLabel == "biquote.io") ? "biquote.io Poll" : firstLabel
+            if activeTradFiVenueLabel != venueLabel {
+                activeTradFiVenueLabel = venueLabel
+                await publishVenueStatus()
+            }
         }
     }
 
@@ -938,6 +1448,9 @@ public final class LiveQuoteSlot {
 public final class LivePriceService {
     public private(set) var activeSymbols: [String] = []
     public private(set) var isForegroundActive: Bool = false
+    public private(set) var activeCryptoVenueLabel: String = "Idle"
+    public private(set) var activeTradFiVenueLabel: String = "Idle"
+    public private(set) var cryptoFailoverCount: Int = 0
     public var onQuoteReceived: ((LivePriceQuote) -> Void)?
 
     /// Non-observed slot registry so reading/creating a per-symbol `LiveQuoteSlot` inside SwiftUI `View.body`
@@ -962,11 +1475,28 @@ public final class LivePriceService {
         for asset in WatchlistDefaults.assets {
             slotsBySymbol[asset.symbol] = LiveQuoteSlot(symbol: asset.symbol)
         }
-        self.engine = LivePriceEngine(http: http) { [weak self] quote in
-            await MainActor.run { [weak self] in
-                self?.receiveEngineQuote(quote)
+        self.engine = LivePriceEngine(
+            http: http,
+            onQuote: { [weak self] quote in
+                await MainActor.run { [weak self] in
+                    self?.receiveEngineQuote(quote)
+                }
+            },
+            onVenueStatus: { [weak self] cryptoVenue, tradFiVenue, failovers in
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    if self.activeCryptoVenueLabel != cryptoVenue {
+                        self.activeCryptoVenueLabel = cryptoVenue
+                    }
+                    if self.activeTradFiVenueLabel != tradFiVenue {
+                        self.activeTradFiVenueLabel = tradFiVenue
+                    }
+                    if self.cryptoFailoverCount != failovers {
+                        self.cryptoFailoverCount = failovers
+                    }
+                }
             }
-        }
+        )
     }
 
     deinit {
@@ -1116,6 +1646,36 @@ public final class LivePriceService {
         enqueueCommand {
             await engine.seedReferenceClose(price, for: symbol)
         }
+    }
+
+    public func notifyNetworkRestored() {
+        guard let engine else { return }
+        enqueueCommand {
+            await engine.notifyNetworkRestored()
+        }
+    }
+
+    public func telemetrySnapshot(
+        nowEpochSeconds: TimeInterval = Date().timeIntervalSince1970
+    ) async -> LivePriceTelemetrySnapshot {
+        if let engine {
+            return await engine.telemetrySnapshot(nowEpochSeconds: nowEpochSeconds)
+        }
+        return LivePriceTelemetrySnapshot(
+            isForegroundActive: isForegroundActive,
+            activeSymbols: activeSymbols,
+            activeCryptoVenueLabel: activeCryptoVenueLabel,
+            activeTradFiVenueLabel: activeTradFiVenueLabel,
+            cryptoFailoverCount: cryptoFailoverCount,
+            cryptoReconnectCount: 0,
+            tradFiReconnectCount: 0,
+            forcedPollTradFiSymbols: [],
+            streamingQuoteCount: 0,
+            polledQuoteCount: 0,
+            staleOrOfflineQuoteCount: activeSymbols.count,
+            cryptoMode: currentCryptoMode,
+            tradFiMode: currentTradFiMode
+        )
     }
 
     /// Direct injection helper for deterministic unit tests and manual quote refresh.

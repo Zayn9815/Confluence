@@ -1,9 +1,11 @@
 import SwiftUI
+import UIKit
 import SignalEngine
 
 /// Interactive deterministic Position Size Calculator sheet launched from any `SignalCardView`.
 /// Supports USD accounts natively, auto-fills live/cached FX conversion & cross rates with manual
-/// override + sanity warnings, editable TP1 & signal reset, and per-symbol contract specifications.
+/// override + sanity warnings, editable TP1/TP2 multi-target scale-out sizing with 1-tap copy,
+/// correlated portfolio heat marginal impact (`sqrt(wᵀ Σ w)`), and per-symbol contract specifications.
 public struct PositionSizeCalculatorSheet: View {
     private enum Field: Hashable {
         case conversionRate
@@ -13,6 +15,7 @@ public struct PositionSizeCalculatorSheet: View {
         case entry
         case stop
         case tp1
+        case tp2
         case contractSize
         case pointValue
     }
@@ -49,10 +52,15 @@ public struct PositionSizeCalculatorSheet: View {
     @State private var entryText: String
     @State private var stopText: String
     @State private var tp1Text: String
+    @State private var tp2Text: String
+    @State private var tp1AllocationFraction: Double = 0.50
     @State private var contractSizeText: String
     @State private var pointValueText: String
+    @State private var copiedPlanFeedback: Bool = false
+    @State private var copyToastTask: Task<Void, Never>? = nil
 
     private static let riskPresetValues: [Double] = [0.25, 0.50, 1.00, 2.00]
+    private static let tp1SplitOptions: [Double] = [0.25, 0.50, 0.75, 1.00]
 
     public init(
         signal: TradeSignal,
@@ -94,6 +102,8 @@ public struct PositionSizeCalculatorSheet: View {
         _entryText = State(initialValue: Self.localeFormatted(activeLevels.entryMid, decimals: dec))
         _stopText = State(initialValue: Self.localeFormatted(activeLevels.stopLoss, decimals: dec))
         _tp1Text = State(initialValue: Self.localeFormatted(activeLevels.tp1, decimals: dec))
+        let hasDistinctTP2 = activeLevels.isTP2Enabled && abs(activeLevels.tp2 - activeLevels.tp1) > max(abs(activeLevels.entryMid) * 1e-6, 1e-9)
+        _tp2Text = State(initialValue: hasDistinctTP2 ? Self.localeFormatted(activeLevels.tp2, decimals: dec) : "")
         _contractSizeText = State(initialValue: Self.localeFormatted(spec.contractSize, decimals: 2))
         _pointValueText = State(initialValue: Self.localeFormatted(spec.pointValue, decimals: 2))
     }
@@ -212,6 +222,7 @@ public struct PositionSizeCalculatorSheet: View {
             pVal = 1.0
         }
         let parsedTP1 = parseDecimal(tp1Text).flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+        let parsedTP2 = parseDecimal(tp2Text).flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
         let input = PositionSizeInput(
             symbol: signal.symbol,
             marketClass: signal.marketClass,
@@ -223,15 +234,64 @@ public struct PositionSizeCalculatorSheet: View {
             accountCurrency: accountCurrency,
             usdToAccountRate: rate,
             quoteToUSDRate: quoteRate,
-            contractSpec: InstrumentContractSpec(contractSize: cSize, pointValue: pVal)
+            contractSpec: InstrumentContractSpec(contractSize: cSize, pointValue: pVal),
+            tp2Price: parsedTP2,
+            tp1AllocationFraction: tp1AllocationFraction
         )
         return PositionSizeCalculator.calculate(input)
+    }
+
+    private var portfolioHeatImpact: PortfolioHeatMarginalImpact? {
+        guard let riskPct = parseDecimal(riskPercentText),
+              riskPct.isFinite, riskPct > 0, riskPct <= 100.0,
+              signal.direction == .long || signal.direction == .short
+        else { return nil }
+
+        let defaultRisk = max(0.05, coordinator.settings.payload.defaultRiskPercent)
+        let openEntries = coordinator.journalCoordinator.allEntries.filter { entry in
+            (entry.status == .live || entry.status == .winTrackingTP2)
+                && (entry.direction == .long || entry.direction == .short)
+                && entry.id != signal.fingerprint
+                && entry.effectiveCanonicalKey != CanonicalSignalKey.make(for: signal)
+        }
+        let existingPositions: [PortfolioHeatPosition] = openEntries.map { entry in
+            PortfolioHeatPosition(
+                id: entry.id,
+                symbol: entry.symbol,
+                marketClass: entry.assetClass,
+                direction: entry.direction,
+                riskPercent: defaultRisk
+            )
+        }
+        let candidate = PortfolioHeatPosition(
+            id: signal.fingerprint,
+            symbol: signal.symbol,
+            marketClass: signal.marketClass,
+            direction: signal.direction,
+            riskPercent: riskPct
+        )
+        let candlesMap = coordinator.cachedCandlesSnapshot()
+        let balance = parseDecimal(balanceText).flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+        return PortfolioHeatEstimator.evaluateMarginalImpact(
+            existing: existingPositions,
+            candidate: candidate,
+            candlesBySymbol: candlesMap,
+            accountBalance: balance
+        )
     }
 
     private var showContractSpecEditor: Bool {
         let sym = signal.symbol.uppercased()
         if sym == "SPY" || sym == "QQQ" { return false }
         return signal.marketClass == .indices || signal.marketClass == .metals
+    }
+
+    private var pricePrecision: ChartPricePrecision {
+        ChartPricePrecision.resolve(
+            symbol: signal.symbol,
+            marketClass: signal.marketClass,
+            referencePrice: activeLevels.entryMid
+        )
     }
 
     public var body: some View {
@@ -250,6 +310,17 @@ public struct PositionSizeCalculatorSheet: View {
                                     .font(.headline.weight(.semibold))
                                     .foregroundStyle(theme.textPrimary)
                                 Spacer(minLength: 0)
+                                if let lev = res.estimatedLeverage, lev >= 0.05 {
+                                    Text(String(format: "%.1fx", lev))
+                                        .font(DesignTokens.Typography.compactValue.weight(.bold))
+                                        .foregroundStyle(lev > 20.0 ? theme.warning : theme.textSecondary)
+                                        .padding(.horizontal, DesignTokens.Spacing.xs)
+                                        .padding(.vertical, 3)
+                                        .background(
+                                            (lev > 20.0 ? theme.warning : theme.textSecondary).opacity(0.14),
+                                            in: Capsule()
+                                        )
+                                }
                             }
 
                             if let sec = res.secondaryQuantity, let secLabel = res.secondaryUnitLabel {
@@ -293,6 +364,10 @@ public struct PositionSizeCalculatorSheet: View {
                             .foregroundStyle(theme.warning)
                     }
                     .listRowBackground(theme.surface)
+
+                    if let plan = res.multiTargetPlan {
+                        multiTargetPlanSection(plan: plan, result: res)
+                    }
                 } else {
                     Section("Position Size") {
                         Text(fxCrossQuoteCurrency != nil
@@ -303,6 +378,10 @@ public struct PositionSizeCalculatorSheet: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .listRowBackground(theme.surface)
+                }
+
+                if let impact = portfolioHeatImpact {
+                    portfolioHeatSection(impact: impact)
                 }
 
                 Section("Account & Risk") {
@@ -429,6 +508,44 @@ public struct PositionSizeCalculatorSheet: View {
                             .monospacedDigit()
                             .focused($focusedField, equals: .tp1)
                     }
+                    HStack {
+                        Text("Target 2 (Optional)")
+                        Spacer(minLength: DesignTokens.Spacing.xs)
+                        TextField("TP2", text: $tp2Text)
+                            .keyboardType(.decimalPad)
+                            .multilineTextAlignment(.trailing)
+                            .monospacedDigit()
+                            .focused($focusedField, equals: .tp2)
+                    }
+                    if parseDecimal(tp2Text).map({ $0.isFinite && $0 > 0 }) == true {
+                        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                            Text("TP1 Scale-Out Allocation")
+                                .font(DesignTokens.Typography.caption.weight(.semibold))
+                                .foregroundStyle(theme.textSecondary)
+                            HStack(spacing: DesignTokens.Spacing.xs) {
+                                ForEach(Self.tp1SplitOptions, id: \.self) { frac in
+                                    let isSelected = abs(tp1AllocationFraction - frac) < 1e-4
+                                    let pctLabel = "\(Int((frac * 100.0).rounded()))%"
+                                    Button {
+                                        tp1AllocationFraction = frac
+                                        focusedField = nil
+                                    } label: {
+                                        Text(pctLabel)
+                                            .font(DesignTokens.Typography.compactValue.weight(.bold))
+                                            .foregroundStyle(isSelected ? theme.onAccent : theme.textPrimary)
+                                            .frame(maxWidth: .infinity)
+                                            .compactPillChrome(
+                                                fill: isSelected ? theme.accent : theme.surfaceElevated,
+                                                horizontalPadding: DesignTokens.Spacing.xs
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Take \(pctLabel) profit at Target 1")
+                                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                                }
+                            }
+                        }
+                    }
                     Button {
                         resetPricesToSignal()
                     } label: {
@@ -497,6 +614,10 @@ public struct PositionSizeCalculatorSheet: View {
                     .fontWeight(.semibold)
                 }
             }
+            .onDisappear {
+                copyToastTask?.cancel()
+                copyToastTask = nil
+            }
             .onChange(of: accountCurrency) { _, newCurrency in
                 if newCurrency == .usd {
                     conversionRateText = Self.localeFormatted(1.0, decimals: 4)
@@ -522,11 +643,178 @@ public struct PositionSizeCalculatorSheet: View {
         }
     }
 
+    // MARK: - Multi-Target Sizing Plan & Portfolio Correlated Heat Sections
+
+    private func multiTargetPlanSection(
+        plan: MultiTargetSizingPlan,
+        result res: PositionSizeResult
+    ) -> some View {
+        let prefix = accountCurrency.symbolPrefix
+        let tp1Pct = Int((plan.tp1AllocationFraction * 100.0).rounded())
+        let tp2Pct = Int((plan.tp2AllocationFraction * 100.0).rounded())
+
+        return Section {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                planRow(
+                    label: "Leg 1 · TP1 (\(tp1Pct)%)",
+                    value: "\(formatQuantity(plan.tp1Quantity)) \(res.primaryUnitLabel) · +\(prefix)\(String(format: "%.2f", plan.tp1ProfitAccount)) (1:\(String(format: "%.1f", plan.tp1RiskReward)))",
+                    color: theme.positive
+                )
+
+                if let tp2Profit = plan.tp2ProfitAccount, let tp2RR = plan.tp2RiskReward, plan.tp2Quantity > 0 {
+                    planRow(
+                        label: "Leg 2 · TP2 (\(tp2Pct)%)",
+                        value: "\(formatQuantity(plan.tp2Quantity)) \(res.primaryUnitLabel) · +\(prefix)\(String(format: "%.2f", tp2Profit)) (1:\(String(format: "%.1f", tp2RR)))",
+                        color: theme.positive
+                    )
+                }
+
+                Divider().overlay(theme.hairline)
+
+                planRow(
+                    label: "Blended R:R / Profit",
+                    value: "1:\(String(format: "%.2f", plan.blendedRiskReward)) · +\(prefix)\(String(format: "%.2f", plan.totalBlendedProfitAccount))",
+                    color: theme.accent
+                )
+
+                planRow(
+                    label: "Breakeven Lock (After TP1)",
+                    value: "BE \(pricePrecision.format(plan.breakevenStopPrice)) · +\(prefix)\(String(format: "%.2f", plan.lockedProfitAtBreakevenAccount)) locked",
+                    color: theme.textSecondary
+                )
+
+                Button {
+                    UIPasteboard.general.string = SecretRedactor.redact(plan.copyableSummaryText)
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    copyToastTask?.cancel()
+                    copiedPlanFeedback = true
+                    copyToastTask = Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(2.0))
+                        guard !Task.isCancelled else { return }
+                        copiedPlanFeedback = false
+                    }
+                } label: {
+                    Label(
+                        copiedPlanFeedback ? "Copied Read-Only Sizing Plan" : "Copy Sizing Plan",
+                        systemImage: copiedPlanFeedback ? "checkmark.circle.fill" : "doc.on.clipboard"
+                    )
+                    .font(DesignTokens.Typography.secondary.weight(.semibold))
+                    .foregroundStyle(copiedPlanFeedback ? theme.onStatusFill : theme.onAccent)
+                    .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.minHitTarget)
+                    .background(
+                        copiedPlanFeedback ? theme.positive : theme.accent,
+                        in: RoundedRectangle(cornerRadius: theme.controlRadius, style: .continuous)
+                    )
+                }
+                .buttonStyle(.plain)
+                .padding(.top, DesignTokens.Spacing.xxs)
+            }
+            .padding(.vertical, DesignTokens.Spacing.xxs)
+        } header: {
+            Text("Multi-Target Sizing Plan")
+        } footer: {
+            Text("Read-only calculation summary for manual review — Confluence never submits brokerage orders.")
+        }
+        .listRowBackground(theme.surface)
+    }
+
+    private func portfolioHeatSection(impact: PortfolioHeatMarginalImpact) -> some View {
+        let after = impact.afterReport
+        let before = impact.beforeReport
+        let heatColor = colorForHeatLevel(after.heatLevel)
+        let heatIcon = iconForHeatLevel(after.heatLevel)
+
+        return Section {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                HStack(spacing: DesignTokens.Spacing.xs) {
+                    Label(after.heatLevel.displayLabel, systemImage: heatIcon)
+                        .font(DesignTokens.Typography.caption.weight(.bold))
+                        .foregroundStyle(heatColor)
+                        .padding(.horizontal, DesignTokens.Spacing.xs)
+                        .padding(.vertical, DesignTokens.Spacing.xxs)
+                        .background(heatColor.opacity(0.14), in: Capsule())
+
+                    Spacer(minLength: DesignTokens.Spacing.xs)
+
+                    Text("\(after.positionCount) position\(after.positionCount == 1 ? "" : "s")")
+                        .font(DesignTokens.Typography.compactValue)
+                        .foregroundStyle(theme.textSecondary)
+                }
+
+                HStack(spacing: DesignTokens.Spacing.xs) {
+                    resultPill("OPEN HEAT", String(format: "%.2f%%", before.correlatedHeatPercent), theme.textSecondary)
+                    resultPill("WITH TRADE", String(format: "%.2f%%", after.correlatedHeatPercent), heatColor)
+                    resultPill("DELTA", String(format: "%+.2f%%", impact.marginalHeatDeltaPercent), impact.marginalHeatDeltaPercent > 0.01 ? theme.warning : theme.positive)
+                }
+
+                Text("Effective √(wᵀΣw) heat \(String(format: "%.2f%%", after.correlatedHeatPercent)) vs. naive sum \(String(format: "%.2f%%", after.undiversifiedRiskPercent))")
+                    .font(DesignTokens.Typography.compactValue)
+                    .foregroundStyle(theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                ForEach(after.clusterWarnings) { warning in
+                    HStack(alignment: .top, spacing: DesignTokens.Spacing.xs) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(theme.warning)
+                            .padding(.top, 2)
+                            .accessibilityHidden(true)
+                        Text(warning.summaryText)
+                            .font(DesignTokens.Typography.caption)
+                            .foregroundStyle(theme.warning)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
+            .padding(.vertical, DesignTokens.Spacing.xxs)
+        } header: {
+            Text("Portfolio Correlated Heat")
+        } footer: {
+            Text("Combines currently open automatic journal trades with this setup using rolling log-return correlations and macro-factor clusters.")
+        }
+        .listRowBackground(theme.surface)
+    }
+
+    private func planRow(label: String, value: String, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(DesignTokens.Typography.caption)
+                .foregroundStyle(theme.textSecondary)
+            Text(value)
+                .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                .foregroundStyle(color)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func colorForHeatLevel(_ level: PortfolioHeatLevel) -> Color {
+        switch level {
+        case .low: return theme.positive
+        case .moderate: return theme.accent
+        case .elevated: return theme.warning
+        case .critical: return theme.negative
+        }
+    }
+
+    private func iconForHeatLevel(_ level: PortfolioHeatLevel) -> String {
+        switch level {
+        case .low: return "checkmark.shield.fill"
+        case .moderate: return "gauge.medium"
+        case .elevated: return "exclamationmark.triangle.fill"
+        case .critical: return "flame.fill"
+        }
+    }
+
     private func resetPricesToSignal() {
         let dec = PriceFormatHelper.decimals(for: signal.symbol, marketClass: signal.marketClass, referencePrice: activeLevels.entryMid)
         entryText = Self.localeFormatted(activeLevels.entryMid, decimals: dec)
         stopText = Self.localeFormatted(activeLevels.stopLoss, decimals: dec)
         tp1Text = Self.localeFormatted(activeLevels.tp1, decimals: dec)
+        let hasDistinctTP2 = activeLevels.isTP2Enabled && abs(activeLevels.tp2 - activeLevels.tp1) > max(abs(activeLevels.entryMid) * 1e-6, 1e-9)
+        tp2Text = hasDistinctTP2 ? Self.localeFormatted(activeLevels.tp2, decimals: dec) : ""
+        tp1AllocationFraction = 0.50
         focusedField = nil
     }
 
@@ -590,3 +878,4 @@ public struct PositionSizeCalculatorSheet: View {
         return String(format: "%.4f", value)
     }
 }
+
