@@ -2011,7 +2011,10 @@ final class ZeroCoverageDataAndThemeTests: XCTestCase {
 
         let btcCapturedTraps = coord.entries(for: .trapAlerts).filter { $0.symbol == "BTC/USDT" && $0.direction == .short }
         XCTAssertEqual(btcCapturedTraps.count, 1, "Qualifying SHORT Bull Trap MUST be captured in .trapAlerts despite opposing LONG weak signal")
-        XCTAssertEqual(btcCapturedTraps.first?.trapKey, "BTC/USDT|1H|Bull Trap|\(Int(barClose))")
+        XCTAssertEqual(
+            btcCapturedTraps.first?.trapKey,
+            "BTC/USDT|\(Timeframe.h1.rawValue)|\(TrapDirection.bullTrap.rawValue)|\(Int(barClose))"
+        )
 
         // 18b. Same opposing-vetoed LONG weak signal (.bullTrap) must ALSO not suppress a co-occurring LONG Bear Trap
         let ethBearTrap = BehavioralTrap(
@@ -2084,6 +2087,10 @@ final class ZeroCoverageDataAndThemeTests: XCTestCase {
         XCTAssertNil(ethLongWeak.trapKey)
         let ethCapturedTraps = coord.entries(for: .trapAlerts).filter { $0.symbol == "ETH/USDT" && $0.direction == .long }
         XCTAssertEqual(ethCapturedTraps.count, 1, "Co-occurring LONG Bear Trap must NOT be suppressed by an opposing .bullTrap veto on a LONG weak signal")
+        XCTAssertEqual(
+            ethCapturedTraps.first?.trapKey,
+            "ETH/USDT|\(Timeframe.h1.rawValue)|\(TrapDirection.bearTrap.rawValue)|\(Int(barClose))"
+        )
 
         // 18c. Single-sided persisted "Direction conflict chop" row (ONLY LONG persisted because SHORT failed createEntry)
         //      MUST still block opposing SHORT Bull Trap resurrection across subsequent scans.
@@ -2314,7 +2321,8 @@ final class ZeroCoverageDataAndThemeTests: XCTestCase {
             maxWaitSeconds: 0.0
         )
         XCTAssertNotNil(immediateDelivered, "!isStale refreshIfStale must immediately deliver buffered undeliveredResult after timeout")
-        XCTAssertEqual(immediateDelivered?.calendarEvents?.first?.id, "ev-cpi-gen1")
+        XCTAssertEqual(immediateDelivered?.calendarEvents?.first?.upstreamEventId, "ev-cpi-gen1")
+        XCTAssertEqual(immediateDelivered?.calendarEvents?.first?.name, "US CPI y/y")
         XCTAssertEqual(callCounter.withLock { $0 }, 1, "Buffered delivery must not trigger a redundant network fetch")
 
         let secondNotStale = await coord1.refreshIfStale(
@@ -2422,7 +2430,7 @@ final class ZeroCoverageDataAndThemeTests: XCTestCase {
             await coord2.awaitActiveRefresh()
         }
         // Allow observer1 to enter awaitActiveRefresh() and suspend on gen 1 task.value
-        try? await Task.sleep(for: .milliseconds(60))
+        try? await Task.sleep(for: .milliseconds(120))
 
         // Caller 2 triggers force: true (cancels gen 1, starts gen 2 which completes quickly into undeliveredResult)
         let forceStart = await coord2.refreshIfStale(
@@ -2435,7 +2443,7 @@ final class ZeroCoverageDataAndThemeTests: XCTestCase {
         XCTAssertNil(forceStart)
         await gate.waitUntilGen2Returned()
         // Allow gen 2 task to store undeliveredResult = (2, gen2) and clear activeRefreshTask
-        try? await Task.sleep(for: .milliseconds(120))
+        try? await Task.sleep(for: .milliseconds(150))
 
         // Now let cancelled gen 1 finish and unwind observer1
         await gate.releaseGen1()
@@ -2454,7 +2462,8 @@ final class ZeroCoverageDataAndThemeTests: XCTestCase {
         // Caller 2's observer must still receive gen-2's intact undeliveredResult
         let gen2Delivered = await coord2.awaitActiveRefresh()
         XCTAssertNotNil(gen2Delivered, "Gen-2 undeliveredResult must remain intact after gen-1 unwind and cancelled observer")
-        XCTAssertEqual(gen2Delivered?.calendarEvents?.first?.id, "ev-nfp-gen2")
+        XCTAssertEqual(gen2Delivered?.calendarEvents?.first?.upstreamEventId, "ev-nfp-gen2")
+        XCTAssertEqual(gen2Delivered?.calendarEvents?.first?.name, "US Non-Farm Payrolls")
         let afterGen2Consume = await coord2.awaitActiveRefresh()
         XCTAssertNil(afterGen2Consume)
     }
