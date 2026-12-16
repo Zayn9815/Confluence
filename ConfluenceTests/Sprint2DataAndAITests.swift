@@ -1,5 +1,6 @@
 import Foundation
 import os
+import Security
 import XCTest
 @testable import Confluence
 import SignalEngine
@@ -1119,15 +1120,48 @@ final class Sprint2DataAndAITests: XCTestCase {
         XCTAssertEqual(defaults.integer(forKey: "confluence.ai.calls.2026-05-12"), 2)
         XCTAssertEqual(defaults.string(forKey: "unrelated.user.key"), "keep-me")
 
-        // Verify readStrict(account:) and read(account:) return nil on errSecItemNotFound without recording an error
-        let store = KeychainStore(service: "com.bilal.confluence.test.\(UUID().uuidString)")
+        // Verify readStrict(account:) and read(account:) semantics deterministically (unsigned Simulator lacks Keychain entitlements)
+        let missingStore = KeychainStore(service: "com.bilal.confluence.test.missing") { _, _ in
+            (status: errSecItemNotFound, data: nil)
+        }
         let missingAccount = "missing_account_\(UUID().uuidString)"
-        let strictMissing = try await store.readStrict(account: missingAccount)
+        let strictMissing = try await missingStore.readStrict(account: missingAccount)
         XCTAssertNil(strictMissing)
-        let softMissing = await store.read(account: missingAccount)
+        let softMissing = await missingStore.read(account: missingAccount)
         XCTAssertNil(softMissing)
-        let unexpectedStatus = await store.lastUnexpectedReadStatus
-        XCTAssertNil(unexpectedStatus, "errSecItemNotFound must NOT be recorded as an unexpected Keychain error")
+        let unexpectedAfterMissing = await missingStore.lastUnexpectedReadStatus
+        XCTAssertNil(unexpectedAfterMissing, "errSecItemNotFound must NOT be recorded as an unexpected Keychain error")
+
+        // Verify unexpected OSStatus (e.g. errSecInteractionNotAllowed) throws in readStrict and is recorded by read(account:)
+        let lockedStore = KeychainStore(service: "com.bilal.confluence.test.locked") { _, _ in
+            (status: errSecInteractionNotAllowed, data: nil)
+        }
+        do {
+            _ = try await lockedStore.readStrict(account: "locked_account")
+            XCTFail("Expected KeychainError.osStatus(errSecInteractionNotAllowed)")
+        } catch KeychainError.osStatus(let code) {
+            XCTAssertEqual(code, errSecInteractionNotAllowed)
+        }
+        let softLocked = await lockedStore.read(account: "locked_account")
+        XCTAssertNil(softLocked)
+        let recordedLockedStatus = await lockedStore.lastUnexpectedReadStatus
+        XCTAssertEqual(recordedLockedStatus, errSecInteractionNotAllowed)
+
+        // Verify valid UTF-8 read and invalid UTF-8 throw in readStrict
+        let utf8Store = KeychainStore(service: "com.bilal.confluence.test.utf8") { _, account in
+            if account == "valid" {
+                return (status: errSecSuccess, data: Data("ok-token".utf8))
+            }
+            return (status: errSecSuccess, data: Data([0xFF, 0xFE]))
+        }
+        let decodedValue = try await utf8Store.readStrict(account: "valid")
+        XCTAssertEqual(decodedValue, "ok-token")
+        do {
+            _ = try await utf8Store.readStrict(account: "corrupt")
+            XCTFail("Expected KeychainError.invalidUTF8")
+        } catch let err as KeychainError {
+            XCTAssertEqual(err, .invalidUTF8)
+        }
     }
 
     // MARK: - 7. Multi-Provider AI Judge (Quota Refunds, Gemini 400, DeepSeek Retry, Prompt Separation, JSON Extractor, OpenRouter 0.0)

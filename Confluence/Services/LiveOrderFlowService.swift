@@ -174,6 +174,7 @@ internal struct WallPersistenceTracker: Sendable {
         let firstSeen: TimeInterval
         var lastSeen: TimeInterval
         var lastPrice: Double
+        var missingSince: TimeInterval?
     }
 
     static let wallConfirmationSeconds: TimeInterval = 6.0
@@ -208,23 +209,41 @@ internal struct WallPersistenceTracker: Sendable {
         scanSide(bids, isBid: true)
         scanSide(asks, isBid: false)
 
-        // Hysteresis eviction: retain walls missing for <= 1.5s; purge spoof walls absent > 1.5s
-        entries = entries.filter { key, entry in
-            if currentWallBuckets[key] != nil { return true }
-            return (now - entry.lastSeen) <= Self.wallMissingHysteresisSeconds
+        // Hysteresis eviction: stamp missingSince on first absent update, retain for <= 1.5s,
+        // and purge spoof walls absent > 1.5s (independent of quiet book intervals while resting).
+        var updatedEntries: [WallBucketKey: WallEntry] = [:]
+        updatedEntries.reserveCapacity(entries.count + currentWallBuckets.count)
+        for (key, var entry) in entries {
+            if currentWallBuckets[key] != nil {
+                updatedEntries[key] = entry
+            } else if let missingStart = entry.missingSince {
+                if (now - missingStart) <= Self.wallMissingHysteresisSeconds {
+                    updatedEntries[key] = entry
+                }
+            } else {
+                entry.missingSince = now
+                updatedEntries[key] = entry
+            }
         }
+        entries = updatedEntries
 
         var confirmed: [Double] = []
         for (bucket, price) in currentWallBuckets {
             if var existing = entries[bucket] {
-                existing.lastSeen = now
-                existing.lastPrice = price
-                entries[bucket] = existing
-                if (now - existing.firstSeen) >= Self.wallConfirmationSeconds {
-                    confirmed.append(price)
+                if let missingStart = existing.missingSince,
+                   (now - missingStart) > Self.wallMissingHysteresisSeconds {
+                    entries[bucket] = WallEntry(firstSeen: now, lastSeen: now, lastPrice: price, missingSince: nil)
+                } else {
+                    existing.lastSeen = now
+                    existing.lastPrice = price
+                    existing.missingSince = nil
+                    entries[bucket] = existing
+                    if (now - existing.firstSeen) >= Self.wallConfirmationSeconds {
+                        confirmed.append(price)
+                    }
                 }
             } else {
-                entries[bucket] = WallEntry(firstSeen: now, lastSeen: now, lastPrice: price)
+                entries[bucket] = WallEntry(firstSeen: now, lastSeen: now, lastPrice: price, missingSince: nil)
             }
         }
         return confirmed

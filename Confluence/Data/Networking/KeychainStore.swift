@@ -19,13 +19,25 @@ public actor KeychainStore {
     public static let tvCookieVaultAESKeyAccount = "tv_cookie_vault_aes_key"
     private static let logger = Logger(subsystem: "com.bilal.confluence", category: "keychain")
 
+    internal typealias KeychainRawReader = @Sendable (_ service: String, _ account: String) -> (status: OSStatus, data: Data?)
+
     private let service: String
+    private let rawReader: KeychainRawReader?
     /// Records the most recent unexpected Keychain `OSStatus` error (excluding `errSecItemNotFound`)
     /// encountered by non-throwing `read(...)` helpers so callers and diagnostics can surface lock/access failures.
     public private(set) var lastUnexpectedReadStatus: OSStatus?
 
     public init(service: String = "com.bilal.confluence.keychain") {
         self.service = service
+        self.rawReader = nil
+    }
+
+    internal init(
+        service: String = "com.bilal.confluence.keychain",
+        rawReader: @escaping KeychainRawReader
+    ) {
+        self.service = service
+        self.rawReader = rawReader
     }
 
     public func clearLastUnexpectedReadStatus() {
@@ -136,6 +148,16 @@ public actor KeychainStore {
     }
 
     public func readData(account: String) throws -> Data? {
+        if let rawReader {
+            let response = rawReader(service, account)
+            if response.status == errSecItemNotFound {
+                return nil
+            }
+            guard response.status == errSecSuccess, let data = response.data else {
+                throw KeychainError.osStatus(response.status)
+            }
+            return data
+        }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,

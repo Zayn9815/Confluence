@@ -685,14 +685,14 @@ final class V15M2ServicesTests: XCTestCase {
             preNews: "USD CPI in 40m",
             postNews: "USD NFP Surprise +2.1σ"
         )
-        // Invalid BTC/USDT 1H (higher score 92, but expired > 3h window)
+        // Invalid BTC/USDT 1H (higher score 92, but expired > 12h 1H fill-window validity)
         let btcExpired = makeSig(
             fp: "fp-btc-exp",
             symbol: "BTC/USDT",
             marketClass: .crypto,
             timeframe: .h1,
             score: 92.0,
-            barClose: now - 15_000,
+            barClose: now - 45_000,
             preNews: "USD CPI in 40m"
         )
         // Weak signal for deep-link check
@@ -950,7 +950,7 @@ final class V15M2ServicesTests: XCTestCase {
             timeframe: .h1,
             score: 74.0,
             generatedAt: now - 30,
-            barClose: now - 15_000
+            barClose: now - 45_000
         )
 
         let quotes: [String: LivePriceQuote] = [
