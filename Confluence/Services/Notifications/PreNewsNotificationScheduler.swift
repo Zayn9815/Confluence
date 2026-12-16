@@ -42,9 +42,9 @@ public struct PreNewsTargetRequest: Sendable, Equatable {
 @MainActor
 public final class PreNewsNotificationScheduler {
     public static let shared = PreNewsNotificationScheduler()
-    public static let preNewsPrefix = "confluence.prenews."
-    public static let maxPreNewsSlots = 40
-    private static let maxConcurrentNotificationAdds = 8
+    public nonisolated static let preNewsPrefix = "confluence.prenews."
+    public nonisolated static let maxPreNewsSlots = 40
+    private nonisolated static let maxConcurrentNotificationAdds = 8
 
     private var rescheduleGeneration: UInt64 = 0
     private var rescheduleTail: Task<Int, Never>?
