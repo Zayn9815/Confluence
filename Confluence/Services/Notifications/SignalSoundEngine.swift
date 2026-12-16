@@ -189,27 +189,29 @@ public final class SignalSoundEngine {
         hapticsDemandActivated = true
         guard isForegroundActive else { return }
         if CHHapticEngine.capabilitiesForHardware().supportsHaptics {
-            do {
-                var didJustCreate = false
-                if hapticEngine == nil {
-                    didJustCreate = activateHapticEngine()
-                }
-                if !didJustCreate {
-                    try hapticEngine?.start()
-                }
-                let intensity1 = CHHapticEventParameter(parameterID: .hapticIntensity, value: strong ? 0.85 : 0.6)
-                let sharpness1 = CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.75)
-                let intensity2 = CHHapticEventParameter(parameterID: .hapticIntensity, value: strong ? 1.0 : 0.75)
-                let sharpness2 = CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.9)
+            var didJustCreate = false
+            if hapticEngine == nil {
+                didJustCreate = activateHapticEngine()
+            }
+            if let engine = hapticEngine {
+                do {
+                    if !didJustCreate {
+                        try engine.start()
+                    }
+                    let intensity1 = CHHapticEventParameter(parameterID: .hapticIntensity, value: strong ? 0.85 : 0.6)
+                    let sharpness1 = CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.75)
+                    let intensity2 = CHHapticEventParameter(parameterID: .hapticIntensity, value: strong ? 1.0 : 0.75)
+                    let sharpness2 = CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.9)
 
-                let tap1 = CHHapticEvent(eventType: .hapticTransient, parameters: [intensity1, sharpness1], relativeTime: 0.0)
-                let tap2 = CHHapticEvent(eventType: .hapticTransient, parameters: [intensity2, sharpness2], relativeTime: 0.11)
-                let pattern = try CHHapticPattern(events: [tap1, tap2], parameters: [])
-                let player = try hapticEngine?.makePlayer(with: pattern)
-                try player?.start(atTime: 0)
-                return
-            } catch {
-                // Fall back to UIKit generator below
+                    let tap1 = CHHapticEvent(eventType: .hapticTransient, parameters: [intensity1, sharpness1], relativeTime: 0.0)
+                    let tap2 = CHHapticEvent(eventType: .hapticTransient, parameters: [intensity2, sharpness2], relativeTime: 0.11)
+                    let pattern = try CHHapticPattern(events: [tap1, tap2], parameters: [])
+                    let player = try engine.makePlayer(with: pattern)
+                    try player.start(atTime: 0)
+                    return
+                } catch {
+                    // Fall back to UIKit generator below
+                }
             }
         }
         let gen = UIImpactFeedbackGenerator(style: strong ? .medium : .light)

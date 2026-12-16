@@ -532,20 +532,23 @@ public final class AppSettingsStore {
         let entryMid = lv.entryMid + delta
         let stopLoss = lv.stopLoss + delta
         let tp1 = lv.tp1 + delta
-        let tp2 = lv.tp2 + delta
+        let shiftedTP2 = lv.tp2 + delta
         let requiredPrices = lv.isTP2Enabled
-            ? [entryLow, entryHigh, entryMid, stopLoss, tp1, tp2]
+            ? [entryLow, entryHigh, entryMid, stopLoss, tp1, shiftedTP2]
             : [entryLow, entryHigh, entryMid, stopLoss, tp1]
         guard requiredPrices.allSatisfy({ $0.isFinite && $0 > 0 }) else {
             return lv
         }
+        let safeTP2 = lv.isTP2Enabled
+            ? shiftedTP2
+            : ((shiftedTP2.isFinite && shiftedTP2 > 0) ? shiftedTP2 : lv.tp2)
         return TradeLevels(
             entryLow: entryLow,
             entryHigh: entryHigh,
             entryMid: entryMid,
             stopLoss: stopLoss,
             tp1: tp1,
-            tp2: tp2,
+            tp2: safeTP2,
             riskPercent: lv.riskPercent,
             reward1Percent: lv.reward1Percent,
             reward2Percent: lv.reward2Percent,

@@ -987,7 +987,9 @@ internal enum ConfluencePersistenceOperations {
     internal static func appendDiagnosticLogs(
         _ entries: [DiagnosticLogSnapshot],
         in context: ModelContext,
-        telemetry: inout PersistenceTelemetry
+        telemetry: inout PersistenceTelemetry,
+        commitLock: NSLock? = nil,
+        shouldCommit: (() -> Bool)? = nil
     ) -> Bool {
         guard !entries.isEmpty else { return true }
         let cap = ConfluenceDataStore.maxStoredLogs
@@ -1050,6 +1052,19 @@ internal enum ConfluencePersistenceOperations {
             context.insert(model)
         }
 
+        if let commitLock {
+            return commitLock.withLock {
+                if let shouldCommit, !shouldCommit() {
+                    context.rollback()
+                    return false
+                }
+                return commitOrRollback(context: context, operation: "appendDiagnosticLogs", telemetry: &telemetry)
+            }
+        }
+        if let shouldCommit, !shouldCommit() {
+            context.rollback()
+            return false
+        }
         return commitOrRollback(context: context, operation: "appendDiagnosticLogs", telemetry: &telemetry)
     }
 
@@ -1171,16 +1186,21 @@ internal enum ConfluencePersistenceOperations {
                 if existingRowsByKey[key] != nil {
                     updatedKeys.insert(key)
                 }
-                let isAlreadyInvalidated =
-                    existing.currentStateRaw == TrapLifecycleState.invalid.rawValue
-                    || existing.postTrapOutcomeRaw == TrapRespectOutcome.invalidated.rawValue
-                if !isAlreadyInvalidated && trapStateRank(trap.state.rawValue) >= trapStateRank(existing.currentStateRaw) {
-                    existing.currentStateRaw = trap.state.rawValue
+                let stateIsInvalid = existing.currentStateRaw == TrapLifecycleState.invalid.rawValue
+                let outcomeIsInvalidated = existing.postTrapOutcomeRaw == TrapRespectOutcome.invalidated.rawValue
+                let anyInvalidated = stateIsInvalid || outcomeIsInvalidated
+
+                if !stateIsInvalid {
+                    let allowStateAdvance = (!outcomeIsInvalidated || trap.state == .invalid)
+                        && trapStateRank(trap.state.rawValue) > trapStateRank(existing.currentStateRaw)
+                    if allowStateAdvance {
+                        existing.currentStateRaw = trap.state.rawValue
+                    }
                 }
                 if existing.activatedAt == nil, let act = activatedDate {
                     existing.activatedAt = act
                 }
-                if existing.returnedAt == nil, let ret = returnedDate {
+                if !anyInvalidated, existing.returnedAt == nil, let ret = returnedDate {
                     if let act = existing.activatedAt, ret <= act {
                         existing.returnedAt = act.addingTimeInterval(timeframe.seconds)
                     } else {
@@ -1190,12 +1210,17 @@ internal enum ConfluencePersistenceOperations {
                 if existing.invalidatedAt == nil, let inv = invalidatedDate {
                     existing.invalidatedAt = inv
                 }
-                if let outcome = input.postTrapOutcome {
-                    if !isAlreadyInvalidated && trapOutcomeRank(outcome.rawValue) > trapOutcomeRank(existing.postTrapOutcomeRaw) {
+                let resolvedOutcome: TrapRespectOutcome? = input.postTrapOutcome ?? (trap.state == .invalid ? .invalidated : nil)
+                if let outcome = resolvedOutcome, !outcomeIsInvalidated {
+                    let isStateInvalidNow = existing.currentStateRaw == TrapLifecycleState.invalid.rawValue
+                    let allowOutcomeAdvance = (!isStateInvalidNow || outcome == .invalidated)
+                        && trapOutcomeRank(outcome.rawValue) > trapOutcomeRank(existing.postTrapOutcomeRaw)
+                    if allowOutcomeAdvance {
                         existing.postTrapOutcomeRaw = outcome.rawValue
                     }
                 }
             } else {
+                let initialOutcome: TrapRespectOutcome = input.postTrapOutcome ?? (trap.state == .invalid ? .invalidated : .pending)
                 let entry = TrapLogEntry(
                     trapKey: key,
                     symbol: trap.symbol,
@@ -1209,7 +1234,7 @@ internal enum ConfluencePersistenceOperations {
                     returnedAt: returnedDate,
                     invalidatedAt: invalidatedDate,
                     currentStateRaw: trap.state.rawValue,
-                    postTrapOutcomeRaw: (input.postTrapOutcome ?? .pending).rawValue,
+                    postTrapOutcomeRaw: initialOutcome.rawValue,
                     isBackfilled: isBackfilled
                 )
                 newEntriesByKey[key] = entry
@@ -2446,6 +2471,9 @@ public actor ConfluencePersistenceActor {
     private var didVerifyOutcomeBackfill: Bool = false
     private var diagnosticClearEpoch: UInt64 = 0
     private var sharedClearEpochBox: OSAllocatedUnfairLock<UInt64>?
+    private var lastSeenSyncWriteGeneration: UInt64 = 0
+    private var sharedSyncWriteGenerationBox: OSAllocatedUnfairLock<UInt64>?
+    private var sharedDiagnosticCommitLock: NSLock?
 
     /// Factory guaranteeing `ModelContext(container)` is created off `@MainActor`
     /// so `DefaultSerialModelExecutor` executes on a private background serial queue.
@@ -2468,16 +2496,22 @@ public actor ConfluencePersistenceActor {
         container: ModelContainer,
         didVerifyOutcomeBackfill: Bool,
         clearEpochBox: OSAllocatedUnfairLock<UInt64>,
-        telemetryBox: OSAllocatedUnfairLock<PersistenceTelemetry>
+        telemetryBox: OSAllocatedUnfairLock<PersistenceTelemetry>,
+        syncWriteGenerationBox: OSAllocatedUnfairLock<UInt64>,
+        diagnosticCommitLock: NSLock
     ) async -> ConfluencePersistenceActor {
         let initialEpoch = clearEpochBox.withLock { $0 }
+        let initialSyncGen = syncWriteGenerationBox.withLock { $0 }
         return await Task.detached(priority: .userInitiated) {
             let actor = ConfluencePersistenceActor(modelContainer: container)
             await actor.configureHosted(
                 didVerifyOutcomeBackfill: didVerifyOutcomeBackfill,
                 diagnosticClearEpoch: initialEpoch,
                 clearEpochBox: clearEpochBox,
-                telemetryBox: telemetryBox
+                telemetryBox: telemetryBox,
+                initialSyncWriteGeneration: initialSyncGen,
+                syncWriteGenerationBox: syncWriteGenerationBox,
+                diagnosticCommitLock: diagnosticCommitLock
             )
             return actor
         }.value
@@ -2493,16 +2527,39 @@ public actor ConfluencePersistenceActor {
         didVerifyOutcomeBackfill: Bool,
         diagnosticClearEpoch: UInt64,
         clearEpochBox: OSAllocatedUnfairLock<UInt64>,
-        telemetryBox: OSAllocatedUnfairLock<PersistenceTelemetry>
+        telemetryBox: OSAllocatedUnfairLock<PersistenceTelemetry>,
+        initialSyncWriteGeneration: UInt64,
+        syncWriteGenerationBox: OSAllocatedUnfairLock<UInt64>,
+        diagnosticCommitLock: NSLock
     ) {
         modelContext.autosaveEnabled = false
         self.didVerifyOutcomeBackfill = didVerifyOutcomeBackfill
         self.diagnosticClearEpoch = diagnosticClearEpoch
         self.sharedClearEpochBox = clearEpochBox
         self.sharedTelemetryBox = telemetryBox
+        self.lastSeenSyncWriteGeneration = initialSyncWriteGeneration
+        self.sharedSyncWriteGenerationBox = syncWriteGenerationBox
+        self.sharedDiagnosticCommitLock = diagnosticCommitLock
+    }
+
+    /// Invalidates cached persistent object graphs when `@MainActor` committed a synchronous write,
+    /// preserving a single serialized background actor while ensuring subsequent reads/writes see fresh SQLite rows.
+    private func syncWithMainActorWritesIfNeeded() {
+        guard let box = sharedSyncWriteGenerationBox else { return }
+        let current = box.withLock { $0 }
+        if current != lastSeenSyncWriteGeneration {
+            modelContext.rollback()
+            lastSeenSyncWriteGeneration = current
+        }
+    }
+
+    private func withSyncedRead<T>(_ body: () -> T) -> T {
+        syncWithMainActorWritesIfNeeded()
+        return body()
     }
 
     private func withTelemetry<T>(_ body: (inout PersistenceTelemetry) -> T) -> T {
+        syncWithMainActorWritesIfNeeded()
         var op = PersistenceTelemetry()
         let result = body(&op)
         if op.failedSaveCount > 0 {
@@ -2537,23 +2594,27 @@ public actor ConfluencePersistenceActor {
         trapLimit: Int = 300,
         notificationLimit: Int = ConfluenceDataStore.maxStoredNotifications
     ) -> PersistedDashboardSnapshot {
-        ConfluencePersistenceOperations.loadDashboardSnapshot(
-            signalLimit: signalLimit,
-            ledgerLimit: ledgerLimit,
-            trapLimit: trapLimit,
-            notificationLimit: notificationLimit,
-            in: modelContext,
-            decoder: decoder,
-            skipLegacySignalScan: didVerifyOutcomeBackfill
-        )
+        withSyncedRead {
+            ConfluencePersistenceOperations.loadDashboardSnapshot(
+                signalLimit: signalLimit,
+                ledgerLimit: ledgerLimit,
+                trapLimit: trapLimit,
+                notificationLimit: notificationLimit,
+                in: modelContext,
+                decoder: decoder,
+                skipLegacySignalScan: didVerifyOutcomeBackfill
+            )
+        }
     }
 
     public func loadBackupExportSnapshot() -> BackupExportDataSnapshot {
-        ConfluencePersistenceOperations.loadBackupExportSnapshot(
-            in: modelContext,
-            decoder: decoder,
-            skipLegacySignalScan: didVerifyOutcomeBackfill
-        )
+        withSyncedRead {
+            ConfluencePersistenceOperations.loadBackupExportSnapshot(
+                in: modelContext,
+                decoder: decoder,
+                skipLegacySignalScan: didVerifyOutcomeBackfill
+            )
+        }
     }
 
     // MARK: Signals & Outcomes
@@ -2658,58 +2719,72 @@ public actor ConfluencePersistenceActor {
     }
 
     public func fetchDismissedSignalFingerprints() -> Set<String> {
-        ConfluencePersistenceOperations.fetchDismissedSignalFingerprints(in: modelContext)
+        withSyncedRead {
+            ConfluencePersistenceOperations.fetchDismissedSignalFingerprints(in: modelContext)
+        }
     }
 
     public func fetchSignals(limit: Int = 250, includeDismissed: Bool = false) -> [TradeSignal] {
-        ConfluencePersistenceOperations.fetchSignals(
-            limit: limit,
-            includeDismissed: includeDismissed,
-            in: modelContext,
-            decoder: decoder
-        )
+        withSyncedRead {
+            ConfluencePersistenceOperations.fetchSignals(
+                limit: limit,
+                includeDismissed: includeDismissed,
+                in: modelContext,
+                decoder: decoder
+            )
+        }
     }
 
     public func fetchAllSignals(includeDismissed: Bool = true) -> [TradeSignal] {
-        ConfluencePersistenceOperations.fetchSignals(
-            limit: 0,
-            includeDismissed: includeDismissed,
-            in: modelContext,
-            decoder: decoder
-        )
+        withSyncedRead {
+            ConfluencePersistenceOperations.fetchSignals(
+                limit: 0,
+                includeDismissed: includeDismissed,
+                in: modelContext,
+                decoder: decoder
+            )
+        }
     }
 
     public func fetchSignal(fingerprint: String) -> TradeSignal? {
-        ConfluencePersistenceOperations.fetchSignal(
-            fingerprint: fingerprint,
-            in: modelContext,
-            decoder: decoder
-        )
+        withSyncedRead {
+            ConfluencePersistenceOperations.fetchSignal(
+                fingerprint: fingerprint,
+                in: modelContext,
+                decoder: decoder
+            )
+        }
     }
 
     public func fetchSignalsByFingerprint(limit: Int = 500, includeDismissed: Bool = true) -> [String: TradeSignal] {
-        ConfluencePersistenceOperations.fetchSignalsByFingerprint(
-            limit: limit,
-            includeDismissed: includeDismissed,
-            in: modelContext,
-            decoder: decoder
-        )
+        withSyncedRead {
+            ConfluencePersistenceOperations.fetchSignalsByFingerprint(
+                limit: limit,
+                includeDismissed: includeDismissed,
+                in: modelContext,
+                decoder: decoder
+            )
+        }
     }
 
     public func fetchOutcomeRecords() -> [SignalOutcomeRecord] {
-        ConfluencePersistenceOperations.fetchOutcomeRecords(
-            in: modelContext,
-            decoder: decoder,
-            skipLegacySignalScan: didVerifyOutcomeBackfill
-        )
+        withSyncedRead {
+            ConfluencePersistenceOperations.fetchOutcomeRecords(
+                in: modelContext,
+                decoder: decoder,
+                skipLegacySignalScan: didVerifyOutcomeBackfill
+            )
+        }
     }
 
     public func fetchTradeLedger(limit: Int = 300) -> [TradeLedgerSnapshot] {
-        ConfluencePersistenceOperations.fetchTradeLedger(
-            limit: limit,
-            in: modelContext,
-            decoder: decoder
-        )
+        withSyncedRead {
+            ConfluencePersistenceOperations.fetchTradeLedger(
+                limit: limit,
+                in: modelContext,
+                decoder: decoder
+            )
+        }
     }
 
     @discardableResult
@@ -2725,11 +2800,13 @@ public actor ConfluencePersistenceActor {
     }
 
     public func recentDeduplicationHistory(limit: Int = 100) -> [DeduplicationHistoryEntry] {
-        ConfluencePersistenceOperations.recentDeduplicationHistory(
-            limit: limit,
-            in: modelContext,
-            decoder: decoder
-        )
+        withSyncedRead {
+            ConfluencePersistenceOperations.recentDeduplicationHistory(
+                limit: limit,
+                in: modelContext,
+                decoder: decoder
+            )
+        }
     }
 
     @discardableResult
@@ -2763,18 +2840,24 @@ public actor ConfluencePersistenceActor {
     }
 
     public func fetchNotificationInbox(limit: Int = ConfluenceDataStore.maxStoredNotifications) -> NotificationInboxSnapshot {
-        NotificationInboxSnapshot(
-            items: ConfluencePersistenceOperations.fetchNotifications(limit: limit, in: modelContext),
-            unreadCount: ConfluencePersistenceOperations.unreadNotificationCount(in: modelContext)
-        )
+        withSyncedRead {
+            NotificationInboxSnapshot(
+                items: ConfluencePersistenceOperations.fetchNotifications(limit: limit, in: modelContext),
+                unreadCount: ConfluencePersistenceOperations.unreadNotificationCount(in: modelContext)
+            )
+        }
     }
 
     public func fetchNotifications(limit: Int = ConfluenceDataStore.maxStoredNotifications) -> [NotificationItemSnapshot] {
-        ConfluencePersistenceOperations.fetchNotifications(limit: limit, in: modelContext)
+        withSyncedRead {
+            ConfluencePersistenceOperations.fetchNotifications(limit: limit, in: modelContext)
+        }
     }
 
     public func unreadNotificationCount() -> Int {
-        ConfluencePersistenceOperations.unreadNotificationCount(in: modelContext)
+        withSyncedRead {
+            ConfluencePersistenceOperations.unreadNotificationCount(in: modelContext)
+        }
     }
 
     @discardableResult
@@ -2824,19 +2907,29 @@ public actor ConfluencePersistenceActor {
 
     @discardableResult
     public func appendDiagnosticLogs(_ entries: [DiagnosticLogSnapshot], epoch: UInt64) -> Bool {
-        let activeEpoch = max(diagnosticClearEpoch, sharedClearEpochBox?.withLock { $0 } ?? 0)
-        guard epoch >= activeEpoch else { return false }
+        let capturedClearEpoch = diagnosticClearEpoch
+        let clearEpochBox = sharedClearEpochBox
+        let isStillValidEpoch: () -> Bool = {
+            let activeEpoch = max(capturedClearEpoch, clearEpochBox?.withLock { $0 } ?? 0)
+            return epoch >= activeEpoch
+        }
+        guard isStillValidEpoch() else { return false }
+        let commitLock = sharedDiagnosticCommitLock
         return withTelemetry { telemetry in
             ConfluencePersistenceOperations.appendDiagnosticLogs(
                 entries,
                 in: modelContext,
-                telemetry: &telemetry
+                telemetry: &telemetry,
+                commitLock: commitLock,
+                shouldCommit: isStillValidEpoch
             )
         }
     }
 
     public func fetchDiagnosticLogs(limit: Int = ConfluenceDataStore.maxStoredLogs) -> [DiagnosticLogSnapshot] {
-        ConfluencePersistenceOperations.fetchDiagnosticLogs(limit: limit, in: modelContext)
+        withSyncedRead {
+            ConfluencePersistenceOperations.fetchDiagnosticLogs(limit: limit, in: modelContext)
+        }
     }
 
     @discardableResult
@@ -2847,8 +2940,17 @@ public actor ConfluencePersistenceActor {
         sharedClearEpochBox?.withLock { current in
             if newEpoch > current { current = newEpoch }
         }
+        let commitLock = sharedDiagnosticCommitLock
         return withTelemetry { telemetry in
-            ConfluencePersistenceOperations.clearDiagnosticLogs(
+            if let commitLock {
+                return commitLock.withLock {
+                    ConfluencePersistenceOperations.clearDiagnosticLogs(
+                        in: modelContext,
+                        telemetry: &telemetry
+                    )
+                }
+            }
+            return ConfluencePersistenceOperations.clearDiagnosticLogs(
                 in: modelContext,
                 telemetry: &telemetry
             )
@@ -2886,7 +2988,9 @@ public actor ConfluencePersistenceActor {
     }
 
     public func fetchTrapLogs(limit: Int = ConfluenceDataStore.maxStoredTraps) -> [TrapLogSnapshot] {
-        ConfluencePersistenceOperations.fetchTrapLogs(limit: limit, in: modelContext)
+        withSyncedRead {
+            ConfluencePersistenceOperations.fetchTrapLogs(limit: limit, in: modelContext)
+        }
     }
 
     @discardableResult
@@ -2916,11 +3020,13 @@ public actor ConfluencePersistenceActor {
     }
 
     public func fetchReplayCandles(fingerprint: String) -> ReplayCandlesSnapshot? {
-        ConfluencePersistenceOperations.fetchReplayCandles(
-            fingerprint: fingerprint,
-            in: modelContext,
-            decoder: decoder
-        )
+        withSyncedRead {
+            ConfluencePersistenceOperations.fetchReplayCandles(
+                fingerprint: fingerprint,
+                in: modelContext,
+                decoder: decoder
+            )
+        }
     }
 
     // MARK: Crash Logs
@@ -2937,7 +3043,9 @@ public actor ConfluencePersistenceActor {
     }
 
     public func fetchCrashLogs(limit: Int = ConfluenceDataStore.maxStoredCrashLogs) -> [CrashLogSnapshot] {
-        ConfluencePersistenceOperations.fetchCrashLogs(limit: limit, in: modelContext)
+        withSyncedRead {
+            ConfluencePersistenceOperations.fetchCrashLogs(limit: limit, in: modelContext)
+        }
     }
 
     @discardableResult
@@ -2965,19 +3073,23 @@ public actor ConfluencePersistenceActor {
     }
 
     public func fetchJournalEntries(limit: Int = 500) -> [JournalEntrySnapshot] {
-        ConfluencePersistenceOperations.fetchJournalEntries(
-            limit: limit,
-            in: modelContext,
-            decoder: decoder
-        )
+        withSyncedRead {
+            ConfluencePersistenceOperations.fetchJournalEntries(
+                limit: limit,
+                in: modelContext,
+                decoder: decoder
+            )
+        }
     }
 
     public func journalEntry(forSignalFingerprint fp: String) -> JournalEntrySnapshot? {
-        ConfluencePersistenceOperations.journalEntry(
-            forSignalFingerprint: fp,
-            in: modelContext,
-            decoder: decoder
-        )
+        withSyncedRead {
+            ConfluencePersistenceOperations.journalEntry(
+                forSignalFingerprint: fp,
+                in: modelContext,
+                decoder: decoder
+            )
+        }
     }
 
     @discardableResult
@@ -3004,10 +3116,12 @@ public actor ConfluencePersistenceActor {
     // MARK: Automatic 3-Section Tracked Signal Journal
 
     public func loadTrackedJournalEntries() -> [TrackedJournalTrade] {
-        ConfluencePersistenceOperations.loadTrackedJournalEntries(
-            in: modelContext,
-            decoder: decoder
-        )
+        withSyncedRead {
+            ConfluencePersistenceOperations.loadTrackedJournalEntries(
+                in: modelContext,
+                decoder: decoder
+            )
+        }
     }
 
     @discardableResult
@@ -3065,8 +3179,28 @@ public actor ConfluencePersistenceActor {
         _ archive: ConfluenceBackupArchive,
         mode: BackupImportMode
     ) -> BackupRestorePersistenceResult {
-        withTelemetry { telemetry in
-            ConfluencePersistenceOperations.restoreBackupArchive(
+        if mode == .replace {
+            let sharedEpoch = sharedClearEpochBox?.withLock { $0 } ?? 0
+            if sharedEpoch > diagnosticClearEpoch {
+                diagnosticClearEpoch = sharedEpoch
+            }
+        }
+        let commitLock = (mode == .replace) ? sharedDiagnosticCommitLock : nil
+        return withTelemetry { telemetry in
+            if let commitLock {
+                return commitLock.withLock {
+                    ConfluencePersistenceOperations.restoreBackupArchive(
+                        archive,
+                        mode: mode,
+                        in: modelContext,
+                        encoder: encoder,
+                        decoder: decoder,
+                        skipLegacySignalScan: didVerifyOutcomeBackfill,
+                        telemetry: &telemetry
+                    )
+                }
+            }
+            return ConfluencePersistenceOperations.restoreBackupArchive(
                 archive,
                 mode: mode,
                 in: modelContext,
@@ -3080,8 +3214,21 @@ public actor ConfluencePersistenceActor {
 
     @discardableResult
     public func resetCalibrationAndHistory() -> Bool {
-        withTelemetry { telemetry in
-            ConfluencePersistenceOperations.resetCalibrationAndHistory(
+        let sharedEpoch = sharedClearEpochBox?.withLock { $0 } ?? 0
+        if sharedEpoch > diagnosticClearEpoch {
+            diagnosticClearEpoch = sharedEpoch
+        }
+        let commitLock = sharedDiagnosticCommitLock
+        return withTelemetry { telemetry in
+            if let commitLock {
+                return commitLock.withLock {
+                    ConfluencePersistenceOperations.resetCalibrationAndHistory(
+                        in: modelContext,
+                        telemetry: &telemetry
+                    )
+                }
+            }
+            return ConfluencePersistenceOperations.resetCalibrationAndHistory(
                 in: modelContext,
                 telemetry: &telemetry
             )
@@ -3089,10 +3236,12 @@ public actor ConfluencePersistenceActor {
     }
 
     public func exportCalibrationJSON() -> URL? {
-        ConfluencePersistenceOperations.exportCalibrationJSON(
-            in: modelContext,
-            decoder: decoder,
-            skipLegacySignalScan: didVerifyOutcomeBackfill
-        )
+        withSyncedRead {
+            ConfluencePersistenceOperations.exportCalibrationJSON(
+                in: modelContext,
+                decoder: decoder,
+                skipLegacySignalScan: didVerifyOutcomeBackfill
+            )
+        }
     }
 }

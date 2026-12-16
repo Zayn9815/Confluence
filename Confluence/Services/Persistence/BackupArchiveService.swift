@@ -382,6 +382,7 @@ public enum BackupArchiveService {
         guard let parsed = URL(string: urlString),
               let components = URLComponents(url: parsed, resolvingAgainstBaseURL: false),
               components.scheme?.lowercased() == "https",
+              components.port == nil || components.port == 443,
               components.user == nil,
               components.password == nil,
               parsed.user == nil,
@@ -392,10 +393,30 @@ public enum BackupArchiveService {
 
         let rawPath = components.percentEncodedPath
         let decodedPath = components.path
-        let segments = decodedPath.split(separator: "/").map(String.init)
-        if segments.contains("..") || rawPath.contains("..") || rawPath.lowercased().contains("%2e%2e") {
+        for forbidden in ["%", "\\", ";", ".."] {
+            if rawPath.contains(forbidden) || decodedPath.contains(forbidden) {
+                return false
+            }
+        }
+
+        let segments = decodedPath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard segments.first == "chart" else {
             return false
         }
+        for segment in segments.dropFirst() {
+            guard !segment.isEmpty,
+                  segment.unicodeScalars.allSatisfy({ s in
+                      (s.value >= 65 && s.value <= 90)      // A-Z
+                          || (s.value >= 97 && s.value <= 122) // a-z
+                          || (s.value >= 48 && s.value <= 57)  // 0-9
+                          || s.value == 95                     // _
+                          || s.value == 45                     // -
+                  })
+            else {
+                return false
+            }
+        }
+
         let standardizedPath = parsed.standardized.path
         guard standardizedPath == "/chart" || standardizedPath.hasPrefix("/chart/") else {
             return false
@@ -428,6 +449,34 @@ public enum BackupArchiveService {
     }
 
     @MainActor
+    internal static func finalizeRestore(
+        archive: ConfluenceBackupArchive,
+        mode: BackupImportMode,
+        persisted: BackupRestorePersistenceResult,
+        settingsStore: AppSettingsStore,
+        restoreSettingsInMerge: Bool,
+        defaults: UserDefaults
+    ) -> BackupImportSummary {
+        let settingsRestored = persisted.didSave
+            ? applyRestoredSettingsAndTVURL(
+                archive: archive,
+                mode: mode,
+                settingsStore: settingsStore,
+                restoreSettingsInMerge: restoreSettingsInMerge,
+                defaults: defaults
+            )
+            : false
+        return BackupImportSummary(
+            signalsImported: persisted.signalsImported,
+            outcomesImported: persisted.outcomesImported,
+            journalImported: persisted.journalImported,
+            settingsRestored: settingsRestored,
+            schemaVersion: archive.schemaVersion,
+            trapLogsImported: persisted.trapLogsImported
+        )
+    }
+
+    @MainActor
     public static func restoreArchive(
         from data: Data,
         mode: BackupImportMode,
@@ -437,21 +486,14 @@ public enum BackupArchiveService {
         defaults: UserDefaults = .standard
     ) throws -> BackupImportSummary {
         let archive = try decodeAndValidateArchive(from: data)
-        let shouldRestoreSettings = applyRestoredSettingsAndTVURL(
+        let persisted = dataStore.restoreBackupArchive(archive, mode: mode)
+        return finalizeRestore(
             archive: archive,
             mode: mode,
+            persisted: persisted,
             settingsStore: settingsStore,
             restoreSettingsInMerge: restoreSettingsInMerge,
             defaults: defaults
-        )
-        let persisted = dataStore.restoreBackupArchive(archive, mode: mode)
-        return BackupImportSummary(
-            signalsImported: persisted.signalsImported,
-            outcomesImported: persisted.outcomesImported,
-            journalImported: persisted.journalImported,
-            settingsRestored: shouldRestoreSettings,
-            schemaVersion: archive.schemaVersion,
-            trapLogsImported: persisted.trapLogsImported
         )
     }
 
@@ -467,21 +509,14 @@ public enum BackupArchiveService {
         let archive = try await Task.detached(priority: .userInitiated) {
             try Self.decodeAndValidateArchive(from: data)
         }.value
-        let shouldRestoreSettings = applyRestoredSettingsAndTVURL(
+        let persisted = await dataStore.restoreBackupArchiveAsync(archive, mode: mode)
+        return finalizeRestore(
             archive: archive,
             mode: mode,
+            persisted: persisted,
             settingsStore: settingsStore,
             restoreSettingsInMerge: restoreSettingsInMerge,
             defaults: defaults
-        )
-        let persisted = await dataStore.restoreBackupArchiveAsync(archive, mode: mode)
-        return BackupImportSummary(
-            signalsImported: persisted.signalsImported,
-            outcomesImported: persisted.outcomesImported,
-            journalImported: persisted.journalImported,
-            settingsRestored: shouldRestoreSettings,
-            schemaVersion: archive.schemaVersion,
-            trapLogsImported: persisted.trapLogsImported
         )
     }
 

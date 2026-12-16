@@ -44,6 +44,24 @@ private final class StubHTTPTransport: HTTPTransport, @unchecked Sendable {
     }
 }
 
+private final class AsyncStubHTTPTransport: HTTPTransport, @unchecked Sendable {
+    typealias Handler = @Sendable (URLRequest) async throws -> HTTPResponseData
+
+    private let handler: Handler
+
+    init(handler: @escaping Handler) {
+        self.handler = handler
+    }
+
+    func send(_ request: URLRequest, maxRetries: Int) async throws -> HTTPResponseData {
+        try await handler(request)
+    }
+
+    func estimatedClockSkewSeconds() async -> TimeInterval {
+        0.0
+    }
+}
+
 private final class ZeroCoverageURLProtocolStub: URLProtocol {
     typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
 
@@ -892,5 +910,802 @@ final class ZeroCoverageDataAndThemeTests: XCTestCase {
             didTriggerLater = true
         }
         XCTAssertTrue(didTriggerLater)
+    }
+
+    // MARK: - 10. MacroNewsCoordinator Bounded Wait & Guaranteed undeliveredResult Delivery
+
+    func testMacroNewsCoordinatorBoundedTimeoutNonBlockingAndUndeliveredResultDelivery() async throws {
+        let biquoteBody = """
+        [
+          {
+            "id": "ev-cpi-1",
+            "time": "2026-07-06T12:30:00Z",
+            "countryCode": "US",
+            "currency": "USD",
+            "name": "US CPI y/y",
+            "importance": "high",
+            "actual": null,
+            "forecast": 2.9,
+            "previous": 3.0,
+            "timeMode": "exact"
+          }
+        ]
+        """
+
+        func makeCoordinator(transport: any HTTPTransport, cacheDir: URL) -> MacroNewsCoordinator {
+            let dummyHTTP = URLSessionHTTPClient()
+            let calSvc = EconomicCalendarService(http: transport, cacheDirectory: cacheDir)
+            let newsSvc = BreakingNewsService(http: transport)
+            return MacroNewsCoordinator(
+                http: dummyHTTP,
+                calendarService: calSvc,
+                newsService: newsSvc,
+                cryptoRouter: CryptoOHLCVRouter(http: dummyHTTP),
+                tradFiRouter: TradFiOHLCVRouter(http: dummyHTTP),
+                okxPositioning: OKXPositioningAdapter(http: dummyHTTP),
+                cftcCOT: CFTCCOTAdapter(http: dummyHTTP),
+                orderFlowAdapter: CryptoOrderFlowAdapter(http: dummyHTTP),
+                geminiClient: GeminiJudgeClient(http: dummyHTTP),
+                deepseekClient: OpenAICompatibleJudgeClient(provider: .deepseek, http: dummyHTTP),
+                openRouterClient: OpenAICompatibleJudgeClient(provider: .openrouter, http: dummyHTTP)
+            )
+        }
+
+        // 10a. Slow stub (600ms) + maxWaitSeconds: 0.08s MUST return nil promptly (< 0.45s) and deliver via awaitActiveRefresh()
+        let slowDir = FileManager.default.temporaryDirectory.appendingPathComponent("macro_slow_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: slowDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: slowDir) }
+
+        let slowStub = AsyncStubHTTPTransport { _ in
+            try? await Task.sleep(for: .milliseconds(600))
+            return HTTPResponseData(
+                data: Data(biquoteBody.utf8),
+                statusCode: 200,
+                headers: [:],
+                serverDate: Date(),
+                latencyMs: 600.0
+            )
+        }
+        let slowCoordinator = makeCoordinator(transport: slowStub, cacheDir: slowDir)
+        let startSlow = Date()
+        let timedOutResult = await slowCoordinator.refreshIfStale(
+            calendarEnabled: true,
+            breakingNewsEnabled: false,
+            calendarCurrentlyEmpty: true,
+            maxWaitSeconds: 0.08
+        )
+        let elapsedSlow = Date().timeIntervalSince(startSlow)
+        XCTAssertNil(timedOutResult, "Slow refresh exceeding maxWaitSeconds must return nil on timeout")
+        XCTAssertLessThan(elapsedSlow, 0.45, "Bounded timeout must return promptly without blocking until the 600ms network call finishes")
+
+        let lateResult = await slowCoordinator.awaitActiveRefresh()
+        XCTAssertNotNil(lateResult, "awaitActiveRefresh() must deliver the completed snapshot after a bounded timeout")
+        XCTAssertEqual(lateResult?.calendarEvents?.count, 1)
+        let secondDrain = await slowCoordinator.awaitActiveRefresh()
+        XCTAssertNil(secondDrain, "undeliveredResult must be consumed atomically once")
+
+        // 10b. Instant stub + maxWaitSeconds: 0.0 finishing BEFORE awaitActiveRefresh() must still deliver via undeliveredResult
+        let fastDir = FileManager.default.temporaryDirectory.appendingPathComponent("macro_fast_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: fastDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: fastDir) }
+
+        let fastStub = AsyncStubHTTPTransport { _ in
+            HTTPResponseData(
+                data: Data(biquoteBody.utf8),
+                statusCode: 200,
+                headers: [:],
+                serverDate: Date(),
+                latencyMs: 2.0
+            )
+        }
+        let fastCoordinator = makeCoordinator(transport: fastStub, cacheDir: fastDir)
+        let immediateNil = await fastCoordinator.refreshIfStale(
+            calendarEnabled: true,
+            breakingNewsEnabled: false,
+            calendarCurrentlyEmpty: true,
+            maxWaitSeconds: 0.0
+        )
+        XCTAssertNil(immediateNil, "maxWaitSeconds == 0.0 must return nil immediately")
+        // Allow background refresh task to finish and clear activeRefreshTask before observer hops onto actor
+        try? await Task.sleep(for: .milliseconds(150))
+        let bufferedResult = await fastCoordinator.awaitActiveRefresh()
+        XCTAssertNotNil(bufferedResult, "Fast-completing warm refresh must still be delivered via undeliveredResult")
+        XCTAssertEqual(bufferedResult?.calendarEvents?.count, 1)
+        let afterConsume = await fastCoordinator.awaitActiveRefresh()
+        XCTAssertNil(afterConsume)
+    }
+
+    // MARK: - 11. upsertTrapLogs Decoupled Invalidation Monotonicity
+
+    @MainActor
+    func testUpsertTrapLogsDecoupledInvalidationMonotonicity() {
+        let store = ConfluenceDataStore(inMemory: true)
+        let base: TimeInterval = 1_783_296_000
+        let candles: [Candle] = (0..<5).map { i in
+            let ts = base + Double(i) * 3_600
+            return Candle(openTimeEpochSeconds: ts, closeTimeEpochSeconds: ts + 3_600, open: 100, high: 103, low: 98, close: 101, volume: 100, isClosed: true)
+        }
+
+        // 11a. Wick invalidation before close invalidation: (active, invalidated) -> blocks (returned, respected) & returnedAt,
+        //      then ALLOWS advancing to (invalid, invalidated), and blocks subsequent regression to (active, respected).
+        let activeTrap = BehavioralTrap(
+            id: "trap-asym-1",
+            symbol: "BTC/USDT",
+            direction: .bullTrap,
+            triggerKind: .liquiditySwingSweep,
+            level: 100.0,
+            extremePrice: 102.0,
+            triggerBarIndex: 1,
+            triggerEpochSeconds: candles[1].closeTimeEpochSeconds,
+            state: .active,
+            expiresAtEpochSeconds: base + 86_400,
+            pierceATRMultiple: 0.8,
+            detail: "Bull trap",
+            computedScore: 72,
+            alignedPillarCount: 2
+        )
+        let key1 = "\(activeTrap.symbol)|\(Timeframe.h1.rawValue)|\(activeTrap.direction.rawValue)|\(Int(activeTrap.triggerEpochSeconds))"
+        store.upsertTrapLog(trap: activeTrap, timeframe: .h1, positioningContext: "OKX", candles: candles, postTrapOutcome: .invalidated)
+
+        let returnedAttempt = BehavioralTrap(
+            id: "trap-asym-1",
+            symbol: "BTC/USDT",
+            direction: .bullTrap,
+            triggerKind: .liquiditySwingSweep,
+            level: 100.0,
+            extremePrice: 102.0,
+            triggerBarIndex: 1,
+            triggerEpochSeconds: candles[1].closeTimeEpochSeconds,
+            state: .returned,
+            returnedAtBarIndex: 2,
+            expiresAtEpochSeconds: base + 86_400,
+            pierceATRMultiple: 0.8,
+            detail: "Bull trap",
+            computedScore: 72,
+            alignedPillarCount: 2
+        )
+        store.upsertTrapLog(trap: returnedAttempt, timeframe: .h1, positioningContext: "OKX", candles: candles, postTrapOutcome: .respected)
+        let afterBlockedReturn = store.fetchTrapLogs(limit: 10).first { $0.trapKey == key1 }
+        XCTAssertEqual(afterBlockedReturn?.currentState, .active, "Outcome-invalidated trap must not advance to .returned")
+        XCTAssertEqual(afterBlockedReturn?.postTrapOutcome, .invalidated, "Invalidated outcome must never regress to .respected")
+        XCTAssertNil(afterBlockedReturn?.returnedAt, "returnedAt must not be stamped once outcome is invalidated")
+
+        let closeInvalidTrap = BehavioralTrap(
+            id: "trap-asym-1",
+            symbol: "BTC/USDT",
+            direction: .bullTrap,
+            triggerKind: .liquiditySwingSweep,
+            level: 100.0,
+            extremePrice: 102.0,
+            triggerBarIndex: 1,
+            triggerEpochSeconds: candles[1].closeTimeEpochSeconds,
+            state: .invalid,
+            invalidatedAtBarIndex: 3,
+            expiresAtEpochSeconds: base + 86_400,
+            pierceATRMultiple: 0.8,
+            detail: "Bull trap",
+            computedScore: 72,
+            alignedPillarCount: 2
+        )
+        store.upsertTrapLog(trap: closeInvalidTrap, timeframe: .h1, positioningContext: "OKX", candles: candles, postTrapOutcome: .invalidated)
+        let afterCloseInvalid = store.fetchTrapLogs(limit: 10).first { $0.trapKey == key1 }
+        XCTAssertEqual(afterCloseInvalid?.currentState, .invalid, "(active, invalidated) MUST advance to (invalid, invalidated)")
+        XCTAssertEqual(afterCloseInvalid?.postTrapOutcome, .invalidated)
+        XCTAssertNotNil(afterCloseInvalid?.invalidatedAt)
+        XCTAssertNil(afterCloseInvalid?.returnedAt)
+
+        // Regression back to (active, respected) remains strictly blocked
+        store.upsertTrapLog(trap: activeTrap, timeframe: .h1, positioningContext: "OKX", candles: candles, postTrapOutcome: .respected)
+        let afterRegressionAttempt = store.fetchTrapLogs(limit: 10).first { $0.trapKey == key1 }
+        XCTAssertEqual(afterRegressionAttempt?.currentState, .invalid)
+        XCTAssertEqual(afterRegressionAttempt?.postTrapOutcome, .invalidated)
+
+        // 11b. Existing legacy (invalid, pending) row blocks .respected but ALLOWS advancing to (invalid, invalidated)
+        let key2 = "ETH/USDT|\(Timeframe.h1.rawValue)|\(TrapDirection.bearTrap.rawValue)|\(Int(candles[2].closeTimeEpochSeconds))"
+        let legacyInvalidPending = TrapLogSnapshot(
+            trapKey: key2,
+            symbol: "ETH/USDT",
+            timeframe: .h1,
+            direction: .bearTrap,
+            triggerKind: .liquiditySwingSweep,
+            priceLevel: 3_000,
+            positioningContext: "OKX",
+            triggeredAt: Date(timeIntervalSince1970: candles[2].closeTimeEpochSeconds),
+            currentState: .invalid,
+            postTrapOutcome: .pending
+        )
+        XCTAssertTrue(store.upsertTrapLogSnapshot(legacyInvalidPending))
+
+        let ethInvalidTrap = BehavioralTrap(
+            id: "trap-asym-2",
+            symbol: "ETH/USDT",
+            direction: .bearTrap,
+            triggerKind: .liquiditySwingSweep,
+            level: 3_000,
+            extremePrice: 2_970,
+            triggerBarIndex: 2,
+            triggerEpochSeconds: candles[2].closeTimeEpochSeconds,
+            state: .invalid,
+            invalidatedAtBarIndex: 3,
+            expiresAtEpochSeconds: base + 86_400,
+            pierceATRMultiple: 0.7,
+            detail: "Bear trap"
+        )
+        store.upsertTrapLog(trap: ethInvalidTrap, timeframe: .h1, positioningContext: "OKX", candles: candles, postTrapOutcome: .respected)
+        let afterBlockedRespected = store.fetchTrapLogs(limit: 10).first { $0.trapKey == key2 }
+        XCTAssertEqual(afterBlockedRespected?.postTrapOutcome, .pending, "Already .invalid trap must block .respected outcome")
+
+        store.upsertTrapLog(trap: ethInvalidTrap, timeframe: .h1, positioningContext: "OKX", candles: candles, postTrapOutcome: .invalidated)
+        let afterAllowedInvalidated = store.fetchTrapLogs(limit: 10).first { $0.trapKey == key2 }
+        XCTAssertEqual(afterAllowedInvalidated?.currentState, .invalid)
+        XCTAssertEqual(afterAllowedInvalidated?.postTrapOutcome, .invalidated, "(invalid, pending) MUST advance to (invalid, invalidated)")
+
+        // 11c. Fresh insert of .invalid trap with postTrapOutcome == nil defaults to .invalidated (never .pending)
+        let freshInvalidTrap = BehavioralTrap(
+            id: "trap-asym-3",
+            symbol: "SOL/USDT",
+            direction: .bullTrap,
+            triggerKind: .liquiditySwingSweep,
+            level: 150,
+            extremePrice: 154,
+            triggerBarIndex: 1,
+            triggerEpochSeconds: candles[1].closeTimeEpochSeconds,
+            state: .invalid,
+            invalidatedAtBarIndex: 2,
+            expiresAtEpochSeconds: base + 86_400,
+            pierceATRMultiple: 0.9,
+            detail: "Fresh invalid bull trap"
+        )
+        let key3 = "SOL/USDT|\(Timeframe.h1.rawValue)|\(TrapDirection.bullTrap.rawValue)|\(Int(candles[1].closeTimeEpochSeconds))"
+        store.upsertTrapLog(trap: freshInvalidTrap, timeframe: .h1, positioningContext: "OKX", candles: candles, postTrapOutcome: nil)
+        let freshRow = store.fetchTrapLogs(limit: 10).first { $0.trapKey == key3 }
+        XCTAssertEqual(freshRow?.currentState, .invalid)
+        XCTAssertEqual(freshRow?.postTrapOutcome, .invalidated, "Fresh insert of .invalid trap with nil outcome must store .invalidated")
+    }
+
+    // MARK: - 12. Diagnostic Clear-Epoch Anti-Resurrection & Single-Actor Sync/Async Coherence
+
+    @MainActor
+    func testDiagnosticLogClearEpochAntiResurrectionAndSingleActorCoherence() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("confluence_diag_epoch_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let (_, isolatedDefaults, suiteName) = makeIsolatedSettingsStore()
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+
+        let storeURL = tmpDir.appendingPathComponent("diag_coherence.store")
+        let store = ConfluenceDataStore(inMemory: false, customStoreURL: storeURL, defaults: isolatedDefaults)
+
+        // 12a. Single long-lived background actor survives synchronous writes and sees fresh SQLite rows via syncWriteGeneration
+        let actor1 = await store.persistenceActor()
+        let syncEntry = DiagnosticLogSnapshot(
+            id: "sync-coherence-1",
+            severity: .info,
+            category: .engine,
+            message: "Written synchronously on MainActor"
+        )
+        store.appendDiagnosticLogs([syncEntry])
+
+        let actor2 = await store.persistenceActor()
+        XCTAssertTrue(actor1 === actor2, "withSyncWrite must preserve single long-lived background ConfluencePersistenceActor")
+
+        let asyncVisible = await store.fetchDiagnosticLogsAsync(limit: 50)
+        XCTAssertTrue(
+            asyncVisible.contains { $0.id == "sync-coherence-1" },
+            "Single background actor must immediately observe synchronous MainActor writes via syncWriteGeneration rollback"
+        )
+
+        // 12b. clearDiagnosticLogsAsync drains in-flight flushes & rejects stale-epoch resurrection
+        for i in 0..<5 {
+            store.appendDiagnosticLog(DiagnosticLogSnapshot(
+                id: "pre-clear-err-\(i)",
+                severity: .error,
+                category: .feed,
+                message: "Error log \(i)"
+            ))
+        }
+        let clearedAsync = await store.clearDiagnosticLogsAsync()
+        XCTAssertTrue(clearedAsync)
+        let afterAsyncClear = await store.fetchDiagnosticLogsAsync(limit: 50)
+        XCTAssertTrue(afterAsyncClear.isEmpty, "clearDiagnosticLogsAsync must drain in-flight flush and leave 0 logs")
+
+        let staleBatchEntry = DiagnosticLogSnapshot(
+            id: "stale-resurrection-attempt",
+            severity: .error,
+            category: .engine,
+            message: "Stale pre-clear batch"
+        )
+        let staleCommitted = await actor1.appendDiagnosticLogs([staleBatchEntry], epoch: 0)
+        XCTAssertFalse(staleCommitted, "Stale epoch < active clear epoch must be rejected without committing")
+        let afterStaleAttempt = await store.fetchDiagnosticLogsAsync(limit: 50)
+        XCTAssertTrue(afterStaleAttempt.isEmpty, "Rejected stale batch must not resurrect cleared diagnostic logs")
+
+        // 12c. Synchronous clearDiagnosticLogs serializes via diagnosticCommitLock and bumps clear epoch
+        store.appendDiagnosticLog(DiagnosticLogSnapshot(
+            id: "pre-sync-clear-err",
+            severity: .error,
+            category: .feed,
+            message: "Triggered background flush right before sync clear"
+        ))
+        store.clearDiagnosticLogs()
+        await store.flushDiagnosticLogsAsync()
+        XCTAssertTrue(store.fetchDiagnosticLogs(limit: 50).isEmpty, "Sync clearDiagnosticLogs must not allow in-flight background flush to resurrect rows")
+        let afterSyncClearAsync = await store.fetchDiagnosticLogsAsync(limit: 50)
+        XCTAssertTrue(afterSyncClearAsync.isEmpty)
+    }
+
+    // MARK: - 13. BackupArchiveService Strict TV URL Hardening, Failed-Save Settings Preservation & Disabled TP2 Guard
+
+    @MainActor
+    func testBackupArchiveStrictTVURLHardeningAndFailedSavePreservesSettings() {
+        // 13a. Bypass payloads MUST be rejected
+        let rejectedURLs = [
+            "https://www.tradingview.com/chart/%252e%252e/accounts/",
+            "https://www.tradingview.com/chart/%252e./accounts/",
+            "https://www.tradingview.com/chart/%5c%2e.%5caccounts/",
+            "https://www.tradingview.com/chart/\\%2e.\\accounts/",
+            "https://www.tradingview.com/chart/.%2e%5caccounts/",
+            "https://www.tradingview.com/chart/%2e.;/accounts/",
+            "https://www.tradingview.com:8443/chart/",
+            "https://www.tradingview.com/chart-evil/",
+            "https://www.tradingview.com/chart/foo.bar/"
+        ]
+        for bad in rejectedURLs {
+            XCTAssertFalse(
+                BackupArchiveService.isStrictTradingViewChartURL(bad),
+                "isStrictTradingViewChartURL must reject traversal/encoding/port bypass: \(bad)"
+            )
+        }
+
+        // Valid chart URLs & query parameters MUST be accepted
+        let acceptedURLs = [
+            "https://www.tradingview.com/chart/",
+            "https://www.tradingview.com/chart/Ab12_Cd-34/",
+            "https://www.tradingview.com/chart/Ab12_Cd-34/?symbol=BINANCE%3ABTCUSDT&interval=60",
+            "https://www.tradingview.com:443/chart/Ab12_Cd-34/"
+        ]
+        for good in acceptedURLs {
+            XCTAssertTrue(
+                BackupArchiveService.isStrictTradingViewChartURL(good),
+                "isStrictTradingViewChartURL must accept valid chart URL: \(good)"
+            )
+        }
+
+        // 13b. Failed DB restore (didSave == false) must NOT mutate AppSettingsStore or tv_last_chart_url
+        let (settingsStore, isolatedDefaults, suiteName) = makeIsolatedSettingsStore()
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+
+        settingsStore.payload.minimumConfidencePercent = 83.0
+        let originalTVURL = "https://www.tradingview.com/chart/OrigLayout/"
+        isolatedDefaults.set(originalTVURL, forKey: BackupArchiveService.tvLastChartURLDefaultsKey)
+
+        var incomingSettings = PersistedSettingsPayload()
+        incomingSettings.minimumConfidencePercent = 71.0
+        let archive = ConfluenceBackupArchive(
+            appVersion: AppVersionMetadata.currentShortVersion,
+            settings: incomingSettings,
+            signals: [],
+            outcomes: [],
+            tradeLedger: [],
+            journalEntries: [],
+            tvLastChartURL: "https://www.tradingview.com/chart/NewLayout/"
+        )
+
+        let failedPersist = BackupRestorePersistenceResult(
+            signalsImported: 0,
+            outcomesImported: 0,
+            journalImported: 0,
+            trapLogsImported: 0,
+            didSave: false
+        )
+        let failedSummary = BackupArchiveService.finalizeRestore(
+            archive: archive,
+            mode: .replace,
+            persisted: failedPersist,
+            settingsStore: settingsStore,
+            restoreSettingsInMerge: true,
+            defaults: isolatedDefaults
+        )
+        XCTAssertFalse(failedSummary.settingsRestored, "Failed DB save must report settingsRestored == false")
+        XCTAssertEqual(settingsStore.payload.minimumConfidencePercent, 83.0, "Failed DB save must leave AppSettingsStore untouched")
+        XCTAssertEqual(
+            isolatedDefaults.string(forKey: BackupArchiveService.tvLastChartURLDefaultsKey),
+            originalTVURL,
+            "Failed DB save must leave tv_last_chart_url untouched"
+        )
+
+        // 13c. AppSettingsStore.displayLevels guards shifted disabled tp2 when negative broker offset pushes tp2 <= 0
+        settingsStore.payload.showBrokerAdjustedLevels = true
+        settingsStore.setBrokerOffset(-15.0, for: "BTC/USDT")
+        let dummyPsych = PsychologyReport(
+            signalCategory: .strongSignal,
+            proDirection: .short,
+            retailCrowdDirection: .long,
+            provenanceBadge: "Test",
+            whatHappened: "Test",
+            beginnerPsychology: "Test",
+            proPsychology: "Test",
+            behavioralBadges: [],
+            evidence: []
+        )
+        let disabledTP2Signal = TradeSignal(
+            id: "sig-tp2-guard",
+            fingerprint: "fp-tp2-guard",
+            symbol: "BTC/USDT",
+            displayName: "Bitcoin",
+            marketClass: .crypto,
+            timeframe: .h1,
+            htfTimeframe: .h4,
+            category: .strongSignal,
+            direction: .short,
+            tier: .aPlusInstitutional,
+            confidencePercent: 80.0,
+            regime: .trending,
+            riskState: .safe,
+            killzone: .newYork,
+            htfBias: .short,
+            generatedAtEpochSeconds: 1_783_296_000,
+            barCloseEpochSeconds: 1_783_296_000,
+            levels: TradeLevels(
+                entryLow: 49.0,
+                entryHigh: 51.0,
+                entryMid: 50.0,
+                stopLoss: 60.0,
+                tp1: 30.0,
+                tp2: 10.0, // shifted by -15.0 -> -5.0 (non-positive!) while disabled
+                riskPercent: 20.0,
+                reward1Percent: 40.0,
+                reward2Percent: 80.0,
+                riskRewardRatio: 2.0,
+                tp2RiskRewardRatio: 4.0,
+                isTP2Enabled: false
+            ),
+            alignedStrategies: [],
+            rejectionReasons: [],
+            psychologyReport: dummyPsych,
+            dataProvider: "Binance Vision"
+        )
+        let adjustedLevels = settingsStore.displayLevels(for: disabledTP2Signal)
+        XCTAssertNotNil(adjustedLevels)
+        XCTAssertEqual(adjustedLevels?.entryMid ?? 0, 35.0, accuracy: 1e-6)
+        XCTAssertEqual(adjustedLevels?.tp2 ?? 0, 10.0, accuracy: 1e-6, "Disabled tp2 pushed <= 0 by negative offset must safely fall back to unshifted lv.tp2")
+    }
+
+    // MARK: - 14. SignalJournalCoordinator Step-2 Trap Dedup (No Chop-Demoted or Weak-Filtered Resurrection)
+
+    @MainActor
+    func testSignalJournalCoordinatorStep2DoesNotResurrectChopDemotedOrWeakFilteredTraps() {
+        let (_, isolatedDefaults, suiteName) = makeIsolatedSettingsStore()
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+
+        let base: TimeInterval = 1_783_296_000
+        let btcCandles: [Candle] = (0..<30).map { i in
+            let ts = base + Double(i) * 3_600
+            if i == 29 {
+                return Candle(openTimeEpochSeconds: ts, closeTimeEpochSeconds: ts + 3_600, open: 60_000, high: 60_500, low: 59_900, close: 59_980, volume: 120, isClosed: true)
+            }
+            return Candle(openTimeEpochSeconds: ts, closeTimeEpochSeconds: ts + 3_600, open: 60_000, high: 60_350, low: 59_750, close: 60_020, volume: 100, isClosed: true)
+        }
+        let barClose = btcCandles[29].closeTimeEpochSeconds
+        let scanNow = barClose + 60.0
+
+        let bullTrap = BehavioralTrap(
+            id: "chop-bull-trap-1",
+            symbol: "BTC/USDT",
+            direction: .bullTrap,
+            triggerKind: .liquiditySwingSweep,
+            level: 60_100,
+            extremePrice: 60_500,
+            triggerBarIndex: 29,
+            triggerEpochSeconds: barClose,
+            state: .active,
+            expiresAtEpochSeconds: barClose + 86_400,
+            pierceATRMultiple: 0.7,
+            detail: "Swept 60100 swing high",
+            computedScore: 72.0,
+            alignedPillarCount: 2
+        )
+
+        // Control check: verify this exact trap genuinely qualifies for `.trapAlerts` when NOT demoted by Step 1
+        let controlStore = ConfluenceDataStore(inMemory: true)
+        let controlCoord = SignalJournalCoordinator(store: controlStore, defaults: isolatedDefaults, runInitialLoad: false)
+        _ = controlCoord.captureFromScan(
+            signals: [],
+            traps: [bullTrap],
+            candlesBySymbol: ["BTC/USDT": btcCandles],
+            livePrices: [:],
+            timeframe: .h1,
+            now: scanNow
+        )
+        XCTAssertEqual(controlCoord.entries(for: .trapAlerts).count, 1, "Control trap must qualify for .trapAlerts on its own")
+
+        let psych = PsychologyReport(
+            signalCategory: .strongSignal,
+            proDirection: .long,
+            retailCrowdDirection: .short,
+            provenanceBadge: "Test",
+            whatHappened: "Test",
+            beginnerPsychology: "Test",
+            proPsychology: "Test",
+            behavioralBadges: [],
+            evidence: []
+        )
+        let strongLong = TradeSignal(
+            id: "sig-chop-long",
+            fingerprint: "fp-chop-long",
+            symbol: "BTC/USDT",
+            displayName: "Bitcoin",
+            marketClass: .crypto,
+            timeframe: .h1,
+            htfTimeframe: .h4,
+            category: .strongSignal,
+            direction: .long,
+            tier: .aPlusInstitutional,
+            confidencePercent: 75.0,
+            regime: .trending,
+            riskState: .safe,
+            killzone: .newYork,
+            htfBias: .long,
+            generatedAtEpochSeconds: scanNow,
+            barCloseEpochSeconds: barClose,
+            levels: TradeLevels(
+                entryLow: 59_900,
+                entryHigh: 60_050,
+                entryMid: 59_975,
+                stopLoss: 59_500,
+                tp1: 60_925,
+                tp2: 61_400,
+                riskPercent: 0.79,
+                reward1Percent: 1.58,
+                reward2Percent: 2.37,
+                riskRewardRatio: 2.0,
+                tp2RiskRewardRatio: 3.0
+            ),
+            alignedStrategies: [],
+            rejectionReasons: [],
+            psychologyReport: psych,
+            recentCandles: btcCandles,
+            dataProvider: "Binance Vision"
+        )
+        let trapAlertShort = TradeSignal(
+            id: "sig-chop-trap-short",
+            fingerprint: "fp-chop-trap-short",
+            symbol: "BTC/USDT",
+            displayName: "Bitcoin",
+            marketClass: .crypto,
+            timeframe: .h1,
+            htfTimeframe: .h4,
+            category: .trapAlert,
+            direction: .short,
+            trapDirection: .bullTrap,
+            tier: .trapWarning,
+            confidencePercent: 72.0,
+            regime: .trending,
+            riskState: .safe,
+            killzone: .newYork,
+            htfBias: .short,
+            generatedAtEpochSeconds: scanNow,
+            barCloseEpochSeconds: barClose,
+            levels: TradeLevels(
+                entryLow: 59_950,
+                entryHigh: 60_150,
+                entryMid: 60_050,
+                stopLoss: 60_550,
+                tp1: 59_050,
+                tp2: 58_550,
+                riskPercent: 0.83,
+                reward1Percent: 1.66,
+                reward2Percent: 2.50,
+                riskRewardRatio: 2.0,
+                tp2RiskRewardRatio: 3.0
+            ),
+            alignedStrategies: [],
+            rejectionReasons: [],
+            psychologyReport: psych,
+            overlays: ChartOverlayData(traps: [bullTrap]),
+            recentCandles: btcCandles,
+            dataProvider: "Binance Vision"
+        )
+
+        // 14a. Chop demotion (spread 75 vs 72 = 3 < 15) must NOT resurrect into .trapAlerts on same scan OR subsequent scan
+        let store = ConfluenceDataStore(inMemory: true)
+        let coord = SignalJournalCoordinator(store: store, defaults: isolatedDefaults, runInitialLoad: false)
+        _ = coord.captureFromScan(
+            signals: [strongLong, trapAlertShort],
+            traps: [bullTrap],
+            candlesBySymbol: ["BTC/USDT": btcCandles],
+            livePrices: [:],
+            timeframe: .h1,
+            now: scanNow
+        )
+        XCTAssertTrue(coord.entries(for: .trapAlerts).isEmpty, "Chop-demoted trap must NEVER be resurrected into .trapAlerts by Step 2")
+        XCTAssertEqual(coord.entries(for: .weakAndFiltered).count, 2, "Both chop-demoted sides should be logged once in .weakAndFiltered")
+        let shortWeak = coord.entries(for: .weakAndFiltered).first { $0.direction == .short }
+        XCTAssertNotNil(shortWeak?.trapKey, "Step-1 weak/chop-demoted trap must persist canonical trapKey")
+
+        // Subsequent scan with empty signals and same actionable trap must STILL not resurrect into .trapAlerts
+        _ = coord.captureFromScan(
+            signals: [],
+            traps: [bullTrap],
+            candlesBySymbol: ["BTC/USDT": btcCandles],
+            livePrices: [:],
+            timeframe: .h1,
+            now: scanNow + 30.0
+        )
+        XCTAssertTrue(coord.entries(for: .trapAlerts).isEmpty, "Across-scan Step-2 capture must still respect persisted weak/chop trapKey")
+
+        // 14b. Live weak-filtered trap signal (`category == .weakSignal`, `trapDirection == .bearTrap`) must NOT be promoted by Step 2
+        let ethCandles: [Candle] = (0..<30).map { i in
+            let ts = base + Double(i) * 3_600
+            if i == 29 {
+                return Candle(openTimeEpochSeconds: ts, closeTimeEpochSeconds: ts + 3_600, open: 3_000, high: 3_020, low: 2_950, close: 3_005, volume: 120, isClosed: true)
+            }
+            return Candle(openTimeEpochSeconds: ts, closeTimeEpochSeconds: ts + 3_600, open: 3_000, high: 3_025, low: 2_980, close: 3_002, volume: 100, isClosed: true)
+        }
+        let bearTrap = BehavioralTrap(
+            id: "weak-bear-trap-1",
+            symbol: "ETH/USDT",
+            direction: .bearTrap,
+            triggerKind: .liquiditySwingSweep,
+            level: 2_990,
+            extremePrice: 2_950,
+            triggerBarIndex: 29,
+            triggerEpochSeconds: barClose,
+            state: .active,
+            expiresAtEpochSeconds: barClose + 86_400,
+            pierceATRMultiple: 0.8,
+            detail: "Swept 2990 swing low",
+            computedScore: 74.0,
+            alignedPillarCount: 2
+        )
+        let weakTrapLong = TradeSignal(
+            id: "sig-weak-trap-eth",
+            fingerprint: "fp-weak-trap-eth",
+            symbol: "ETH/USDT",
+            displayName: "Ethereum",
+            marketClass: .crypto,
+            timeframe: .h1,
+            htfTimeframe: .h4,
+            category: .weakSignal,
+            direction: .long,
+            trapDirection: .bearTrap,
+            tier: .weakFiltered,
+            confidencePercent: 74.0,
+            regime: .trending,
+            riskState: .safe,
+            killzone: .newYork,
+            htfBias: .long,
+            generatedAtEpochSeconds: scanNow,
+            barCloseEpochSeconds: barClose,
+            levels: TradeLevels(
+                entryLow: 2_990,
+                entryHigh: 3_010,
+                entryMid: 3_000,
+                stopLoss: 2_945,
+                tp1: 3_110,
+                tp2: 3_165,
+                riskPercent: 1.83,
+                reward1Percent: 3.66,
+                reward2Percent: 5.50,
+                riskRewardRatio: 2.0,
+                tp2RiskRewardRatio: 3.0
+            ),
+            alignedStrategies: [],
+            rejectionReasons: ["Pre-news blackout"],
+            psychologyReport: psych,
+            overlays: ChartOverlayData(traps: [bearTrap]),
+            recentCandles: ethCandles,
+            dataProvider: "Binance Vision"
+        )
+        _ = coord.captureFromScan(
+            signals: [weakTrapLong],
+            traps: [bearTrap],
+            candlesBySymbol: ["ETH/USDT": ethCandles],
+            livePrices: [:],
+            timeframe: .h1,
+            now: scanNow
+        )
+        XCTAssertTrue(
+            coord.entries(for: .trapAlerts).filter { $0.symbol == "ETH/USDT" }.isEmpty,
+            "Weak-filtered Step-1 trap signal must NOT be double-logged/promoted into .trapAlerts by Step 2"
+        )
+        XCTAssertEqual(coord.entries(for: .weakAndFiltered).filter { $0.symbol == "ETH/USDT" }.count, 1)
+    }
+
+    // MARK: - 15. BackgroundScanScheduler Failure Backoff & Honest lastScanDate
+
+    @MainActor
+    func testBackgroundScanSchedulerFailureBackoffPrevents15sRetryStormWhileKeepingLastScanDateHonest() {
+        let scheduler = BackgroundScanScheduler()
+        let base: TimeInterval = 1_783_296_000
+        let t0 = Date(timeIntervalSince1970: base)
+        var settingsPayload = PersistedSettingsPayload()
+        settingsPayload.scanOnOpenEnabled = true
+
+        // 1st failed auto-scan attempt (lastScanDate remains nil so scanOnOpenIfDue stays honest)
+        scheduler.recordAutoScanAttempt(at: t0)
+        XCTAssertNil(scheduler.lastScanDate, "Failed auto-scan attempt must NOT fabricate lastScanDate")
+
+        var scanOnOpenFired = false
+        scheduler.scanOnOpenIfDue(settings: settingsPayload, isScanning: false, nowEpochSeconds: base + 10.0) {
+            scanOnOpenFired = true
+        }
+        XCTAssertTrue(scanOnOpenFired, "scanOnOpenIfDue must remain due when lastScanDate == nil")
+
+        let next1 = scheduler.nextAutoScanEpochSeconds(configuredMinutes: 30, isLowPowerMode: false, nowEpochSeconds: base + 1.0)
+        XCTAssertEqual(next1 ?? 0, base + 120.0, accuracy: 0.5, "1st failed auto-scan must back off to 120s instead of 15s storm")
+
+        // 2nd failure -> 240s backoff
+        let t1 = Date(timeIntervalSince1970: base + 120.0)
+        scheduler.recordAutoScanAttempt(at: t1)
+        let next2 = scheduler.nextAutoScanEpochSeconds(configuredMinutes: 30, isLowPowerMode: false, nowEpochSeconds: base + 121.0)
+        XCTAssertEqual(next2 ?? 0, base + 120.0 + 240.0, accuracy: 0.5, "2nd consecutive failure must double backoff to 240s")
+
+        // Repeated failures cap cleanly at configured interval (30m = 1800s)
+        for step in 3...6 {
+            scheduler.recordAutoScanAttempt(at: Date(timeIntervalSince1970: base + Double(step) * 300.0))
+        }
+        let lastAttemptEpoch = base + 6.0 * 300.0
+        let cappedNext = scheduler.nextAutoScanEpochSeconds(configuredMinutes: 30, isLowPowerMode: false, nowEpochSeconds: lastAttemptEpoch + 1.0)
+        XCTAssertEqual(cappedNext ?? 0, lastAttemptEpoch + 1_800.0, accuracy: 0.5, "Exponential failure backoff must cap at configured interval")
+        XCTAssertNil(scheduler.lastScanDate, "Repeated failed auto-scans must keep lastScanDate nil")
+
+        // Clean completion resets backoff and restores exact configured cadence
+        let tClean = Date(timeIntervalSince1970: lastAttemptEpoch + 50.0)
+        scheduler.recordCleanScanCompletion(at: tClean)
+        XCTAssertEqual(scheduler.lastScanDate, tClean)
+        let cleanNext = scheduler.nextAutoScanEpochSeconds(configuredMinutes: 30, isLowPowerMode: false, nowEpochSeconds: lastAttemptEpoch + 51.0)
+        XCTAssertEqual(cleanNext ?? 0, lastAttemptEpoch + 50.0 + 1_800.0, accuracy: 0.5)
+    }
+
+    // MARK: - 16. SecretRedactor JSON-Escape Preservation, OAuth Query & Quoted Header Redaction
+
+    func testSecretRedactorPreservesValidJSONOnEscapedQuotesAndRedactsOAuthAndQuotedSecrets() throws {
+        // 16a. Escaped quote inside JSON-serialized Cookie header preserves valid JSON without leaking secret
+        let escapedCookieJSON = #"{"detail": "Header Cookie: a=\"mysecret\""}"#
+        let redactedEscaped = SecretRedactor.redact(escapedCookieJSON)
+        XCTAssertFalse(redactedEscaped.contains("mysecret"))
+        let parsedObj = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(redactedEscaped.utf8)) as? [String: String],
+            "Redacted escaped-quote Cookie JSON must remain valid JSON: \(redactedEscaped)"
+        )
+        XCTAssertEqual(parsedObj["detail"], "Header Cookie: [REDACTED]")
+
+        // Trailing escaped backslash before closing JSON quote also preserves valid JSON
+        let trailingSlashJSON = #"{"detail": "Cookie: a=secret\\"}"#
+        let redactedSlash = SecretRedactor.redact(trailingSlashJSON)
+        XCTAssertFalse(redactedSlash.contains("secret"))
+        let parsedSlash = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(redactedSlash.utf8)) as? [String: String])
+        XCTAssertEqual(parsedSlash["detail"], "Cookie: [REDACTED]")
+
+        // 16b. OAuth query parameters redacted
+        let oauthURL = "GET https://api.example.com/oauth?access_token=live_acc_secret99&refresh_token=live_ref_secret88&client_secret=live_cs_secret77&id_token=id_tok_66"
+        let redactedOAuth = SecretRedactor.redact(oauthURL)
+        XCTAssertFalse(redactedOAuth.contains("live_acc_secret99"))
+        XCTAssertFalse(redactedOAuth.contains("live_ref_secret88"))
+        XCTAssertFalse(redactedOAuth.contains("live_cs_secret77"))
+        XCTAssertFalse(redactedOAuth.contains("id_tok_66"))
+
+        // 16c. JSON-value-leading & quoted headers / cookies / KV secrets redacted while preserving valid JSON
+        let jsonLeadingCases: [(String, String)] = [
+            (#"{"detail": "X-Finnhub-Token: c9finnhubsecret99"}"#, "c9finnhubsecret99"),
+            (#"{"detail": "Cookie: custom_sid=secret_val_42"}"#, "secret_val_42"),
+            (#"{"detail": "token=mysecret"}"#, "mysecret")
+        ]
+        for (input, secret) in jsonLeadingCases {
+            let out = SecretRedactor.redact(input)
+            XCTAssertFalse(out.contains(secret), "Secret \(secret) leaked in \(out)")
+            _ = try JSONSerialization.jsonObject(with: Data(out.utf8))
+        }
+
+        let quotedError = #"Error parsing header "X-Finnhub-Token: c9finnhubsecret99" and 'Cookie: tv_custom=secret_tv_cookie'"#
+        let redactedQuoted = SecretRedactor.redact(quotedError)
+        XCTAssertFalse(redactedQuoted.contains("c9finnhubsecret99"))
+        XCTAssertFalse(redactedQuoted.contains("secret_tv_cookie"))
+
+        // 16d. Benign Confluence identifiers remain untouched
+        let benign = #"{"note": "profileKey=default_all trapKey=BTC/USDT|1H|Bull Trap|1700000000 semanticKey=US|cpi|2026-07-06"}"#
+        XCTAssertEqual(SecretRedactor.redact(benign), benign, "Benign profileKey=/trapKey=/semanticKey= must be preserved verbatim")
     }
 }

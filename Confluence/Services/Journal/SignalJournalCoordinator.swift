@@ -319,6 +319,7 @@ public final class SignalJournalCoordinator {
 
         // Resolve opposing directional bias conflicts per (symbol, timeframe)
         let conflictResolvedSignals = resolveDirectionConflicts(signals)
+        var step1HandledTrapBarKeys: Set<String> = []
 
         // 1. Route scanned TradeSignals -> Strong Signals / Weak & Filtered / Trap Alerts
         for signal in conflictResolvedSignals {
@@ -336,12 +337,18 @@ public final class SignalJournalCoordinator {
                 reason = signal.trapDirection?.rawValue ?? signal.rejectionReasons.first
             }
 
+            let step1SignalBarTs: TimeInterval = signal.recentCandles.last?.openTimeEpochSeconds
+                ?? max(0, signal.barCloseEpochSeconds - signal.timeframe.seconds)
+            let isChopDemoted = signal.rejectionReasons.contains { $0.hasPrefix("Direction conflict chop") }
+                || (reason?.hasPrefix("Direction conflict chop") == true)
+            if section == .weakAndFiltered && (signal.trapDirection != nil || isChopDemoted) {
+                step1HandledTrapBarKeys.insert("\(signal.symbol)|\(signal.timeframe.rawValue)|\(Int(step1SignalBarTs))|\(signal.direction.rawValue)")
+            }
+
             // Dual-layer recency gate for trapAlert TradeSignals too
             if section == .trapAlerts {
-                let signalBarTs = signal.recentCandles.last?.openTimeEpochSeconds
-                    ?? max(0, signal.barCloseEpochSeconds - signal.timeframe.seconds)
                 if let latestClosed = candlesBySymbol[signal.symbol]?.last(where: \.isClosed),
-                   (latestClosed.openTimeEpochSeconds - signalBarTs) > signal.timeframe.seconds {
+                   (latestClosed.openTimeEpochSeconds - step1SignalBarTs) > signal.timeframe.seconds {
                     recordSuppressed(
                         symbol: signal.symbol,
                         timeframe: signal.timeframe,
@@ -351,7 +358,7 @@ public final class SignalJournalCoordinator {
                     )
                     continue
                 }
-                if (now - signalBarTs) > (2.0 * signal.timeframe.seconds) {
+                if (now - step1SignalBarTs) > (2.0 * signal.timeframe.seconds) {
                     recordSuppressed(
                         symbol: signal.symbol,
                         timeframe: signal.timeframe,
@@ -390,11 +397,30 @@ public final class SignalJournalCoordinator {
                 continue
             }
 
-            let candidate = Self.freezeMacroAndNewsContext(
+            var candidate = Self.freezeMacroAndNewsContext(
                 for: rawCandidate,
                 calendarEvents: calendarEvents,
                 breakingNews: breakingNews
             )
+
+            // Preserve canonical trapKey on Step-1 weak/chop-demoted trap signals (and persisted forensics)
+            // so Step 2 never resurrects or double-logs them into `.trapAlerts` in this or subsequent scans.
+            if candidate.trapKey == nil,
+               section == .weakAndFiltered,
+               let td = signal.trapDirection {
+                let triggerEpoch: TimeInterval = signal.overlays.traps
+                    .last(where: { $0.direction == td && $0.isActionable })?.triggerEpochSeconds
+                    ?? signal.barCloseEpochSeconds
+                let derivedTrapKey = "\(signal.symbol)|\(signal.timeframe.rawValue)|\(td.rawValue)|\(Int(triggerEpoch))"
+                candidate.trapKey = derivedTrapKey
+                var payload = candidate.resolvedForensicsPayload()
+                payload.trapKey = derivedTrapKey
+                candidate.forensics = payload
+            }
+
+            if section == .weakAndFiltered && (signal.trapDirection != nil || isChopDemoted) {
+                step1HandledTrapBarKeys.insert("\(candidate.symbol)|\(candidate.timeframe.rawValue)|\(Int(candidate.signalBarTimestamp))|\(candidate.direction.rawValue)")
+            }
 
             if let dupReason = duplicateReason(for: candidate) {
                 recordSuppressed(
@@ -457,12 +483,38 @@ public final class SignalJournalCoordinator {
                 continue
             }
 
-            // Prevent double-logging a trap already captured in Step 1 (.trapAlerts or trap-origin .weakAndFiltered) on the same bar
-            let alreadyCapturedSameBar = working.contains { existing in
-                existing.symbol == trap.symbol &&
-                existing.timeframe == timeframe &&
-                abs(existing.signalBarTimestamp - signalBarTs) < 1.0 &&
-                (existing.section == .trapAlerts || (existing.section == .weakAndFiltered && existing.trapKey != nil))
+            // Prevent double-logging or resurrecting a trap already handled in Step 1
+            // (.trapAlerts, weak-filtered trap with trapKey, or chop-demoted signal on the same bar & direction).
+            let candidateTrapKey = "\(trap.symbol)|\(timeframe.rawValue)|\(trap.direction.rawValue)|\(Int(trap.triggerEpochSeconds))"
+            let step1Key = "\(trap.symbol)|\(timeframe.rawValue)|\(Int(signalBarTs))|\(dir.rawValue)"
+            let alreadyCapturedSameBar = step1HandledTrapBarKeys.contains(step1Key) || working.contains { existing in
+                guard existing.symbol == trap.symbol,
+                      existing.timeframe == timeframe
+                else { return false }
+                let existingTrapKey = existing.trapKey ?? existing.forensics?.trapKey
+                if let existingTrapKey, existingTrapKey == candidateTrapKey {
+                    return true
+                }
+                let sameBar = abs(existing.signalBarTimestamp - signalBarTs) < 1.0
+                guard sameBar else { return false }
+                if existing.section == .trapAlerts {
+                    return true
+                }
+                if existing.section == .weakAndFiltered && existing.direction == dir {
+                    if existingTrapKey != nil {
+                        return true
+                    }
+                    if let filterReason = existing.filterReason,
+                       filterReason.hasPrefix("Direction conflict chop") {
+                        return true
+                    }
+                    if let forensics = existing.forensics,
+                       forensics.rejectionDetails.contains(where: { $0.hasPrefix("Direction conflict chop") })
+                        || forensics.suppressedReasons.contains(where: { $0.hasPrefix("Direction conflict chop") }) {
+                        return true
+                    }
+                }
+                return false
             }
             if alreadyCapturedSameBar {
                 recordSuppressed(
@@ -655,7 +707,7 @@ public final class SignalJournalCoordinator {
         if current.isLookaheadQuarantined { return false }
         if !current.status.isOpen { return false }
         if current.isWinLocked && !candidate.isWinLocked { return false }
-        if current.isWinLocked && candidate.status == .loss { return false }
+        if current.isWinLocked && (candidate.status == .loss || candidate.status == .expired) { return false }
         let curRank = lifecycleRank(current.status)
         let candRank = lifecycleRank(candidate.status)
         if candRank < curRank { return false }

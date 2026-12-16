@@ -49,14 +49,18 @@ FORBIDDEN_PROJECT_YML_PATTERNS = (
     (re.compile(r"\bDGCharts\b|\bChartsOrg\b"), "deleted DGCharts dependency"),
     (re.compile(r"\bCandleKit\b"), "deleted CandleKit dependency"),
     (re.compile(r"\bLightweightCharts\b"), "deleted LightweightCharts dependency"),
+    (re.compile(r"\bSwiftTradingView\b"), "deleted external SwiftTradingView dependency"),
     (re.compile(r"globe_continents_dots\.png|globe_emissive_glow\.png"), "deleted 3D globe PNG texture"),
     (re.compile(r"generate_globe_textures\.py"), "deleted 3D globe texture generator"),
 )
 
 FORBIDDEN_REPO_ASSETS = (
     "scripts/generate_globe_textures.py",
+    "Confluence/Resources/Textures/globe_continents_dots.png",
+    "Confluence/Resources/Textures/globe_emissive_glow.png",
     "Confluence/Resources/globe_continents_dots.png",
     "Confluence/Resources/globe_emissive_glow.png",
+    "Confluence/UI/Components/HolographicSentimentGlobeView.swift",
 )
 
 SECRET_TOKEN_REGEX = re.compile(

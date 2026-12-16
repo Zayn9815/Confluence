@@ -273,8 +273,9 @@ public final class MarketScannerCoordinator {
                 guard let self else { return }
                 let liveMap = self.currentLivePricesMap()
                 var candlesByTF = await self.marketDataCache.allCandlesByTimeframe()
-                if !self.cachedClosedCandlesBySymbol.isEmpty {
-                    candlesByTF[self.settings.payload.entryTimeframe] = self.cachedClosedCandlesBySymbol
+                let entryTF = self.settings.payload.entryTimeframe
+                for (sym, bars) in self.cachedClosedCandlesBySymbol where !bars.isEmpty {
+                    candlesByTF[entryTF, default: [:]][sym] = bars
                 }
                 for (tf, barsMap) in candlesByTF {
                     await self.journalCoordinator.reconcileClosedCandles(candlesBySymbol: barsMap, candlesTimeframe: tf, livePrices: liveMap)
@@ -342,8 +343,9 @@ public final class MarketScannerCoordinator {
         guard let reservedGen = reserveScanGeneration(forceRestart: true) else { return }
         backgroundScheduler.markManualScanStarted()
         activeScanTask = Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, !Task.isCancelled, reservedGen == self.scanGeneration else { return }
             await self.marketDataCache.clearAllCandles()
+            guard !Task.isCancelled, reservedGen == self.scanGeneration else { return }
             _ = await self.runScanAndReportSuccess(isBackground: false, reservedGeneration: reservedGen)
         }
     }
@@ -535,7 +537,13 @@ public final class MarketScannerCoordinator {
                     guard let self else { return false }
                     return await self.runScanAndReportSuccess(isBackground: true, reservedGeneration: reserved)
                 }
-                self.activeScanTask = Task { _ = await bgTask.value }
+                self.activeScanTask = Task {
+                    await withTaskCancellationHandler {
+                        _ = await bgTask.value
+                    } onCancel: {
+                        bgTask.cancel()
+                    }
+                }
                 return await withTaskCancellationHandler { await bgTask.value } onCancel: { bgTask.cancel() }
             },
             onScheduleNext: { [weak self] in self?.scheduleNextBackgroundRefresh() }

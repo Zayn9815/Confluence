@@ -12,11 +12,14 @@ import SignalEngine
 public final class BackgroundScanScheduler {
     public static let backgroundTaskIdentifier = "com.bilal.confluence.refresh"
     public static let manualScanDebounceSeconds: TimeInterval = 5.0
+    public static let failedAutoScanBaseBackoffSeconds: TimeInterval = 120.0
 
     public var lastScanDate: Date?
     public var nextScheduledScanEpochSeconds: TimeInterval?
 
     @ObservationIgnored private var lastManualScanStartedAt: Date?
+    @ObservationIgnored private var lastAutoAttemptDate: Date?
+    @ObservationIgnored private var consecutiveFailedAutoAttempts: Int = 0
     @ObservationIgnored private var autoScanTask: Task<Void, Never>?
 
     public init() {}
@@ -34,9 +37,60 @@ public final class BackgroundScanScheduler {
     }
 
     /// Updates `lastScanDate` strictly when a scan finishes cleanly (not offline, cancelled,
-    /// zero-strategies, or 100% failed) so scan-on-open and schedule countdowns remain honest.
+    /// zero-strategies, or 100% failed) so scan-on-open and schedule countdowns remain honest,
+    /// and resets auto-scan failure backoff state.
     public func recordCleanScanCompletion(at date: Date = Date()) {
         lastScanDate = date
+        lastAutoAttemptDate = nil
+        consecutiveFailedAutoAttempts = 0
+    }
+
+    /// Records an auto-scan attempt timestamp without mutating clean-only `lastScanDate`
+    /// so offline, 0-strategy, or 429/503 failures back off cleanly instead of spinning every 15s.
+    public func recordAutoScanAttempt(at date: Date = Date()) {
+        lastAutoAttemptDate = date
+        consecutiveFailedAutoAttempts += 1
+    }
+
+    /// Computes the next auto-scan epoch anchoring on clean `lastScanDate` when healthy,
+    /// or bounded exponential failure backoff (120s -> 240s -> 480s -> ... capped at configured interval)
+    /// when auto-scan attempts fail without completing cleanly.
+    internal func nextAutoScanEpochSeconds(
+        configuredMinutes: Int,
+        isLowPowerMode: Bool,
+        nowEpochSeconds: TimeInterval
+    ) -> TimeInterval? {
+        let effectiveMinutes = ScanSchedulePolicy.effectiveIntervalMinutes(
+            configuredMinutes: configuredMinutes,
+            isLowPowerMode: isLowPowerMode
+        )
+        guard effectiveMinutes > 0 else { return nil }
+        let intervalSeconds = TimeInterval(effectiveMinutes * 60)
+
+        let cleanNext = ScanSchedulePolicy.nextScanEpochSeconds(
+            lastScanEpochSeconds: lastScanDate?.timeIntervalSince1970,
+            configuredMinutes: configuredMinutes,
+            isLowPowerMode: isLowPowerMode,
+            nowEpochSeconds: nowEpochSeconds
+        )
+
+        if let attemptAt = lastAutoAttemptDate {
+            let attemptEpoch = attemptAt.timeIntervalSince1970
+            let cleanEpoch = lastScanDate?.timeIntervalSince1970 ?? -.infinity
+            if attemptEpoch >= cleanEpoch {
+                let failureStep = max(1, consecutiveFailedAutoAttempts) - 1
+                let backoffSeconds = min(
+                    intervalSeconds,
+                    Self.failedAutoScanBaseBackoffSeconds * pow(2.0, Double(min(failureStep, 8)))
+                )
+                let backoffNext = max(nowEpochSeconds, attemptEpoch + backoffSeconds)
+                if let cleanNext {
+                    return max(cleanNext, backoffNext)
+                }
+                return backoffNext
+            }
+        }
+        return cleanNext
     }
 
     public func scanOnOpenIfDue(
@@ -71,8 +125,7 @@ public final class BackgroundScanScheduler {
             return
         }
         let now = Date().timeIntervalSince1970
-        nextScheduledScanEpochSeconds = ScanSchedulePolicy.nextScanEpochSeconds(
-            lastScanEpochSeconds: lastScanDate?.timeIntervalSince1970,
+        nextScheduledScanEpochSeconds = nextAutoScanEpochSeconds(
             configuredMinutes: initialMinutes,
             isLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
             nowEpochSeconds: now
@@ -89,28 +142,29 @@ public final class BackgroundScanScheduler {
                     self.nextScheduledScanEpochSeconds = nil
                     return
                 }
-                let nextEpoch = ScanSchedulePolicy.nextScanEpochSeconds(
-                    lastScanEpochSeconds: self.lastScanDate?.timeIntervalSince1970,
+                let currentNow = Date().timeIntervalSince1970
+                let nextEpoch = self.nextAutoScanEpochSeconds(
                     configuredMinutes: cfgMin,
                     isLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
-                    nowEpochSeconds: Date().timeIntervalSince1970
+                    nowEpochSeconds: currentNow
                 )
                 self.nextScheduledScanEpochSeconds = nextEpoch
-                let sleepSec = max(15.0, (nextEpoch ?? (Date().timeIntervalSince1970 + Double(minutes * 60))) - Date().timeIntervalSince1970)
+                let sleepSec = max(15.0, (nextEpoch ?? (currentNow + Double(minutes * 60))) - currentNow)
                 try? await Task.sleep(for: .seconds(sleepSec))
                 if Task.isCancelled { return }
                 // Re-check schedule after waking in case a manual scan ran during sleep
-                let recheckEpoch = ScanSchedulePolicy.nextScanEpochSeconds(
-                    lastScanEpochSeconds: self.lastScanDate?.timeIntervalSince1970,
+                let wakeNow = Date().timeIntervalSince1970
+                let recheckEpoch = self.nextAutoScanEpochSeconds(
                     configuredMinutes: configuredMinutes(),
                     isLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
-                    nowEpochSeconds: Date().timeIntervalSince1970
+                    nowEpochSeconds: wakeNow
                 )
-                if let recheckEpoch, recheckEpoch > Date().timeIntervalSince1970 + 5.0 {
+                if let recheckEpoch, recheckEpoch > wakeNow + 5.0 {
                     self.nextScheduledScanEpochSeconds = recheckEpoch
                     continue
                 }
                 if !isScanning() {
+                    self.recordAutoScanAttempt(at: Date())
                     await onRunScan()
                 }
             }

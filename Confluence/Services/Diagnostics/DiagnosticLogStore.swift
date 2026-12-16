@@ -13,15 +13,15 @@ public enum SecretRedactor {
         let rawPatterns: [(String, String)] = [
             // 1. JSON string key-value pairs (runs before header rules so JSON quotes terminate cleanly)
             (#"(?i)("(?:x-goog-api-key|x-finnhub-token|x-api-key|x-mbx-apikey|api_key|apikey|authorization|proxy-authorization|token|access_token|refresh_token|client_secret|cookie|set-cookie|secret|password|sessionid|sessionid_sign)"\s*:\s*")(?:[^"\\]|\\.)+(")"#, "$1[REDACTED]$2"),
-            // 2. Full Cookie / Set-Cookie header lines (consumes all semicolon-delimited cookies to EOL/quote)
-            (#"(?i)(^|[\r\n\s(\[{])((?:set-)?cookie)\s*:\s*[^\r\n"]+"#, "$1$2: [REDACTED]"),
+            // 2. Full Cookie / Set-Cookie header lines (JSON-escape aware so escaped quotes never corrupt JSON or leak secrets)
+            (#"(?i)(^|[\r\n\s(\[{,"'])((?:set-)?cookie)\s*:\s*(?:\\.|[^\\"\r\n])+"#, "$1$2: [REDACTED]"),
             // 3. Space-delimited Bearer tokens & API keys (MUST precede generic KV `auth=` so `auth=Bearer <jwt>` scrubs the token too)
             (#"(?i)\bbearer\s+[A-Za-z0-9\-_\.=+/]+"#, "Bearer [REDACTED]"),
             (#"(?i)\bapikey\s+[A-Za-z0-9\-_\.=]{8,}"#, "apikey [REDACTED]"),
-            // 4. Word/delimiter-bounded query/kv pairs (preserves benign identifiers like profileKey= and trapKey=)
-            (#"(?i)(^|[?&\s;,(\[{])(apikey|api_key|token|key|secret|password|auth|sessionid|sessionid_sign|tv_ecuid|device_t)\s*=\s*[^&\s"'`\\;,)\]]+"#, "$1$2=[REDACTED]"),
-            // 5. Sensitive HTTP headers (including Proxy-Authorization)
-            (#"(?i)(^|[\r\n\s(\[{,])(x-goog-api-key|x-finnhub-token|x-api-key|x-mbx-apikey|authorization|proxy-authorization)\s*:\s*[^\r\n,;"{}\[\]\\]+"#, "$1$2: [REDACTED]"),
+            // 4. Word/delimiter-bounded query/kv pairs (preserves benign identifiers like profileKey=, trapKey=, and semanticKey=)
+            (#"(?i)(^|[?&\s;,(\[{"'])(apikey|api_key|api-key|x-goog-api-key|x-api-key|x-finnhub-token|token|access_token|refresh_token|id_token|client_secret|key|secret|password|auth|sessionid|sessionid_sign|tv_ecuid|device_t)\s*=\s*[^&\s"'`\\;,)\]}]+"#, "$1$2=[REDACTED]"),
+            // 5. Sensitive HTTP headers (including Proxy-Authorization and quoted/JSON-value-leading headers)
+            (#"(?i)(^|[\r\n\s(\[{,"'])(x-goog-api-key|x-finnhub-token|x-api-key|x-mbx-apikey|authorization|proxy-authorization)\s*:\s*[^\r\n,;"{}\[\]\\']+"#, "$1$2: [REDACTED]"),
             // 6. Known provider secret prefixes
             (#"AIza[0-9A-Za-z\-_]{20,}"#, "[REDACTED_GEMINI_KEY]"),
             (#"sk-or-[A-Za-z0-9\-_]{16,}"#, "[REDACTED_OPENROUTER_KEY]"),

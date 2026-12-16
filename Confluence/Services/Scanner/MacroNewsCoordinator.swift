@@ -1,4 +1,5 @@
 import Foundation
+import os
 import SignalEngine
 
 public struct MacroNewsRefreshResult: Sendable {
@@ -29,6 +30,21 @@ public actor MacroNewsCoordinator {
     public static let refreshTTLSeconds: TimeInterval = 900.0
     public static let positioningCacheTTLSeconds: TimeInterval = 900.0
 
+    private struct CalendarFetchOutput: Sendable {
+        let events: [EconomicEvent]
+        let clusters: [MacroClusterImpulse]
+        let sourceLabel: String
+        let healthy: Bool
+        let latencyMs: Double
+    }
+
+    private struct NewsFetchOutput: Sendable {
+        let items: [BreakingNewsItem]
+        let fearGreed: FearGreedSnapshot?
+        let healthy: Bool
+        let latencyMs: Double
+    }
+
     private let http: URLSessionHTTPClient
     private let calendarService: EconomicCalendarService
     private let newsService: BreakingNewsService
@@ -44,6 +60,8 @@ public actor MacroNewsCoordinator {
     private var lastRefreshAt: Date?
     private var refreshGeneration: UInt64 = 0
     private var activeRefreshTask: Task<MacroNewsRefreshResult?, Never>?
+    private var activeRefreshToken: UInt64 = 0
+    private var undeliveredResult: (generation: UInt64, result: MacroNewsRefreshResult)?
     private var cachedPositioningBySymbol: [String: CachedPositioningSnapshot] = [:]
 
     public init(
@@ -79,7 +97,7 @@ public actor MacroNewsCoordinator {
     /// - Parameter maxWaitSeconds:
     ///   - `nil`: await the refresh in full.
     ///   - `<= 0`: start refresh if stale and return `nil` immediately (caller may observe via `awaitActiveRefresh()`).
-    ///   - `> 0`: wait up to `maxWaitSeconds` for completion before returning `nil` while refresh finishes in background.
+    ///   - `> 0`: wait up to `maxWaitSeconds` for completion before returning `nil` promptly while refresh finishes in background.
     public func refreshIfStale(
         calendarEnabled: Bool,
         breakingNewsEnabled: Bool,
@@ -104,6 +122,8 @@ public actor MacroNewsCoordinator {
         if activeRefreshTask == nil || force {
             refreshGeneration &+= 1
             let token = refreshGeneration
+            activeRefreshToken = token
+            undeliveredResult = nil
             activeRefreshTask?.cancel()
 
             let calSvc = self.calendarService
@@ -111,114 +131,213 @@ public actor MacroNewsCoordinator {
 
             let task = Task<MacroNewsRefreshResult?, Never> { [weak self] in
                 guard !Task.isCancelled else {
-                    await self?.completeRefreshTask(token: token, succeeded: false)
+                    await self?.completeRefreshTask(token: token, succeeded: false, result: nil)
                     return nil
                 }
 
-                let finnhubKey = await KeychainStore.shared.read(.finnhubAPIKey)
+                async let calFuture = Self.fetchCalendarSnapshotIfEnabled(calendarEnabled, using: calSvc)
+                async let newsFuture = Self.fetchNewsSnapshotIfEnabled(breakingNewsEnabled, using: newsSvc)
 
-                var calEvents: [EconomicEvent]?
-                var calClusters: [MacroClusterImpulse]?
-                var calSource: String?
-                var calHealthy: Bool?
-                var calLatency: Double?
-                var didAnyFeedSucceed = false
+                let calData = await calFuture
+                let newsData = await newsFuture
 
-                if calendarEnabled {
-                    let calStart = Date()
-                    let calResult = await calSvc.fetchCalendarEvents(minimumImportance: .medium)
-                    let calMs = Date().timeIntervalSince(calStart) * 1000.0
-                    guard !Task.isCancelled else {
-                        await self?.completeRefreshTask(token: token, succeeded: false)
-                        return nil
-                    }
-                    let nowEpoch = Date().timeIntervalSince1970
-                    calEvents = calResult.events
-                    calClusters = MacroSurpriseEngine.buildClusters(events: calResult.events, nowEpochSeconds: nowEpoch)
-                    calSource = calResult.sourceLabel
-                    calHealthy = !calResult.events.isEmpty
-                    calLatency = calMs
-                    if !calResult.events.isEmpty {
-                        didAnyFeedSucceed = true
-                    }
+                guard !Task.isCancelled else {
+                    await self?.completeRefreshTask(token: token, succeeded: false, result: nil)
+                    return nil
                 }
 
-                var newsItems: [BreakingNewsItem]?
-                var fgSnap: FearGreedSnapshot?
-                var newsHealthy: Bool?
-                var newsLatency: Double?
-
-                if breakingNewsEnabled {
-                    let newsStart = Date()
-                    let newsRes = await newsSvc.fetchNewsAndSentiment(finnhubAPIKey: finnhubKey)
-                    let newsMs = Date().timeIntervalSince(newsStart) * 1000.0
-                    guard !Task.isCancelled else {
-                        await self?.completeRefreshTask(token: token, succeeded: false)
-                        return nil
-                    }
-                    newsItems = newsRes.items
-                    fgSnap = newsRes.fearGreed
-                    newsHealthy = !newsRes.items.isEmpty
-                    newsLatency = newsMs
-                    if !newsRes.items.isEmpty || newsRes.fearGreed != nil {
-                        didAnyFeedSucceed = true
-                    }
-                }
+                let didAnyFeedSucceed = (calData?.healthy == true)
+                    || (newsData?.healthy == true)
+                    || (newsData?.fearGreed != nil)
 
                 let completedAt = Date()
-                await self?.completeRefreshTask(token: token, succeeded: didAnyFeedSucceed)
-
-                return MacroNewsRefreshResult(
-                    calendarEvents: calEvents,
-                    calendarClusters: calClusters,
-                    calendarSourceLabel: calSource,
-                    calendarHealthy: calHealthy,
-                    calendarLatencyMs: calLatency,
-                    breakingNews: newsItems,
-                    fearGreed: fgSnap,
-                    newsHealthy: newsHealthy,
-                    newsLatencyMs: newsLatency,
+                let result = MacroNewsRefreshResult(
+                    calendarEvents: calData?.events,
+                    calendarClusters: calData?.clusters,
+                    calendarSourceLabel: calData?.sourceLabel,
+                    calendarHealthy: calData?.healthy,
+                    calendarLatencyMs: calData?.latencyMs,
+                    breakingNews: newsData?.items,
+                    fearGreed: newsData?.fearGreed,
+                    newsHealthy: newsData?.healthy,
+                    newsLatencyMs: newsData?.latencyMs,
                     refreshedAt: completedAt
                 )
+                await self?.completeRefreshTask(token: token, succeeded: didAnyFeedSucceed, result: result)
+                return result
             }
             activeRefreshTask = task
         }
 
         guard let task = activeRefreshTask else { return nil }
+        let token = activeRefreshToken
 
         guard let limit = maxWaitSeconds else {
-            return await task.value
+            let result = await task.value
+            if result != nil && undeliveredResult?.generation == token {
+                undeliveredResult = nil
+            }
+            return result
         }
         guard limit > 0 else {
             return nil
         }
 
-        return await withTaskGroup(of: MacroNewsRefreshResult?.self) { group in
-            group.addTask {
-                await task.value
-            }
-            group.addTask {
-                try? await Task.sleep(for: .seconds(limit))
-                return nil
-            }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
+        let result = await Self.waitForTask(task, timeoutSeconds: limit)
+        if result != nil && undeliveredResult?.generation == token {
+            undeliveredResult = nil
         }
+        return result
     }
 
-    /// Awaits any currently running background macro/news refresh so callers that returned early
-    /// on a foreground timeout can still apply the finished snapshot on `@MainActor`.
+    /// Awaits any currently running background macro/news refresh — or atomically consumes a completed
+    /// `undeliveredResult` that finished after a timeout or before the observer task hopped onto this actor.
     public func awaitActiveRefresh() async -> MacroNewsRefreshResult? {
-        guard let task = activeRefreshTask else { return nil }
-        return await task.value
+        if let task = activeRefreshTask {
+            let token = activeRefreshToken
+            let result = await task.value
+            if result != nil && undeliveredResult?.generation == token {
+                undeliveredResult = nil
+            }
+            if let result {
+                return result
+            }
+        }
+        if let pending = undeliveredResult {
+            undeliveredResult = nil
+            return pending.result
+        }
+        return nil
     }
 
-    private func completeRefreshTask(token: UInt64, succeeded: Bool) {
+    private func completeRefreshTask(token: UInt64, succeeded: Bool, result: MacroNewsRefreshResult?) {
         guard refreshGeneration == token else { return }
         activeRefreshTask = nil
         if succeeded {
             lastRefreshAt = Date()
+        }
+        if let result {
+            undeliveredResult = (generation: token, result: result)
+        }
+    }
+
+    private nonisolated static func fetchCalendarSnapshotIfEnabled(
+        _ enabled: Bool,
+        using service: EconomicCalendarService
+    ) async -> CalendarFetchOutput? {
+        guard enabled else { return nil }
+        let calStart = Date()
+        let calResult = await service.fetchCalendarEvents(minimumImportance: .medium)
+        let calMs = Date().timeIntervalSince(calStart) * 1000.0
+        let nowEpoch = Date().timeIntervalSince1970
+        let clusters = MacroSurpriseEngine.buildClusters(events: calResult.events, nowEpochSeconds: nowEpoch)
+        return CalendarFetchOutput(
+            events: calResult.events,
+            clusters: clusters,
+            sourceLabel: calResult.sourceLabel,
+            healthy: !calResult.events.isEmpty,
+            latencyMs: calMs
+        )
+    }
+
+    private nonisolated static func fetchNewsSnapshotIfEnabled(
+        _ enabled: Bool,
+        using service: BreakingNewsService
+    ) async -> NewsFetchOutput? {
+        guard enabled else { return nil }
+        let finnhubKey = await KeychainStore.shared.read(.finnhubAPIKey)
+        let newsStart = Date()
+        let newsRes = await service.fetchNewsAndSentiment(finnhubAPIKey: finnhubKey)
+        let newsMs = Date().timeIntervalSince(newsStart) * 1000.0
+        return NewsFetchOutput(
+            items: newsRes.items,
+            fearGreed: newsRes.fearGreed,
+            healthy: !newsRes.items.isEmpty,
+            latencyMs: newsMs
+        )
+    }
+
+    /// True non-blocking bounded waiter: returns `nil` immediately on timeout or parent cancellation
+    /// without waiting for the shared unstructured background `task` to finish, while guaranteeing
+    /// exact single-resume continuation safety under `OSAllocatedUnfairLock`.
+    private nonisolated static func waitForTask(
+        _ task: Task<MacroNewsRefreshResult?, Never>,
+        timeoutSeconds: TimeInterval
+    ) async -> MacroNewsRefreshResult? {
+        struct WaitState: Sendable {
+            var continuation: CheckedContinuation<MacroNewsRefreshResult?, Never>?
+            var completed: Bool = false
+            var hasEarlyResult: Bool = false
+            var earlyResult: MacroNewsRefreshResult? = nil
+            var timerTask: Task<Void, Never>?
+        }
+        struct WaitActions: Sendable {
+            let continuation: CheckedContinuation<MacroNewsRefreshResult?, Never>?
+            let timerTask: Task<Void, Never>?
+        }
+        enum ImmediateOutcome: Sendable {
+            case pending
+            case ready(MacroNewsRefreshResult?)
+        }
+
+        let state = OSAllocatedUnfairLock<WaitState>(initialState: WaitState())
+
+        @Sendable func finishOnce(_ value: MacroNewsRefreshResult?) {
+            let actions: WaitActions = state.withLock { s in
+                guard !s.completed else { return WaitActions(continuation: nil, timerTask: nil) }
+                s.completed = true
+                let cont = s.continuation
+                s.continuation = nil
+                let timer = s.timerTask
+                s.timerTask = nil
+                if cont == nil {
+                    s.hasEarlyResult = true
+                    s.earlyResult = value
+                }
+                return WaitActions(continuation: cont, timerTask: timer)
+            }
+            actions.timerTask?.cancel()
+            actions.continuation?.resume(returning: value)
+        }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<MacroNewsRefreshResult?, Never>) in
+                let outcome: ImmediateOutcome = state.withLock { s in
+                    if s.completed {
+                        let res = s.hasEarlyResult ? s.earlyResult : nil
+                        s.hasEarlyResult = false
+                        s.earlyResult = nil
+                        return .ready(res)
+                    }
+                    s.continuation = continuation
+                    return .pending
+                }
+                if case .ready(let immediate) = outcome {
+                    continuation.resume(returning: immediate)
+                    return
+                }
+
+                let timer = Task<Void, Never> {
+                    try? await Task.sleep(for: .seconds(timeoutSeconds))
+                    finishOnce(nil)
+                }
+                let alreadyCompleted = state.withLock { s -> Bool in
+                    if s.completed { return true }
+                    s.timerTask = timer
+                    return false
+                }
+                if alreadyCompleted {
+                    timer.cancel()
+                    return
+                }
+
+                Task<Void, Never> {
+                    let value = await task.value
+                    finishOnce(value)
+                }
+            }
+        } onCancel: {
+            finishOnce(nil)
         }
     }
 

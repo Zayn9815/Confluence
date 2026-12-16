@@ -72,6 +72,8 @@ public final class ConfluenceDataStore {
     private let syncDecoder = JSONDecoder()
     private let sharedTelemetry = OSAllocatedUnfairLock<PersistenceTelemetry>(initialState: PersistenceTelemetry())
     private let diagnosticClearEpochBox = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    private let syncWriteGenerationBox = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    private let diagnosticCommitLock = NSLock()
 
     public private(set) var didQuarantineCorruptStore: Bool = false
     public private(set) var didVerifyOutcomeBackfill: Bool = false
@@ -281,7 +283,7 @@ public final class ConfluenceDataStore {
         var op = PersistenceTelemetry()
         let result = body(ctx, &op)
         recordSyncTelemetry(op)
-        cachedBackgroundActorTask = nil
+        syncWriteGenerationBox.withLock { $0 &+= 1 }
         return result
     }
 
@@ -306,7 +308,7 @@ public final class ConfluenceDataStore {
 
     private static func quarantineStoreFiles(at storeURL: URL) {
         let fm = FileManager.default
-        let stamp = Int(Date().timeIntervalSince1970)
+        let stamp = "\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(8))"
         for suffix in ["", "-wal", "-shm"] {
             let src = URL(fileURLWithPath: storeURL.path + suffix)
             if fm.fileExists(atPath: src.path) {
@@ -318,7 +320,7 @@ public final class ConfluenceDataStore {
 
     // MARK: - Background @ModelActor Host & Telemetry
 
-    /// Returns the lazily-initialized background-queue `@ModelActor` bound off `@MainActor`.
+    /// Returns the lazily-initialized single long-lived background-queue `@ModelActor` bound off `@MainActor`.
     public func persistenceActor() async -> ConfluencePersistenceActor {
         if let task = cachedBackgroundActorTask {
             return await task.value
@@ -327,12 +329,16 @@ public final class ConfluenceDataStore {
         let verifiedBackfill = self.didVerifyOutcomeBackfill
         let epochBox = self.diagnosticClearEpochBox
         let telemetryBox = self.sharedTelemetry
+        let syncGenBox = self.syncWriteGenerationBox
+        let commitLock = self.diagnosticCommitLock
         let task = Task {
             await ConfluencePersistenceActor.makeHostedBackground(
                 container: container,
                 didVerifyOutcomeBackfill: verifiedBackfill,
                 clearEpochBox: epochBox,
-                telemetryBox: telemetryBox
+                telemetryBox: telemetryBox,
+                syncWriteGenerationBox: syncGenBox,
+                diagnosticCommitLock: commitLock
             )
         }
         cachedBackgroundActorTask = task
@@ -768,8 +774,14 @@ public final class ConfluenceDataStore {
         if combined.count > Self.maxStoredLogs {
             combined = Array(combined.suffix(Self.maxStoredLogs))
         }
+        let commitLock = self.diagnosticCommitLock
         _ = withSyncWrite { ctx, telemetry in
-            ConfluencePersistenceOperations.appendDiagnosticLogs(combined, in: ctx, telemetry: &telemetry)
+            ConfluencePersistenceOperations.appendDiagnosticLogs(
+                combined,
+                in: ctx,
+                telemetry: &telemetry,
+                commitLock: commitLock
+            )
         }
     }
 
@@ -780,8 +792,14 @@ public final class ConfluenceDataStore {
         guard !pendingDiagnosticLogs.isEmpty else { return }
         let batch = pendingDiagnosticLogs
         pendingDiagnosticLogs.removeAll(keepingCapacity: true)
+        let commitLock = self.diagnosticCommitLock
         _ = withSyncWrite { ctx, telemetry in
-            ConfluencePersistenceOperations.appendDiagnosticLogs(batch, in: ctx, telemetry: &telemetry)
+            ConfluencePersistenceOperations.appendDiagnosticLogs(
+                batch,
+                in: ctx,
+                telemetry: &telemetry,
+                commitLock: commitLock
+            )
         }
     }
 
@@ -830,9 +848,11 @@ public final class ConfluenceDataStore {
         diagnosticFlushTimerTask = nil
         pendingDiagnosticLogs.removeAll(keepingCapacity: false)
         inFlightDiagnosticBatch = nil
-        _ = bumpDiagnosticClearEpoch()
-        _ = withSyncWrite { ctx, telemetry in
-            ConfluencePersistenceOperations.clearDiagnosticLogs(in: ctx, telemetry: &telemetry)
+        diagnosticCommitLock.withLock {
+            _ = bumpDiagnosticClearEpoch()
+            _ = withSyncWrite { ctx, telemetry in
+                ConfluencePersistenceOperations.clearDiagnosticLogs(in: ctx, telemetry: &telemetry)
+            }
         }
     }
 
@@ -843,6 +863,9 @@ public final class ConfluenceDataStore {
         pendingDiagnosticLogs.removeAll(keepingCapacity: false)
         inFlightDiagnosticBatch = nil
         let newEpoch = bumpDiagnosticClearEpoch()
+        if let inFlight = activeDiagnosticFlushTask {
+            await inFlight.value
+        }
         let actor = await persistenceActor()
         return await actor.clearDiagnosticLogs(newEpoch: newEpoch)
     }
@@ -1219,7 +1242,20 @@ public final class ConfluenceDataStore {
             diagnosticFlushTimerTask = nil
             pendingDiagnosticLogs.removeAll(keepingCapacity: false)
             inFlightDiagnosticBatch = nil
-            _ = bumpDiagnosticClearEpoch()
+            return diagnosticCommitLock.withLock {
+                _ = bumpDiagnosticClearEpoch()
+                return withSyncWrite { ctx, telemetry in
+                    ConfluencePersistenceOperations.restoreBackupArchive(
+                        archive,
+                        mode: mode,
+                        in: ctx,
+                        encoder: syncEncoder,
+                        decoder: syncDecoder,
+                        skipLegacySignalScan: didVerifyOutcomeBackfill,
+                        telemetry: &telemetry
+                    )
+                }
+            }
         }
         return withSyncWrite { ctx, telemetry in
             ConfluencePersistenceOperations.restoreBackupArchive(
@@ -1244,6 +1280,9 @@ public final class ConfluenceDataStore {
             pendingDiagnosticLogs.removeAll(keepingCapacity: false)
             inFlightDiagnosticBatch = nil
             _ = bumpDiagnosticClearEpoch()
+            if let inFlight = activeDiagnosticFlushTask {
+                await inFlight.value
+            }
         }
         let actor = await persistenceActor()
         return await actor.restoreBackupArchive(archive, mode: mode)
@@ -1254,9 +1293,11 @@ public final class ConfluenceDataStore {
         diagnosticFlushTimerTask = nil
         pendingDiagnosticLogs.removeAll(keepingCapacity: false)
         inFlightDiagnosticBatch = nil
-        _ = bumpDiagnosticClearEpoch()
-        _ = withSyncWrite { ctx, telemetry in
-            ConfluencePersistenceOperations.resetCalibrationAndHistory(in: ctx, telemetry: &telemetry)
+        diagnosticCommitLock.withLock {
+            _ = bumpDiagnosticClearEpoch()
+            _ = withSyncWrite { ctx, telemetry in
+                ConfluencePersistenceOperations.resetCalibrationAndHistory(in: ctx, telemetry: &telemetry)
+            }
         }
     }
 
@@ -1267,6 +1308,9 @@ public final class ConfluenceDataStore {
         pendingDiagnosticLogs.removeAll(keepingCapacity: false)
         inFlightDiagnosticBatch = nil
         _ = bumpDiagnosticClearEpoch()
+        if let inFlight = activeDiagnosticFlushTask {
+            await inFlight.value
+        }
         let actor = await persistenceActor()
         return await actor.resetCalibrationAndHistory()
     }
