@@ -504,15 +504,15 @@ public enum NewsTradeAnalyzer {
                     requiredConfirmations: deduplicatePreservingOrder(confirmNeeded)
                 )
             } else {
-                let reason = "Score below 50% minimum setup floor"
-                notes.append("Closed-candle feed passed hygiene checks, but technical alignment scored below the 50% minimum setup floor.")
-                confirmNeeded.append("Wait for stronger multi-pillar closed-bar confluence (>= 50% floor) before acting.")
+                let reason = "Score below 50/100 minimum setup floor"
+                notes.append("Closed-candle feed passed hygiene checks, but technical alignment scored below the 50/100 minimum setup floor.")
+                confirmNeeded.append("Wait for stronger multi-pillar closed-bar confluence (>= 50/100 floor) before acting.")
                 return NewsTradeEvaluation(
                     symbol: asset.symbol,
                     newsBias: newsBias,
                     verdict: .waitNoTrade,
                     signal: nil,
-                    headlineSummary: "WAIT / NO TRADE on \(asset.symbol): Closed candles are clean, but alignment did not clear the 50% setup floor (\(reason)).",
+                    headlineSummary: "WAIT / NO TRADE on \(asset.symbol): Closed candles are clean, but alignment did not clear the 50/100 setup floor (\(reason)).",
                     alignmentNotes: notes,
                     requiredConfirmations: deduplicatePreservingOrder(confirmNeeded)
                 )

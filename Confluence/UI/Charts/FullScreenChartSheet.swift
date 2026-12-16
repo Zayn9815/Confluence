@@ -649,39 +649,62 @@ public struct FullScreenChartSheet: View {
     }
 
     private static func shiftStrategyEvidence(_ ev: StrategyChartEvidence, by delta: Double) -> StrategyChartEvidence {
+        func shiftPositive(_ value: Double) -> Double {
+            let shifted = value + delta
+            return (shifted.isFinite && shifted > 0) ? shifted : value
+        }
+        func shiftOptPositive(_ value: Double?) -> Double? {
+            guard let value else { return nil }
+            let shifted = value + delta
+            return (shifted.isFinite && shifted > 0) ? shifted : value
+        }
         let shiftedCandles = ev.causalCandles.map { c in
-            StrategyCandleEvidence(
+            let o = c.open + delta
+            let h = c.high + delta
+            let l = c.low + delta
+            let cl = c.close + delta
+            let hl = c.highlightPrice + delta
+            guard o.isFinite, h.isFinite, l.isFinite, cl.isFinite, hl.isFinite,
+                  o > 0, h > 0, l > 0, cl > 0, hl > 0
+            else { return c }
+            return StrategyCandleEvidence(
                 id: c.id,
                 barEpochSeconds: c.barEpochSeconds,
-                open: c.open + delta,
-                high: c.high + delta,
-                low: c.low + delta,
-                close: c.close + delta,
-                highlightPrice: c.highlightPrice + delta,
+                open: o,
+                high: h,
+                low: l,
+                close: cl,
+                highlightPrice: hl,
                 badgeNumber: c.badgeNumber,
                 role: c.role
             )
         }
         let shiftedZones = ev.zones.map { z in
-            StrategyZoneGeometry(
+            let t = z.top + delta
+            let b = z.bottom + delta
+            guard t.isFinite, b.isFinite, t > 0, b > 0 else { return z }
+            return StrategyZoneGeometry(
                 id: z.id,
                 label: z.label,
-                top: z.top + delta,
-                bottom: z.bottom + delta,
+                top: t,
+                bottom: b,
                 startEpochSeconds: z.startEpochSeconds,
                 endEpochSeconds: z.endEpochSeconds,
-                midpoint: z.midpoint.map { $0 + delta },
+                midpoint: shiftOptPositive(z.midpoint),
                 direction: z.direction
             )
         }
         let shiftedLines = ev.lines.map { l in
-            StrategyLineGeometry(
+            let sp = l.startPrice + delta
+            let ep = l.endPrice + delta
+            guard sp.isFinite, ep.isFinite, sp > 0, ep > 0 else { return l }
+            return StrategyLineGeometry(
                 id: l.id,
                 label: l.label,
                 startEpochSeconds: l.startEpochSeconds,
-                startPrice: l.startPrice + delta,
+                startPrice: sp,
                 endEpochSeconds: l.endEpochSeconds,
-                endPrice: l.endPrice + delta,
+                endPrice: ep,
                 isDashed: l.isDashed,
                 direction: l.direction
             )
@@ -689,7 +712,7 @@ public struct FullScreenChartSheet: View {
         let shiftedAnchor = StrategyIndicatorAnchor(
             label: ev.indicatorAnchor.label,
             epochSeconds: ev.indicatorAnchor.epochSeconds,
-            price: ev.indicatorAnchor.price + delta,
+            price: shiftPositive(ev.indicatorAnchor.price),
             direction: ev.indicatorAnchor.direction,
             placeAboveBar: ev.indicatorAnchor.placeAboveBar
         )
@@ -700,7 +723,7 @@ public struct FullScreenChartSheet: View {
             chartTimeframe: ev.chartTimeframe,
             formationExplanation: ev.formationExplanation,
             causalCandles: shiftedCandles,
-            invalidationPrice: ev.invalidationPrice.map { $0 + delta },
+            invalidationPrice: shiftOptPositive(ev.invalidationPrice),
             invalidationHeadline: ev.invalidationHeadline,
             invalidationExplanation: ev.invalidationExplanation,
             zones: shiftedZones,
@@ -1005,8 +1028,18 @@ public struct FullScreenChartSheet: View {
                     }
                 } else if newMode == .tradingView && !isReplayMode {
                     inspectedStrategyEvidence = nil
+                    loadTask?.cancel()
+                    loadTask = nil
                     olderPageTask?.cancel()
                     olderPageTask = nil
+                    loadGeneration &+= 1
+                    olderPageGeneration &+= 1
+                    if session.isLoadingInitial {
+                        session.failInitialLoad()
+                    }
+                    if session.isLoadingOlder {
+                        session.failOlderPageLoad()
+                    }
                     coordinator?.liveOrderFlowService.unfocus(symbol: symbol)
                 }
             }
@@ -1020,6 +1053,12 @@ public struct FullScreenChartSheet: View {
                 loadTask = nil
                 olderPageTask?.cancel()
                 olderPageTask = nil
+                if session.isLoadingInitial {
+                    session.failInitialLoad()
+                }
+                if session.isLoadingOlder {
+                    session.failOlderPageLoad()
+                }
                 if !isReplayMode {
                     coordinator?.livePriceService.release(owner: "chart_\(symbol)_\(sheetInstanceId)")
                     coordinator?.liveOrderFlowService.unfocus(symbol: symbol)
@@ -1348,9 +1387,19 @@ public struct FullScreenChartSheet: View {
                             olderPageTask?.cancel()
                             olderPageTask = nil
                             olderPageGeneration &+= 1
+                            if session.isLoadingOlder {
+                                session.failOlderPageLoad()
+                            }
                             session.timeframe = tf
                             if activeChartEngine == .nativeLevels {
                                 scheduleReloadChartData()
+                            } else {
+                                loadTask?.cancel()
+                                loadTask = nil
+                                loadGeneration &+= 1
+                                if session.isLoadingInitial {
+                                    session.failInitialLoad()
+                                }
                             }
                         } label: {
                             Text(tf.displayLabel)
@@ -1413,11 +1462,20 @@ public struct FullScreenChartSheet: View {
 
     private func scheduleReloadChartData() {
         loadTask?.cancel()
+        loadTask = nil
         olderPageTask?.cancel()
         olderPageTask = nil
         loadGeneration &+= 1
         olderPageGeneration &+= 1
-        guard activeChartEngine == .nativeLevels else { return }
+        if session.isLoadingOlder {
+            session.failOlderPageLoad()
+        }
+        guard activeChartEngine == .nativeLevels else {
+            if session.isLoadingInitial {
+                session.failInitialLoad()
+            }
+            return
+        }
         let generation = loadGeneration
         loadTask = Task { @MainActor in
             await reloadChartData(generation: generation)
@@ -1425,8 +1483,18 @@ public struct FullScreenChartSheet: View {
     }
 
     private func reloadChartData(generation: Int) async {
-        guard activeChartEngine == .nativeLevels else { return }
-        guard let coordinator else { return }
+        guard activeChartEngine == .nativeLevels else {
+            if generation == loadGeneration && session.isLoadingInitial {
+                session.failInitialLoad()
+            }
+            return
+        }
+        guard let coordinator else {
+            if generation == loadGeneration && session.isLoadingInitial {
+                session.failInitialLoad()
+            }
+            return
+        }
         let targetTimeframe = session.timeframe
         session.beginInitialLoad(for: targetTimeframe)
         loadError = nil
@@ -1448,6 +1516,9 @@ public struct FullScreenChartSheet: View {
             session.finishInitialLoad(candles: res.candles)
             lastLoadedNativeTimeframe = targetTimeframe
         } catch is CancellationError {
+            if generation == loadGeneration && session.isLoadingInitial {
+                session.failInitialLoad()
+            }
             return
         } catch let urlErr as URLError where urlErr.code == .cancelled {
             if !Task.isCancelled && generation == loadGeneration {

@@ -532,18 +532,25 @@ private struct SignalCacheFingerprint: Equatable {
     let category: SignalCategory
     let confidenceBucket: Int
     let aiConfirmed: Bool
+    let aiJudgment: ReflexJudgment?
     let timeframe: Timeframe
     let regime: MarketRegime
     let barCloseEpochSeconds: TimeInterval
     let generatedAtEpochSeconds: TimeInterval
-    let entryMid: Double?
+    let levels: TradeLevels?
     let preNewsBadge: String?
     let postNewsCatalystBadge: String?
+    let orderFlowStatus: String
+    let orderFlowSummary: ChartOrderFlowSummary?
+    let matchedStrategyIDs: [StrategyID]
+    let alignedStrategyIDs: [String]
 }
 
 private struct SignalFeedCacheKey: Equatable {
     let signals: [SignalCacheFingerprint]
     let allSignalsCount: Int
+    let signalsMutationVersion: Int
+    let calendarMutationVersion: Int
     let selectedMarket: MarketClass?
     let feedFilter: SignalFeedFilter
     let activeOnly: Bool
@@ -559,6 +566,7 @@ private struct SignalFeedCacheKey: Equatable {
     let calendarEventIDs: [String]
     let imminentPreNewsID: String?
     let imminentPreNewsBlackout: Bool
+    let imminentPreNewsBadgeText: String?
     let journalMutationVersion: Int
     let tradeLedgerVersion: Int
     let showWeakFilteredSignals: Bool
@@ -721,18 +729,25 @@ public struct SignalsTabView: View {
                 category: sig.category,
                 confidenceBucket: Int((sig.confidencePercent * 10.0).rounded()),
                 aiConfirmed: sig.aiConfirmed,
+                aiJudgment: sig.aiJudgment,
                 timeframe: sig.timeframe,
                 regime: sig.regime,
                 barCloseEpochSeconds: sig.barCloseEpochSeconds,
                 generatedAtEpochSeconds: sig.generatedAtEpochSeconds,
-                entryMid: sig.levels?.entryMid,
+                levels: sig.levels,
                 preNewsBadge: sig.preNewsBadge,
-                postNewsCatalystBadge: sig.postNewsCatalystBadge
+                postNewsCatalystBadge: sig.postNewsCatalystBadge,
+                orderFlowStatus: sig.orderFlowStatus,
+                orderFlowSummary: sig.orderFlowSummary,
+                matchedStrategyIDs: sig.matchedStrategyIDs,
+                alignedStrategyIDs: sig.alignedStrategies.map(\.id)
             )
         }
         return SignalFeedCacheKey(
             signals: sigKeys,
             allSignalsCount: coordinator.signals.count,
+            signalsMutationVersion: coordinator.signalsMutationVersion,
+            calendarMutationVersion: coordinator.calendarMutationVersion,
             selectedMarket: selectedMarket,
             feedFilter: feedFilter,
             activeOnly: activeOnly,
@@ -748,6 +763,7 @@ public struct SignalsTabView: View {
             calendarEventIDs: coordinator.calendarEvents.map(\.id),
             imminentPreNewsID: coordinator.imminentPreNewsEvent?.event.id,
             imminentPreNewsBlackout: coordinator.imminentPreNewsEvent?.isBlackoutActive ?? false,
+            imminentPreNewsBadgeText: coordinator.imminentPreNewsEvent?.badgeText,
             journalMutationVersion: coordinator.journalCoordinator.journalMutationVersion,
             tradeLedgerVersion: coordinator.tradeLedgerVersion,
             showWeakFilteredSignals: coordinator.settings.payload.showWeakFilteredSignals,
@@ -1035,7 +1051,15 @@ public struct SignalsTabView: View {
                     deepLinkTask = nil
                 }
                 .onChange(of: feedCacheKey, initial: true) { _, _ in
-                    cachedSnapshot = buildFeedSnapshot()
+                    let nextSnapshot = buildFeedSnapshot()
+                    cachedSnapshot = nextSnapshot
+                    if isSelecting {
+                        let visibleFPs = Set(nextSnapshot.organized.entries.map(\.primarySignal.fingerprint))
+                        let pruned = selectedFingerprints.intersection(visibleFPs)
+                        if pruned != selectedFingerprints {
+                            selectedFingerprints = pruned
+                        }
+                    }
                 }
                 .onChange(of: coordinator.pendingDeepLink) { _, link in
                     handlePendingDeepLink(link, proxy: proxy)
@@ -1105,8 +1129,10 @@ public struct SignalsTabView: View {
             ) {
                 Button("Delete Selected (\(selectedFingerprints.count))", role: .destructive) {
                     withAnimation(reduceMotion ? nil : DesignTokens.Motion.quick) {
-                        coordinator.deleteSignals(fingerprints: selectedFingerprints)
-                        if let bypass = deepLinkBypassSignal, selectedFingerprints.contains(bypass.fingerprint) {
+                        let visibleFPs = Set(visibleEntries.map(\.primarySignal.fingerprint))
+                        let safeSelection = selectedFingerprints.intersection(visibleFPs)
+                        coordinator.deleteSignals(fingerprints: safeSelection)
+                        if let bypass = deepLinkBypassSignal, safeSelection.contains(bypass.fingerprint) {
                             deepLinkBypassSignal = nil
                         }
                         exitSelectionMode()
@@ -1208,6 +1234,7 @@ public struct SignalsTabView: View {
             }
             .task(id: isTabActive && scenePhase == .active) {
                 guard isTabActive && scenePhase == .active else { return }
+                feedValidityTick = Date()
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(30))
                     if !Task.isCancelled {

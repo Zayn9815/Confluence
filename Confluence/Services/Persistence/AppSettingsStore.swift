@@ -160,11 +160,25 @@ public struct PersistedSettingsPayload: Codable, Sendable {
     // Section 6 — Live Feeds, Chart Options & Auto-Scan
     public var tradFiLiveFeedMode: TradFiLiveFeedMode = .autoStreamWithBackup
     public var cryptoLiveFeedMode: CryptoLiveFeedMode = .liveStream
-    public var chartEngine: ChartEngineOption = .tradingViewWeb
+    public var chartEngine: ChartEngineOption = .tradingViewWeb {
+        didSet {
+            normalizeChartEngineIfNeeded()
+        }
+    }
     public var tradingViewPreferDesktop: Bool = false
-    public var showTradingViewOption: Bool = true
+    public var showTradingViewOption: Bool = true {
+        didSet {
+            normalizeChartEngineIfNeeded()
+        }
+    }
     public var scanOnOpenEnabled: Bool = true
     public var autoScanIntervalMinutes: Int = ScanSchedulePolicy.defaultIntervalMinutes
+
+    public mutating func normalizeChartEngineIfNeeded() {
+        if !showTradingViewOption && chartEngine == .tradingViewWeb {
+            chartEngine = .nativeLevels
+        }
+    }
 
     public static func clampMinimumConfidence(_ value: Double) -> Double {
         guard value.isFinite else { return 70.0 }
@@ -337,6 +351,7 @@ public struct PersistedSettingsPayload: Codable, Sendable {
         chartEngine = (try? c.decodeIfPresent(ChartEngineOption.self, forKey: .chartEngine)) ?? d.chartEngine
         tradingViewPreferDesktop = (try? c.decodeIfPresent(Bool.self, forKey: .tradingViewPreferDesktop)) ?? d.tradingViewPreferDesktop
         showTradingViewOption = (try? c.decodeIfPresent(Bool.self, forKey: .showTradingViewOption)) ?? d.showTradingViewOption
+        normalizeChartEngineIfNeeded()
         scanOnOpenEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .scanOnOpenEnabled)) ?? d.scanOnOpenEnabled
         autoScanIntervalMinutes = (try? c.decodeIfPresent(Int.self, forKey: .autoScanIntervalMinutes)) ?? d.autoScanIntervalMinutes
     }
@@ -351,8 +366,12 @@ public final class AppSettingsStore {
     public var payload: PersistedSettingsPayload {
         didSet {
             let clamped = PersistedSettingsPayload.clampMinimumConfidence(payload.minimumConfidencePercent)
-            if payload.minimumConfidencePercent != clamped {
-                payload.minimumConfidencePercent = clamped
+            let needsEngineNormalization = (!payload.showTradingViewOption && payload.chartEngine == .tradingViewWeb)
+            if payload.minimumConfidencePercent != clamped || needsEngineNormalization {
+                var normalized = payload
+                normalized.minimumConfidencePercent = clamped
+                normalized.normalizeChartEngineIfNeeded()
+                payload = normalized
                 return
             }
             save()
@@ -367,12 +386,14 @@ public final class AppSettingsStore {
                 decoded.chartEngine = ChartEngineOption.fromStoredRawValue(storedEngineRaw)
             }
             decoded.minimumConfidencePercent = PersistedSettingsPayload.clampMinimumConfidence(decoded.minimumConfidencePercent)
+            decoded.normalizeChartEngineIfNeeded()
             self.payload = decoded
         } else {
             var initial = PersistedSettingsPayload()
             if let storedEngineRaw = defaults.string(forKey: ChartEngineOption.appStorageKey) {
                 initial.chartEngine = ChartEngineOption.fromStoredRawValue(storedEngineRaw)
             }
+            initial.normalizeChartEngineIfNeeded()
             self.payload = initial
         }
     }

@@ -97,7 +97,9 @@ public final class MarketScannerCoordinator {
         didSet { signalsMutationVersion &+= 1 }
     }
     public var activeTraps: [BehavioralTrap] = []
-    public var calendarEvents: [EconomicEvent] = []
+    public var calendarEvents: [EconomicEvent] = [] {
+        didSet { calendarMutationVersion &+= 1 }
+    }
     public var calendarClusters: [MacroClusterImpulse] = []
     public var calendarSourceLabel: String = "Not Scanned Yet"
     public var breakingNews: [BreakingNewsItem] = []
@@ -123,7 +125,8 @@ public final class MarketScannerCoordinator {
     private var cachedDisplaySignals: [TradeSignal] = []
     private var cachedDisplaySignalsUsedClusterCap: Bool = false
     private var cachedDisplaySignalsVersion: Int = -1
-    private var signalsMutationVersion: Int = 0
+    public private(set) var signalsMutationVersion: Int = 0
+    public private(set) var calendarMutationVersion: Int = 0
     public var profileWinRateComparison: ProfileWinRateComparison = WinRateBreakdown.byActiveProfile(records: [], activeProfileKey: "")
     public var cryptoOrderFlowEdgeDelta: CryptoOrderFlowEdgeDelta = WinRateBreakdown.cryptoOrderFlowEdgeDelta(records: [])
     public var traderPsychologyReport: TraderPsychologyCoachReport = PsychologyReportBuilder.buildBehavioralAudit(outcomes: [], activeProfile: ActiveStrategyProfile())

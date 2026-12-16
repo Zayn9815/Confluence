@@ -404,12 +404,6 @@ public struct SignalRulesSettingsView: View {
                             Text(SettingHelpKey.isOrderFlowEnabled.copy.label)
                                 .font(DesignTokens.Typography.primaryLabel)
                                 .foregroundStyle(theme.textPrimary)
-                            Text("CRYPTO ONLY")
-                                .font(DesignTokens.Typography.caption.weight(.bold))
-                                .foregroundStyle(theme.onAccent)
-                                .padding(.horizontal, DesignTokens.Spacing.xs)
-                                .padding(.vertical, 2)
-                                .background(theme.accent, in: Capsule())
                             ConfluenceInfoButton(.isOrderFlowEnabled)
                         }
                     }

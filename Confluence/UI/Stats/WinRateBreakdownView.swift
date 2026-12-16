@@ -138,23 +138,11 @@ public struct WinRateBreakdownView: View {
                 stat.totalResolved > 0 ? String(format: "%+.2fR", stat.averageR) : "—",
                 stat.totalResolved > 0 ? (stat.averageR >= 0 ? theme.positive : theme.negative) : theme.textTertiary
             )
-            bucketMiniMetric(
-                "95% CI",
-                stat.winRateCI?.percentRangeLabel ?? "n=\(stat.totalResolved)",
-                theme.textSecondary
-            )
         }
 
         return VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-            if dynamicTypeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
-                    Label(stat.title, systemImage: visual.icon)
-                        .font(DesignTokens.Typography.secondary.weight(.semibold))
-                        .foregroundStyle(theme.textPrimary)
-                    WinRateBadgeView(wins: stat.wins, totalResolved: stat.totalResolved, compact: true)
-                }
-            } else {
-                HStack(alignment: .firstTextBaseline, spacing: DesignTokens.Spacing.xs) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: DesignTokens.Spacing.xs) {
                     HStack(spacing: DesignTokens.Spacing.xxs) {
                         Image(systemName: visual.icon)
                             .font(DesignTokens.Typography.caption)
@@ -164,21 +152,25 @@ public struct WinRateBreakdownView: View {
                             .font(DesignTokens.Typography.secondary.weight(.semibold))
                             .foregroundStyle(theme.textPrimary)
                             .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     Spacer(minLength: DesignTokens.Spacing.xs)
                     WinRateBadgeView(wins: stat.wins, totalResolved: stat.totalResolved, compact: true)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                    Label(stat.title, systemImage: visual.icon)
+                        .font(DesignTokens.Typography.secondary.weight(.semibold))
+                        .foregroundStyle(theme.textPrimary)
+                    WinRateBadgeView(wins: stat.wins, totalResolved: stat.totalResolved, compact: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             if dynamicTypeSize.isAccessibilitySize {
-                LazyVGrid(
-                    columns: [
-                        GridItem(.flexible(), spacing: DesignTokens.Spacing.xs),
-                        GridItem(.flexible(), spacing: DesignTokens.Spacing.xs)
-                    ],
-                    alignment: .leading,
-                    spacing: DesignTokens.Spacing.xs
-                ) {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
                     metricsContent
                 }
             } else {
@@ -204,31 +196,36 @@ public struct WinRateBreakdownView: View {
             }
         }()
 
-        return Group {
-            if dynamicTypeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: DesignTokens.Spacing.sm) {
+                VStack(alignment: .leading, spacing: 2) {
                     Label(stat.title, systemImage: icon)
                         .font(DesignTokens.Typography.secondary.weight(.semibold))
                         .foregroundStyle(theme.textPrimary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                     Text("\(stat.wins)W / \(stat.losses)L · n=\(stat.totalResolved)")
                         .font(DesignTokens.Typography.compactValue)
                         .foregroundStyle(theme.textSecondary)
-                    WinRateBadgeView(wins: stat.wins, totalResolved: stat.totalResolved, compact: true)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
-            } else {
-                HStack(spacing: DesignTokens.Spacing.sm) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Label(stat.title, systemImage: icon)
-                            .font(DesignTokens.Typography.secondary.weight(.semibold))
-                            .foregroundStyle(theme.textPrimary)
-                        Text("\(stat.wins)W / \(stat.losses)L · n=\(stat.totalResolved)")
-                            .font(DesignTokens.Typography.compactValue)
-                            .foregroundStyle(theme.textSecondary)
-                    }
-                    Spacer()
-                    WinRateBadgeView(wins: stat.wins, totalResolved: stat.totalResolved, compact: true)
-                }
+                Spacer(minLength: DesignTokens.Spacing.xs)
+                WinRateBadgeView(wins: stat.wins, totalResolved: stat.totalResolved, compact: true)
+                    .fixedSize(horizontal: true, vertical: false)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                Label(stat.title, systemImage: icon)
+                    .font(DesignTokens.Typography.secondary.weight(.semibold))
+                    .foregroundStyle(theme.textPrimary)
+                Text("\(stat.wins)W / \(stat.losses)L · n=\(stat.totalResolved)")
+                    .font(DesignTokens.Typography.compactValue)
+                    .foregroundStyle(theme.textSecondary)
+                WinRateBadgeView(wins: stat.wins, totalResolved: stat.totalResolved, compact: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(DesignTokens.Spacing.sm)
         .frame(maxWidth: .infinity, alignment: .leading)

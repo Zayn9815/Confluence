@@ -1522,4 +1522,170 @@ final class Sprint1SecurityPersistenceP0Tests: XCTestCase {
         XCTAssertEqual(guardedTP2Ledger.netRMultiple, 3.2, accuracy: 1e-6)
         XCTAssertNil(outcomesById["fp-local-tp2-no-outcome"], "Equal-rank archive outcome must remain blocked when local ledger already holds rank 4 (.tp2Win)")
     }
+
+    // MARK: - P0-12 Concurrency Regression: Sequence & Generation Guards Block Cookie Resurrection Races
+
+    private actor DeterministicKeyGate {
+        private var armed: Bool = false
+        private var enteredContinuation: CheckedContinuation<Void, Never>?
+        private var releaseContinuation: CheckedContinuation<Data, Never>?
+        private var hasEntered: Bool = false
+        private let keyData: Data
+
+        init(keyData: Data) {
+            self.keyData = keyData
+        }
+
+        func arm() {
+            armed = true
+            hasEntered = false
+        }
+
+        func provideKey() async -> Data {
+            guard armed else { return keyData }
+            armed = false
+            hasEntered = true
+            enteredContinuation?.resume()
+            enteredContinuation = nil
+            return await withCheckedContinuation { cont in
+                releaseContinuation = cont
+            }
+        }
+
+        func waitUntilSuspended() async {
+            if hasEntered { return }
+            await withCheckedContinuation { cont in
+                enteredContinuation = cont
+            }
+        }
+
+        func release() {
+            releaseContinuation?.resume(returning: keyData)
+            releaseContinuation = nil
+        }
+    }
+
+    @MainActor
+    func testP012CookieVaultClearSequenceAndGenerationGuardBlocksStaleAndMigrationResurrection() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("confluence_p012_races_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyData = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        let futureExp = Date().timeIntervalSince1970 + 86_400
+        let sessionCookie = PersistedWebCookieRecord(
+            name: "sessionid",
+            value: "tv_race_guard_secret",
+            domain: ".tradingview.com",
+            path: "/",
+            expiresEpochSeconds: futureExp,
+            isSecure: true,
+            isHTTPOnly: true
+        )
+
+        // 1. Stale generations (<= clearedUpToGeneration) are rejected even if queued AFTER clear(upToGeneration:)
+        let genDir = tempDir.appendingPathComponent("gen_guard", isDirectory: true)
+        try FileManager.default.createDirectory(at: genDir, withIntermediateDirectories: true)
+        let genVault = CookieVaultStorage(directoryURL: genDir, keyDataProvider: { keyData })
+        await genVault.clear(upToGeneration: 3)
+        let savedGen2 = await genVault.save([sessionCookie], generation: 2)
+        let savedGen3 = await genVault.save([sessionCookie], generation: 3)
+        XCTAssertFalse(savedGen2, "Generation < clearedUpToGeneration must be rejected")
+        XCTAssertFalse(savedGen3, "Generation == clearedUpToGeneration must be rejected")
+        let rawGenSealedURL = await genVault.sealedVaultURL()
+        let genSealedURL = try XCTUnwrap(rawGenSealedURL)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: genSealedURL.path))
+        let loadedAfterStale = await genVault.load()
+        XCTAssertEqual(loadedAfterStale, .empty)
+
+        let savedGen4 = await genVault.save([sessionCookie], generation: 4)
+        XCTAssertTrue(savedGen4, "Fresh generation > clearedUpToGeneration must save cleanly")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: genSealedURL.path))
+
+        // 2. In-flight save suspended at keyDataProvider() loses to concurrent same-generation clear()
+        let inflightDir = tempDir.appendingPathComponent("inflight_save", isDirectory: true)
+        try FileManager.default.createDirectory(at: inflightDir, withIntermediateDirectories: true)
+        let saveGate = DeterministicKeyGate(keyData: keyData)
+        await saveGate.arm()
+        let inflightVault = CookieVaultStorage(directoryURL: inflightDir, keyDataProvider: {
+            await saveGate.provideKey()
+        })
+
+        let inflightSaveTask = Task {
+            await inflightVault.save([sessionCookie], generation: 7)
+        }
+        await saveGate.waitUntilSuspended()
+        await inflightVault.clear(upToGeneration: 7)
+        await saveGate.release()
+
+        let inflightSaveResult = await inflightSaveTask.value
+        XCTAssertFalse(inflightSaveResult, "In-flight save suspended during clear() must abort and never resurrect cookies")
+        let rawInflightSealedURL = await inflightVault.sealedVaultURL()
+        let inflightSealedURL = try XCTUnwrap(rawInflightSealedURL)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: inflightSealedURL.path))
+        let inflightReload = await inflightVault.load()
+        XCTAssertEqual(inflightReload, .empty)
+
+        // 3. In-flight load() legacy plaintext migration suspended at keyDataProvider() loses to concurrent clear()
+        let migDir = tempDir.appendingPathComponent("inflight_migration", isDirectory: true)
+        try FileManager.default.createDirectory(at: migDir, withIntermediateDirectories: true)
+        let migGate = DeterministicKeyGate(keyData: keyData)
+        await migGate.arm()
+        let migVault = CookieVaultStorage(directoryURL: migDir, keyDataProvider: {
+            await migGate.provideKey()
+        })
+        let rawLegacyURL = await migVault.legacyPlaintextURL()
+        let legacyURL = try XCTUnwrap(rawLegacyURL)
+        let rawMigSealedURL = await migVault.sealedVaultURL()
+        let migSealedURL = try XCTUnwrap(rawMigSealedURL)
+        try JSONEncoder().encode([sessionCookie]).write(to: legacyURL, options: .atomic)
+
+        let inflightMigTask = Task {
+            await migVault.load()
+        }
+        await migGate.waitUntilSuspended()
+        await migVault.clear(upToGeneration: 1)
+        await migGate.release()
+
+        let inflightMigResult = await inflightMigTask.value
+        XCTAssertEqual(inflightMigResult, .empty, "Legacy migration interrupted by clear() must return .empty")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: migSealedURL.path), "Interrupted legacy migration must NOT recreate sealed vault")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyURL.path), "Legacy plaintext file must remain deleted after clear()")
+
+        // 4. In-page logout via TradingViewWebSessionManager.persistCookieRecords([]) blocks earlier same-generation in-flight save
+        let logoutDir = tempDir.appendingPathComponent("inflight_logout", isDirectory: true)
+        try FileManager.default.createDirectory(at: logoutDir, withIntermediateDirectories: true)
+        let logoutGate = DeterministicKeyGate(keyData: keyData)
+        let logoutVault = CookieVaultStorage(directoryURL: logoutDir, keyDataProvider: {
+            await logoutGate.provideKey()
+        })
+        let manager = TradingViewWebSessionManager(cookieVault: logoutVault)
+        let reseedOutcome = await manager.runInitialCookieReseed(timeoutMilliseconds: 500)
+        XCTAssertEqual(reseedOutcome, .completedCleanly)
+
+        await logoutGate.arm()
+        let staleLoginSave = Task { @MainActor in
+            await manager.persistCookieRecords([sessionCookie])
+        }
+        await logoutGate.waitUntilSuspended()
+        // In-page logout occurs while earlier logged-in save is suspended in keyDataProvider()
+        await manager.persistCookieRecords([])
+        await logoutGate.release()
+        await staleLoginSave.value
+
+        let rawLogoutSealedURL = await logoutVault.sealedVaultURL()
+        let logoutSealedURL = try XCTUnwrap(rawLogoutSealedURL)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: logoutSealedURL.path),
+            "Same-generation in-flight save must never overwrite an in-page logout clear"
+        )
+
+        // Re-logging in after in-page logout advances cleanly into the next generation
+        await manager.persistCookieRecords([sessionCookie])
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: logoutSealedURL.path),
+            "Fresh login after in-page logout must persist normally"
+        )
+    }
 }

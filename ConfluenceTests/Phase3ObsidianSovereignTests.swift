@@ -123,6 +123,26 @@ final class ThemeContrastAndTokensTests: XCTestCase {
                                 )
                             }
 
+                            // 3b. WinRateBadgeView.compactBody 14% tinted capsule backed by opaque surface
+                            let winRateStatusTokens: [(String, ConfluenceRGB)] = [
+                                ("positive", theme.rgb.positive),
+                                ("negative", theme.rgb.negative),
+                                ("warning", theme.rgb.warning)
+                            ]
+                            for (statusName, statusRGB) in winRateStatusTokens {
+                                let backedCapsuleBg = statusRGB.withAlpha(0.14).composited(over: theme.rgb.surface)
+                                assertAA(
+                                    foreground: statusRGB,
+                                    background: backedCapsuleBg,
+                                    label: "\(ctx): WinRateBadge \(statusName)(\(statusRGB.hexString)) on 14%tint/surface"
+                                )
+                                assertAA(
+                                    foreground: theme.rgb.textSecondary,
+                                    background: backedCapsuleBg,
+                                    label: "\(ctx): WinRateBadge textSecondary(\(theme.rgb.textSecondary.hexString)) on 14%\(statusName)/surface"
+                                )
+                            }
+
                             // 4. Chart foregrounds against chart background & surface
                             let chartBgs: [(String, ConfluenceRGB)] = [
                                 ("chart.background", theme.chart.background),
@@ -153,8 +173,8 @@ final class ThemeContrastAndTokensTests: XCTestCase {
             }
         }
 
-        // 72 combinations × (32 solid + 10 badge/pill + 16 chart) = 4,176 verified pairs
-        XCTAssertEqual(totalPairsChecked, 4_176)
+        // 72 combinations × (32 solid + 10 badge/pill + 6 WinRateBadge 14%/surface + 16 chart) = 4,608 verified pairs
+        XCTAssertEqual(totalPairsChecked, 4_608)
         XCTAssertGreaterThanOrEqual(
             minimumObservedRatio,
             4.5,
@@ -334,5 +354,59 @@ final class ThemeContrastAndTokensTests: XCTestCase {
 
         settings.payload.minimumConfidencePercent = 82.0
         XCTAssertEqual(settings.payload.minimumConfidencePercent, 82.0, accuracy: 1e-6)
+    }
+
+    @MainActor
+    func testAppSettingsStoreNormalizesChartEngineWhenTradingViewOptionIsDisabled() throws {
+        // 1. JSON decoding with showTradingViewOption=false normalizes default or explicit tradingViewWeb -> nativeLevels
+        let implicitJSON = Data("""
+        { "showTradingViewOption": false }
+        """.utf8)
+        let decodedImplicit = try JSONDecoder().decode(PersistedSettingsPayload.self, from: implicitJSON)
+        XCTAssertFalse(decodedImplicit.showTradingViewOption)
+        XCTAssertEqual(decodedImplicit.chartEngine, .nativeLevels)
+
+        let explicitJSON = Data("""
+        { "showTradingViewOption": false, "chartEngine": "tradingViewWeb" }
+        """.utf8)
+        let decodedExplicit = try JSONDecoder().decode(PersistedSettingsPayload.self, from: explicitJSON)
+        XCTAssertFalse(decodedExplicit.showTradingViewOption)
+        XCTAssertEqual(decodedExplicit.chartEngine, .nativeLevels)
+
+        // 2. Legacy UserDefaults upgrade ("candleKit" / "dgCharts" / "swiftTradingView") while showTradingViewOption=false
+        for legacyEngine in ["candleKit", "dgCharts", "swiftTradingView"] {
+            let suiteName = "com.bilal.confluence.test.chartEngine.\(legacyEngine).\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let seed = AppSettingsStore(defaults: defaults)
+            seed.payload.showTradingViewOption = false
+            // Simulate pre-Sprint-3 UserDefaults engine key present alongside showTradingViewOption == false
+            defaults.set(legacyEngine, forKey: ChartEngineOption.appStorageKey)
+
+            let reloaded = AppSettingsStore(defaults: defaults)
+            XCTAssertFalse(reloaded.payload.showTradingViewOption)
+            XCTAssertEqual(
+                reloaded.payload.chartEngine,
+                .nativeLevels,
+                "Legacy engine '\(legacyEngine)' must normalize to .nativeLevels when showTradingViewOption is false"
+            )
+        }
+
+        // 3. Runtime mutations maintain invariant
+        let runtimeSuite = "com.bilal.confluence.test.chartEngine.runtime.\(UUID().uuidString)"
+        let runtimeDefaults = try XCTUnwrap(UserDefaults(suiteName: runtimeSuite))
+        defer { runtimeDefaults.removePersistentDomain(forName: runtimeSuite) }
+
+        let store = AppSettingsStore(defaults: runtimeDefaults)
+        store.payload.showTradingViewOption = true
+        store.payload.chartEngine = .tradingViewWeb
+        XCTAssertEqual(store.payload.chartEngine, .tradingViewWeb)
+
+        store.payload.showTradingViewOption = false
+        XCTAssertEqual(store.payload.chartEngine, .nativeLevels)
+
+        store.payload.chartEngine = .tradingViewWeb
+        XCTAssertEqual(store.payload.chartEngine, .nativeLevels)
     }
 }

@@ -244,7 +244,7 @@ public struct DiagnosticsHubView: View {
             Button("Reset", role: .destructive) {
                 coordinator.store.resetCalibrationAndHistory()
                 coordinator.diagnosticLog.reload()
-                coordinator.crashLogStore.reload()
+                coordinator.crashLogStore.clear()
                 coordinator.loadPersistedState()
                 exportFeedback.errorMessage = nil
                 refreshForensicsCache()
@@ -554,17 +554,33 @@ public struct DiagnosticsHubView: View {
     }
 
     private func forensicsRow(label: String, value: String) -> some View {
-        HStack(alignment: .top, spacing: DesignTokens.Spacing.xs) {
-            Text(label)
-                .font(DesignTokens.Typography.caption.weight(.semibold))
-                .foregroundStyle(theme.textSecondary)
-                .frame(width: 80, alignment: .leading)
-            Text(value)
-                .font(DesignTokens.Typography.secondary)
-                .foregroundStyle(theme.textPrimary)
-                .monospacedDigit()
-                .fixedSize(horizontal: false, vertical: true)
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(label)
+                        .font(DesignTokens.Typography.caption.weight(.semibold))
+                        .foregroundStyle(theme.textSecondary)
+                    Text(value)
+                        .font(DesignTokens.Typography.secondary)
+                        .foregroundStyle(theme.textPrimary)
+                        .monospacedDigit()
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                HStack(alignment: .top, spacing: DesignTokens.Spacing.xs) {
+                    Text(label)
+                        .font(DesignTokens.Typography.caption.weight(.semibold))
+                        .foregroundStyle(theme.textSecondary)
+                        .frame(width: 80, alignment: .leading)
+                    Text(value)
+                        .font(DesignTokens.Typography.secondary)
+                        .foregroundStyle(theme.textPrimary)
+                        .monospacedDigit()
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
         }
         .accessibilityElement(children: .combine)
     }

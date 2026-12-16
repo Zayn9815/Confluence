@@ -14,20 +14,15 @@ public struct StatsCalibrationTabView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var activeTab: StatsSubTab = .calibration
-    @State private var cachedOrderFlowEdge: CryptoOrderFlowEdgeDelta = WinRateBreakdown.cryptoOrderFlowEdgeDelta(entries: [])
 
     public init(coordinator: MarketScannerCoordinator) {
         self.coordinator = coordinator
     }
 
-    private func refreshOrderFlowEdgeCache() {
-        cachedOrderFlowEdge = WinRateBreakdown.cryptoOrderFlowEdgeDelta(entries: coordinator.journalCoordinator.allEntries)
-    }
-
     public var body: some View {
         let headline = coordinator.headlineCalibrationSummary
         let custom = coordinator.calibrationSummary
-        let ofEdge = cachedOrderFlowEdge
+        let ofEdge = coordinator.cryptoOrderFlowEdgeDelta
         let filterConfig = coordinator.settings.buildCalibrationFilterConfig()
         let hasCustomFilterDiff = (
             filterConfig.winDefinition != CalibrationFilterConfig.headlineFixed.winDefinition ||
@@ -318,13 +313,6 @@ public struct StatsCalibrationTabView: View {
                 }
             }
             .themedCanvasBackground()
-            .onAppear { refreshOrderFlowEdgeCache() }
-            .onChange(of: coordinator.journalCoordinator.journalMutationVersion) { _, _ in
-                refreshOrderFlowEdgeCache()
-            }
-            .onChange(of: coordinator.journalCoordinator.allEntries.count) { _, _ in
-                refreshOrderFlowEdgeCache()
-            }
             .navigationTitle(activeTab == .journal ? "Signal Journal" : "Calibration Stats")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
@@ -351,16 +339,7 @@ public struct StatsCalibrationTabView: View {
     // MARK: - Sub-Cards
 
     private func orderFlowEdgeCard(_ edge: CryptoOrderFlowEdgeDelta) -> some View {
-        let tiles = Group {
-            ofSliceTile("OF Aligned", stat: edge.aligned, accent: theme.positive)
-            if edge.neutral.totalResolved > 0 {
-                ofSliceTile("OF Mixed", stat: edge.neutral, accent: theme.accent)
-            }
-            ofSliceTile("OF Conflict", stat: edge.conflicting, accent: theme.negative)
-            ofSliceTile("OF Off", stat: edge.off, accent: theme.textSecondary)
-        }
-
-        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack {
                     Text("Crypto Order Flow Edge")
@@ -376,29 +355,18 @@ public struct StatsCalibrationTabView: View {
                             .background(theme.warning.opacity(0.14), in: Capsule())
                     }
                 }
-                Text("Automatic Live-Tracked Journal · Closed-Bar Strong Crypto · Last 500 Closed")
+                Text("Closed-Bar Strong Crypto · Live-Tick Resolutions Excluded")
                     .font(DesignTokens.Typography.caption)
                     .foregroundStyle(theme.textSecondary)
             }
 
-            if dynamicTypeSize.isAccessibilitySize {
-                VStack(spacing: DesignTokens.Spacing.xs) {
-                    tiles
+            VStack(spacing: DesignTokens.Spacing.xs) {
+                ofSliceRow("OF Aligned", stat: edge.aligned, accent: theme.positive)
+                if edge.neutral.totalResolved > 0 {
+                    ofSliceRow("OF Neutral", stat: edge.neutral, accent: theme.accent)
                 }
-            } else if edge.neutral.totalResolved > 0 {
-                LazyVGrid(
-                    columns: [
-                        GridItem(.flexible(), spacing: DesignTokens.Spacing.xs),
-                        GridItem(.flexible(), spacing: DesignTokens.Spacing.xs)
-                    ],
-                    spacing: DesignTokens.Spacing.xs
-                ) {
-                    tiles
-                }
-            } else {
-                HStack(spacing: DesignTokens.Spacing.xs) {
-                    tiles
-                }
+                ofSliceRow("OF Conflicting", stat: edge.conflicting, accent: theme.negative)
+                ofSliceRow("OF Off", stat: edge.off, accent: theme.textSecondary)
             }
 
             if let wrDelta = edge.winRateDeltaAlignedVsConflicting {
@@ -422,17 +390,35 @@ public struct StatsCalibrationTabView: View {
         .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
     }
 
-    private func ofSliceTile(_ title: String, stat: WinRateSliceStat, accent: Color) -> some View {
-        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
-            Text(title)
-                .font(DesignTokens.Typography.caption.weight(.semibold))
-                .foregroundStyle(stat.totalResolved > 0 ? accent : theme.textSecondary)
-                .lineLimit(1)
-            WinRateBadgeView(
-                wins: stat.wins,
-                totalResolved: stat.totalResolved,
-                compact: true
-            )
+    private func ofSliceRow(_ title: String, stat: WinRateSliceStat, accent: Color) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                Text(title)
+                    .font(DesignTokens.Typography.secondary.weight(.semibold))
+                    .foregroundStyle(stat.totalResolved > 0 ? accent : theme.textSecondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: DesignTokens.Spacing.xs)
+                WinRateBadgeView(
+                    wins: stat.wins,
+                    totalResolved: stat.totalResolved,
+                    compact: true
+                )
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                Text(title)
+                    .font(DesignTokens.Typography.secondary.weight(.semibold))
+                    .foregroundStyle(stat.totalResolved > 0 ? accent : theme.textSecondary)
+                WinRateBadgeView(
+                    wins: stat.wins,
+                    totalResolved: stat.totalResolved,
+                    compact: true
+                )
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(DesignTokens.Spacing.sm)
         .frame(maxWidth: .infinity, alignment: .leading)

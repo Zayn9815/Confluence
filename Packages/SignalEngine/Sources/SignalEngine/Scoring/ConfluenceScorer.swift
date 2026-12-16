@@ -1311,7 +1311,7 @@ public enum ConfluenceScorer {
         }
         if isMarketClosed {
             regimeAdj -= 12.0
-            notes.append("Market closed penalty (-12, capped ≤72%)")
+            notes.append("Market closed penalty (-12, capped ≤72/100)")
         }
 
         // Smooth calibrated logistic probability mapping (prevents overconfident 85-95% saturation)

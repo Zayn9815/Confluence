@@ -109,7 +109,7 @@ public struct CalibrationFilterConfig: Codable, Sendable, Equatable {
             parts.append("Filled v1.4+")
         }
         if minimumConfidencePercent > 0 {
-            parts.append("≥\(Int(minimumConfidencePercent.rounded()))%")
+            parts.append("Score ≥\(Int(minimumConfidencePercent.rounded()))")
         }
         if minimumRiskReward > 0 {
             parts.append("≥1:\(String(format: "%.1f", minimumRiskReward))")

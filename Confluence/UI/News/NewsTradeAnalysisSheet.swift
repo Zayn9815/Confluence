@@ -79,7 +79,9 @@ public struct NewsTradeAnalysisSheet: View {
               !raw.isEmpty,
               let url = URL(string: raw),
               let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https"
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.isEmpty
         else { return nil }
         return url
     }

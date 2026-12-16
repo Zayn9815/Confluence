@@ -252,7 +252,7 @@ public final class DiagnosticLogStore {
         lines.append("- Resolved: \(calibration.resolvedSignals) (\(calibration.tp2Hits) TP2, \(calibration.tp1Hits) TP1, \(calibration.slHits) SL) · Win Rate: \(Int((calibration.winRate * 100).rounded()))% · Net Expectancy: \(String(format: "%+.2fR", calibration.expectancyR)) · Brier: \(String(format: "%.3f", calibration.brierScore)) · Trap Accuracy: \(trapAccText)")
         let recentTrades = tradeLedger.prefix(10)
         for t in recentTrades {
-            lines.append("  - \(t.symbol) \(t.timeframe.displayLabel) \(t.direction.rawValue.uppercased()) [\(t.status.rawValue)] \(String(format: "%+.2fR", t.netRMultiple)) · \(Int(t.confidencePercent.rounded()))% · \(t.regime.badgeLabel) · \(t.dataProvider)")
+            lines.append("  - \(t.symbol) \(t.timeframe.displayLabel) \(t.direction.rawValue.uppercased()) [\(t.status.rawValue)] \(String(format: "%+.2fR", t.netRMultiple)) · Score \(Int(t.confidencePercent.rounded()))/100 · \(t.regime.badgeLabel) · \(t.dataProvider)")
         }
 
         lines.append("\n## Journal Forensics (\(journalForensics.count))")

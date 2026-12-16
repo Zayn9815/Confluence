@@ -334,7 +334,7 @@ public enum TradeForensicsExporter {
                 }
                 let stratPart = confirmingNames.isEmpty ? "Technical confluence" : confirmingNames.prefix(4).joined(separator: " + ")
                 let pillarPart = pillars.isEmpty ? "" : " across \(pillars.count) pillar(s)"
-                return "\(trade.direction.rawValue.uppercased()) setup (\(Int(trade.score.rounded()))% score\(pillarPart)) driven by \(stratPart) in \(regimeLabel) / \(killzoneLabel) with HTF \(htfBiasLabel)."
+                return "\(trade.direction.rawValue.uppercased()) setup (Score \(Int(trade.score.rounded()))/100\(pillarPart)) driven by \(stratPart) in \(regimeLabel) / \(killzoneLabel) with HTF \(htfBiasLabel)."
             }()
 
             let rejectionReasons = !f.rejectionDetails.isEmpty
@@ -601,7 +601,7 @@ public enum TradeForensicsExporter {
             for t in trades.prefix(40) {
                 let strats = t.confirmingStrategies.isEmpty ? "None" : t.confirmingStrategies.joined(separator: ", ")
                 let newsInfo = t.postNewsCatalystBadge ?? t.preNewsBadge ?? (t.nearbyMacroEvents.first ?? "No macro conflict")
-                lines.append("- **\(t.symbol) \(t.timeframe) \(t.direction)** [\(t.section) · \(t.outcomeLabel) · \(String(format: "%+.2fR", t.netR)) · Score \(Int(t.scorePercent.rounded()))%]")
+                lines.append("- **\(t.symbol) \(t.timeframe) \(t.direction)** [\(t.section) · \(t.outcomeLabel) · \(String(format: "%+.2fR", t.netR)) · Score \(Int(t.scorePercent.rounded()))/100]")
                 lines.append("  - Why: \(t.whyGiven)")
                 lines.append("  - Strategies: \(strats) | HTF: \(t.htfBias) | Regime: \(t.regime) | Killzone: \(t.killzone)")
                 lines.append("  - News/Macro: \(newsInfo) | Psych: Pro \(t.proDirection) vs Retail \(t.retailCrowdDirection)")

@@ -247,6 +247,8 @@ public struct TradeJournalView: View {
             let ctx = await coordinator.loadTradeReplayContext(for: tradeItem)
             guard !Task.isCancelled else { return }
             isLoadingChart = false
+            chartLoadTask = nil
+            guard selectedEntry == nil, orderFlowPayload == nil else { return }
             replaySheetItem = JournalReplaySheetItem(context: ctx)
         }
     }
@@ -401,6 +403,9 @@ public struct TradeJournalView: View {
                     selectedEntry = nil
                 },
                 onOpenOrderFlow: { summary in
+                    chartLoadTask?.cancel()
+                    chartLoadTask = nil
+                    isLoadingChart = false
                     pendingSheetAction = {
                         orderFlowPayload = OrderFlowSheetPayload(
                             id: "journal_\(entry.id)",
@@ -553,6 +558,9 @@ public struct TradeJournalView: View {
         let dirIcon = entry.direction == .long ? "arrow.up.right" : (entry.direction == .short ? "arrow.down.right" : "minus")
 
         return Button {
+            chartLoadTask?.cancel()
+            chartLoadTask = nil
+            isLoadingChart = false
             selectedEntry = entry
         } label: {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {

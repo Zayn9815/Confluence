@@ -179,12 +179,49 @@ public struct OrderFlowInsightSheet: View {
         return payload.isHistoricalSnapshot ? "Captured at Signal Time" : "Live Scan Snapshot"
     }
 
+    private func isUnavailableOrThin(for info: OrderFlowNarrative) -> Bool {
+        (payload.summary.isLowLiquidity == true) || (info.alignment == OrderFlowAlignment.unavailable.rawValue)
+    }
+
     private func isCVDEvaluated(for info: OrderFlowNarrative) -> Bool {
-        guard info.isLiveStream else { return false }
+        guard !isUnavailableOrThin(for: info), info.isLiveStream else { return false }
         if let sampleCount = payload.summary.tradeSampleCount {
-            return sampleCount > 0
+            return sampleCount >= OrderFlowAnalyzer.minTradesForCVDAndAbsorption
         }
         return abs(info.cvdRatio) >= 0.001
+    }
+
+    private func cvdUnavailableLabel(for info: OrderFlowNarrative) -> String {
+        if isUnavailableOrThin(for: info) {
+            return "Unavailable (Thin Book)"
+        }
+        if !info.isLiveStream {
+            return "Not Evaluated (REST)"
+        }
+        if let sampleCount = payload.summary.tradeSampleCount {
+            if sampleCount == 0 {
+                return "Not Evaluated (0 Trades)"
+            }
+            if sampleCount < OrderFlowAnalyzer.minTradesForCVDAndAbsorption {
+                return "Warming Up (\(sampleCount)/\(OrderFlowAnalyzer.minTradesForCVDAndAbsorption))"
+            }
+        }
+        return "Not Evaluated (0 Trades)"
+    }
+
+    private func cvdUnavailableExplanation(for info: OrderFlowNarrative) -> String {
+        if isUnavailableOrThin(for: info) {
+            return "Aggressive buy/sell split stays hidden while the order book is thin or unavailable."
+        }
+        if !info.isLiveStream {
+            return "Not Evaluated (REST): Batch REST snapshots observe resting book depth only, with zero live trade tape."
+        }
+        if let sampleCount = payload.summary.tradeSampleCount,
+           sampleCount > 0,
+           sampleCount < OrderFlowAnalyzer.minTradesForCVDAndAbsorption {
+            return "Live trade tape is warming up (\(sampleCount)/\(OrderFlowAnalyzer.minTradesForCVDAndAbsorption) trades) — aggressive buy/sell split stays hidden until a full sample arrives."
+        }
+        return "Live trade tape is warming up — aggressive buy/sell split stays hidden until real executions arrive."
     }
 
     public var body: some View {
@@ -269,6 +306,7 @@ public struct OrderFlowInsightSheet: View {
     // MARK: - Section 2: Resting Book Pressure & Aggressive Flow (CVD)
 
     private func bookAndFlowCard(_ info: OrderFlowNarrative) -> some View {
+        let unavailableOrThin = isUnavailableOrThin(for: info)
         let bidPct = Int((info.bidPressureFraction * 100.0).rounded())
         let askPct = 100 - bidPct
         let cvdEvaluated = isCVDEvaluated(for: info)
@@ -280,39 +318,55 @@ public struct OrderFlowInsightSheet: View {
                 .font(DesignTokens.Typography.caption.weight(.semibold))
                 .foregroundStyle(theme.textTertiary)
 
-            // Resting Order Book Bar
+            // Resting Order Book Bar — strictly honest when book is thin or unavailable
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                HStack {
+                HStack(spacing: DesignTokens.Spacing.xs) {
                     Text("Resting Book Pressure")
                         .font(DesignTokens.Typography.sectionTitle)
                         .foregroundStyle(theme.textPrimary)
                     Spacer()
-                    Text(String(format: "OBI %+.0f%%", info.obiWeighted * 100.0))
-                        .font(DesignTokens.Typography.compactValue.weight(.semibold))
-                        .foregroundStyle(info.obiWeighted >= 0 ? theme.positive : theme.negative)
+                    if unavailableOrThin {
+                        Label("Unavailable (Thin Book)", systemImage: "minus.circle")
+                            .font(DesignTokens.Typography.caption.weight(.semibold))
+                            .foregroundStyle(theme.textSecondary)
+                            .padding(.horizontal, DesignTokens.Spacing.xs)
+                            .padding(.vertical, DesignTokens.Spacing.xxs)
+                            .background(theme.surfaceElevated, in: Capsule())
+                    } else {
+                        Text(String(format: "OBI %+.0f%%", info.obiWeighted * 100.0))
+                            .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                            .foregroundStyle(info.obiWeighted >= 0 ? theme.positive : theme.negative)
+                    }
                 }
 
-                pressureSplitBar(leftFraction: info.bidPressureFraction)
+                if unavailableOrThin {
+                    Capsule()
+                        .fill(theme.hairline)
+                        .frame(height: 8)
+                        .accessibilityHidden(true)
+                } else {
+                    pressureSplitBar(leftFraction: info.bidPressureFraction)
 
-                HStack {
-                    Text("Bids \(bidPct)%")
-                        .font(DesignTokens.Typography.compactValue.weight(.semibold))
-                        .foregroundStyle(theme.positive)
-                    Spacer()
-                    Text("Asks \(askPct)%")
-                        .font(DesignTokens.Typography.compactValue.weight(.semibold))
-                        .foregroundStyle(theme.negative)
+                    HStack {
+                        Text("Bids \(bidPct)%")
+                            .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                            .foregroundStyle(theme.positive)
+                        Spacer()
+                        Text("Asks \(askPct)%")
+                            .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                            .foregroundStyle(theme.negative)
+                    }
                 }
 
                 Text(info.restingBookSummary)
                     .font(DesignTokens.Typography.secondary)
-                    .foregroundStyle(theme.textSecondary)
+                    .foregroundStyle(unavailableOrThin ? theme.textTertiary : theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
             Divider().overlay(theme.hairline)
 
-            // Aggressive Flow (CVD) — strictly honest on REST-only or zero-trade snapshots
+            // Aggressive Flow (CVD) — strictly honest on thin-book, REST-only, 0-trade, and <20-trade warm-up snapshots
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
                 HStack(spacing: DesignTokens.Spacing.xs) {
                     Text("Aggressive Flow (CVD)")
@@ -325,7 +379,7 @@ public struct OrderFlowInsightSheet: View {
                             .foregroundStyle(info.cvdRatio >= 0 ? theme.positive : theme.negative)
                     } else {
                         Label(
-                            info.isLiveStream ? "Not Evaluated (0 Trades)" : "Not Evaluated (REST)",
+                            cvdUnavailableLabel(for: info),
                             systemImage: "minus.circle"
                         )
                         .font(DesignTokens.Typography.caption.weight(.semibold))
@@ -355,14 +409,10 @@ public struct OrderFlowInsightSheet: View {
                             .frame(height: 8)
                             .accessibilityHidden(true)
                     }
-                    Text(
-                        info.isLiveStream
-                            ? "Live trade tape is warming up — aggressive buy/sell split stays hidden until real executions arrive."
-                            : "Not Evaluated (REST): Batch REST snapshots observe resting book depth only, with zero live trade tape."
-                    )
-                    .font(DesignTokens.Typography.caption)
-                    .foregroundStyle(theme.textTertiary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    Text(cvdUnavailableExplanation(for: info))
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(theme.textTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Text(info.aggressiveFlowSummary)

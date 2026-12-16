@@ -104,7 +104,9 @@ internal actor CookieVaultStorage {
     private let sealedFileName: String
     private let legacyFileName: String
     private let keyDataProvider: @Sendable () async throws -> Data
-    private var clearedUpToGeneration: UInt64 = 0
+    private var clearedUpToGeneration: UInt64? = nil
+    private var mutationSequence: UInt64 = 0
+    private var clearedSequence: UInt64 = 0
 
     init(
         directoryURL: URL? = nil,
@@ -134,9 +136,27 @@ internal actor CookieVaultStorage {
         directoryURLProvider()?.appendingPathComponent(legacyFileName, isDirectory: false)
     }
 
+    private func isWriteBlocked(generation: UInt64?, startSequence: UInt64) -> Bool {
+        if clearedSequence > startSequence {
+            return true
+        }
+        if let generation, let clearedGen = clearedUpToGeneration, generation <= clearedGen {
+            return true
+        }
+        return false
+    }
+
     @discardableResult
     func save(_ records: [PersistedWebCookieRecord], generation: UInt64? = nil) async -> Bool {
-        if let generation, generation < clearedUpToGeneration {
+        await saveInternal(records, generation: generation, startSequence: mutationSequence)
+    }
+
+    private func saveInternal(
+        _ records: [PersistedWebCookieRecord],
+        generation: UInt64?,
+        startSequence: UInt64
+    ) async -> Bool {
+        if isWriteBlocked(generation: generation, startSequence: startSequence) {
             return false
         }
         let filtered = records.filter {
@@ -149,7 +169,7 @@ internal actor CookieVaultStorage {
         guard let url = sealedVaultURL() else { return false }
         do {
             let keyData = try await keyDataProvider()
-            if let generation, generation < clearedUpToGeneration {
+            if isWriteBlocked(generation: generation, startSequence: startSequence) {
                 return false
             }
             guard keyData.count == 32 else { return false }
@@ -162,7 +182,7 @@ internal actor CookieVaultStorage {
             let sealedBox = try AES.GCM.seal(plaintext, using: key)
             guard let combined = sealedBox.combined else { return false }
 
-            if let generation, generation < clearedUpToGeneration {
+            if isWriteBlocked(generation: generation, startSequence: startSequence) {
                 return false
             }
             try combined.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
@@ -186,6 +206,7 @@ internal actor CookieVaultStorage {
     }
 
     func load() async -> CookieVaultLoadResult {
+        let startSequence = mutationSequence
         let fm = FileManager.default
         if let url = sealedVaultURL(), fm.fileExists(atPath: url.path) {
             let combined: Data
@@ -199,6 +220,9 @@ internal actor CookieVaultStorage {
                 keyData = try await keyDataProvider()
             } catch {
                 return .transientFailure
+            }
+            if clearedSequence > startSequence {
+                return .empty
             }
             guard keyData.count == 32 else {
                 return .transientFailure
@@ -242,7 +266,10 @@ internal actor CookieVaultStorage {
                 return .empty
             }
 
-            let saved = await save(migrated)
+            let saved = await saveInternal(migrated, generation: nil, startSequence: startSequence)
+            if clearedSequence > startSequence {
+                return .empty
+            }
             if saved, let sealedURL = sealedVaultURL(), fm.fileExists(atPath: sealedURL.path) {
                 if fm.fileExists(atPath: legacy.path) {
                     try? fm.removeItem(at: legacy)
@@ -257,8 +284,16 @@ internal actor CookieVaultStorage {
     }
 
     func clear(upToGeneration generation: UInt64? = nil) {
-        if let generation, generation > clearedUpToGeneration {
-            clearedUpToGeneration = generation
+        mutationSequence &+= 1
+        clearedSequence = mutationSequence
+        if let generation {
+            if let existing = clearedUpToGeneration {
+                if generation > existing {
+                    clearedUpToGeneration = generation
+                }
+            } else {
+                clearedUpToGeneration = generation
+            }
         }
         let fm = FileManager.default
         if let sealed = sealedVaultURL(), fm.fileExists(atPath: sealed.path) {
@@ -286,6 +321,7 @@ private final class WeakTVScriptMessageHandler: NSObject, WKScriptMessageHandler
         didReceive message: WKScriptMessage
     ) {
         guard message.frameInfo.isMainFrame,
+              message.frameInfo.securityOrigin.`protocol`.lowercased() == "https",
               TradingViewWebSessionManager.isStrictTradingViewHost(message.frameInfo.securityOrigin.host)
         else { return }
         owner?.handleScriptMessage(name: message.name, body: message.body)
@@ -319,7 +355,17 @@ private final class TradingViewWebDelegateProxy: NSObject, WKNavigationDelegate,
             return
         }
         let scheme = url.scheme?.lowercased() ?? ""
-        if scheme == "about" || scheme == "blob" {
+        if scheme == "about" {
+            let lowerURL = url.absoluteString.lowercased()
+            let isSubframe = (navigationAction.targetFrame?.isMainFrame == false)
+            if lowerURL == "about:blank" || (isSubframe && lowerURL == "about:srcdoc") {
+                decisionHandler(.allow, preferences)
+            } else {
+                decisionHandler(.cancel, preferences)
+            }
+            return
+        }
+        if scheme == "blob" {
             decisionHandler(.allow, preferences)
             return
         }
@@ -536,6 +582,7 @@ public final class TradingViewWebSessionManager {
     private var lastSyncedKey: String? = nil
     private var lifecycleGeneration: UInt64 = 0
     private var isReseedingCookies: Bool = false
+    private var reseedTask: Task<Void, Never>?
     private var cookieFlushTask: Task<Void, Never>?
     private var backgroundFlushTask: Task<Void, Never>?
     private var idleTeardownTask: Task<Void, Never>?
@@ -660,6 +707,9 @@ public final class TradingViewWebSessionManager {
         await persistCookiesNow(expectedGeneration: expectedGeneration)
         guard lifecycleGeneration == expectedGeneration, webView?.superview == nil else { return }
 
+        reseedTask?.cancel()
+        reseedTask = nil
+        isReseedingCookies = false
         urlObservation?.invalidate()
         urlObservation = nil
         progressObservation?.invalidate()
@@ -859,22 +909,26 @@ public final class TradingViewWebSessionManager {
     }
 
     internal func persistCookieRecords(_ records: [PersistedWebCookieRecord], generation: UInt64? = nil) async {
-        guard !isReseedingCookies else { return }
-        if let generation, generation != lifecycleGeneration { return }
+        let effectiveGeneration = generation ?? lifecycleGeneration
+        guard !isReseedingCookies, effectiveGeneration == lifecycleGeneration else { return }
         let tvRecords = records.filter {
             Self.isStrictTradingViewCookieDomain($0.domain)
         }
         if tvRecords.isEmpty {
             // Once initial reseed + page load completed cleanly (no timeout, no transient Keychain error),
-            // empty TradingView cookies indicate sign-out: wipe persisted vault files so cold restart never
-            // resurrects a signed-out session.
+            // empty TradingView cookies indicate sign-out: advance lifecycleGeneration before wiping so no
+            // in-flight same-generation save can overwrite the cleared vault and resurrect a signed-out session.
             if hasLoadedInitialPage && hasCompletedInitialCookieReseed {
-                await cookieVault.clear(upToGeneration: generation)
+                let clearedGeneration = lifecycleGeneration
+                lifecycleGeneration &+= 1
+                cookieFlushTask?.cancel()
+                cookieFlushTask = nil
+                await cookieVault.clear(upToGeneration: clearedGeneration)
             }
             return
         }
 
-        await cookieVault.save(tvRecords, generation: generation)
+        await cookieVault.save(tvRecords, generation: effectiveGeneration)
     }
 
     private func persistCookiesNow(expectedGeneration: UInt64? = nil) async {
@@ -889,12 +943,17 @@ public final class TradingViewWebSessionManager {
     }
 
     @discardableResult
-    private func reseedCookiesFromVault() async -> CookieReseedOutcome {
+    private func reseedCookiesFromVault(expectedGeneration: UInt64) async -> CookieReseedOutcome {
+        guard !Task.isCancelled, lifecycleGeneration == expectedGeneration else { return .timedOut }
         isReseedingCookies = true
-        defer { isReseedingCookies = false }
+        defer {
+            if lifecycleGeneration == expectedGeneration {
+                isReseedingCookies = false
+            }
+        }
 
         let loadResult = await cookieVault.load()
-        if Task.isCancelled { return .timedOut }
+        guard !Task.isCancelled, lifecycleGeneration == expectedGeneration else { return .timedOut }
         switch loadResult {
         case .transientFailure:
             return .transientFailure
@@ -910,9 +969,10 @@ public final class TradingViewWebSessionManager {
 
             let cookieStore = WKWebsiteDataStore.default().httpCookieStore
             for cookie in validCookies {
-                if Task.isCancelled { return .timedOut }
+                guard !Task.isCancelled, lifecycleGeneration == expectedGeneration else { return .timedOut }
                 await cookieStore.setCookie(cookie)
             }
+            guard !Task.isCancelled, lifecycleGeneration == expectedGeneration else { return .timedOut }
             return .completedCleanly
         }
     }
@@ -922,8 +982,11 @@ public final class TradingViewWebSessionManager {
     /// Fully clears TradingView login session, cookies (both WebKit store and encrypted Cookie Vault),
     /// saved last chart URL, and tears down the retained `WKWebView` so in-memory JS auth resets completely.
     public func clearSessionAndCache() async {
+        let clearedUpToGeneration = lifecycleGeneration
         lifecycleGeneration &+= 1
-        let clearGeneration = lifecycleGeneration
+        reseedTask?.cancel()
+        reseedTask = nil
+        isReseedingCookies = false
         cookieFlushTask?.cancel()
         cookieFlushTask = nil
         backgroundFlushTask?.cancel()
@@ -972,7 +1035,7 @@ public final class TradingViewWebSessionManager {
         consecutiveCrashReloadCount = 0
 
         // Delete persisted Cookie Vault files off-main-actor & reject any stale in-flight writes from older generations
-        await cookieVault.clear(upToGeneration: clearGeneration)
+        await cookieVault.clear(upToGeneration: clearedUpToGeneration)
 
         // Delete saved last chart URL
         UserDefaults.standard.removeObject(forKey: BackupArchiveService.tvLastChartURLDefaultsKey)
@@ -993,12 +1056,16 @@ public final class TradingViewWebSessionManager {
 
     // MARK: - Internal Delegate & Observer Callbacks
 
-    internal func runInitialCookieReseed(timeoutMilliseconds: Int = 1500) async -> CookieReseedOutcome {
-        let gen = lifecycleGeneration
+    internal func runInitialCookieReseed(
+        timeoutMilliseconds: Int = 1500,
+        expectedGeneration: UInt64? = nil
+    ) async -> CookieReseedOutcome {
+        let gen = expectedGeneration ?? lifecycleGeneration
+        guard !Task.isCancelled, lifecycleGeneration == gen else { return .timedOut }
         hasLoadedInitialPage = true
         hasCompletedInitialCookieReseed = false
-        let outcome = await reseedCookiesWithTimeout(milliseconds: timeoutMilliseconds)
-        guard lifecycleGeneration == gen else { return .timedOut }
+        let outcome = await reseedCookiesWithTimeout(milliseconds: timeoutMilliseconds, expectedGeneration: gen)
+        guard !Task.isCancelled, lifecycleGeneration == gen else { return .timedOut }
         if outcome == .completedCleanly {
             hasCompletedInitialCookieReseed = true
         }
@@ -1023,9 +1090,10 @@ public final class TradingViewWebSessionManager {
             isDark: isDark
         )
 
-        Task { @MainActor [weak self, weak wv] in
+        reseedTask?.cancel()
+        reseedTask = Task { @MainActor [weak self, weak wv] in
             guard let self else { return }
-            _ = await self.runInitialCookieReseed(timeoutMilliseconds: 1500)
+            _ = await self.runInitialCookieReseed(timeoutMilliseconds: 1500, expectedGeneration: gen)
             guard !Task.isCancelled,
                   self.lifecycleGeneration == gen,
                   self.lastSyncedKey == expectedKey,
@@ -1052,7 +1120,10 @@ public final class TradingViewWebSessionManager {
         }
     }
 
-    private func reseedCookiesWithTimeout(milliseconds: Int) async -> CookieReseedOutcome {
+    private func reseedCookiesWithTimeout(
+        milliseconds: Int,
+        expectedGeneration: UInt64
+    ) async -> CookieReseedOutcome {
         let gate = TimeoutGate()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<CookieReseedOutcome, Never>) in
@@ -1062,7 +1133,7 @@ public final class TradingViewWebSessionManager {
                     return
                 }
                 gate.reseedTask = Task { @MainActor [weak self] in
-                    let outcome = await self?.reseedCookiesFromVault() ?? .transientFailure
+                    let outcome = await self?.reseedCookiesFromVault(expectedGeneration: expectedGeneration) ?? .transientFailure
                     guard !gate.didResume else { return }
                     gate.didResume = true
                     gate.timeoutTask?.cancel()
@@ -1174,10 +1245,11 @@ public final class TradingViewWebSessionManager {
         consecutiveCrashReloadCount += 1
         let gen = lifecycleGeneration
         let target = savedChartURL() ?? currentURL ?? URL(string: Self.defaultChartURLString)!
-        Task { @MainActor [weak self, weak wv] in
+        reseedTask?.cancel()
+        reseedTask = Task { @MainActor [weak self, weak wv] in
             guard let self else { return }
-            let outcome = await self.reseedCookiesFromVault()
-            guard self.lifecycleGeneration == gen else { return }
+            let outcome = await self.reseedCookiesFromVault(expectedGeneration: gen)
+            guard !Task.isCancelled, self.lifecycleGeneration == gen else { return }
             if outcome == .completedCleanly {
                 self.hasCompletedInitialCookieReseed = true
             }
@@ -1191,6 +1263,7 @@ public final class TradingViewWebSessionManager {
         if let dict = body as? [String: Any],
            let href = dict["href"] as? String,
            let url = URL(string: href),
+           url.scheme?.lowercased() == "https",
            let host = url.host,
            Self.isStrictTradingViewHost(host) {
             handleObservedURL(url)
@@ -1588,8 +1661,8 @@ public struct TradingViewWebAdapterView: View {
         let showSkeleton = (!session.hasCompletedFirstPaint || (session.isLoading && session.estimatedProgress < 0.72)) && session.loadErrorMessage == nil
 
         VStack(spacing: 0) {
-            // Compact Liquid Glass utility bar (strict Control Layer, >= 44pt HIG targets)
-            HStack(spacing: DesignTokens.Spacing.xxs) {
+            // Compact utility bar: solid Sync pill kept outside glass; Liquid Glass wraps strictly the icon-only cluster
+            HStack(spacing: DesignTokens.Spacing.xs) {
                 Button {
                     session.syncToSymbol(symbol, timeframe: timeframe, isDark: isDark)
                 } label: {
@@ -1657,9 +1730,9 @@ public struct TradingViewWebAdapterView: View {
                 }
                 .foregroundStyle(theme.textPrimary)
                 .buttonStyle(.plain)
+                .padding(.horizontal, DesignTokens.Spacing.xxs)
+                .liquidGlassControl(.regular, in: Capsule(), interactive: false)
             }
-            .padding(.horizontal, DesignTokens.Spacing.xs)
-            .liquidGlassControl(.regular, in: RoundedRectangle(cornerRadius: DesignTokens.Radius.inner, style: .continuous), interactive: true)
             .padding(.horizontal, DesignTokens.Spacing.xs)
             .padding(.vertical, DesignTokens.Spacing.xxs)
             .background(theme.surface)

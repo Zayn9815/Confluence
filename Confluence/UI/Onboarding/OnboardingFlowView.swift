@@ -9,6 +9,7 @@ public struct OnboardingFlowView: View {
 
     @Environment(\.designTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @State private var page = 0
     @State private var acceptedDisclosure: Bool
     @State private var notificationStatus: UNAuthorizationStatus = .notDetermined
@@ -250,9 +251,20 @@ public struct OnboardingFlowView: View {
         .themedCanvasBackground()
         .interactiveDismissDisabled(!isReplay)
         .task {
-            let settings = await UNUserNotificationCenter.current().notificationSettings()
-            notificationStatus = settings.authorizationStatus
+            await refreshNotificationStatus()
         }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                Task {
+                    await refreshNotificationStatus()
+                }
+            }
+        }
+    }
+
+    private func refreshNotificationStatus() async {
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        notificationStatus = settings.authorizationStatus
     }
 
     private func onboardingPage(icon: String, accent: Color, title: String, subtitle: String, bullets: [String]) -> some View {

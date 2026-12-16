@@ -161,10 +161,15 @@ public struct WinRateBadgeView: View {
         }
         .padding(.horizontal, DesignTokens.Spacing.xs)
         .padding(.vertical, DesignTokens.Spacing.xxs)
-        .background(
-            hasResolvedTrades ? statusColor.opacity(0.14) : theme.surfaceElevated,
-            in: Capsule()
-        )
+        .background {
+            if hasResolvedTrades {
+                Capsule()
+                    .fill(theme.surface)
+                    .overlay(Capsule().fill(statusColor.opacity(0.14)))
+            } else {
+                Capsule().fill(theme.surfaceElevated)
+            }
+        }
         .overlay(
             Capsule()
                 .strokeBorder(

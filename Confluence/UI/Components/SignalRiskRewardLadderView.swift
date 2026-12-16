@@ -253,8 +253,7 @@ public struct SignalRiskRewardLadderView: View {
         if levels.isTP2Enabled {
             parts.append("Target 2 \(prec.format(levels.tp2))")
         }
-        let slot = livePriceService.slot(for: symbol)
-        if let quote = slot.quote, quote.price.isFinite, quote.price > 0 {
+        if let quote = livePriceService.quotes[symbol], quote.price.isFinite, quote.price > 0 {
             let adjusted = quote.price + priceOffset
             if adjusted.isFinite && adjusted > 0 {
                 let span = max(maxP - minP, 1e-9)

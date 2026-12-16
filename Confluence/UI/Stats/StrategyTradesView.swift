@@ -224,35 +224,38 @@ public struct StrategyTradesView: View {
     }
 
     private func strategySummaryHeader(_ s: StrategyDiagnosticBreakdown, scopeSubtitle: String) -> some View {
-        let gridColumns: [GridItem] = dynamicTypeSize.isAccessibilitySize
-            ? [GridItem(.flexible(), spacing: DesignTokens.Spacing.sm)]
-            : [
-                GridItem(.flexible(), spacing: DesignTokens.Spacing.sm),
-                GridItem(.flexible(), spacing: DesignTokens.Spacing.sm)
-            ]
+        let secondaryMetrics = Group {
+            statPill("EXPECTANCY", String(format: "%+.2fR", s.expectancyR), s.expectancyR >= 0 ? theme.accent : theme.negative)
+            statPill("RECORD", "\(s.wins)W / \(s.losses)L", theme.textPrimary)
+            statPill("BRIER", String(format: "%.3f", s.brierContribution), theme.accent)
+        }
 
-        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
             Text("Scope: \(scopeSubtitle)")
                 .font(DesignTokens.Typography.caption.weight(.semibold))
                 .foregroundStyle(theme.accent)
                 .lineLimit(2)
 
-            LazyVGrid(columns: gridColumns, alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("WIN RATE (95% CI)")
-                        .font(DesignTokens.Typography.caption.weight(.semibold))
-                        .foregroundStyle(theme.textTertiary)
-                    WinRateBadgeView(
-                        wins: s.wins,
-                        totalResolved: s.wins + s.losses,
-                        compact: true
-                    )
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("WIN RATE (95% CI)")
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                    .foregroundStyle(theme.textTertiary)
+                WinRateBadgeView(
+                    wins: s.wins,
+                    totalResolved: s.wins + s.losses,
+                    compact: false
+                )
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
-                statPill("EXPECTANCY", String(format: "%+.2fR", s.expectancyR), s.expectancyR >= 0 ? theme.accent : theme.negative)
-                statPill("RECORD", "\(s.wins)W / \(s.losses)L", theme.textPrimary)
-                statPill("BRIER", String(format: "%.3f", s.brierContribution), theme.accent)
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                    secondaryMetrics
+                }
+            } else {
+                HStack(alignment: .top, spacing: DesignTokens.Spacing.sm) {
+                    secondaryMetrics
+                }
             }
 
             if !s.bestPairs.isEmpty || !s.worstPairs.isEmpty {

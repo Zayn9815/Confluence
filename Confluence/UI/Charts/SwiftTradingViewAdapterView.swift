@@ -607,31 +607,41 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
             }
         }
         .background(theme.chart.background.color)
-        .onChange(of: trackingKey) { _, nextKey in
-            let newCount = nextKey.count
-            let newFirst = nextKey.firstOpenEpoch
+        .onChange(of: trackingKey) { _, _ in
+            let currentBars = allBars
+            let newCount = currentBars.count
+            let newFirst = currentBars.first?.openTimeEpochSeconds
+            let oldFirst = previousFirstBarEpoch
+            previousFirstBarEpoch = newFirst
+            previousBarCount = newCount
+
             if !hasInitializedViewport && newCount > 0 {
                 viewport = NativeChartHorizontalViewport.initial(totalBars: newCount)
                 hasInitializedViewport = true
-            } else if let oldFirst = previousFirstBarEpoch,
+            } else if let oldFirst,
                       let curFirst = newFirst,
-                      curFirst < oldFirst - 1.0,
-                      newCount > previousBarCount,
+                      curFirst < oldFirst - 0.5,
                       !viewport.isAnchoredAtLatest {
-                // Older historical candles were prepended at index 0: shift viewport right so visible candles stay pixel-locked!
-                let prepended = newCount - previousBarCount
-                viewport = viewport.shifted(byPrependedBars: prepended, newTotalBars: newCount)
-                if let pStart = panStartViewport {
-                    panStartViewport = pStart.shifted(byPrependedBars: prepended, newTotalBars: newCount)
-                }
-                if let idx = inspectedBarIndex {
-                    inspectedBarIndex = min(newCount - 1, idx + prepended)
+                // Older historical candles were prepended at index 0: locate oldFirst directly so
+                // concurrent forming-candle updates at the right edge never cause off-by-one drift.
+                let prepended = currentBars.prefix(while: { $0.openTimeEpochSeconds < oldFirst - 0.5 }).count
+                if prepended > 0 {
+                    viewport = viewport.shifted(byPrependedBars: prepended, newTotalBars: newCount)
+                    if let pStart = panStartViewport {
+                        panStartViewport = pStart.shifted(byPrependedBars: prepended, newTotalBars: newCount)
+                    }
+                    if let zStart = pinchStartViewport {
+                        pinchStartViewport = zStart.shifted(byPrependedBars: prepended, newTotalBars: newCount)
+                    }
+                    if let idx = inspectedBarIndex {
+                        inspectedBarIndex = min(max(newCount - 1, 0), idx + prepended)
+                    }
+                } else {
+                    viewport = viewport.synced(forTotalBars: newCount)
                 }
             } else {
                 viewport = viewport.synced(forTotalBars: newCount)
             }
-            previousFirstBarEpoch = newFirst
-            previousBarCount = newCount
         }
         .onChange(of: resetTrigger) { _, _ in
             resetViewport(bars: allBars)
@@ -729,13 +739,15 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
                 guard !frame.bars.isEmpty, abs(velocity.x) > 40, !reduceMotion else { return }
                 let barsPerPt = frame.viewport.visibleBars / Double(max(frame.plotWidth, 1.0))
                 let velocityBarsPerSec = Double(velocity.x) * barsPerPt
-                let totalBars = frame.total
-                // Capture Binding & callback directly (never `self`) to guarantee zero retain cycle with `inertia`
+                previousBarCount = frame.total
+                // Capture Bindings & callback directly (never `self`) so inertia reads live totalBars across prepends without retain cycles.
                 let viewportBinding = $viewport
+                let barCountBinding = $previousBarCount
                 let notifyLeftEdge = onVisibleLeftEdgeChanged
                 inertia.start(velocityBarsPerSecond: velocityBarsPerSec, reduceMotion: reduceMotion) { deltaBars in
                     let before = viewportBinding.wrappedValue
-                    let after = before.panned(byBars: deltaBars, totalBars: totalBars)
+                    let liveTotalBars = max(barCountBinding.wrappedValue, 1)
+                    let after = before.panned(byBars: deltaBars, totalBars: liveTotalBars)
                     viewportBinding.wrappedValue = after
                     if after.leftEdgeIndex <= ChartPagingPolicy.triggerBarsBeforeLeftEdge {
                         notifyLeftEdge(after.leftEdgeIndex)
@@ -857,7 +869,7 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
             let pillY = isAbove ? 26.0 : max(28.0, frame.pricePlotHeight - 26.0)
             let accent = accentColor(for: ev.chip.direction)
 
-            HStack(spacing: DesignTokens.Spacing.xxs) {
+            HStack(spacing: DesignTokens.Spacing.xs) {
                 Button {
                     slideVerticallyTo(price: notice.targetPrice, currentSpan: frame.totalRange)
                 } label: {
@@ -873,10 +885,10 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(accent)
                     }
-                    .padding(.leading, DesignTokens.Spacing.md)
-                    .padding(.trailing, DesignTokens.Spacing.xxs)
+                    .padding(.horizontal, DesignTokens.Spacing.md)
                     .frame(minHeight: DesignTokens.Spacing.minHitTarget)
-                    .contentShape(Rectangle())
+                    .liquidGlassControl(.regular, in: Capsule(), interactive: true, tint: accent)
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Slide chart vertically to \(notice.label) at \(pricePrecision.format(notice.targetPrice))")
@@ -889,11 +901,11 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(accent)
                         .minimumHitTarget()
+                        .liquidGlassControl(.regular, in: Circle(), interactive: true, tint: accent)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Explain \(ev.chip.fullTitle)")
             }
-            .liquidGlassControl(.regular, in: Capsule(), interactive: true, tint: accent.opacity(0.20))
             .position(x: frame.plotWidth * 0.5, y: pillY)
         }
     }
@@ -914,7 +926,7 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
                 .foregroundStyle(theme.textPrimary)
                 .padding(.horizontal, DesignTokens.Spacing.md)
                 .frame(minHeight: DesignTokens.Spacing.controlVisualHeight)
-                .liquidGlassControl(.regular, in: Capsule(), interactive: true, tint: theme.accent.opacity(0.18))
+                .liquidGlassControl(.regular, in: Capsule(), interactive: true, tint: theme.accent)
                 .frame(minWidth: DesignTokens.Spacing.minHitTarget, minHeight: DesignTokens.Spacing.minHitTarget)
                 .contentShape(Rectangle())
             }
