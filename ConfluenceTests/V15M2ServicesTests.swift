@@ -351,7 +351,8 @@ final class V15M2ServicesTests: XCTestCase {
 
         // 2. Backup v2 round-trip includes TrackedJournalTrade entries & CSV export
         let store = ConfluenceDataStore(inMemory: true)
-        let settings = AppSettingsStore()
+        let (settings, sourceDefaults, sourceSuite) = makeIsolatedSettingsStore()
+        defer { sourceDefaults.removePersistentDomain(forName: sourceSuite) }
         let now: TimeInterval = 1_776_175_200
         let sampleTracked = TrackedJournalTrade(
             id: "tj-backup-1",
@@ -390,7 +391,8 @@ final class V15M2ServicesTests: XCTestCase {
         let encoded = try BackupArchiveService.encodeRedactedArchiveData(archive)
 
         let targetStore = ConfluenceDataStore(inMemory: true)
-        let targetSettings = AppSettingsStore()
+        let (targetSettings, targetDefaults, targetSuite) = makeIsolatedSettingsStore()
+        defer { targetDefaults.removePersistentDomain(forName: targetSuite) }
         let summary = try BackupArchiveService.restoreArchive(
             from: encoded,
             mode: .replace,
@@ -441,7 +443,8 @@ final class V15M2ServicesTests: XCTestCase {
 
         // 2. imminentPreNewsEvent returns the EARLIEST event across ALL active watchlist assets
         let store = ConfluenceDataStore(inMemory: true)
-        let settings = AppSettingsStore()
+        let (settings, defaults, suiteName) = makeIsolatedSettingsStore()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
         let coordinator = MarketScannerCoordinator(settings: settings, store: store)
         let now = Date().timeIntervalSince1970
         let usdLater = EconomicEvent(
@@ -1212,7 +1215,8 @@ final class V15M2ServicesTests: XCTestCase {
     @MainActor
     func testStrategyTradesDeduplicatesFingerprintAndCanonicalJournalEntries() {
         let store = ConfluenceDataStore(inMemory: true)
-        let settings = AppSettingsStore()
+        let (settings, defaults, suiteName) = makeIsolatedSettingsStore()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
         let barClose: TimeInterval = 1_781_100_000
         let barOpen: TimeInterval = barClose - 3_600
 
@@ -1383,7 +1387,8 @@ final class V15M2ServicesTests: XCTestCase {
     @MainActor
     func testBackupMergeDoesNotRegressResolvedOutcomeWhenSignalAndLedgerDeleted() throws {
         let store = ConfluenceDataStore(inMemory: true)
-        let settings = AppSettingsStore()
+        let (settings, defaults, suiteName) = makeIsolatedSettingsStore()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
         let base: TimeInterval = 1_781_100_000
         let fp = "BTC/USDT|1H|Strong Signal|Long|494750"
 

@@ -64,6 +64,7 @@ public struct SettingsTabView: View {
                             subtitle: themeSummary
                         )
                     }
+                    .accessibilityIdentifier("settings.row.appearance")
                     .listRowBackground(theme.surface)
 
                     NavigationLink {
@@ -76,6 +77,7 @@ public struct SettingsTabView: View {
                             subtitle: "\(coordinator.notificationStatusDescription) · \(coordinator.unreadNotificationCount) unread"
                         )
                     }
+                    .accessibilityIdentifier("settings.row.alerts")
                     .listRowBackground(theme.surface)
 
                     NavigationLink {
@@ -88,6 +90,7 @@ public struct SettingsTabView: View {
                             subtitle: marketsDataSummary
                         )
                     }
+                    .accessibilityIdentifier("settings.row.markets")
                     .listRowBackground(theme.surface)
 
                     NavigationLink {
@@ -101,6 +104,7 @@ public struct SettingsTabView: View {
                             subtitle: "Score ≥\(clampedMinimumScore) · 1:\(String(format: "%.1f", coordinator.settings.payload.minimumRiskReward)) · \(aiBadge)"
                         )
                     }
+                    .accessibilityIdentifier("settings.row.signalRules")
                     .listRowBackground(theme.surface)
 
                     NavigationLink {
@@ -113,6 +117,7 @@ public struct SettingsTabView: View {
                             subtitle: "v\(appVersion) · \(coordinator.diagnosticLog.errorOnlyCount) errors · \(coordinator.crashLogStore.entries.count) crashes"
                         )
                     }
+                    .accessibilityIdentifier("settings.row.dataAbout")
                     .listRowBackground(theme.surface)
                 } header: {
                     Text("Configuration")
@@ -134,6 +139,7 @@ public struct SettingsTabView: View {
                         }
                     }
                     .tint(theme.accent)
+                    .accessibilityIdentifier("settings.toggle.advanced")
                     .frame(minHeight: DesignTokens.Spacing.minHitTarget)
                     .listRowBackground(theme.surface)
                 }

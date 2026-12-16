@@ -7,9 +7,31 @@ public struct ConfluenceApp: App {
     private let isRunningTests: Bool
 
     public init() {
-        let runningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        let args = ProcessInfo.processInfo.arguments
+        let isUITesting = args.contains("--uitesting")
+        let runningTests = isUITesting || (ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil)
         self.isRunningTests = runningTests
-        let settings = runningTests ? AppSettingsStore(defaults: UserDefaults(suiteName: "com.bilal.confluence.testhost") ?? .standard) : AppSettingsStore()
+
+        let defaults: UserDefaults
+        if isUITesting {
+            let suiteName = "com.bilal.confluence.uitest.\(UUID().uuidString)"
+            defaults = UserDefaults(suiteName: suiteName) ?? .standard
+        } else if runningTests {
+            defaults = UserDefaults(suiteName: "com.bilal.confluence.testhost") ?? .standard
+        } else {
+            defaults = .standard
+        }
+
+        let settings = AppSettingsStore(defaults: defaults)
+        if isUITesting {
+            if args.contains("--uitesting-skip-onboarding") {
+                settings.payload.hasCompletedOnboarding = true
+            }
+            if args.contains("--uitesting-native-chart") {
+                settings.setChartEngine(.nativeLevels)
+            }
+        }
+
         let store = ConfluenceDataStore(inMemory: runningTests)
         let coord = MarketScannerCoordinator(settings: settings, store: store)
         if !runningTests {

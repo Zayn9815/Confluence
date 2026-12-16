@@ -1,11 +1,17 @@
 import Foundation
+import CryptoKit
 import MetricKit
 import Darwin
+import os
 
 // MARK: - Async-Signal-Safe POSIX Crash Breadcrumb State
 
 private nonisolated(unsafe) var confluencePOSIXBreadcrumbPath: UnsafeMutablePointer<CChar>? = nil
+private nonisolated(unsafe) var confluencePOSIXVersionPayload: UnsafeMutablePointer<CChar>? = nil
+private nonisolated(unsafe) var confluencePOSIXVersionLength: Int = 0
 private nonisolated(unsafe) var confluenceExceptionBreadcrumbPath: String? = nil
+private nonisolated(unsafe) var confluenceExceptionAppVersion: String? = nil
+private nonisolated(unsafe) var confluenceExceptionAppBuild: String? = nil
 private nonisolated(unsafe) var confluencePreviousExceptionHandler: (@convention(c) (NSException) -> Void)? = nil
 
 /// Strictly async-signal-safe POSIX signal handler (ZERO Swift allocations or Foundation calls).
@@ -19,12 +25,16 @@ private func confluencePOSIXSignalHandler(_ sig: Int32) {
             case SIGSEGV: payload = "POSIX_SIGNAL:SIGSEGV\n"
             case SIGBUS:  payload = "POSIX_SIGNAL:SIGBUS\n"
             case SIGILL:  payload = "POSIX_SIGNAL:SIGILL\n"
+            case SIGTRAP: payload = "POSIX_SIGNAL:SIGTRAP\n"
             default:      payload = "POSIX_SIGNAL:UNKNOWN\n"
             }
             payload.withUTF8Buffer { buf in
                 if let base = buf.baseAddress {
                     _ = Darwin.write(fd, base, buf.count)
                 }
+            }
+            if let verPtr = confluencePOSIXVersionPayload, confluencePOSIXVersionLength > 0 {
+                _ = Darwin.write(fd, verPtr, confluencePOSIXVersionLength)
             }
             _ = Darwin.close(fd)
         }
@@ -33,19 +43,24 @@ private func confluencePOSIXSignalHandler(_ sig: Int32) {
     Darwin.raise(sig)
 }
 
+/// Captures raw uncaught exception breadcrumbs without running regex redaction inside a dying process.
+/// All scrubbing happens safely on next launch inside `importPendingCrashBreadcrumbs()` -> `recordCrash(_:)`.
 private func confluenceUncaughtExceptionHandler(_ exception: NSException) {
     if let path = confluenceExceptionBreadcrumbPath {
         let name = exception.name.rawValue
         let reason = exception.reason ?? "No reason provided"
+        let version = confluenceExceptionAppVersion ?? AppVersionMetadata.fallbackShortVersion
+        let build = confluenceExceptionAppBuild ?? AppVersionMetadata.fallbackBuildNumber
         let stack = exception.callStackSymbols.prefix(40).joined(separator: "\n")
         let raw = """
+        APP_VERSION:\(version)
+        APP_BUILD:\(build)
         EXCEPTION_NAME:\(name)
         REASON:\(reason)
         STACK:
         \(stack)
         """
-        let scrubbed = SecretRedactor.redact(raw)
-        try? Data(scrubbed.utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
+        try? Data(raw.utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
     }
     confluencePreviousExceptionHandler?(exception)
 }
@@ -77,7 +92,7 @@ public final class CrashLogStore {
     public static let exceptionBreadcrumbFilename = "confluence_exception_crash.txt"
 
     private let store: ConfluenceDataStore
-    private var metricKitBridge: MetricKitSubscriberBridge?
+    @ObservationIgnored private let bridgeLock = OSAllocatedUnfairLock<MetricKitSubscriberBridge?>(initialState: nil)
     private var isMonitoring: Bool = false
 
     public private(set) var entries: [CrashLogSnapshot] = []
@@ -87,12 +102,25 @@ public final class CrashLogStore {
         self.entries = store.fetchCrashLogs()
     }
 
+    deinit {
+        #if !targetEnvironment(simulator)
+        let bridge = bridgeLock.withLock { box -> MetricKitSubscriberBridge? in
+            let current = box
+            box = nil
+            return current
+        }
+        if let bridge {
+            MXMetricManager.shared.remove(bridge)
+        }
+        #endif
+    }
+
     public var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.0"
+        AppVersionMetadata.currentShortVersion
     }
 
     public var appBuild: String {
-        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "7"
+        AppVersionMetadata.currentBuildNumber
     }
 
     /// Starts native MetricKit diagnostic ingestion, imports any pending crash breadcrumbs from
@@ -118,7 +146,14 @@ public final class CrashLogStore {
                 }
             }
         }
-        self.metricKitBridge = bridge
+        let previousBridge = bridgeLock.withLock { box -> MetricKitSubscriberBridge? in
+            let old = box
+            box = bridge
+            return old
+        }
+        if let previousBridge {
+            MXMetricManager.shared.remove(previousBridge)
+        }
         MXMetricManager.shared.add(bridge)
 
         let pastPayloads = MXMetricManager.shared.pastDiagnosticPayloads
@@ -188,10 +223,10 @@ public final class CrashLogStore {
            let rawText = try? String(contentsOf: exceptionURL, encoding: .utf8),
            !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let lines = rawText.components(separatedBy: .newlines)
-            let exName = lines.first(where: { $0.hasPrefix("EXCEPTION_NAME:") })?
-                .replacingOccurrences(of: "EXCEPTION_NAME:", with: "") ?? "NSException"
-            let reason = lines.first(where: { $0.hasPrefix("REASON:") })?
-                .replacingOccurrences(of: "REASON:", with: "") ?? "Uncaught Objective-C/Swift exception"
+            let recordedVersion = Self.extractField("APP_VERSION:", from: lines) ?? appVersion
+            let recordedBuild = Self.extractField("APP_BUILD:", from: lines) ?? appBuild
+            let exName = Self.extractField("EXCEPTION_NAME:", from: lines) ?? "NSException"
+            let reason = Self.extractField("REASON:", from: lines) ?? "Uncaught Objective-C/Swift exception"
             let stackStart = lines.firstIndex(where: { $0 == "STACK:" }).map { $0 + 1 } ?? 0
             let stack = lines.dropFirst(stackStart).joined(separator: "\n")
             let modDate = (try? fm.attributesOfItem(atPath: exceptionURL.path)[.modificationDate] as? Date) ?? Date()
@@ -200,8 +235,8 @@ public final class CrashLogStore {
                 id: "exc-\(Int(modDate.timeIntervalSince1970))-\(exName)",
                 timestamp: modDate,
                 source: .uncaughtException,
-                appVersion: appVersion,
-                appBuild: appBuild,
+                appVersion: recordedVersion,
+                appBuild: recordedBuild,
                 crashType: exName,
                 summary: reason,
                 stackTrace: stack.isEmpty ? rawText : stack
@@ -216,20 +251,22 @@ public final class CrashLogStore {
         if fm.fileExists(atPath: posixURL.path),
            let rawText = try? String(contentsOf: posixURL, encoding: .utf8),
            !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let sigName = rawText
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .replacingOccurrences(of: "POSIX_SIGNAL:", with: "")
+            let lines = rawText.components(separatedBy: .newlines)
+            let sigName = Self.extractField("POSIX_SIGNAL:", from: lines)
+                ?? rawText.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "POSIX_SIGNAL:", with: "")
+            let recordedVersion = Self.extractField("APP_VERSION:", from: lines) ?? appVersion
+            let recordedBuild = Self.extractField("APP_BUILD:", from: lines) ?? appBuild
             let modDate = (try? fm.attributesOfItem(atPath: posixURL.path)[.modificationDate] as? Date) ?? Date()
 
             let snap = CrashLogSnapshot(
                 id: "posix-\(Int(modDate.timeIntervalSince1970))-\(sigName)",
                 timestamp: modDate,
                 source: .posixFatalSignal,
-                appVersion: appVersion,
-                appBuild: appBuild,
+                appVersion: recordedVersion,
+                appBuild: recordedBuild,
                 crashType: sigName.isEmpty ? "FATAL_SIGNAL" : sigName,
                 summary: "Process terminated by fatal POSIX signal \(sigName.isEmpty ? "UNKNOWN" : sigName). Full symbolicated report may arrive via Apple MetricKit.",
-                stackTrace: "Captured via async-signal-safe POSIX breadcrumb at \(ISO8601DateFormatter().string(from: modDate)).\nSignal: \(sigName)"
+                stackTrace: "Captured via async-signal-safe POSIX breadcrumb at \(modDate.ISO8601Format()).\nSignal: \(sigName)"
             )
             if recordCrash(snap) {
                 imported += 1
@@ -240,12 +277,20 @@ public final class CrashLogStore {
         return imported
     }
 
+    private nonisolated static func extractField(_ prefix: String, from lines: [String]) -> String? {
+        guard let line = lines.first(where: { $0.hasPrefix(prefix) }) else { return nil }
+        let value = String(line.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+
     private func installNativeCrashBreadcrumbs() {
         guard let dir = Self.defaultBreadcrumbDirectory() else { return }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
         let exceptionPath = dir.appendingPathComponent(Self.exceptionBreadcrumbFilename).path
         confluenceExceptionBreadcrumbPath = exceptionPath
+        confluenceExceptionAppVersion = appVersion
+        confluenceExceptionAppBuild = appBuild
         let existingHandler = NSGetUncaughtExceptionHandler()
         if let existingHandler,
            unsafeBitCast(existingHandler, to: UnsafeRawPointer.self)
@@ -254,13 +299,18 @@ public final class CrashLogStore {
         }
         NSSetUncaughtExceptionHandler(confluenceUncaughtExceptionHandler)
 
-        let posixPath = dir.appendingPathComponent(Self.posixBreadcrumbFilename).path
-        if let oldPtr = confluencePOSIXBreadcrumbPath {
-            free(oldPtr)
+        // Never free a live global C string pointer read by an async POSIX signal handler (prevents UAF).
+        if confluencePOSIXBreadcrumbPath == nil {
+            let posixPath = dir.appendingPathComponent(Self.posixBreadcrumbFilename).path
+            confluencePOSIXBreadcrumbPath = strdup(posixPath)
         }
-        confluencePOSIXBreadcrumbPath = strdup(posixPath)
+        if confluencePOSIXVersionPayload == nil {
+            let versionLines = "APP_VERSION:\(appVersion)\nAPP_BUILD:\(appBuild)\n"
+            confluencePOSIXVersionLength = versionLines.utf8.count
+            confluencePOSIXVersionPayload = strdup(versionLines)
+        }
 
-        let signals: [Int32] = [SIGABRT, SIGSEGV, SIGBUS, SIGILL]
+        let signals: [Int32] = [SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP]
         for sig in signals {
             var action = sigaction()
             action.__sigaction_u.__sa_handler = confluencePOSIXSignalHandler
@@ -278,20 +328,20 @@ public final class CrashLogStore {
 
     public nonisolated static func parseMetricKitDiagnosticJSON(
         _ data: Data,
-        fallbackVersion: String = "1.3.0",
-        fallbackBuild: String = "4"
+        fallbackVersion: String = AppVersionMetadata.fallbackShortVersion,
+        fallbackBuild: String = AppVersionMetadata.fallbackBuildNumber
     ) -> [CrashLogSnapshot] {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return []
         }
 
-        let iso = ISO8601DateFormatter()
-        let metricFmt = DateFormatter()
-        metricFmt.locale = Locale(identifier: "en_US_POSIX")
-        metricFmt.timeZone = TimeZone(secondsFromGMT: 0)
-        metricFmt.dateFormat = "yyyy-MM-dd HH:mm:ss Z"
         let timeStampStr = (root["timeStampEnd"] ?? root["timeStampBegin"]) as? String
-        let payloadDate = timeStampStr.flatMap { iso.date(from: $0) ?? metricFmt.date(from: $0) } ?? Date()
+        let parsedDate = timeStampStr.flatMap(parseMetricKitTimestamp)
+        let payloadDate = parsedDate ?? Date()
+
+        let digestHex = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let hash16 = String(digestHex.prefix(16))
+        let hash8 = String(digestHex.prefix(8))
 
         var results: [CrashLogSnapshot] = []
 
@@ -317,7 +367,12 @@ public final class CrashLogStore {
 
                 let stackLines = extractCallStackSummary(from: crash["callStackTree"])
                 let stackTrace = stackLines.isEmpty ? "No call stack frames included in payload." : stackLines.joined(separator: "\n")
-                let id = "mx-crash-\(Int(payloadDate.timeIntervalSince1970))-\(idx)-\(crashType.replacingOccurrences(of: " ", with: "_"))"
+                let typeSlug = crashType.replacingOccurrences(of: " ", with: "_")
+                let id: String = if let parsedDate {
+                    "mx-crash-\(Int(parsedDate.timeIntervalSince1970))-\(idx)-\(typeSlug)-\(hash8)"
+                } else {
+                    "mx-crash-hash-\(hash16)-\(idx)-\(typeSlug)"
+                }
 
                 results.append(
                     CrashLogSnapshot(
@@ -342,7 +397,11 @@ public final class CrashLogStore {
                 let duration = (meta?["hangDuration"] as? String) ?? "Main-thread hang"
                 let stackLines = extractCallStackSummary(from: hang["callStackTree"])
                 let stackTrace = stackLines.isEmpty ? "No hang call stack frames included." : stackLines.joined(separator: "\n")
-                let id = "mx-hang-\(Int(payloadDate.timeIntervalSince1970))-\(idx)"
+                let id: String = if let parsedDate {
+                    "mx-hang-\(Int(parsedDate.timeIntervalSince1970))-\(idx)-\(hash8)"
+                } else {
+                    "mx-hang-hash-\(hash16)-\(idx)"
+                }
 
                 results.append(
                     CrashLogSnapshot(
@@ -362,15 +421,48 @@ public final class CrashLogStore {
         return results
     }
 
+    private nonisolated static func parseMetricKitTimestamp(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let isoFractional = ISO8601DateFormatter()
+        isoFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = isoFractional.date(from: trimmed) { return d }
+
+        let isoStandard = ISO8601DateFormatter()
+        isoStandard.formatOptions = [.withInternetDateTime]
+        if let d = isoStandard.date(from: trimmed) { return d }
+
+        let metricFractional = DateFormatter()
+        metricFractional.locale = Locale(identifier: "en_US_POSIX")
+        metricFractional.timeZone = TimeZone(secondsFromGMT: 0)
+        metricFractional.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS Z"
+        if let d = metricFractional.date(from: trimmed) { return d }
+
+        let metricWhole = DateFormatter()
+        metricWhole.locale = Locale(identifier: "en_US_POSIX")
+        metricWhole.timeZone = TimeZone(secondsFromGMT: 0)
+        metricWhole.dateFormat = "yyyy-MM-dd HH:mm:ss Z"
+        return metricWhole.date(from: trimmed)
+    }
+
     private nonisolated static func extractCallStackSummary(from rawTree: Any?) -> [String] {
         guard let tree = rawTree as? [String: Any],
               let callStacks = tree["callStacks"] as? [[String: Any]]
         else { return [] }
 
+        // Always prioritize crashing/attributed threads first before truncating to 3 threads.
+        let ordered = callStacks.enumerated().sorted { lhs, rhs in
+            let lAttr = (lhs.element["threadAttributed"] as? Bool) ?? false
+            let rAttr = (rhs.element["threadAttributed"] as? Bool) ?? false
+            if lAttr != rAttr { return lAttr }
+            return lhs.offset < rhs.offset
+        }
+
         var lines: [String] = []
-        for (stackIdx, stack) in callStacks.prefix(3).enumerated() {
+        for (originalIdx, stack) in ordered.prefix(3) {
             let attributed = (stack["threadAttributed"] as? Bool) ?? false
-            lines.append("Thread #\(stackIdx)\(attributed ? " [CRASHED]" : ""):")
+            lines.append("Thread #\(originalIdx)\(attributed ? " [CRASHED]" : ""):")
             if let rootFrames = stack["callStackRootFrames"] as? [[String: Any]] {
                 flattenFrames(rootFrames, depth: 0, into: &lines, maxFrames: 25)
             }

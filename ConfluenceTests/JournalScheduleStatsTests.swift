@@ -65,7 +65,8 @@ final class JournalScheduleStatsTests: XCTestCase {
     @MainActor
     func testScanOnOpenRespectsTwoMinuteGapAndScheduleCountdown() {
         let store = ConfluenceDataStore(inMemory: true)
-        let settings = AppSettingsStore()
+        let (settings, defaults, suiteName) = makeIsolatedSettingsStore()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
         settings.payload.scanOnOpenEnabled = true
         settings.payload.autoScanIntervalMinutes = 30
         let coord = MarketScannerCoordinator(settings: settings, store: store)
@@ -99,7 +100,8 @@ final class JournalScheduleStatsTests: XCTestCase {
     @MainActor
     func testCoordinatorComputesThreeOriginCardsAndTracksWeakAndNewsOutcomes() {
         let store = ConfluenceDataStore(inMemory: true)
-        let settings = AppSettingsStore()
+        let (settings, defaults, suiteName) = makeIsolatedSettingsStore()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
         // Even with Show Weak / Filtered OFF, weak outcomes still count in Traps & Filtered stats
         settings.payload.showWeakFilteredSignals = false
 

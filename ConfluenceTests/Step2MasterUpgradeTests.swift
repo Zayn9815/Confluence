@@ -121,9 +121,8 @@ final class Step2MasterUpgradeTests: XCTestCase {
 
     @MainActor
     func testAppSettingsCoreFloorBlocksDisablingLastCoreStrategy() {
-        let store = AppSettingsStore()
-        let original = store.payload
-        defer { store.payload = original }
+        let (store, defaults, suiteName) = makeIsolatedSettingsStore()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
 
         store.payload.enabledStrategies = [.ictBos]
         let accepted = store.setStrategyEnforcingCoreFloor(.ictBos, enabled: false)

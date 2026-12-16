@@ -28,6 +28,8 @@ public final class NotificationCenterRouter: NSObject, UNUserNotificationCenterD
 
     @MainActor private var bufferedDeepLink: NavigationDeepLink?
     @MainActor private var bufferedReadIDs: [String] = []
+    @MainActor private var badgeSyncGeneration: UInt64 = 0
+    @MainActor private var badgeSyncTask: Task<Void, Never>?
 
     @MainActor public var onDeepLink: ((NavigationDeepLink) -> Void)? {
         didSet {
@@ -62,9 +64,22 @@ public final class NotificationCenterRouter: NSObject, UNUserNotificationCenterD
     @MainActor
     public func syncAppBadgeCount(_ unreadCount: Int) {
         let clamped = max(0, unreadCount)
-        Task {
-            try? await UNUserNotificationCenter.current().setBadgeCount(clamped)
+        badgeSyncGeneration &+= 1
+        let gen = badgeSyncGeneration
+        let previous = badgeSyncTask
+        previous?.cancel()
+        badgeSyncTask = Task { @MainActor [weak self] in
+            _ = await previous?.value
+            guard let self, gen == self.badgeSyncGeneration else { return }
+            await Self.applyBadgeCount(clamped)
+            if self.badgeSyncGeneration == gen {
+                self.badgeSyncTask = nil
+            }
         }
+    }
+
+    private nonisolated static func applyBadgeCount(_ count: Int) async {
+        try? await UNUserNotificationCenter.current().setBadgeCount(count)
     }
 
     // MARK: - UNUserNotificationCenterDelegate
@@ -165,7 +180,7 @@ public final class NotificationCenterRouter: NSObject, UNUserNotificationCenterD
                 symbol: info[NotificationUserInfoKey.symbol]
             )
         }
-        if let eventID = info[NotificationUserInfoKey.eventID] {
+        if let eventID = info[NotificationUserInfoKey.eventID], !eventID.isEmpty {
             return .news(eventID: eventID)
         }
         let type = info[NotificationUserInfoKey.type]

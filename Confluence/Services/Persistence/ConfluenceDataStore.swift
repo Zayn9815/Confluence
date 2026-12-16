@@ -1,4 +1,5 @@
 import Foundation
+import os
 import SwiftData
 import SignalEngine
 
@@ -59,27 +60,39 @@ public final class ConfluenceDataStore {
     public static let maxStoredLogs = 500
     public static let maxStoredTraps = 300
     public static let maxStoredCrashLogs = 100
+    public static let maxReplayCaches = 200
+    public static let diagnosticBatchMaxCount = 20
+    public static let diagnosticBatchFlushDelaySeconds: TimeInterval = 2.0
+    public static let quarantineMigrationDefaultsKey = "journal_migration_v2_quarantine_lookahead"
 
     public let container: ModelContainer
-    private let context: ModelContext
-    public private(set) var didQuarantineCorruptStore: Bool = false
+    private let defaults: UserDefaults
+    private let syncEncoder = JSONEncoder()
+    private let syncDecoder = JSONDecoder()
+    private let sharedTelemetry = OSAllocatedUnfairLock<PersistenceTelemetry>(initialState: PersistenceTelemetry())
+    private let diagnosticClearEpochBox = OSAllocatedUnfairLock<UInt64>(initialState: 0)
 
-    public init(inMemory: Bool = false, customStoreURL: URL? = nil) {
-        let schema = Schema([
-            PersistedSignalRecord.self,
-            StoredNotificationItem.self,
-            DiagnosticLogEntry.self,
-            TrapLogEntry.self,
-            TradeLedgerEntry.self,
-            TradeReplayCandleCache.self,
-            PersistedOutcomeRecord.self,
-            CrashLogEntry.self,
-            JournalEntry.self,
-            DemoWalletRecord.self,
-            DemoPositionRecord.self,
-            DemoWalletTransactionRecord.self,
-            TrackedSignalJournalEntry.self
-        ])
+    public private(set) var didQuarantineCorruptStore: Bool = false
+    public private(set) var didVerifyOutcomeBackfill: Bool = false
+
+    private var cachedBackgroundActorTask: Task<ConfluencePersistenceActor, Never>?
+    private var pendingDiagnosticLogs: [DiagnosticLogSnapshot] = []
+    private var inFlightDiagnosticBatch: (epoch: UInt64, logs: [DiagnosticLogSnapshot])?
+    private var diagnosticFlushTimerTask: Task<Void, Never>?
+    private var activeDiagnosticFlushTask: Task<Void, Never>?
+    private var diagnosticFlushGeneration: UInt64 = 0
+
+    public var failedSaveCount: Int {
+        sharedTelemetry.withLock { $0.failedSaveCount }
+    }
+
+    public init(
+        inMemory: Bool = false,
+        customStoreURL: URL? = nil,
+        defaults: UserDefaults = .standard
+    ) {
+        self.defaults = defaults
+        let schema = Schema(versionedSchema: ConfluenceSchemaV2_3.self)
 
         let config: ModelConfiguration
         if let url = customStoreURL {
@@ -89,17 +102,14 @@ public final class ConfluenceDataStore {
         }
 
         do {
+            // Open without `migrationPlan:` while `ConfluenceMigrationPlan.stages.isEmpty` so
+            // existing unversioned v1.0–v1.6 SQLite stores upgrade via lightweight migration
+            // without triggering Core Data staged-migration error 134504.
             self.container = try ModelContainer(for: schema, configurations: [config])
         } catch {
-            let nsErr = error as NSError
-            let isLikelySchemaOrCorruption =
-                nsErr.domain == NSCocoaErrorDomain && (nsErr.code == 134100 || nsErr.code == 134110 || nsErr.code == 134130 || nsErr.code == 134140 || nsErr.code == 259)
-                || nsErr.localizedDescription.lowercased().contains("corrupt")
-                || nsErr.localizedDescription.lowercased().contains("migration")
-                || nsErr.localizedDescription.lowercased().contains("incompatible")
-
-            if !inMemory && (isLikelySchemaOrCorruption || customStoreURL != nil) {
-                // Quarantine corrupted/incompatible SQLite trio (.store, -wal, -shm) and recreate a clean store
+            let isCorruptionOrMigration = Self.isLikelySchemaOrCorruptionError(error)
+            if !inMemory && isCorruptionOrMigration {
+                // Quarantine corrupted/incompatible SQLite trio (.store, -wal, -shm) and recreate a clean store.
                 Self.quarantineStoreFiles(at: config.url)
                 self.didQuarantineCorruptStore = true
                 if let recovered = try? ModelContainer(for: schema, configurations: [config]) {
@@ -108,53 +118,116 @@ public final class ConfluenceDataStore {
                     self.container = Self.makeSafeInMemoryContainer(schema: schema)
                 }
             } else {
-                // Transient lock/file-protection error: use safe in-memory fallback without wiping on-disk data
+                // Transient lock/permission/disk-full error: do NOT destroy on-disk user data.
                 self.container = Self.makeSafeInMemoryContainer(schema: schema)
             }
         }
-        self.context = ModelContext(container)
         backfillPersistedOutcomesIfNeeded(isCustomOrMemory: inMemory || customStoreURL != nil)
+    }
+
+    /// Walks underlying and detailed error chains to classify genuine SQLite corruption (`11`/`26`)
+    /// or Core Data schema/migration errors while protecting user data on transient lock/permission errors.
+    internal nonisolated static func isLikelySchemaOrCorruptionError(_ error: Error) -> Bool {
+        let cocoaCorruptionOrMigrationCodes: Set<Int> = [259, 134100, 134110, 134130, 134140, 134504]
+        let sqliteCorruptionCodes: Set<Int> = [11, 26]
+        let keywords = ["corrupt", "malformed", "not a database", "migration", "incompatible"]
+
+        var queue: [NSError] = [error as NSError]
+        var visited: Set<ObjectIdentifier> = []
+
+        while !queue.isEmpty {
+            let current = queue.removeFirst()
+            guard visited.insert(ObjectIdentifier(current)).inserted else { continue }
+
+            if current.domain == NSCocoaErrorDomain && cocoaCorruptionOrMigrationCodes.contains(current.code) {
+                return true
+            }
+            if current.domain == "NSSQLiteErrorDomain" && sqliteCorruptionCodes.contains(current.code) {
+                return true
+            }
+            if let intCode = current.userInfo["NSSQLiteErrorDomain"] as? Int,
+               sqliteCorruptionCodes.contains(intCode) {
+                return true
+            }
+            if let numCode = current.userInfo["NSSQLiteErrorDomain"] as? NSNumber,
+               sqliteCorruptionCodes.contains(numCode.intValue) {
+                return true
+            }
+
+            let descLower = current.localizedDescription.lowercased()
+            if keywords.contains(where: { descLower.contains($0) }) {
+                return true
+            }
+            if let failureReason = (current.userInfo[NSLocalizedFailureReasonErrorKey] as? String)?.lowercased(),
+               keywords.contains(where: { failureReason.contains($0) }) {
+                return true
+            }
+
+            if let underlying = current.userInfo[NSUnderlyingErrorKey] as? NSError {
+                queue.append(underlying)
+            }
+            if let detailed = current.userInfo["NSDetailedErrors"] as? [NSError] {
+                queue.append(contentsOf: detailed)
+            }
+            if let multiple = current.userInfo[NSMultipleUnderlyingErrorsKey] as? [NSError] {
+                queue.append(contentsOf: multiple)
+            }
+            for child in current.underlyingErrors {
+                queue.append(child as NSError)
+            }
+        }
+        return false
     }
 
     private static func makeSafeInMemoryContainer(schema: Schema) -> ModelContainer {
         let fallback = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
-        if let container = try? ModelContainer(for: schema, configurations: [fallback]) {
-            return container
-        }
-        // Final minimal schema fallback (zero force-try on full store config)
-        let minimalSchema = Schema([PersistedSignalRecord.self])
-        let minimalConfig = ModelConfiguration(schema: minimalSchema, isStoredInMemoryOnly: true)
         do {
-            return try ModelContainer(for: minimalSchema, configurations: [minimalConfig])
+            return try ModelContainer(for: schema, configurations: [fallback])
         } catch {
-            preconditionFailure("Unable to initialize in-memory SwiftData container: \(error)")
+            preconditionFailure("Unable to initialize full 13-table in-memory SwiftData container: \(error)")
         }
+    }
+
+    private func makeSyncContext() -> ModelContext {
+        let ctx = ModelContext(container)
+        ctx.autosaveEnabled = false
+        return ctx
+    }
+
+    private func recordSyncTelemetry(_ op: PersistenceTelemetry) {
+        guard op.failedSaveCount > 0 else { return }
+        sharedTelemetry.withLock { current in
+            current.failedSaveCount += op.failedSaveCount
+            current.lastSaveErrorDescription = op.lastSaveErrorDescription
+            current.lastSaveErrorAt = op.lastSaveErrorAt
+        }
+    }
+
+    private func withSyncWrite<T>(_ body: (ModelContext, inout PersistenceTelemetry) -> T) -> T {
+        let ctx = makeSyncContext()
+        var op = PersistenceTelemetry()
+        let result = body(ctx, &op)
+        recordSyncTelemetry(op)
+        cachedBackgroundActorTask = nil
+        return result
     }
 
     private func backfillPersistedOutcomesIfNeeded(isCustomOrMemory: Bool) {
         let flagKey = "com.bilal.confluence.didBackfillOutcomes.v15"
-        if !isCustomOrMemory && UserDefaults.standard.bool(forKey: flagKey) {
+        if !isCustomOrMemory && !didQuarantineCorruptStore && defaults.bool(forKey: flagKey) {
+            self.didVerifyOutcomeBackfill = true
             return
         }
-        guard let legacyRows = try? context.fetch(FetchDescriptor<PersistedSignalRecord>()) else { return }
-        let existingOutcomeIDs: Set<String> = Set(
-            ((try? context.fetch(FetchDescriptor<PersistedOutcomeRecord>())) ?? []).map(\.signalId)
-        )
-        var insertedAny = false
-        for row in legacyRows {
-            guard let data = row.outcomeJSON,
-                  let decoded = try? JSONDecoder().decode(SignalOutcomeRecord.self, from: data),
-                  !existingOutcomeIDs.contains(decoded.signalId)
-            else { continue }
-            let resolvedDate = decoded.resolvedAtEpochSeconds.map { Date(timeIntervalSince1970: $0) } ?? row.createdAt
-            context.insert(PersistedOutcomeRecord(signalId: decoded.signalId, outcomeJSON: data, resolvedAt: resolvedDate))
-            insertedAny = true
+        let verified = withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.backfillPersistedOutcomes(
+                in: ctx,
+                decoder: syncDecoder,
+                telemetry: &telemetry
+            )
         }
-        if insertedAny {
-            try? context.save()
-        }
-        if !isCustomOrMemory {
-            UserDefaults.standard.set(true, forKey: flagKey)
+        self.didVerifyOutcomeBackfill = verified
+        if !isCustomOrMemory && verified {
+            defaults.set(true, forKey: flagKey)
         }
     }
 
@@ -170,168 +243,189 @@ public final class ConfluenceDataStore {
         }
     }
 
+    // MARK: - Background @ModelActor Host & Telemetry
+
+    /// Returns the lazily-initialized background-queue `@ModelActor` bound off `@MainActor`.
+    public func persistenceActor() async -> ConfluencePersistenceActor {
+        if let task = cachedBackgroundActorTask {
+            return await task.value
+        }
+        let container = self.container
+        let verifiedBackfill = self.didVerifyOutcomeBackfill
+        let epochBox = self.diagnosticClearEpochBox
+        let telemetryBox = self.sharedTelemetry
+        let task = Task {
+            await ConfluencePersistenceActor.makeHostedBackground(
+                container: container,
+                didVerifyOutcomeBackfill: verifiedBackfill,
+                clearEpochBox: epochBox,
+                telemetryBox: telemetryBox
+            )
+        }
+        cachedBackgroundActorTask = task
+        return await task.value
+    }
+
+    public func persistenceHealthSnapshot() async -> PersistenceHealthSnapshot {
+        let telemetry = sharedTelemetry.withLock { $0 }
+        let version = ConfluenceSchemaV2_3.versionIdentifier
+        return PersistenceHealthSnapshot(
+            didQuarantineCorruptStore: didQuarantineCorruptStore,
+            failedSaveCount: telemetry.failedSaveCount,
+            lastSaveErrorDescription: telemetry.lastSaveErrorDescription,
+            lastSaveErrorAt: telemetry.lastSaveErrorAt,
+            didVerifyOutcomeBackfill: didVerifyOutcomeBackfill,
+            schemaVersion: "\(version.major).\(version.minor).\(version.patch)"
+        )
+    }
+
+    // MARK: - Async Batch Snapshots (Off-MainActor via @ModelActor)
+
+    public func loadDashboardSnapshotAsync(
+        signalLimit: Int = 150,
+        ledgerLimit: Int = 300,
+        trapLimit: Int = 300,
+        notificationLimit: Int = maxStoredNotifications
+    ) async -> PersistedDashboardSnapshot {
+        let actor = await persistenceActor()
+        return await actor.loadDashboardSnapshot(
+            signalLimit: signalLimit,
+            ledgerLimit: ledgerLimit,
+            trapLimit: trapLimit,
+            notificationLimit: notificationLimit
+        )
+    }
+
+    public func loadBackupExportSnapshotAsync() async -> BackupExportDataSnapshot {
+        let actor = await persistenceActor()
+        return await actor.loadBackupExportSnapshot()
+    }
+
     // MARK: - Signals, Soft-Dismiss Feed Removal & Decoupled Outcomes
 
     @discardableResult
     public func upsertSignal(_ signal: TradeSignal, unDismiss: Bool = false) -> TradeSignal {
-        let fp = signal.fingerprint
-        let descriptor = FetchDescriptor<PersistedSignalRecord>(
-            predicate: #Predicate { $0.fingerprint == fp }
-        )
-        let stratCSV = signal.matchedStrategyIDs.map(\.rawValue).sorted().joined(separator: ",")
-        let signalToPersist: TradeSignal
-        if let existing = try? context.fetch(descriptor).first {
-            let existingSignal = try? JSONDecoder().decode(TradeSignal.self, from: existing.signalJSON)
-            let existingGeneratedAt: TimeInterval = {
-                if let gen = existingSignal?.generatedAtEpochSeconds, gen.isFinite, gen > 0 {
-                    return gen
-                }
-                let createdTs = existing.createdAt.timeIntervalSince1970
-                return (createdTs.isFinite && createdTs > 0) ? createdTs : signal.generatedAtEpochSeconds
-            }()
-            signalToPersist = (existingGeneratedAt.isFinite && existingGeneratedAt > 0)
-                ? signal.withGeneratedAt(existingGeneratedAt)
-                : signal
-            guard let encoded = try? JSONEncoder().encode(signalToPersist) else { return signalToPersist }
-            existing.signalJSON = encoded
-            existing.activeStrategyProfileKey = signalToPersist.activeStrategyProfileKey
-            existing.enabledStrategyIDsCSV = stratCSV
-            existing.orderFlowStatus = signalToPersist.orderFlowStatus
-            if unDismiss {
-                existing.isDismissedFromFeed = false
-            }
-            // Otherwise preserve existing.isDismissedFromFeed so re-scans never resurrect dismissed cards.
-        } else {
-            signalToPersist = signal
-            guard let encoded = try? JSONEncoder().encode(signalToPersist) else { return signalToPersist }
-            let record = PersistedSignalRecord(
-                fingerprint: fp,
-                symbol: signalToPersist.symbol,
-                directionRaw: signalToPersist.direction.rawValue,
-                categoryRaw: signalToPersist.category.rawValue,
-                createdAt: Date(timeIntervalSince1970: signalToPersist.generatedAtEpochSeconds),
-                signalJSON: encoded,
-                activeStrategyProfileKey: signalToPersist.activeStrategyProfileKey,
-                enabledStrategyIDsCSV: stratCSV,
-                orderFlowStatus: signalToPersist.orderFlowStatus,
-                isDismissedFromFeed: false
+        withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.upsertSignal(
+                signal,
+                unDismiss: unDismiss,
+                in: ctx,
+                encoder: syncEncoder,
+                decoder: syncDecoder,
+                telemetry: &telemetry
             )
-            context.insert(record)
         }
+    }
 
-        // Also record Strong & Trap setups into the structured Trade Ledger (hard crisis circuit-breaker)
-        if let lv = signalToPersist.levels,
-           signalToPersist.regime != .crisis,
-           (signalToPersist.category == .strongSignal || signalToPersist.category == .trapAlert) {
-            upsertTradeLedgerEntry(from: signalToPersist, levels: lv)
-        }
-        try? context.save()
-        return signalToPersist
+    @discardableResult
+    public func upsertSignalAsync(_ signal: TradeSignal, unDismiss: Bool = false) async -> TradeSignal {
+        let actor = await persistenceActor()
+        return await actor.upsertSignal(signal, unDismiss: unDismiss)
+    }
+
+    @discardableResult
+    public func upsertSignalsAsync(_ signals: [TradeSignal], unDismiss: Bool = false) async -> [TradeSignal] {
+        let actor = await persistenceActor()
+        return await actor.upsertSignals(signals, unDismiss: unDismiss)
     }
 
     public func updateOutcome(_ outcome: SignalOutcomeRecord) {
-        let fp = outcome.signalId
-        guard let encoded = try? JSONEncoder().encode(outcome) else { return }
-
-        // Persist into decoupled PersistedOutcomeRecord (survives signal card dismissal!)
-        let outcomeDesc = FetchDescriptor<PersistedOutcomeRecord>(
-            predicate: #Predicate { $0.signalId == fp }
-        )
-        let resolvedDate = outcome.resolvedAtEpochSeconds.map { Date(timeIntervalSince1970: $0) } ?? Date()
-        if let existingOutcome = try? context.fetch(outcomeDesc).first {
-            existingOutcome.outcomeJSON = encoded
-            existingOutcome.resolvedAt = resolvedDate
-        } else {
-            context.insert(PersistedOutcomeRecord(signalId: fp, outcomeJSON: encoded, resolvedAt: resolvedDate))
+        _ = withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.updateOutcome(
+                outcome,
+                in: ctx,
+                encoder: syncEncoder,
+                telemetry: &telemetry
+            )
         }
+    }
 
-        // Also mirror onto PersistedSignalRecord if still present
-        let descriptor = FetchDescriptor<PersistedSignalRecord>(
-            predicate: #Predicate { $0.fingerprint == fp }
-        )
-        if let existing = try? context.fetch(descriptor).first {
-            existing.outcomeJSON = encoded
-        }
+    @discardableResult
+    public func updateOutcomeAsync(_ outcome: SignalOutcomeRecord) async -> Bool {
+        let actor = await persistenceActor()
+        return await actor.updateOutcome(outcome)
+    }
 
-        let ledgerDesc = FetchDescriptor<TradeLedgerEntry>(
-            predicate: #Predicate { $0.fingerprint == fp }
-        )
-        if let ledger = try? context.fetch(ledgerDesc).first {
-            switch outcome.status {
-            case .hitTP2: ledger.statusRaw = TradeLedgerStatus.tp2Win.rawValue
-            case .hitTP1: ledger.statusRaw = TradeLedgerStatus.tp1Win.rawValue
-            case .hitSL: ledger.statusRaw = TradeLedgerStatus.slLoss.rawValue
-            case .expired: ledger.statusRaw = TradeLedgerStatus.expired.rawValue
-            case .notFilled: ledger.statusRaw = TradeLedgerStatus.notFilled.rawValue
-            case .invalidated: ledger.statusRaw = TradeLedgerStatus.invalidated.rawValue
-            case .open: ledger.statusRaw = TradeLedgerStatus.open.rawValue
-            case .pending: ledger.statusRaw = TradeLedgerStatus.pending.rawValue
-            }
-            ledger.netRMultiple = outcome.rMultiple
-            if let ts = outcome.resolvedAtEpochSeconds {
-                ledger.exitedAt = Date(timeIntervalSince1970: ts)
-            }
-        }
-        try? context.save()
+    @discardableResult
+    public func updateOutcomesAndReplayCandlesAsync(
+        outcomes: [SignalOutcomeRecord],
+        replaySaves: [ReplayCandleSaveInput]
+    ) async -> Bool {
+        let actor = await persistenceActor()
+        return await actor.updateOutcomesAndReplayCandles(outcomes: outcomes, replaySaves: replaySaves)
     }
 
     /// Soft-dismisses a single signal card from the feed while retaining its SwiftData row so
     /// `PassiveOutcomeEvaluator`, `TradeLedgerEntry`, replay caches, and backups continue resolving it.
     public func dismissSignal(fingerprint: String) {
-        let desc = FetchDescriptor<PersistedSignalRecord>(
-            predicate: #Predicate { $0.fingerprint == fingerprint }
-        )
-        if let rows = try? context.fetch(desc), !rows.isEmpty {
-            for r in rows { r.isDismissedFromFeed = true }
-            try? context.save()
+        _ = withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.dismissSignal(
+                fingerprint: fingerprint,
+                in: ctx,
+                telemetry: &telemetry
+            )
         }
+    }
+
+    @discardableResult
+    public func dismissSignalAsync(fingerprint: String) async -> Bool {
+        let actor = await persistenceActor()
+        return await actor.dismissSignal(fingerprint: fingerprint)
     }
 
     /// Soft-dismisses a set of signal cards from the feed without freezing unresolved SwiftData outcomes.
     public func dismissSignals(fingerprints: Set<String>) {
-        guard !fingerprints.isEmpty else { return }
-        if let rows = try? context.fetch(FetchDescriptor<PersistedSignalRecord>()) {
-            var changed = false
-            for r in rows where fingerprints.contains(r.fingerprint) && !r.isDismissedFromFeed {
-                r.isDismissedFromFeed = true
-                changed = true
-            }
-            if changed {
-                try? context.save()
-            }
+        _ = withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.dismissSignals(
+                fingerprints: fingerprints,
+                in: ctx,
+                telemetry: &telemetry
+            )
         }
+    }
+
+    @discardableResult
+    public func dismissSignalsAsync(fingerprints: Set<String>) async -> Bool {
+        let actor = await persistenceActor()
+        return await actor.dismissSignals(fingerprints: fingerprints)
     }
 
     /// Soft-dismisses all signal cards in a specific tab category without freezing unresolved SwiftData outcomes.
     public func dismissSignals(category: SignalCategory) {
-        let raw = category.rawValue
-        let desc = FetchDescriptor<PersistedSignalRecord>(
-            predicate: #Predicate { $0.categoryRaw == raw }
-        )
-        if let rows = try? context.fetch(desc), !rows.isEmpty {
-            for r in rows { r.isDismissedFromFeed = true }
-            try? context.save()
+        _ = withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.dismissSignals(
+                category: category,
+                in: ctx,
+                telemetry: &telemetry
+            )
         }
+    }
+
+    @discardableResult
+    public func dismissSignalsAsync(category: SignalCategory) async -> Bool {
+        let actor = await persistenceActor()
+        return await actor.dismissSignals(category: category)
     }
 
     /// Soft-dismisses all signal cards from the Signals feed without freezing unresolved SwiftData outcomes.
     public func dismissAllSignals() {
-        let desc = FetchDescriptor<PersistedSignalRecord>(
-            predicate: #Predicate { $0.isDismissedFromFeed == false }
-        )
-        if let rows = try? context.fetch(desc), !rows.isEmpty {
-            for r in rows { r.isDismissedFromFeed = true }
-            try? context.save()
+        _ = withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.dismissAllSignals(
+                in: ctx,
+                telemetry: &telemetry
+            )
         }
+    }
+
+    @discardableResult
+    public func dismissAllSignalsAsync() async -> Bool {
+        let actor = await persistenceActor()
+        return await actor.dismissAllSignals()
     }
 
     /// Returns all currently dismissed signal fingerprints (used on startup to avoid re-alerting dismissed cards).
     public func fetchDismissedSignalFingerprints() -> Set<String> {
-        let desc = FetchDescriptor<PersistedSignalRecord>(
-            predicate: #Predicate { $0.isDismissedFromFeed == true }
-        )
-        let rows = (try? context.fetch(desc)) ?? []
-        return Set(rows.map(\.fingerprint))
+        ConfluencePersistenceOperations.fetchDismissedSignalFingerprints(in: makeSyncContext())
     }
 
     /// Soft-dismisses a single signal card from the feed WITHOUT deleting unresolved SwiftData rows or Calibration Stats.
@@ -354,313 +448,330 @@ public final class ConfluenceDataStore {
         dismissAllSignals()
     }
 
-    private func upsertTradeLedgerEntry(from signal: TradeSignal, levels: TradeLevels) {
-        let fp = signal.fingerprint
-        let desc = FetchDescriptor<TradeLedgerEntry>(
-            predicate: #Predicate { $0.fingerprint == fp }
-        )
-        if (try? context.fetch(desc).first) != nil {
-            return
-        }
-        let stratData = (try? JSONEncoder().encode(signal.alignedStrategies.map(\.id))) ?? Data()
-        let entry = TradeLedgerEntry(
-            fingerprint: fp,
-            symbol: signal.symbol,
-            marketRaw: signal.marketClass.rawValue,
-            timeframeRaw: signal.timeframe.rawValue,
-            directionRaw: signal.direction.rawValue,
-            entryLow: levels.entryLow,
-            entryHigh: levels.entryHigh,
-            entryMid: levels.entryMid,
-            stopLoss: levels.stopLoss,
-            tp1: levels.tp1,
-            tp2: levels.tp2,
-            confidencePercent: signal.confidencePercent,
-            regimeRaw: signal.regime.rawValue,
-            killzoneRaw: signal.killzone.rawValue,
-            dataProvider: signal.dataProvider,
-            alignedStrategyIDsJSON: stratData,
-            statusRaw: TradeLedgerStatus.pending.rawValue,
-            netRMultiple: 0.0,
-            createdAt: Date(timeIntervalSince1970: signal.generatedAtEpochSeconds),
-            activeStrategyProfileKey: signal.activeStrategyProfileKey,
-            enabledStrategyIDsCSV: signal.matchedStrategyIDs.map(\.rawValue).sorted().joined(separator: ","),
-            orderFlowStatus: signal.orderFlowStatus
-        )
-        context.insert(entry)
-    }
-
     public func upsertTradeLedgerSnapshot(_ snapshot: TradeLedgerSnapshot) {
-        let fp = snapshot.fingerprint
-        let desc = FetchDescriptor<TradeLedgerEntry>(
-            predicate: #Predicate { $0.fingerprint == fp }
-        )
-        let stratData = (try? JSONEncoder().encode(snapshot.alignedStrategyIDs)) ?? Data()
-        if let existing = try? context.fetch(desc).first {
-            existing.statusRaw = snapshot.status.rawValue
-            existing.netRMultiple = snapshot.netRMultiple
-            existing.exitedAt = snapshot.exitedAt
-            if !snapshot.activeStrategyProfileKey.isEmpty {
-                existing.activeStrategyProfileKey = snapshot.activeStrategyProfileKey
-            }
-            if !snapshot.enabledStrategyIDsCSV.isEmpty {
-                existing.enabledStrategyIDsCSV = snapshot.enabledStrategyIDsCSV
-            }
-            existing.orderFlowStatus = snapshot.orderFlowStatus
-            try? context.save()
-            return
+        _ = withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.upsertTradeLedgerSnapshot(
+                snapshot,
+                in: ctx,
+                encoder: syncEncoder,
+                telemetry: &telemetry
+            )
         }
-        let entry = TradeLedgerEntry(
-            fingerprint: fp,
-            symbol: snapshot.symbol,
-            marketRaw: snapshot.marketClass.rawValue,
-            timeframeRaw: snapshot.timeframe.rawValue,
-            directionRaw: snapshot.direction.rawValue,
-            entryLow: snapshot.entryLow,
-            entryHigh: snapshot.entryHigh,
-            entryMid: snapshot.entryMid,
-            stopLoss: snapshot.stopLoss,
-            tp1: snapshot.tp1,
-            tp2: snapshot.tp2,
-            confidencePercent: snapshot.confidencePercent,
-            regimeRaw: snapshot.regime.rawValue,
-            killzoneRaw: snapshot.killzone.rawValue,
-            dataProvider: snapshot.dataProvider,
-            alignedStrategyIDsJSON: stratData,
-            statusRaw: snapshot.status.rawValue,
-            netRMultiple: snapshot.netRMultiple,
-            createdAt: snapshot.createdAt,
-            activeStrategyProfileKey: snapshot.activeStrategyProfileKey,
-            enabledStrategyIDsCSV: snapshot.enabledStrategyIDsCSV,
-            orderFlowStatus: snapshot.orderFlowStatus
-        )
-        entry.exitedAt = snapshot.exitedAt
-        context.insert(entry)
-        try? context.save()
     }
 
     public func fetchSignals(limit: Int = 250, includeDismissed: Bool = false) -> [TradeSignal] {
-        var descriptor: FetchDescriptor<PersistedSignalRecord>
-        if includeDismissed {
-            descriptor = FetchDescriptor<PersistedSignalRecord>(
-                sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-            )
-        } else {
-            descriptor = FetchDescriptor<PersistedSignalRecord>(
-                predicate: #Predicate { $0.isDismissedFromFeed == false },
-                sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-            )
-        }
-        if limit > 0 {
-            descriptor.fetchLimit = limit
-        }
-        guard let rows = try? context.fetch(descriptor) else { return [] }
-        return rows.compactMap { try? JSONDecoder().decode(TradeSignal.self, from: $0.signalJSON) }
+        ConfluencePersistenceOperations.fetchSignals(
+            limit: limit,
+            includeDismissed: includeDismissed,
+            in: makeSyncContext(),
+            decoder: syncDecoder
+        )
+    }
+
+    public func fetchSignalsAsync(limit: Int = 250, includeDismissed: Bool = false) async -> [TradeSignal] {
+        let actor = await persistenceActor()
+        return await actor.fetchSignals(limit: limit, includeDismissed: includeDismissed)
     }
 
     public func fetchAllSignals(includeDismissed: Bool = true) -> [TradeSignal] {
         fetchSignals(limit: 0, includeDismissed: includeDismissed)
     }
 
+    public func fetchAllSignalsAsync(includeDismissed: Bool = true) async -> [TradeSignal] {
+        let actor = await persistenceActor()
+        return await actor.fetchAllSignals(includeDismissed: includeDismissed)
+    }
+
     public func fetchOutcomeRecords() -> [SignalOutcomeRecord] {
-        var bySignalId: [String: SignalOutcomeRecord] = [:]
-
-        // Primary decoupled source (survives signal card dismissal)
-        let outcomeDesc = FetchDescriptor<PersistedOutcomeRecord>(
-            sortBy: [SortDescriptor(\.resolvedAt, order: .reverse)]
+        ConfluencePersistenceOperations.fetchOutcomeRecords(
+            in: makeSyncContext(),
+            decoder: syncDecoder,
+            skipLegacySignalScan: didVerifyOutcomeBackfill
         )
-        if let outcomeRows = try? context.fetch(outcomeDesc) {
-            for row in outcomeRows {
-                if let decoded = try? JSONDecoder().decode(SignalOutcomeRecord.self, from: row.outcomeJSON) {
-                    bySignalId[decoded.signalId] = decoded
-                }
-            }
-        }
+    }
 
-        // Legacy fallback merge
-        let legacyDesc = FetchDescriptor<PersistedSignalRecord>(
-            sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-        )
-        if let legacyRows = try? context.fetch(legacyDesc) {
-            for row in legacyRows {
-                guard let data = row.outcomeJSON,
-                      let decoded = try? JSONDecoder().decode(SignalOutcomeRecord.self, from: data),
-                      bySignalId[decoded.signalId] == nil
-                else { continue }
-                bySignalId[decoded.signalId] = decoded
-            }
-        }
-
-        return bySignalId.values.sorted {
-            ($0.resolvedAtEpochSeconds ?? 0) > ($1.resolvedAtEpochSeconds ?? 0)
-        }
+    public func fetchOutcomeRecordsAsync() async -> [SignalOutcomeRecord] {
+        let actor = await persistenceActor()
+        return await actor.fetchOutcomeRecords()
     }
 
     public func fetchTradeLedger(limit: Int = 300) -> [TradeLedgerSnapshot] {
-        var descriptor = FetchDescriptor<TradeLedgerEntry>(
-            sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+        ConfluencePersistenceOperations.fetchTradeLedger(
+            limit: limit,
+            in: makeSyncContext(),
+            decoder: syncDecoder
         )
-        if limit > 0 {
-            descriptor.fetchLimit = limit
-        }
-        guard let rows = try? context.fetch(descriptor) else { return [] }
-        return rows.map { $0.toSnapshot() }
+    }
+
+    public func fetchTradeLedgerAsync(limit: Int = 300) async -> [TradeLedgerSnapshot] {
+        let actor = await persistenceActor()
+        return await actor.fetchTradeLedger(limit: limit)
     }
 
     public func recentDeduplicationHistory() -> [(fingerprint: String, symbol: String, direction: TradeDirection, epochSeconds: TimeInterval)] {
-        fetchSignals(limit: 100, includeDismissed: true).map { sig in
-            (sig.fingerprint, sig.symbol, sig.direction, sig.generatedAtEpochSeconds)
-        }
+        ConfluencePersistenceOperations.recentDeduplicationHistory(
+            limit: 100,
+            in: makeSyncContext(),
+            decoder: syncDecoder
+        ).map { ($0.fingerprint, $0.symbol, $0.direction, $0.epochSeconds) }
+    }
+
+    public func recentDeduplicationHistoryAsync(limit: Int = 100) async -> [DeduplicationHistoryEntry] {
+        let actor = await persistenceActor()
+        return await actor.recentDeduplicationHistory(limit: limit)
+    }
+
+    @discardableResult
+    public func pruneStaleDismissedSignalsAsync(olderThanDays: Int = 90) async -> Int {
+        let actor = await persistenceActor()
+        return await actor.pruneStaleDismissedSignals(olderThanDays: olderThanDays)
     }
 
     // MARK: - Stored Notification Inbox (Latest 250)
 
     @discardableResult
     public func saveNotification(_ item: NotificationItemSnapshot) -> Bool {
-        let targetId = item.id
-        let desc = FetchDescriptor<StoredNotificationItem>(
-            predicate: #Predicate { $0.id == targetId }
-        )
-        if (try? context.fetch(desc).first) != nil {
-            return false // Deduplicated
+        withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.saveNotifications([item], in: ctx, telemetry: &telemetry) > 0
         }
+    }
 
-        let model = StoredNotificationItem(
-            id: item.id,
-            createdAt: item.createdAt,
-            typeRaw: item.type.rawValue,
-            title: item.title,
-            subtitle: item.subtitle,
-            symbol: item.symbol,
-            marketRaw: item.marketClass?.rawValue,
-            timeframeRaw: item.timeframe?.rawValue,
-            directionRaw: item.direction?.rawValue,
-            confidence: item.confidence,
-            signalFingerprint: item.signalFingerprint,
-            eventID: item.eventID,
-            isRead: item.isRead
-        )
-        context.insert(model)
-        pruneNotificationsIfNeeded()
-        try? context.save()
-        return true
+    @discardableResult
+    public func saveNotificationAsync(_ item: NotificationItemSnapshot) async -> Bool {
+        let actor = await persistenceActor()
+        return await actor.saveNotification(item)
+    }
+
+    @discardableResult
+    public func saveNotificationsAsync(_ items: [NotificationItemSnapshot]) async -> Int {
+        let actor = await persistenceActor()
+        return await actor.saveNotifications(items)
+    }
+
+    public func fetchNotificationInboxAsync(limit: Int = maxStoredNotifications) async -> NotificationInboxSnapshot {
+        let actor = await persistenceActor()
+        return await actor.fetchNotificationInbox(limit: limit)
     }
 
     public func fetchNotifications(limit: Int = maxStoredNotifications) -> [NotificationItemSnapshot] {
-        var desc = FetchDescriptor<StoredNotificationItem>(
-            sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-        )
-        desc.fetchLimit = limit
-        guard let rows = try? context.fetch(desc) else { return [] }
-        return rows.map { $0.toSnapshot() }
+        ConfluencePersistenceOperations.fetchNotifications(limit: limit, in: makeSyncContext())
     }
 
     public func unreadNotificationCount() -> Int {
-        let desc = FetchDescriptor<StoredNotificationItem>(
-            predicate: #Predicate { $0.isRead == false }
-        )
-        return (try? context.fetchCount(desc)) ?? 0
+        ConfluencePersistenceOperations.unreadNotificationCount(in: makeSyncContext())
     }
 
     public func markNotificationRead(id: String, read: Bool = true) {
-        let desc = FetchDescriptor<StoredNotificationItem>(
-            predicate: #Predicate { $0.id == id }
-        )
-        if let row = try? context.fetch(desc).first {
-            row.isRead = read
-            try? context.save()
+        _ = withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.markNotificationRead(
+                id: id,
+                read: read,
+                in: ctx,
+                telemetry: &telemetry
+            )
         }
+    }
+
+    @discardableResult
+    public func markNotificationReadAsync(id: String, read: Bool = true) async -> Bool {
+        let actor = await persistenceActor()
+        return await actor.markNotificationRead(id: id, read: read)
     }
 
     public func markAllNotificationsRead() {
-        let desc = FetchDescriptor<StoredNotificationItem>(
-            predicate: #Predicate { $0.isRead == false }
-        )
-        if let rows = try? context.fetch(desc) {
-            for r in rows { r.isRead = true }
-            try? context.save()
+        _ = withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.markAllNotificationsRead(in: ctx, telemetry: &telemetry)
         }
+    }
+
+    @discardableResult
+    public func markAllNotificationsReadAsync() async -> Bool {
+        let actor = await persistenceActor()
+        return await actor.markAllNotificationsRead()
     }
 
     public func deleteNotification(id: String) {
-        let desc = FetchDescriptor<StoredNotificationItem>(
-            predicate: #Predicate { $0.id == id }
-        )
-        if let row = try? context.fetch(desc).first {
-            context.delete(row)
-            try? context.save()
+        _ = withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.deleteNotification(id: id, in: ctx, telemetry: &telemetry)
         }
+    }
+
+    @discardableResult
+    public func deleteNotificationAsync(id: String) async -> Bool {
+        let actor = await persistenceActor()
+        return await actor.deleteNotification(id: id)
     }
 
     public func clearAllNotifications() {
-        let desc = FetchDescriptor<StoredNotificationItem>()
-        if let rows = try? context.fetch(desc) {
-            for r in rows { context.delete(r) }
-            try? context.save()
+        _ = withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.clearAllNotifications(in: ctx, telemetry: &telemetry)
         }
     }
 
-    private func pruneNotificationsIfNeeded() {
-        try? context.save()
-        let total = (try? context.fetchCount(FetchDescriptor<StoredNotificationItem>())) ?? 0
-        let excess = total - Self.maxStoredNotifications
-        guard excess > 0 else { return }
-        var desc = FetchDescriptor<StoredNotificationItem>(
-            sortBy: [SortDescriptor(\.createdAt, order: .forward)]
-        )
-        desc.fetchLimit = excess
-        guard let overflow = try? context.fetch(desc), !overflow.isEmpty else { return }
-        for stale in overflow {
-            context.delete(stale)
+    @discardableResult
+    public func clearAllNotificationsAsync() async -> Bool {
+        let actor = await persistenceActor()
+        return await actor.clearAllNotifications()
+    }
+
+    // MARK: - Diagnostic Runtime Logs (Coalesced 2s / 20-Row Batched Ring Buffer)
+
+    private func currentDiagnosticClearEpoch() -> UInt64 {
+        diagnosticClearEpochBox.withLock { $0 }
+    }
+
+    @discardableResult
+    private func bumpDiagnosticClearEpoch() -> UInt64 {
+        diagnosticClearEpochBox.withLock { epoch in
+            epoch &+= 1
+            return epoch
         }
     }
 
-    // MARK: - Diagnostic Runtime Logs (500-Entry Ring Buffer)
+    private func scheduleBackgroundDiagnosticFlush() {
+        diagnosticFlushTimerTask?.cancel()
+        diagnosticFlushTimerTask = nil
+        let prior = activeDiagnosticFlushTask
+        diagnosticFlushGeneration &+= 1
+        let myGen = diagnosticFlushGeneration
+        activeDiagnosticFlushTask = Task { @MainActor [weak self] in
+            if let prior {
+                await prior.value
+            }
+            guard let self else { return }
+            await self.drainPendingDiagnosticLogsToActor()
+            if self.diagnosticFlushGeneration == myGen {
+                self.activeDiagnosticFlushTask = nil
+            }
+        }
+    }
 
+    private func drainPendingDiagnosticLogsToActor() async {
+        guard !pendingDiagnosticLogs.isEmpty else { return }
+        let batch = pendingDiagnosticLogs
+        let epoch = currentDiagnosticClearEpoch()
+        pendingDiagnosticLogs.removeAll(keepingCapacity: true)
+        inFlightDiagnosticBatch = (epoch: epoch, logs: batch)
+        let actor = await persistenceActor()
+        _ = await actor.appendDiagnosticLogs(batch, epoch: epoch)
+        if inFlightDiagnosticBatch?.epoch == epoch {
+            inFlightDiagnosticBatch = nil
+        }
+    }
+
+    /// Buffers a diagnostic log entry for coalesced background persistence (flushes at 20 rows,
+    /// after 2.0 seconds, immediately on `.error`, or on explicit `flushDiagnosticLogs*` / fetch).
     public func appendDiagnosticLog(_ entry: DiagnosticLogSnapshot) {
-        let model = DiagnosticLogEntry(
-            id: entry.id,
-            timestamp: entry.timestamp,
-            severityRaw: entry.severity.rawValue,
-            categoryRaw: entry.category.rawValue,
-            message: entry.message,
-            detail: entry.detail
-        )
-        context.insert(model)
-        pruneLogsIfNeeded()
-        try? context.save()
+        pendingDiagnosticLogs.append(entry)
+        if pendingDiagnosticLogs.count > Self.maxStoredLogs {
+            pendingDiagnosticLogs = Array(pendingDiagnosticLogs.suffix(Self.maxStoredLogs))
+        }
+        if entry.severity == .error || pendingDiagnosticLogs.count >= Self.diagnosticBatchMaxCount {
+            scheduleBackgroundDiagnosticFlush()
+        } else if diagnosticFlushTimerTask == nil {
+            let delayNanoseconds = UInt64(Self.diagnosticBatchFlushDelaySeconds * 1_000_000_000)
+            diagnosticFlushTimerTask = Task { @MainActor [weak self] in
+                do {
+                    try await Task.sleep(nanoseconds: delayNanoseconds)
+                } catch {
+                    return
+                }
+                guard let self, !Task.isCancelled else { return }
+                self.diagnosticFlushTimerTask = nil
+                await self.flushDiagnosticLogsAsync()
+            }
+        }
+    }
+
+    /// Persists an explicit batch of diagnostic logs (along with any pending buffered entries)
+    /// in a single transaction + single ring-buffer prune.
+    public func appendDiagnosticLogs(_ entries: [DiagnosticLogSnapshot]) {
+        guard !entries.isEmpty || !pendingDiagnosticLogs.isEmpty else { return }
+        diagnosticFlushTimerTask?.cancel()
+        diagnosticFlushTimerTask = nil
+        var combined = pendingDiagnosticLogs
+        combined.append(contentsOf: entries)
+        pendingDiagnosticLogs.removeAll(keepingCapacity: true)
+        if combined.count > Self.maxStoredLogs {
+            combined = Array(combined.suffix(Self.maxStoredLogs))
+        }
+        _ = withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.appendDiagnosticLogs(combined, in: ctx, telemetry: &telemetry)
+        }
+    }
+
+    /// Synchronously drains buffered diagnostic logs into SQLite (for deterministic tests & teardown).
+    public func flushDiagnosticLogs() {
+        diagnosticFlushTimerTask?.cancel()
+        diagnosticFlushTimerTask = nil
+        guard !pendingDiagnosticLogs.isEmpty else { return }
+        let batch = pendingDiagnosticLogs
+        pendingDiagnosticLogs.removeAll(keepingCapacity: true)
+        _ = withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.appendDiagnosticLogs(batch, in: ctx, telemetry: &telemetry)
+        }
+    }
+
+    /// Asynchronously flushes all buffered diagnostic logs on the background `@ModelActor`.
+    public func flushDiagnosticLogsAsync() async {
+        diagnosticFlushTimerTask?.cancel()
+        diagnosticFlushTimerTask = nil
+        if !pendingDiagnosticLogs.isEmpty {
+            scheduleBackgroundDiagnosticFlush()
+        }
+        while let inFlight = activeDiagnosticFlushTask {
+            await inFlight.value
+            if !pendingDiagnosticLogs.isEmpty && activeDiagnosticFlushTask == nil {
+                scheduleBackgroundDiagnosticFlush()
+            }
+        }
     }
 
     public func fetchDiagnosticLogs(limit: Int = maxStoredLogs) -> [DiagnosticLogSnapshot] {
-        var desc = FetchDescriptor<DiagnosticLogEntry>(
-            sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
+        flushDiagnosticLogs()
+        var persisted = ConfluencePersistenceOperations.fetchDiagnosticLogs(
+            limit: limit,
+            in: makeSyncContext()
         )
-        desc.fetchLimit = limit
-        guard let rows = try? context.fetch(desc) else { return [] }
-        return rows.map { $0.toSnapshot() }
+        if let inFlight = inFlightDiagnosticBatch, inFlight.epoch == currentDiagnosticClearEpoch() {
+            var seenIDs = Set(persisted.map(\.id))
+            for item in inFlight.logs where seenIDs.insert(item.id).inserted {
+                persisted.append(item)
+            }
+            persisted.sort { $0.timestamp > $1.timestamp }
+            if limit > 0 && persisted.count > limit {
+                persisted = Array(persisted.prefix(limit))
+            }
+        }
+        return persisted
+    }
+
+    public func fetchDiagnosticLogsAsync(limit: Int = maxStoredLogs) async -> [DiagnosticLogSnapshot] {
+        await flushDiagnosticLogsAsync()
+        let actor = await persistenceActor()
+        return await actor.fetchDiagnosticLogs(limit: limit)
     }
 
     public func clearDiagnosticLogs() {
-        let desc = FetchDescriptor<DiagnosticLogEntry>()
-        if let rows = try? context.fetch(desc) {
-            for r in rows { context.delete(r) }
-            try? context.save()
+        diagnosticFlushTimerTask?.cancel()
+        diagnosticFlushTimerTask = nil
+        pendingDiagnosticLogs.removeAll(keepingCapacity: false)
+        inFlightDiagnosticBatch = nil
+        _ = bumpDiagnosticClearEpoch()
+        _ = withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.clearDiagnosticLogs(in: ctx, telemetry: &telemetry)
         }
     }
 
-    private func pruneLogsIfNeeded() {
-        try? context.save()
-        let total = (try? context.fetchCount(FetchDescriptor<DiagnosticLogEntry>())) ?? 0
-        let excess = total - Self.maxStoredLogs
-        guard excess > 0 else { return }
-        var desc = FetchDescriptor<DiagnosticLogEntry>(
-            sortBy: [SortDescriptor(\.timestamp, order: .forward)]
-        )
-        desc.fetchLimit = excess
-        guard let overflow = try? context.fetch(desc), !overflow.isEmpty else { return }
-        for stale in overflow {
-            context.delete(stale)
-        }
+    @discardableResult
+    public func clearDiagnosticLogsAsync() async -> Bool {
+        diagnosticFlushTimerTask?.cancel()
+        diagnosticFlushTimerTask = nil
+        pendingDiagnosticLogs.removeAll(keepingCapacity: false)
+        inFlightDiagnosticBatch = nil
+        let newEpoch = bumpDiagnosticClearEpoch()
+        let actor = await persistenceActor()
+        return await actor.clearDiagnosticLogs(newEpoch: newEpoch)
     }
 
     // MARK: - Trap Lifecycle Logs
@@ -672,234 +783,93 @@ public final class ConfluenceDataStore {
         candles: [Candle] = [],
         postTrapOutcome: TrapRespectOutcome? = nil
     ) {
-        let key = "\(trap.symbol)|\(timeframe.rawValue)|\(trap.direction.rawValue)|\(Int(trap.triggerEpochSeconds))"
-        let desc = FetchDescriptor<TrapLogEntry>(
-            predicate: #Predicate { $0.trapKey == key }
+        let input = TrapLogUpsertInput(
+            trap: trap,
+            timeframe: timeframe,
+            positioningContext: positioningContext,
+            candles: candles,
+            postTrapOutcome: postTrapOutcome
         )
-
-        let triggeredEpoch = trap.triggerEpochSeconds
-        let barLag = candles.isEmpty ? 0 : max(0, (candles.count - 1) - trap.triggerBarIndex)
-        let isBackfilled = barLag > 1
-
-        func candleCloseDate(at idx: Int?) -> Date? {
-            guard let i = idx, i >= 0, i < candles.count else { return nil }
-            return Date(timeIntervalSince1970: candles[i].closeTimeEpochSeconds)
+        _ = withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.upsertTrapLogs([input], in: ctx, telemetry: &telemetry)
         }
+    }
 
-        // Strictly candle-timestamped lifecycle transitions — NEVER wall-clock Date()
-        let activatedDate: Date? = {
-            guard trap.state != .trigger else { return nil }
-            let candidate = candleCloseDate(at: trap.triggerBarIndex + 1)
-                ?? Date(timeIntervalSince1970: triggeredEpoch + timeframe.seconds)
-            return candidate
-        }()
-        let returnedDate: Date? = {
-            guard trap.state == .returned || trap.returnedAtBarIndex != nil else { return nil }
-            let raw = candleCloseDate(at: trap.returnedAtBarIndex)
-                ?? Date(timeIntervalSince1970: triggeredEpoch + 2.0 * timeframe.seconds)
-            if let act = activatedDate, raw <= act {
-                return act.addingTimeInterval(timeframe.seconds)
-            }
-            return raw
-        }()
-        let invalidatedDate: Date? = {
-            guard trap.state == .invalid || trap.invalidatedAtBarIndex != nil else { return nil }
-            let raw = candleCloseDate(at: trap.invalidatedAtBarIndex)
-                ?? Date(timeIntervalSince1970: min(trap.expiresAtEpochSeconds, triggeredEpoch + 2.0 * timeframe.seconds))
-            if let act = activatedDate, raw < act {
-                return act
-            }
-            return raw
-        }()
+    @discardableResult
+    public func upsertTrapLogAsync(_ input: TrapLogUpsertInput) async -> Bool {
+        let actor = await persistenceActor()
+        return await actor.upsertTrapLog(input)
+    }
 
-        if let existing = try? context.fetch(desc).first {
-            existing.currentStateRaw = trap.state.rawValue
-            if existing.activatedAt == nil, let act = activatedDate { existing.activatedAt = act }
-            if existing.returnedAt == nil, let ret = returnedDate {
-                if let act = existing.activatedAt, ret <= act {
-                    existing.returnedAt = act.addingTimeInterval(timeframe.seconds)
-                } else {
-                    existing.returnedAt = ret
-                }
-            }
-            if existing.invalidatedAt == nil, let inv = invalidatedDate { existing.invalidatedAt = inv }
-            if let outcome = postTrapOutcome {
-                // Never downgrade an already-invalidated parent trap back to respected/pending
-                if existing.postTrapOutcomeRaw != TrapRespectOutcome.invalidated.rawValue {
-                    existing.postTrapOutcomeRaw = outcome.rawValue
-                }
-            }
-        } else {
-            let entry = TrapLogEntry(
-                trapKey: key,
-                symbol: trap.symbol,
-                timeframeRaw: timeframe.rawValue,
-                directionRaw: trap.direction.rawValue,
-                triggerKindRaw: trap.triggerKind.rawValue,
-                priceLevel: trap.level,
-                positioningContext: positioningContext,
-                triggeredAt: Date(timeIntervalSince1970: triggeredEpoch),
-                activatedAt: activatedDate,
-                returnedAt: returnedDate,
-                invalidatedAt: invalidatedDate,
-                currentStateRaw: trap.state.rawValue,
-                postTrapOutcomeRaw: (postTrapOutcome ?? .pending).rawValue,
-                isBackfilled: isBackfilled
-            )
-            context.insert(entry)
-            pruneTrapLogsIfNeeded()
-        }
-        try? context.save()
+    @discardableResult
+    public func upsertTrapLogsAsync(_ inputs: [TrapLogUpsertInput]) async -> Bool {
+        let actor = await persistenceActor()
+        return await actor.upsertTrapLogs(inputs)
     }
 
     /// Forces a parent `TrapLogEntry` to `.invalid` / `.invalidated` when its linked `TRAP_ALERT` journal trade hits SL.
     public func invalidateTrapLog(trapKey: String, at epochSeconds: TimeInterval) {
-        let desc = FetchDescriptor<TrapLogEntry>(
-            predicate: #Predicate { $0.trapKey == trapKey }
-        )
-        guard let existing = try? context.fetch(desc).first else { return }
-        existing.currentStateRaw = TrapLifecycleState.invalid.rawValue
-        existing.postTrapOutcomeRaw = TrapRespectOutcome.invalidated.rawValue
-        let invDate = Date(timeIntervalSince1970: epochSeconds)
-        if let act = existing.activatedAt, invDate < act {
-            existing.invalidatedAt = act
-        } else {
-            existing.invalidatedAt = existing.invalidatedAt ?? invDate
+        _ = withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.invalidateTrapLog(
+                trapKey: trapKey,
+                at: epochSeconds,
+                in: ctx,
+                telemetry: &telemetry
+            )
         }
-        try? context.save()
+    }
+
+    @discardableResult
+    public func invalidateTrapLogAsync(trapKey: String, at epochSeconds: TimeInterval) async -> Bool {
+        let actor = await persistenceActor()
+        return await actor.invalidateTrapLog(trapKey: trapKey, at: epochSeconds)
     }
 
     public func fetchTrapLogs(limit: Int = maxStoredTraps) -> [TrapLogSnapshot] {
-        var desc = FetchDescriptor<TrapLogEntry>(
-            sortBy: [SortDescriptor(\.triggeredAt, order: .reverse)]
-        )
-        if limit > 0 {
-            desc.fetchLimit = limit
-        }
-        guard let rows = try? context.fetch(desc) else { return [] }
-        return rows.map { $0.toSnapshot() }
+        ConfluencePersistenceOperations.fetchTrapLogs(limit: limit, in: makeSyncContext())
     }
 
-    private static func trapStateRank(_ raw: String) -> Int {
-        switch TrapLifecycleState(rawValue: raw) {
-        case .trigger: return 0
-        case .active: return 1
-        case .returned: return 2
-        case .invalid: return 3
-        case nil: return 0
-        }
-    }
-
-    private static func trapOutcomeRank(_ raw: String) -> Int {
-        switch TrapRespectOutcome(rawValue: raw) {
-        case .pending: return 0
-        case .respected: return 2
-        case .invalidated: return 3
-        case nil: return 0
-        }
+    public func fetchTrapLogsAsync(limit: Int = maxStoredTraps) async -> [TrapLogSnapshot] {
+        let actor = await persistenceActor()
+        return await actor.fetchTrapLogs(limit: limit)
     }
 
     /// Inserts or monotonically updates a `TrapLogEntry` from a v3 backup archive snapshot.
     /// In `mergeMode`, never downgrades `.invalidated` -> `.respected`/`.pending` or regresses lifecycle state.
     @discardableResult
     public func upsertTrapLogSnapshot(_ snapshot: TrapLogSnapshot, mergeMode: Bool = false) -> Bool {
-        let key = snapshot.trapKey
-        let desc = FetchDescriptor<TrapLogEntry>(
-            predicate: #Predicate { $0.trapKey == key }
-        )
-        if let existing = try? context.fetch(desc).first {
-            if mergeMode {
-                let localOutRank = Self.trapOutcomeRank(existing.postTrapOutcomeRaw)
-                let candOutRank = Self.trapOutcomeRank(snapshot.postTrapOutcome.rawValue)
-                let localStateRank = Self.trapStateRank(existing.currentStateRaw)
-                let candStateRank = Self.trapStateRank(snapshot.currentState.rawValue)
-                if candOutRank < localOutRank || candStateRank < localStateRank {
-                    return false
-                }
-                if candOutRank > localOutRank {
-                    existing.postTrapOutcomeRaw = snapshot.postTrapOutcome.rawValue
-                }
-                if candStateRank > localStateRank {
-                    existing.currentStateRaw = snapshot.currentState.rawValue
-                }
-                if existing.activatedAt == nil { existing.activatedAt = snapshot.activatedAt }
-                if existing.returnedAt == nil { existing.returnedAt = snapshot.returnedAt }
-                if existing.invalidatedAt == nil { existing.invalidatedAt = snapshot.invalidatedAt }
-                try? context.save()
-                return true
-            }
-            existing.symbol = snapshot.symbol
-            existing.timeframeRaw = snapshot.timeframe.rawValue
-            existing.directionRaw = snapshot.direction.rawValue
-            existing.triggerKindRaw = snapshot.triggerKind.rawValue
-            existing.priceLevel = snapshot.priceLevel
-            existing.positioningContext = snapshot.positioningContext
-            existing.triggeredAt = snapshot.triggeredAt
-            existing.activatedAt = snapshot.activatedAt
-            existing.returnedAt = snapshot.returnedAt
-            existing.invalidatedAt = snapshot.invalidatedAt
-            existing.currentStateRaw = snapshot.currentState.rawValue
-            existing.postTrapOutcomeRaw = snapshot.postTrapOutcome.rawValue
-            existing.isBackfilled = snapshot.isBackfilled
-            try? context.save()
-            return true
-        }
-        let row = TrapLogEntry(
-            trapKey: snapshot.trapKey,
-            symbol: snapshot.symbol,
-            timeframeRaw: snapshot.timeframe.rawValue,
-            directionRaw: snapshot.direction.rawValue,
-            triggerKindRaw: snapshot.triggerKind.rawValue,
-            priceLevel: snapshot.priceLevel,
-            positioningContext: snapshot.positioningContext,
-            triggeredAt: snapshot.triggeredAt,
-            activatedAt: snapshot.activatedAt,
-            returnedAt: snapshot.returnedAt,
-            invalidatedAt: snapshot.invalidatedAt,
-            currentStateRaw: snapshot.currentState.rawValue,
-            postTrapOutcomeRaw: snapshot.postTrapOutcome.rawValue,
-            isBackfilled: snapshot.isBackfilled
-        )
-        context.insert(row)
-        try? context.save()
-        return true
-    }
-
-    private func pruneTrapLogsIfNeeded() {
-        try? context.save()
-        let total = (try? context.fetchCount(FetchDescriptor<TrapLogEntry>())) ?? 0
-        let excess = total - Self.maxStoredTraps
-        guard excess > 0 else { return }
-        var desc = FetchDescriptor<TrapLogEntry>(
-            sortBy: [SortDescriptor(\.triggeredAt, order: .forward)]
-        )
-        desc.fetchLimit = excess
-        guard let overflow = try? context.fetch(desc), !overflow.isEmpty else { return }
-        for stale in overflow {
-            context.delete(stale)
+        withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.upsertTrapLogSnapshot(
+                snapshot,
+                mergeMode: mergeMode,
+                in: ctx,
+                telemetry: &telemetry
+            )
         }
     }
 
     // MARK: - Trade Replay Candle Cache & Signal Lookups
 
-    public static let maxReplayCaches = 200
-
     public func fetchSignal(fingerprint: String) -> TradeSignal? {
-        let desc = FetchDescriptor<PersistedSignalRecord>(
-            predicate: #Predicate { $0.fingerprint == fingerprint }
+        ConfluencePersistenceOperations.fetchSignal(
+            fingerprint: fingerprint,
+            in: makeSyncContext(),
+            decoder: syncDecoder
         )
-        guard let row = try? context.fetch(desc).first else { return nil }
-        return try? JSONDecoder().decode(TradeSignal.self, from: row.signalJSON)
     }
 
     public func fetchSignalsByFingerprint(limit: Int = 500, includeDismissed: Bool = true) -> [String: TradeSignal] {
-        let all = fetchSignals(limit: limit, includeDismissed: includeDismissed)
-        var map: [String: TradeSignal] = [:]
-        map.reserveCapacity(all.count)
-        for s in all {
-            map[s.fingerprint] = s
-        }
-        return map
+        ConfluencePersistenceOperations.fetchSignalsByFingerprint(
+            limit: limit,
+            includeDismissed: includeDismissed,
+            in: makeSyncContext(),
+            decoder: syncDecoder
+        )
+    }
+
+    public func fetchSignalsByFingerprintAsync(limit: Int = 500, includeDismissed: Bool = true) async -> [String: TradeSignal] {
+        let actor = await persistenceActor()
+        return await actor.fetchSignalsByFingerprint(limit: limit, includeDismissed: includeDismissed)
     }
 
     public func saveReplayCandles(
@@ -909,56 +879,44 @@ public final class ConfluenceDataStore {
         providerName: String,
         candles: [Candle]
     ) {
-        let merged = Self.deduplicateAndSortCandles(candles)
-        guard !merged.isEmpty, let encoded = try? JSONEncoder().encode(merged) else { return }
-        let desc = FetchDescriptor<TradeReplayCandleCache>(
-            predicate: #Predicate { $0.fingerprint == fingerprint }
+        let input = ReplayCandleSaveInput(
+            fingerprint: fingerprint,
+            symbol: symbol,
+            timeframe: timeframe,
+            providerName: providerName,
+            candles: candles
         )
-        if let existing = try? context.fetch(desc).first {
-            existing.candlesJSON = encoded
-            existing.providerName = providerName
-            existing.updatedAt = Date()
-        } else {
-            let row = TradeReplayCandleCache(
-                fingerprint: fingerprint,
-                symbol: symbol,
-                timeframeRaw: timeframe.rawValue,
-                providerName: providerName,
-                candlesJSON: encoded
+        _ = withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.saveReplayCandles(
+                input,
+                in: ctx,
+                encoder: syncEncoder,
+                telemetry: &telemetry
             )
-            context.insert(row)
-            pruneReplayCachesIfNeeded()
         }
-        try? context.save()
+    }
+
+    @discardableResult
+    public func saveReplayCandlesAsync(_ input: ReplayCandleSaveInput) async -> Bool {
+        let actor = await persistenceActor()
+        return await actor.saveReplayCandles(input)
     }
 
     public func fetchReplayCandles(fingerprint: String) -> (candles: [Candle], providerName: String)? {
-        let desc = FetchDescriptor<TradeReplayCandleCache>(
-            predicate: #Predicate { $0.fingerprint == fingerprint }
-        )
-        guard let row = try? context.fetch(desc).first,
-              let decoded = try? JSONDecoder().decode([Candle].self, from: row.candlesJSON),
-              !decoded.isEmpty
-        else { return nil }
-        return (Self.deduplicateAndSortCandles(decoded), row.providerName)
+        guard let snap = ConfluencePersistenceOperations.fetchReplayCandles(
+            fingerprint: fingerprint,
+            in: makeSyncContext(),
+            decoder: syncDecoder
+        ) else { return nil }
+        return (snap.candles, snap.providerName)
     }
 
-    private func pruneReplayCachesIfNeeded() {
-        try? context.save()
-        let total = (try? context.fetchCount(FetchDescriptor<TradeReplayCandleCache>())) ?? 0
-        let excess = total - Self.maxReplayCaches
-        guard excess > 0 else { return }
-        var desc = FetchDescriptor<TradeReplayCandleCache>(
-            sortBy: [SortDescriptor(\.updatedAt, order: .forward)]
-        )
-        desc.fetchLimit = excess
-        guard let overflow = try? context.fetch(desc), !overflow.isEmpty else { return }
-        for stale in overflow {
-            context.delete(stale)
-        }
+    public func fetchReplayCandlesAsync(fingerprint: String) async -> ReplayCandlesSnapshot? {
+        let actor = await persistenceActor()
+        return await actor.fetchReplayCandles(fingerprint: fingerprint)
     }
 
-    public static func deduplicateAndSortCandles(_ candles: [Candle]) -> [Candle] {
+    public nonisolated static func deduplicateAndSortCandles(_ candles: [Candle]) -> [Candle] {
         var byOpen: [Int: Candle] = [:]
         for bar in candles where bar.isClosed {
             let key = Int(bar.openTimeEpochSeconds.rounded())
@@ -971,158 +929,85 @@ public final class ConfluenceDataStore {
 
     @discardableResult
     public func saveCrashLog(_ snapshot: CrashLogSnapshot) -> Bool {
-        let targetId = snapshot.id
-        let desc = FetchDescriptor<CrashLogEntry>(
-            predicate: #Predicate { $0.id == targetId }
-        )
-        if (try? context.fetch(desc).first) != nil {
-            return false // Already stored
+        withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.saveCrashLog(snapshot, in: ctx, telemetry: &telemetry)
         }
-        let row = CrashLogEntry(
-            id: snapshot.id,
-            timestamp: snapshot.timestamp,
-            sourceRaw: snapshot.source.rawValue,
-            appVersion: snapshot.appVersion,
-            appBuild: snapshot.appBuild,
-            crashType: snapshot.crashType,
-            summary: snapshot.summary,
-            stackTrace: snapshot.stackTrace
-        )
-        context.insert(row)
-        pruneCrashLogsIfNeeded()
-        try? context.save()
-        return true
+    }
+
+    @discardableResult
+    public func saveCrashLogAsync(_ snapshot: CrashLogSnapshot) async -> Bool {
+        let actor = await persistenceActor()
+        return await actor.saveCrashLog(snapshot)
     }
 
     public func fetchCrashLogs(limit: Int = maxStoredCrashLogs) -> [CrashLogSnapshot] {
-        var desc = FetchDescriptor<CrashLogEntry>(
-            sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
-        )
-        desc.fetchLimit = limit
-        guard let rows = try? context.fetch(desc) else { return [] }
-        return rows.map { $0.toSnapshot() }
+        ConfluencePersistenceOperations.fetchCrashLogs(limit: limit, in: makeSyncContext())
+    }
+
+    public func fetchCrashLogsAsync(limit: Int = maxStoredCrashLogs) async -> [CrashLogSnapshot] {
+        let actor = await persistenceActor()
+        return await actor.fetchCrashLogs(limit: limit)
     }
 
     public func clearCrashLogs() {
-        if let rows = try? context.fetch(FetchDescriptor<CrashLogEntry>()) {
-            for r in rows { context.delete(r) }
-            try? context.save()
+        _ = withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.clearCrashLogs(in: ctx, telemetry: &telemetry)
         }
     }
 
-    private func pruneCrashLogsIfNeeded() {
-        try? context.save()
-        let total = (try? context.fetchCount(FetchDescriptor<CrashLogEntry>())) ?? 0
-        let excess = total - Self.maxStoredCrashLogs
-        guard excess > 0 else { return }
-        var desc = FetchDescriptor<CrashLogEntry>(
-            sortBy: [SortDescriptor(\.timestamp, order: .forward)]
-        )
-        desc.fetchLimit = excess
-        guard let overflow = try? context.fetch(desc), !overflow.isEmpty else { return }
-        for stale in overflow {
-            context.delete(stale)
-        }
+    @discardableResult
+    public func clearCrashLogsAsync() async -> Bool {
+        let actor = await persistenceActor()
+        return await actor.clearCrashLogs()
     }
 
-    // MARK: - Trade Journal (v1.4 Purely Additive 9th Table)
+    // MARK: - Trade Journal (v1.4 Purely Additive 9th Table — Retained for Migration, Backup & Lazy CSV)
 
     public func upsertJournalEntry(_ snapshot: JournalEntrySnapshot) {
-        let targetId = snapshot.id
-        let stratData = (try? JSONEncoder().encode(snapshot.strategyIDs)) ?? Data()
-        let tagsData = (try? JSONEncoder().encode(snapshot.tags)) ?? Data()
-        let desc = FetchDescriptor<JournalEntry>(
-            predicate: #Predicate { $0.id == targetId }
-        )
-        if let existing = try? context.fetch(desc).first {
-            existing.signalFingerprint = snapshot.signalFingerprint
-            existing.symbol = snapshot.symbol
-            existing.marketRaw = snapshot.marketClass.rawValue
-            existing.timeframeRaw = snapshot.timeframe.rawValue
-            existing.directionRaw = snapshot.direction.rawValue
-            existing.plannedEntry = snapshot.plannedEntry
-            existing.actualFillPrice = snapshot.actualFillPrice
-            existing.stopLoss = snapshot.stopLoss
-            existing.tp1 = snapshot.tp1
-            existing.tp2 = snapshot.tp2
-            existing.exitPrice = snapshot.exitPrice
-            existing.positionSizeText = snapshot.positionSizeText
-            existing.outcomeRaw = snapshot.outcome.rawValue
-            existing.actualRMultiple = snapshot.actualRMultiple
-            existing.systemRMultiple = snapshot.systemRMultiple
-            existing.strategyIDsJSON = stratData
-            existing.tagsJSON = tagsData
-            existing.notes = snapshot.notes
-            existing.takenAt = snapshot.takenAt
-            existing.closedAt = snapshot.closedAt
-        } else {
-            let row = JournalEntry(
-                id: snapshot.id,
-                signalFingerprint: snapshot.signalFingerprint,
-                symbol: snapshot.symbol,
-                marketRaw: snapshot.marketClass.rawValue,
-                timeframeRaw: snapshot.timeframe.rawValue,
-                directionRaw: snapshot.direction.rawValue,
-                plannedEntry: snapshot.plannedEntry,
-                actualFillPrice: snapshot.actualFillPrice,
-                stopLoss: snapshot.stopLoss,
-                tp1: snapshot.tp1,
-                tp2: snapshot.tp2,
-                exitPrice: snapshot.exitPrice,
-                positionSizeText: snapshot.positionSizeText,
-                outcomeRaw: snapshot.outcome.rawValue,
-                actualRMultiple: snapshot.actualRMultiple,
-                systemRMultiple: snapshot.systemRMultiple,
-                strategyIDsJSON: stratData,
-                tagsJSON: tagsData,
-                notes: snapshot.notes,
-                takenAt: snapshot.takenAt,
-                closedAt: snapshot.closedAt
+        _ = withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.upsertJournalEntry(
+                snapshot,
+                in: ctx,
+                encoder: syncEncoder,
+                telemetry: &telemetry
             )
-            context.insert(row)
         }
-        try? context.save()
     }
 
     public func fetchJournalEntries(limit: Int = 500) -> [JournalEntrySnapshot] {
-        var desc = FetchDescriptor<JournalEntry>(
-            sortBy: [SortDescriptor(\.takenAt, order: .reverse)]
+        ConfluencePersistenceOperations.fetchJournalEntries(
+            limit: limit,
+            in: makeSyncContext(),
+            decoder: syncDecoder
         )
-        if limit > 0 {
-            desc.fetchLimit = limit
-        }
-        guard let rows = try? context.fetch(desc) else { return [] }
-        return rows.map { $0.toSnapshot() }
+    }
+
+    public func fetchJournalEntriesAsync(limit: Int = 500) async -> [JournalEntrySnapshot] {
+        let actor = await persistenceActor()
+        return await actor.fetchJournalEntries(limit: limit)
     }
 
     public func journalEntry(forSignalFingerprint fp: String) -> JournalEntrySnapshot? {
-        let targetFP: String? = fp
-        let desc = FetchDescriptor<JournalEntry>(
-            predicate: #Predicate { $0.signalFingerprint == targetFP }
+        ConfluencePersistenceOperations.journalEntry(
+            forSignalFingerprint: fp,
+            in: makeSyncContext(),
+            decoder: syncDecoder
         )
-        return (try? context.fetch(desc).first)?.toSnapshot()
     }
 
     public func deleteJournalEntry(id: String) {
-        let desc = FetchDescriptor<JournalEntry>(
-            predicate: #Predicate { $0.id == id }
-        )
-        if let rows = try? context.fetch(desc) {
-            for r in rows { context.delete(r) }
-            try? context.save()
+        _ = withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.deleteJournalEntry(id: id, in: ctx, telemetry: &telemetry)
         }
     }
 
     public func clearJournalEntries() {
-        if let rows = try? context.fetch(FetchDescriptor<JournalEntry>()) {
-            for r in rows { context.delete(r) }
-            try? context.save()
+        _ = withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.clearJournalEntries(in: ctx, telemetry: &telemetry)
         }
     }
 
     // MARK: - Automatic 3-Section Signal Journal (v1.6 Purely Additive)
-
-    public static let quarantineMigrationDefaultsKey = "journal_migration_v2_quarantine_lookahead"
 
     /// Idempotent lookahead-quarantine migration over persisted `TrackedSignalJournalEntry` rows.
     /// Pass `force: true` (e.g. immediately after restoring a backup archive) to re-audit all rows
@@ -1130,37 +1015,53 @@ public final class ConfluenceDataStore {
     @discardableResult
     public func runLookaheadQuarantineMigrationIfNeeded(
         force: Bool = false,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults? = nil
     ) -> Int {
-        if !force && defaults.bool(forKey: Self.quarantineMigrationDefaultsKey) {
+        let targetDefaults = defaults ?? self.defaults
+        if !force && targetDefaults.bool(forKey: Self.quarantineMigrationDefaultsKey) {
             return 0
         }
-        let existing = loadTrackedJournalEntries()
-        var toQuarantine: [TrackedJournalTrade] = []
-        for var entry in existing where !entry.isLookaheadQuarantined {
-            if let reason = SignalJournalEngine.detectLookaheadQuarantineReason(entry) {
-                entry.isLookaheadQuarantined = true
-                entry.quarantineReason = reason
-                var forensics = entry.resolvedForensicsPayload()
-                forensics.quarantineReason = reason
-                entry.forensics = forensics
-                toQuarantine.append(entry)
-            }
-        }
-        if !toQuarantine.isEmpty {
-            _ = upsertTrackedJournalEntries(toQuarantine, allowQuarantinedWrite: true)
+        let quarantinedCount = withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.runLookaheadQuarantineAudit(
+                in: ctx,
+                encoder: syncEncoder,
+                decoder: syncDecoder,
+                telemetry: &telemetry
+            )
         }
         if !force {
-            defaults.set(true, forKey: Self.quarantineMigrationDefaultsKey)
+            targetDefaults.set(true, forKey: Self.quarantineMigrationDefaultsKey)
         }
-        return toQuarantine.count
+        return quarantinedCount
+    }
+
+    @discardableResult
+    public func runLookaheadQuarantineMigrationAsync(
+        force: Bool = false,
+        defaults: UserDefaults? = nil
+    ) async -> Int {
+        let targetDefaults = defaults ?? self.defaults
+        if !force && targetDefaults.bool(forKey: Self.quarantineMigrationDefaultsKey) {
+            return 0
+        }
+        let actor = await persistenceActor()
+        let quarantinedCount = await actor.runLookaheadQuarantineAudit()
+        if !force {
+            targetDefaults.set(true, forKey: Self.quarantineMigrationDefaultsKey)
+        }
+        return quarantinedCount
     }
 
     public func loadTrackedJournalEntries() -> [TrackedJournalTrade] {
-        let desc = FetchDescriptor<TrackedSignalJournalEntry>(
-            sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+        ConfluencePersistenceOperations.loadTrackedJournalEntries(
+            in: makeSyncContext(),
+            decoder: syncDecoder
         )
-        return ((try? context.fetch(desc)) ?? []).map { $0.toTrackedTrade() }
+    }
+
+    public func loadTrackedJournalEntriesAsync() async -> [TrackedJournalTrade] {
+        let actor = await persistenceActor()
+        return await actor.loadTrackedJournalEntries()
     }
 
     @discardableResult
@@ -1171,6 +1072,25 @@ public final class ConfluenceDataStore {
         upsertTrackedJournalEntries([trade], allowQuarantinedWrite: allowQuarantinedWrite)
     }
 
+    /// Persists automatic journal trades after enforcing causal timestamp invariants and returns
+    /// full acceptance, violation, and save-outcome details so callers only invalidate parent traps
+    /// when the journal write actually committed.
+    @discardableResult
+    public func upsertTrackedJournalEntriesDetailed(
+        _ trades: [TrackedJournalTrade],
+        allowQuarantinedWrite: Bool = false
+    ) -> TrackedJournalUpsertResult {
+        withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.upsertTrackedJournalEntries(
+                trades,
+                allowQuarantinedWrite: allowQuarantinedWrite,
+                in: ctx,
+                encoder: syncEncoder,
+                telemetry: &telemetry
+            )
+        }
+    }
+
     /// Persists automatic journal trades after enforcing causal timestamp invariants.
     /// Rejects violating writes (unless `allowQuarantinedWrite == true` for the quarantine migration)
     /// and returns violation reason strings for diagnostic accounting.
@@ -1179,156 +1099,119 @@ public final class ConfluenceDataStore {
         _ trades: [TrackedJournalTrade],
         allowQuarantinedWrite: Bool = false
     ) -> [String] {
-        guard !trades.isEmpty else { return [] }
-        var violations: [String] = []
-        var accepted: [TrackedJournalTrade] = []
-        accepted.reserveCapacity(trades.count)
-
-        for trade in trades {
-            if !allowQuarantinedWrite && !trade.isLookaheadQuarantined,
-               let violation = SignalJournalEngine.validateTimestampInvariants(trade) {
-                violations.append(violation)
-                continue
-            }
-            accepted.append(trade)
-        }
-        guard !accepted.isEmpty else { return violations }
-
-        if accepted.count <= 25 {
-            var seenInBatch: [String: TrackedSignalJournalEntry] = [:]
-            for trade in accepted {
-                if let cached = seenInBatch[trade.id] {
-                    cached.apply(from: trade)
-                    continue
-                }
-                let targetId = trade.id
-                let desc = FetchDescriptor<TrackedSignalJournalEntry>(
-                    predicate: #Predicate { $0.id == targetId }
-                )
-                if let existing = try? context.fetch(desc).first {
-                    existing.apply(from: trade)
-                    seenInBatch[trade.id] = existing
-                } else {
-                    let row = TrackedSignalJournalEntry(from: trade)
-                    context.insert(row)
-                    seenInBatch[trade.id] = row
-                }
-            }
-        } else {
-            let existingRows = (try? context.fetch(FetchDescriptor<TrackedSignalJournalEntry>())) ?? []
-            var byId: [String: TrackedSignalJournalEntry] = Dictionary(
-                existingRows.map { ($0.id, $0) },
-                uniquingKeysWith: { first, _ in first }
-            )
-            for trade in accepted {
-                if let existing = byId[trade.id] {
-                    existing.apply(from: trade)
-                } else {
-                    let row = TrackedSignalJournalEntry(from: trade)
-                    context.insert(row)
-                    byId[trade.id] = row
-                }
-            }
-        }
-        try? context.save()
-        return violations
+        upsertTrackedJournalEntriesDetailed(trades, allowQuarantinedWrite: allowQuarantinedWrite).violations
     }
 
-    /// Prunes closed/expired journal entries keeping the newest `keepingNewest` closed items (open trades are never pruned).
+    @discardableResult
+    public func upsertTrackedJournalEntriesAsync(
+        _ trades: [TrackedJournalTrade],
+        allowQuarantinedWrite: Bool = false
+    ) async -> TrackedJournalUpsertResult {
+        let actor = await persistenceActor()
+        return await actor.upsertTrackedJournalEntries(trades, allowQuarantinedWrite: allowQuarantinedWrite)
+    }
+
+    /// Prunes closed/expired journal entries keeping the newest `keepingNewest` closed items
+    /// ordered by effective closure time (`closedAt ?? lastEvaluatedAt`). Open trades are never pruned.
     public func pruneClosedJournalEntries(keepingNewest limit: Int = 500) {
-        let safeLimit = max(0, limit)
-        let pendingRaw = JournalTradeStatus.pending.rawValue
-        let liveRaw = JournalTradeStatus.live.rawValue
-        let trackingRaw = JournalTradeStatus.winTrackingTP2.rawValue
-        let closedPredicate = #Predicate<TrackedSignalJournalEntry> {
-            $0.statusRaw != pendingRaw &&
-            $0.statusRaw != liveRaw &&
-            $0.statusRaw != trackingRaw
+        _ = withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.pruneClosedJournalEntries(
+                keepingNewest: limit,
+                in: ctx,
+                telemetry: &telemetry
+            )
         }
-        try? context.save()
-        let total = (try? context.fetchCount(FetchDescriptor<TrackedSignalJournalEntry>(predicate: closedPredicate))) ?? 0
-        let excess = total - safeLimit
-        guard excess > 0 else { return }
-        var desc = FetchDescriptor<TrackedSignalJournalEntry>(
-            predicate: closedPredicate,
-            sortBy: [SortDescriptor(\.createdAt, order: .forward)]
-        )
-        desc.fetchLimit = excess
-        guard let overflow = try? context.fetch(desc), !overflow.isEmpty else { return }
-        for stale in overflow {
-            context.delete(stale)
-        }
-        try? context.save()
+    }
+
+    @discardableResult
+    public func pruneClosedJournalEntriesAsync(keepingNewest limit: Int = 500) async -> Bool {
+        let actor = await persistenceActor()
+        return await actor.pruneClosedJournalEntries(keepingNewest: limit)
     }
 
     public func clearTrackedJournalEntries() {
-        if let rows = try? context.fetch(FetchDescriptor<TrackedSignalJournalEntry>()) {
-            for r in rows { context.delete(r) }
-            try? context.save()
+        _ = withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.clearTrackedJournalEntries(in: ctx, telemetry: &telemetry)
         }
     }
 
-    // MARK: - Reset & Export
+    // MARK: - Backup Restore, Reset & Reconciled Calibration Export
+
+    internal func restoreBackupArchive(
+        _ archive: ConfluenceBackupArchive,
+        mode: BackupImportMode
+    ) -> BackupRestorePersistenceResult {
+        if mode == .replace {
+            diagnosticFlushTimerTask?.cancel()
+            diagnosticFlushTimerTask = nil
+            pendingDiagnosticLogs.removeAll(keepingCapacity: false)
+            inFlightDiagnosticBatch = nil
+            _ = bumpDiagnosticClearEpoch()
+        }
+        return withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.restoreBackupArchive(
+                archive,
+                mode: mode,
+                in: ctx,
+                encoder: syncEncoder,
+                decoder: syncDecoder,
+                skipLegacySignalScan: didVerifyOutcomeBackfill,
+                telemetry: &telemetry
+            )
+        }
+    }
+
+    public func restoreBackupArchiveAsync(
+        _ archive: ConfluenceBackupArchive,
+        mode: BackupImportMode
+    ) async -> BackupRestorePersistenceResult {
+        if mode == .replace {
+            diagnosticFlushTimerTask?.cancel()
+            diagnosticFlushTimerTask = nil
+            pendingDiagnosticLogs.removeAll(keepingCapacity: false)
+            inFlightDiagnosticBatch = nil
+            _ = bumpDiagnosticClearEpoch()
+        }
+        let actor = await persistenceActor()
+        return await actor.restoreBackupArchive(archive, mode: mode)
+    }
 
     public func resetCalibrationAndHistory() {
-        if let rows = try? context.fetch(FetchDescriptor<PersistedSignalRecord>()) {
-            for r in rows { context.delete(r) }
+        diagnosticFlushTimerTask?.cancel()
+        diagnosticFlushTimerTask = nil
+        pendingDiagnosticLogs.removeAll(keepingCapacity: false)
+        inFlightDiagnosticBatch = nil
+        _ = bumpDiagnosticClearEpoch()
+        _ = withSyncWrite { ctx, telemetry in
+            ConfluencePersistenceOperations.resetCalibrationAndHistory(in: ctx, telemetry: &telemetry)
         }
-        if let rows = try? context.fetch(FetchDescriptor<PersistedOutcomeRecord>()) {
-            for r in rows { context.delete(r) }
-        }
-        if let rows = try? context.fetch(FetchDescriptor<TradeLedgerEntry>()) {
-            for r in rows { context.delete(r) }
-        }
-        if let rows = try? context.fetch(FetchDescriptor<TrapLogEntry>()) {
-            for r in rows { context.delete(r) }
-        }
-        if let rows = try? context.fetch(FetchDescriptor<DiagnosticLogEntry>()) {
-            for r in rows { context.delete(r) }
-        }
-        if let rows = try? context.fetch(FetchDescriptor<TradeReplayCandleCache>()) {
-            for r in rows { context.delete(r) }
-        }
-        if let rows = try? context.fetch(FetchDescriptor<TrackedSignalJournalEntry>()) {
-            for r in rows { context.delete(r) }
-        }
-        try? context.save()
-        clearDiskCaches()
     }
 
-    public func clearDiskCaches() {
-        guard let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
-        let targets = [
-            "confluence_cftc_cot_cache.json",
-            "confluence_ff_calendar_cache.json"
-        ]
-        for file in targets {
-            try? FileManager.default.removeItem(at: dir.appendingPathComponent(file))
-        }
+    @discardableResult
+    public func resetCalibrationAndHistoryAsync() async -> Bool {
+        diagnosticFlushTimerTask?.cancel()
+        diagnosticFlushTimerTask = nil
+        pendingDiagnosticLogs.removeAll(keepingCapacity: false)
+        inFlightDiagnosticBatch = nil
+        _ = bumpDiagnosticClearEpoch()
+        let actor = await persistenceActor()
+        return await actor.resetCalibrationAndHistory()
+    }
+
+    public nonisolated func clearDiskCaches() {
+        ConfluencePersistenceOperations.clearDiskCaches()
     }
 
     public func exportCalibrationJSON() -> URL? {
-        let signals = fetchAllSignals(includeDismissed: true)
-        let outcomes = fetchOutcomeRecords()
-        let summary = PassiveOutcomeEvaluator.summarize(records: outcomes, filter: .headlineFixed)
-        let bundle = CalibrationExportBundle(
-            exportedAtISO8601: ISO8601DateFormatter().string(from: Date()),
-            appBundleId: "com.bilal.confluence",
-            calibrationSummary: summary,
-            signals: signals,
-            outcomes: outcomes
+        ConfluencePersistenceOperations.exportCalibrationJSON(
+            in: makeSyncContext(),
+            decoder: syncDecoder,
+            skipLegacySignalScan: didVerifyOutcomeBackfill
         )
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let raw = try? encoder.encode(bundle),
-              let rawStr = String(data: raw, encoding: .utf8) else { return nil }
-        let safe = SecretRedactor.redact(rawStr)
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("Confluence_Calibration_Export.json")
-        do {
-            try Data(safe.utf8).write(to: tmp, options: .atomic)
-            return tmp
-        } catch {
-            return nil
-        }
+    }
+
+    public func exportCalibrationJSONAsync() async -> URL? {
+        let actor = await persistenceActor()
+        return await actor.exportCalibrationJSON()
     }
 }

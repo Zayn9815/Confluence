@@ -423,9 +423,8 @@ final class AdapterIntegrationTests: XCTestCase {
         XCTAssertEqual(decodedPorcelain.appearanceMode, .light)
         XCTAssertFalse(decodedPorcelain.usePureBlackAMOLED)
 
-        let settings = AppSettingsStore()
-        let originalPayload = settings.payload
-        defer { settings.payload = originalPayload }
+        let (settings, defaults, suiteName) = makeIsolatedSettingsStore()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
         settings.payload = decoded
         // Toggle Dark (AMOLED) -> Light -> Dark (preserves usePureBlackAMOLED = true!)
         settings.toggleDarkLightMode(currentlyDark: true)
@@ -472,7 +471,9 @@ final class AdapterIntegrationTests: XCTestCase {
         XCTAssertEqual(outcome.status, .hitTP2)
         store.updateOutcome(outcome)
 
-        let coordinator = MarketScannerCoordinator(settings: AppSettingsStore(), store: store)
+        let (settings, defaults, suiteName) = makeIsolatedSettingsStore()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let coordinator = MarketScannerCoordinator(settings: settings, store: store)
         let trades = coordinator.trades(forStrategyId: "ict_liquidity_sweep")
         XCTAssertEqual(trades.count, 1)
         let trade = trades[0]
@@ -598,7 +599,9 @@ final class AdapterIntegrationTests: XCTestCase {
         )
         store.updateOutcome(out1)
 
-        let coord = MarketScannerCoordinator(settings: AppSettingsStore(), store: store)
+        let (settings, defaults, suiteName) = makeIsolatedSettingsStore()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let coord = MarketScannerCoordinator(settings: settings, store: store)
         XCTAssertEqual(coord.signals.count, 3)
 
         // Single delete
@@ -788,7 +791,9 @@ final class AdapterIntegrationTests: XCTestCase {
         )
         store.updateOutcome(v14Outcome)
 
-        let coordinator = MarketScannerCoordinator(settings: AppSettingsStore(), store: store)
+        let (settings, defaults, suiteName) = makeIsolatedSettingsStore()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let coordinator = MarketScannerCoordinator(settings: settings, store: store)
         XCTAssertEqual(coordinator.headlineCalibrationSummary.resolvedSignals, 1)
         XCTAssertEqual(coordinator.headlineCalibrationSummary.legacyExcludedCount, 1)
         XCTAssertEqual(coordinator.headlineCalibrationSummary.winRate, 0.0, accuracy: 1e-9)
@@ -973,9 +978,8 @@ final class AdapterIntegrationTests: XCTestCase {
 
     @MainActor
     func testBrokerPriceOffsetDisplayOnlyAndStaleCheck() throws {
-        let settings = AppSettingsStore()
-        let originalPayload = settings.payload
-        defer { settings.payload = originalPayload }
+        let (settings, defaults, suiteName) = makeIsolatedSettingsStore()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
         let baseNow: TimeInterval = 1_760_100_000
         let staleOffset = BrokerPriceOffset(offset: 12.5, calibratedAtEpochSeconds: baseNow - 90_000)
         XCTAssertTrue(staleOffset.isStale(nowEpochSeconds: baseNow))

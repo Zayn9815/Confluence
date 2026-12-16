@@ -113,7 +113,7 @@ final class MasterUpgrade30mAndJournalTests: XCTestCase {
 
     // MARK: - 1. 30m Timeframe Resampler, Scoring, ATR Levels, Order Flow Cap & Psychology
 
-    func test30mTimeframeResamplerScoringATROrderFlowAndPsychology() {
+    func test30mTimeframeResamplerScoringATROrderFlowAndPsychology() throws {
         // Timeframe ordering & properties
         XCTAssertEqual(Timeframe.allCases, [.m15, .m30, .h1, .h4, .d1])
         XCTAssertEqual(Timeframe.m30.rawValue, "30m")
@@ -149,33 +149,53 @@ final class MasterUpgrade30mAndJournalTests: XCTestCase {
 
         // 30m SignalEngine scoring & compact reflex prompt emits "tf":"30m"
         let btc = WatchlistDefaults.descriptor(for: "BTC/USDT")!
-        var m30Series: [Candle] = []
-        var price = 60_000.0
-        for i in 0..<60 {
-            let drift = Double(i) * 30.0 + sin(Double(i) * 0.4) * 120.0
-            let o = price
-            let c = 60_000.0 + drift
-            let h = max(o, c) + 90.0
-            let l = min(o, c) - 90.0
-            m30Series.append(makeBar(openTime: boundary + Double(i) * 1_800, step: 1_800, open: o, high: h, low: l, close: c, volume: 400 + Double(i * 10)))
-            price = c
+        let m30Pattern: [(o: Double, c: Double, h: Double, l: Double, vol: Double)] = [
+            (0.0,  0.8,  1.1, -0.1, 400),
+            (0.8,  1.7,  2.0,  0.7, 400),
+            (1.7,  2.2,  2.55, 1.6, 400),
+            (2.2,  1.5,  2.3,  1.4, 400),
+            (1.5,  0.7,  1.6,  0.6, 400),
+            (0.7,  0.0,  0.8, -0.6, 400),
+            (0.0,  0.7,  0.9, -0.2, 400),
+            (0.7,  0.0,  0.85,-0.1, 400),
+            (0.0,  2.70, 2.85,-0.25, 1_200),
+            (2.70, 3.3,  3.5,  2.6, 400),
+            (3.3,  3.7,  3.9,  3.2, 400),
+            (3.7,  3.5,  3.8,  3.4, 400)
+        ]
+        let stepPrice = 85.0
+        let m30Series: [Candle] = (0..<57).map { i in
+            let cyc = i / 12
+            let m = i % 12
+            let bp = 60_250.0 + Double(cyc) * 3.5 * stepPrice
+            let p = m30Pattern[m]
+            return makeBar(
+                openTime: boundary + Double(i) * 1_800,
+                step: 1_800,
+                open: bp + p.o * stepPrice,
+                high: bp + p.h * stepPrice,
+                low: bp + p.l * stepPrice,
+                close: bp + p.c * stepPrice,
+                volume: p.vol
+            )
         }
-        let now = boundary + 60 * 1_800
+        let now = boundary + 57 * 1_800
+        let cfg30m = EngineConfig(minimumConfidencePercent: 55.0, minimumRiskReward: 1.2)
         let output = SignalEngine.analyze(
             asset: btc,
             rawEntryCandles: m30Series,
             rawHTFCandles: [],
             timeframe: .m30,
             htfTimeframe: .h4,
+            config: cfg30m,
             dataProvider: "Test",
             serverNowEpochSeconds: now
         )
         XCTAssertTrue(output.hygieneReport.isUsable)
-        if let sig = output.signal {
-            XCTAssertEqual(sig.timeframe, .m30)
-            let prompt = SignalEngine.buildCompactReflexPrompt(for: sig)
-            XCTAssertTrue(prompt.contains("\"tf\":\"30m\""))
-        }
+        let sig = try XCTUnwrap(output.signal, "Expected deterministic 30m signal from breakout-pullback series")
+        XCTAssertEqual(sig.timeframe, .m30)
+        let prompt = SignalEngine.buildCompactReflexPrompt(for: sig)
+        XCTAssertTrue(prompt.contains("\"tf\":\"30m\""))
 
         // 30m ATR levels & trap level synthesis
         let trap = BehavioralTrap(
@@ -185,7 +205,7 @@ final class MasterUpgrade30mAndJournalTests: XCTestCase {
             triggerKind: .oslerRoundNumberSweep,
             level: 62_000,
             extremePrice: 62_250,
-            triggerBarIndex: 59,
+            triggerBarIndex: 56,
             triggerEpochSeconds: now,
             state: .trigger,
             expiresAtEpochSeconds: now + 86_400,
@@ -199,13 +219,11 @@ final class MasterUpgrade30mAndJournalTests: XCTestCase {
             marketClass: .crypto,
             timeframe: .m30
         )
-        XCTAssertNotNil(trapLevels)
-        if let lv = trapLevels {
-            XCTAssertGreaterThan(lv.stopLoss, lv.entryMid)
-            XCTAssertLessThan(lv.tp1, lv.entryMid)
-            XCTAssertLessThan(lv.tp2, lv.tp1)
-            XCTAssertGreaterThanOrEqual(lv.riskRewardRatio, 1.5)
-        }
+        let lv = try XCTUnwrap(trapLevels, "Expected deterministic 30m trap levels")
+        XCTAssertGreaterThan(lv.stopLoss, lv.entryMid)
+        XCTAssertLessThan(lv.tp1, lv.entryMid)
+        XCTAssertLessThan(lv.tp2, lv.tp1)
+        XCTAssertGreaterThanOrEqual(lv.riskRewardRatio, 1.5)
 
         // Psychology cadence threshold tuned smoothly for .m30 between .m15 and .h1
         XCTAssertEqual(PsychologyReportBuilder.healthyDailyCadenceLimit(for: .m30), 8)
@@ -332,6 +350,21 @@ final class MasterUpgrade30mAndJournalTests: XCTestCase {
         )
         XCTAssertEqual(trackingReconcile.status, .winTP1)
         XCTAssertTrue(trackingReconcile.isWinLocked)
+
+        //    - Explicit clock-jitter parity (`now: created + 1.0` inside half-open `[fillCandle.open, fillCandle.close)`)
+        guard var trackingJitter = SignalJournalEngine.createEntry(from: longSig, section: .strongSignals, currentPrice: 100.0, now: created + 1.0) else {
+            return XCTFail("Expected live trade under +1s clock jitter")
+        }
+        trackingJitter = SignalJournalEngine.reconcile(
+            entry: trackingJitter,
+            againstClosedCandles: [fillCandle, tp1Candle, tp2AndBEWhipsaw],
+            livePrice: nil,
+            now: barOpen + 7_200
+        )
+        XCTAssertEqual(trackingJitter.status, .winTP1)
+        XCTAssertTrue(trackingJitter.isWinLocked)
+        XCTAssertEqual(trackingJitter.fillPrice, trackingReconcile.fillPrice)
+        XCTAssertEqual(trackingJitter.realizedR ?? 0, trackingReconcile.realizedR ?? 0, accuracy: 1e-9)
 
         // 7. 3-Section WinRateBreakdown & Crypto Order Flow Edge Delta (default excludes live-tick t1; includeLiveTicks: true includes it)
         let stats = WinRateBreakdown.byJournalSection(entries: [t1, reconciledLoss, missedTP1, trackingReconcile])

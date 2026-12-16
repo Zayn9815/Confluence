@@ -31,7 +31,7 @@ public struct ConfluenceBackupArchive: Codable, Sendable {
 
     public init(
         schemaVersion: Int = Self.currentSchemaVersion,
-        exportedAtISO8601: String = ISO8601DateFormatter().string(from: Date()),
+        exportedAtISO8601: String = Date.ISO8601FormatStyle().format(Date()),
         appBundleId: String = "com.bilal.confluence",
         appVersion: String,
         settings: PersistedSettingsPayload,
@@ -138,12 +138,13 @@ public enum BackupArchiveService {
     public static func buildArchive(
         settings: PersistedSettingsPayload,
         store: ConfluenceDataStore,
-        appVersion: String
+        appVersion: String,
+        defaults: UserDefaults = .standard
     ) -> ConfluenceBackupArchive {
-        let savedTVURL = UserDefaults.standard.string(forKey: tvLastChartURLDefaultsKey)
+        let savedTVURL = defaults.string(forKey: tvLastChartURLDefaultsKey)
         return ConfluenceBackupArchive(
             schemaVersion: ConfluenceBackupArchive.currentSchemaVersion,
-            exportedAtISO8601: ISO8601DateFormatter().string(from: Date()),
+            exportedAtISO8601: Date.ISO8601FormatStyle().format(Date()),
             appBundleId: Bundle.main.bundleIdentifier ?? "com.bilal.confluence",
             appVersion: appVersion,
             settings: settings,
@@ -154,6 +155,33 @@ public enum BackupArchiveService {
             trackedJournalEntries: store.loadTrackedJournalEntries(),
             tvLastChartURL: savedTVURL,
             trapLogs: store.fetchTrapLogs(limit: 0),
+            integritySHA256: nil
+        )
+    }
+
+    @MainActor
+    public static func buildArchiveAsync(
+        settings: PersistedSettingsPayload,
+        store: ConfluenceDataStore,
+        appVersion: String,
+        defaults: UserDefaults = .standard
+    ) async -> ConfluenceBackupArchive {
+        let savedTVURL = defaults.string(forKey: tvLastChartURLDefaultsKey)
+        let bundleId = Bundle.main.bundleIdentifier ?? "com.bilal.confluence"
+        let snapshot = await store.loadBackupExportSnapshotAsync()
+        return ConfluenceBackupArchive(
+            schemaVersion: ConfluenceBackupArchive.currentSchemaVersion,
+            exportedAtISO8601: Date.ISO8601FormatStyle().format(Date()),
+            appBundleId: bundleId,
+            appVersion: appVersion,
+            settings: settings,
+            signals: snapshot.signals,
+            outcomes: snapshot.outcomes,
+            tradeLedger: snapshot.tradeLedger,
+            journalEntries: snapshot.journalEntries,
+            trackedJournalEntries: snapshot.trackedJournalEntries,
+            tvLastChartURL: savedTVURL,
+            trapLogs: snapshot.trapLogs,
             integritySHA256: nil
         )
     }
@@ -175,7 +203,6 @@ public enum BackupArchiveService {
         return sha256Hex(of: canonicalBytes)
     }
 
-    @MainActor
     public static func encodeRedactedArchiveData(_ archive: ConfluenceBackupArchive) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -200,20 +227,36 @@ public enum BackupArchiveService {
     public static func exportBackupJSONString(
         settings: PersistedSettingsPayload,
         store: ConfluenceDataStore,
-        appVersion: String
+        appVersion: String,
+        defaults: UserDefaults = .standard
     ) -> String? {
-        let archive = buildArchive(settings: settings, store: store, appVersion: appVersion)
+        let archive = buildArchive(settings: settings, store: store, appVersion: appVersion, defaults: defaults)
         guard let data = try? encodeRedactedArchiveData(archive) else { return nil }
         return String(data: data, encoding: .utf8)
+    }
+
+    @MainActor
+    public static func exportBackupJSONStringAsync(
+        settings: PersistedSettingsPayload,
+        store: ConfluenceDataStore,
+        appVersion: String,
+        defaults: UserDefaults = .standard
+    ) async -> String? {
+        let archive = await buildArchiveAsync(settings: settings, store: store, appVersion: appVersion, defaults: defaults)
+        return await Task.detached(priority: .userInitiated) {
+            guard let data = try? Self.encodeRedactedArchiveData(archive) else { return nil }
+            return String(data: data, encoding: .utf8)
+        }.value
     }
 
     @MainActor
     public static func exportBackupFile(
         settings: PersistedSettingsPayload,
         store: ConfluenceDataStore,
-        appVersion: String
+        appVersion: String,
+        defaults: UserDefaults = .standard
     ) -> URL? {
-        let archive = buildArchive(settings: settings, store: store, appVersion: appVersion)
+        let archive = buildArchive(settings: settings, store: store, appVersion: appVersion, defaults: defaults)
         guard let data = try? encodeRedactedArchiveData(archive) else { return nil }
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("Confluence_Backup_v\(archive.schemaVersion).json")
         do {
@@ -222,6 +265,26 @@ public enum BackupArchiveService {
         } catch {
             return nil
         }
+    }
+
+    @MainActor
+    public static func exportBackupFileAsync(
+        settings: PersistedSettingsPayload,
+        store: ConfluenceDataStore,
+        appVersion: String,
+        defaults: UserDefaults = .standard
+    ) async -> URL? {
+        let archive = await buildArchiveAsync(settings: settings, store: store, appVersion: appVersion, defaults: defaults)
+        return await Task.detached(priority: .userInitiated) {
+            guard let data = try? Self.encodeRedactedArchiveData(archive) else { return nil }
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("Confluence_Backup_v\(archive.schemaVersion).json")
+            do {
+                try data.write(to: tmp, options: .atomic)
+                return tmp
+            } catch {
+                return nil
+            }
+        }.value
     }
 
     public static func decodeAndValidateArchive(from data: Data) throws -> ConfluenceBackupArchive {
@@ -315,19 +378,6 @@ public enum BackupArchiveService {
         }
     }
 
-    private static func mirroredLedgerStatus(for status: SignalOutcomeStatus) -> TradeLedgerStatus {
-        switch status {
-        case .hitTP2: return .tp2Win
-        case .hitTP1: return .tp1Win
-        case .hitSL: return .slLoss
-        case .expired: return .expired
-        case .notFilled: return .notFilled
-        case .invalidated: return .invalidated
-        case .open: return .open
-        case .pending: return .pending
-        }
-    }
-
     internal static func isStrictTradingViewChartURL(_ urlString: String) -> Bool {
         guard let parsed = URL(string: urlString),
               let components = URLComponents(url: parsed, resolvingAgainstBaseURL: false),
@@ -337,10 +387,44 @@ public enum BackupArchiveService {
               parsed.user == nil,
               parsed.password == nil,
               let host = components.host,
-              TradingViewWebSessionManager.isStrictTradingViewHost(host),
-              parsed.path.hasPrefix("/chart")
+              TradingViewWebSessionManager.isStrictTradingViewHost(host)
         else { return false }
+
+        let rawPath = components.percentEncodedPath
+        let decodedPath = components.path
+        let segments = decodedPath.split(separator: "/").map(String.init)
+        if segments.contains("..") || rawPath.contains("..") || rawPath.lowercased().contains("%2e%2e") {
+            return false
+        }
+        let standardizedPath = parsed.standardized.path
+        guard standardizedPath == "/chart" || standardizedPath.hasPrefix("/chart/") else {
+            return false
+        }
         return true
+    }
+
+    @MainActor
+    private static func applyRestoredSettingsAndTVURL(
+        archive: ConfluenceBackupArchive,
+        mode: BackupImportMode,
+        settingsStore: AppSettingsStore,
+        restoreSettingsInMerge: Bool,
+        defaults: UserDefaults
+    ) -> Bool {
+        let shouldRestoreSettings = (mode == .replace) || restoreSettingsInMerge
+        if shouldRestoreSettings {
+            settingsStore.payload = archive.settings
+            if let tvURLString = archive.tvLastChartURL, isStrictTradingViewChartURL(tvURLString) {
+                defaults.set(tvURLString, forKey: tvLastChartURLDefaultsKey)
+            } else if mode == .replace {
+                defaults.removeObject(forKey: tvLastChartURLDefaultsKey)
+            }
+        } else if let tvURLString = archive.tvLastChartURL,
+                  isStrictTradingViewChartURL(tvURLString),
+                  (defaults.string(forKey: tvLastChartURLDefaultsKey) ?? "").isEmpty {
+            defaults.set(tvURLString, forKey: tvLastChartURLDefaultsKey)
+        }
+        return shouldRestoreSettings
     }
 
     @MainActor
@@ -349,189 +433,55 @@ public enum BackupArchiveService {
         mode: BackupImportMode,
         settingsStore: AppSettingsStore,
         dataStore: ConfluenceDataStore,
-        restoreSettingsInMerge: Bool = false
+        restoreSettingsInMerge: Bool = false,
+        defaults: UserDefaults = .standard
     ) throws -> BackupImportSummary {
         let archive = try decodeAndValidateArchive(from: data)
-
-        if mode == .replace {
-            dataStore.resetCalibrationAndHistory()
-            dataStore.clearJournalEntries()
-            dataStore.clearTrackedJournalEntries()
-        }
-
-        let shouldRestoreSettings = (mode == .replace) || restoreSettingsInMerge
-        if shouldRestoreSettings {
-            settingsStore.payload = archive.settings
-            if let tvURLString = archive.tvLastChartURL, isStrictTradingViewChartURL(tvURLString) {
-                UserDefaults.standard.set(tvURLString, forKey: tvLastChartURLDefaultsKey)
-            }
-        } else if let tvURLString = archive.tvLastChartURL,
-                  isStrictTradingViewChartURL(tvURLString),
-                  (UserDefaults.standard.string(forKey: tvLastChartURLDefaultsKey) ?? "").isEmpty {
-            UserDefaults.standard.set(tvURLString, forKey: tvLastChartURLDefaultsKey)
-        }
-
-        // Snapshot pre-existing local ledger ranks BEFORE signal upserts seed fresh `.pending` rows
-        // and BEFORE Loop 1 upgrades local ledger entries from the archive.
-        let preExistingLocalLedgerRankById: [String: Int] = (mode == .merge)
-            ? Dictionary(
-                dataStore.fetchTradeLedger(limit: 0).map { ($0.fingerprint, ledgerPrecedence($0.status)) },
-                uniquingKeysWith: { max($0, $1) }
-            )
-            : [:]
-
-        for sig in archive.signals {
-            dataStore.upsertSignal(sig)
-        }
-
-        var existingLedgerById: [String: TradeLedgerSnapshot] = (mode == .merge)
-            ? Dictionary(dataStore.fetchTradeLedger(limit: 0).map { ($0.fingerprint, $0) }, uniquingKeysWith: { first, _ in first })
-            : [:]
-        var existingOutcomesById: [String: SignalOutcomeRecord] = (mode == .merge)
-            ? Dictionary(dataStore.fetchOutcomeRecords().map { ($0.signalId, $0) }, uniquingKeysWith: { _, latest in latest })
-            : [:]
-
-        for ledger in archive.tradeLedger {
-            if mode == .merge {
-                let candRank = ledgerPrecedence(ledger.status)
-                if let local = existingLedgerById[ledger.fingerprint] {
-                    let localRank = ledgerPrecedence(local.status)
-                    if candRank < localRank { continue }
-                    if candRank <= localRank && localRank >= 2 { continue }
-                }
-                if let localOutcome = existingOutcomesById[ledger.fingerprint] {
-                    let localOutcomeRank = outcomePrecedence(localOutcome.status)
-                    if candRank < localOutcomeRank { continue }
-                    if candRank <= localOutcomeRank && localOutcomeRank >= 2 { continue }
-                }
-            }
-            dataStore.upsertTradeLedgerSnapshot(ledger)
-            if mode == .merge {
-                existingLedgerById[ledger.fingerprint] = ledger
-            }
-        }
-
-        var acceptedOutcomeCount = 0
-        for outcome in archive.outcomes {
-            if mode == .merge {
-                let candRank = outcomePrecedence(outcome.status)
-                let mirroredStatus = mirroredLedgerStatus(for: outcome.status)
-                if let localOutcome = existingOutcomesById[outcome.signalId] {
-                    let localRank = outcomePrecedence(localOutcome.status)
-                    if candRank < localRank { continue }
-                    if candRank <= localRank && localRank >= 2 { continue }
-                    if candRank == localRank && localOutcome.filledAtEpochSeconds != nil && outcome.filledAtEpochSeconds == nil { continue }
-                }
-                if let localLedger = existingLedgerById[outcome.signalId] {
-                    let localLedgerRank = ledgerPrecedence(localLedger.status)
-                    if candRank < localLedgerRank { continue }
-                    if candRank <= localLedgerRank && localLedgerRank >= 2 {
-                        // Allow pairing an archive outcome with an archive ledger row of the exact same status
-                        // when this archive strictly upgraded the pre-existing local ledger rank (including fresh rows);
-                        // block all equal-rank overwrites, downgrades, and rank-2 mismatches.
-                        let preExistingRank = preExistingLocalLedgerRankById[outcome.signalId] ?? -1
-                        let isSameArchiveMatchingStatus = (candRank > preExistingRank)
-                            && (localLedger.status == mirroredStatus)
-                        if !isSameArchiveMatchingStatus {
-                            continue
-                        }
-                    }
-                }
-            }
-            dataStore.updateOutcome(outcome)
-            acceptedOutcomeCount += 1
-            if mode == .merge {
-                existingOutcomesById[outcome.signalId] = outcome
-                if let localLedger = existingLedgerById[outcome.signalId] {
-                    existingLedgerById[outcome.signalId] = TradeLedgerSnapshot(
-                        fingerprint: localLedger.fingerprint,
-                        symbol: localLedger.symbol,
-                        marketClass: localLedger.marketClass,
-                        timeframe: localLedger.timeframe,
-                        direction: localLedger.direction,
-                        entryLow: localLedger.entryLow,
-                        entryHigh: localLedger.entryHigh,
-                        entryMid: localLedger.entryMid,
-                        stopLoss: localLedger.stopLoss,
-                        tp1: localLedger.tp1,
-                        tp2: localLedger.tp2,
-                        confidencePercent: localLedger.confidencePercent,
-                        regime: localLedger.regime,
-                        killzone: localLedger.killzone,
-                        dataProvider: localLedger.dataProvider,
-                        alignedStrategyIDs: localLedger.alignedStrategyIDs,
-                        status: mirroredLedgerStatus(for: outcome.status),
-                        netRMultiple: outcome.rMultiple,
-                        createdAt: localLedger.createdAt,
-                        exitedAt: outcome.resolvedAtEpochSeconds.map { Date(timeIntervalSince1970: $0) } ?? localLedger.exitedAt
-                    )
-                }
-            }
-        }
-
-        var existingJournalById: [String: JournalEntrySnapshot] = (mode == .merge)
-            ? Dictionary(dataStore.fetchJournalEntries(limit: 0).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            : [:]
-        var acceptedJournalCount = 0
-        for entry in archive.journalEntries {
-            if mode == .merge, let local = existingJournalById[entry.id] {
-                let canAdvanceOpenToResolved = (local.outcome == .open && entry.outcome != .open)
-                if !canAdvanceOpenToResolved {
-                    continue
-                }
-            }
-            dataStore.upsertJournalEntry(entry)
-            acceptedJournalCount += 1
-            if mode == .merge {
-                existingJournalById[entry.id] = entry
-            }
-        }
-
-        var acceptedTrackedCount = 0
-        if !archive.trackedJournalEntries.isEmpty {
-            var existingTrackedById: [String: TrackedJournalTrade] = (mode == .merge)
-                ? Dictionary(dataStore.loadTrackedJournalEntries().map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-                : [:]
-            var toImport: [TrackedJournalTrade] = []
-            for candidate in archive.trackedJournalEntries {
-                if mode == .merge, let local = existingTrackedById[candidate.id] {
-                    if !local.status.isOpen && candidate.status.isOpen { continue }
-                    if local.isWinLocked && !candidate.isWinLocked { continue }
-                    if local.isWinLocked && candidate.status == .loss { continue }
-                    if local.filledAt != nil && candidate.filledAt == nil { continue }
-                    let localRank = trackedPrecedence(local.status)
-                    let candRank = trackedPrecedence(candidate.status)
-                    if candRank < localRank { continue }
-                    if candRank <= localRank && !local.status.isOpen { continue }
-                }
-                toImport.append(candidate)
-                if mode == .merge {
-                    existingTrackedById[candidate.id] = candidate
-                }
-            }
-            if !toImport.isEmpty {
-                let violations = dataStore.upsertTrackedJournalEntries(toImport)
-                acceptedTrackedCount = max(0, toImport.count - violations.count)
-            }
-        }
-
-        var importedTrapCount = 0
-        for trapLog in archive.trapLogs {
-            if dataStore.upsertTrapLogSnapshot(trapLog, mergeMode: mode == .merge) {
-                importedTrapCount += 1
-            }
-        }
-
-        // Always re-run lookahead quarantine audit after restore regardless of prior UserDefaults flag.
-        _ = dataStore.runLookaheadQuarantineMigrationIfNeeded(force: true)
-
+        let shouldRestoreSettings = applyRestoredSettingsAndTVURL(
+            archive: archive,
+            mode: mode,
+            settingsStore: settingsStore,
+            restoreSettingsInMerge: restoreSettingsInMerge,
+            defaults: defaults
+        )
+        let persisted = dataStore.restoreBackupArchive(archive, mode: mode)
         return BackupImportSummary(
-            signalsImported: archive.signals.count,
-            outcomesImported: acceptedOutcomeCount,
-            journalImported: acceptedTrackedCount + acceptedJournalCount,
+            signalsImported: persisted.signalsImported,
+            outcomesImported: persisted.outcomesImported,
+            journalImported: persisted.journalImported,
             settingsRestored: shouldRestoreSettings,
             schemaVersion: archive.schemaVersion,
-            trapLogsImported: importedTrapCount
+            trapLogsImported: persisted.trapLogsImported
+        )
+    }
+
+    @MainActor
+    public static func restoreArchiveAsync(
+        from data: Data,
+        mode: BackupImportMode,
+        settingsStore: AppSettingsStore,
+        dataStore: ConfluenceDataStore,
+        restoreSettingsInMerge: Bool = false,
+        defaults: UserDefaults = .standard
+    ) async throws -> BackupImportSummary {
+        let archive = try await Task.detached(priority: .userInitiated) {
+            try Self.decodeAndValidateArchive(from: data)
+        }.value
+        let shouldRestoreSettings = applyRestoredSettingsAndTVURL(
+            archive: archive,
+            mode: mode,
+            settingsStore: settingsStore,
+            restoreSettingsInMerge: restoreSettingsInMerge,
+            defaults: defaults
+        )
+        let persisted = await dataStore.restoreBackupArchiveAsync(archive, mode: mode)
+        return BackupImportSummary(
+            signalsImported: persisted.signalsImported,
+            outcomesImported: persisted.outcomesImported,
+            journalImported: persisted.journalImported,
+            settingsRestored: shouldRestoreSettings,
+            schemaVersion: archive.schemaVersion,
+            trapLogsImported: persisted.trapLogsImported
         )
     }
 
@@ -564,7 +514,7 @@ public enum BackupArchiveService {
     }
 
     public static func buildTradeLedgerCSV(entries: [TradeLedgerSnapshot]) -> String {
-        let iso = ISO8601DateFormatter()
+        let iso = Date.ISO8601FormatStyle()
         var lines: [String] = [
             "fingerprint,symbol,market,timeframe,direction,entry_low,entry_high,entry_mid,stop_loss,tp1,tp2,score,regime,killzone,provider,status,net_r,created_at,exited_at,strategies"
         ]
@@ -587,8 +537,8 @@ public enum BackupArchiveService {
                 t.dataProvider,
                 t.status.rawValue,
                 String(format: "%.3f", t.netRMultiple),
-                iso.string(from: t.createdAt),
-                t.exitedAt.map { iso.string(from: $0) } ?? "",
+                iso.format(t.createdAt),
+                t.exitedAt.map { iso.format($0) } ?? "",
                 t.alignedStrategyIDs.joined(separator: ";")
             ]
             lines.append(row.map(csvEscape).joined(separator: ","))
@@ -597,7 +547,7 @@ public enum BackupArchiveService {
     }
 
     public static func buildJournalCSV(entries: [JournalEntrySnapshot]) -> String {
-        let iso = ISO8601DateFormatter()
+        let iso = Date.ISO8601FormatStyle()
         var lines: [String] = [
             "id,signal_fingerprint,symbol,market,timeframe,direction,planned_entry,actual_fill,stop_loss,tp1,tp2,exit_price,position_size,outcome,my_r,system_r,tags,notes,taken_at,closed_at"
         ]
@@ -621,8 +571,8 @@ public enum BackupArchiveService {
                 j.systemRMultiple.map { String(format: "%.3f", $0) } ?? "",
                 j.tags.joined(separator: ";"),
                 j.notes,
-                iso.string(from: j.takenAt),
-                j.closedAt.map { iso.string(from: $0) } ?? ""
+                iso.format(j.takenAt),
+                j.closedAt.map { iso.format($0) } ?? ""
             ]
             lines.append(row.map(csvEscape).joined(separator: ","))
         }
@@ -630,7 +580,7 @@ public enum BackupArchiveService {
     }
 
     public static func buildTrackedJournalCSV(entries: [TrackedJournalTrade]) -> String {
-        let iso = ISO8601DateFormatter()
+        let iso = Date.ISO8601FormatStyle()
         let baseHeaders = [
             "id", "section", "symbol", "market", "timeframe", "direction", "status", "score",
             "entry_low", "entry_high", "entry_price", "fill_price", "stop_loss", "tp1", "tp2",
@@ -673,7 +623,7 @@ public enum BackupArchiveService {
             }
 
             let exitCandleText: String = {
-                let tsPart = f.exitCandleTimestamp.map { iso.string(from: Date(timeIntervalSince1970: $0)) }
+                let tsPart = f.exitCandleTimestamp.map { iso.format(Date(timeIntervalSince1970: $0)) }
                 switch (tsPart, f.exitCandleOHLC) {
                 case (let ts?, let ohlc?): return "\(ts) | \(ohlc)"
                 case (nil, let ohlc?): return ohlc
@@ -705,12 +655,12 @@ public enum BackupArchiveService {
                 j.realizedR.map { String(format: "%.3f", $0) } ?? "",
                 j.orderFlowStatus,
                 j.filterReason ?? "",
-                iso.string(from: Date(timeIntervalSince1970: j.createdAt)),
-                j.filledAt.map { iso.string(from: Date(timeIntervalSince1970: $0)) } ?? "",
-                j.closedAt.map { iso.string(from: Date(timeIntervalSince1970: $0)) } ?? "",
+                iso.format(Date(timeIntervalSince1970: j.createdAt)),
+                j.filledAt.map { iso.format(Date(timeIntervalSince1970: $0)) } ?? "",
+                j.closedAt.map { iso.format(Date(timeIntervalSince1970: $0)) } ?? "",
                 // Columns 25–45 (v2.1 forensic telemetry)
                 f.dataProvider ?? "",
-                iso.string(from: Date(timeIntervalSince1970: j.signalBarTimestamp)),
+                iso.format(Date(timeIntervalSince1970: j.signalBarTimestamp)),
                 f.regime?.rawValue ?? "",
                 f.killzone?.rawValue ?? "",
                 f.htfBias?.rawValue ?? "",
@@ -721,7 +671,7 @@ public enum BackupArchiveService {
                 mergedRejections.joined(separator: ";"),
                 f.trapVetoKey ?? "",
                 f.fillTriggerType ?? "",
-                f.fillCandleTimestamp.map { iso.string(from: Date(timeIntervalSince1970: $0)) } ?? "",
+                f.fillCandleTimestamp.map { iso.format(Date(timeIntervalSince1970: $0)) } ?? "",
                 f.fillSlippageR.map { String(format: "%.4f", $0) } ?? "",
                 f.frictionCostR.map { String(format: "%.4f", $0) } ?? "",
                 f.mfeR.map { String(format: "%.3f", $0) } ?? "",

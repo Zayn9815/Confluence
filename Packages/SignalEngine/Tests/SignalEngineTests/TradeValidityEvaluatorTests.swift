@@ -844,6 +844,31 @@ final class TradeValidityEvaluatorTests: XCTestCase {
         let plattFromLiveTick = ConfidenceCalibrator.fit(journalEntries: [tickTP1])
         XCTAssertEqual(plattFromLiveTick.sampleCount, 0, "Live-tick journal hits must NEVER enter Platt calibration")
 
+        // 1b. Subsequent closed-bar reconciliation (`closed_bar_be`) MUST preserve sticky `touchedByLiveTick` quarantine
+        let beBar = makeBar(open: 102.1, high: 102.3, low: 99.8, close: 100.1, openTime: base + 10_800, duration: 3_600)
+        let reconciledAfterLive = SignalJournalEngine.reconcile(
+            entry: tickTP1,
+            againstClosedCandles: [fillBar, tp1Bar, beBar],
+            livePrice: nil,
+            now: base + 14_400
+        )
+        XCTAssertEqual(reconciledAfterLive.status, .winTP1)
+        XCTAssertTrue(
+            reconciledAfterLive.isLiveTickDrivenResolution,
+            "Sticky touchedByLiveTick quarantine must survive subsequent closed-bar reconciliation"
+        )
+        let leakedAfterClosedReconcile = PassiveOutcomeEvaluator.reconcileWithJournal(
+            records: [openPassive],
+            journalEntries: [reconciledAfterLive]
+        )
+        XCTAssertEqual(leakedAfterClosedReconcile.first?.status, .open, "Sticky live-tick trade must NEVER leak into PassiveOutcomeEvaluator after closed-bar BE")
+        let plattAfterClosedReconcile = ConfidenceCalibrator.fit(journalEntries: [reconciledAfterLive])
+        XCTAssertEqual(plattAfterClosedReconcile.sampleCount, 0, "Sticky live-tick trade must NEVER enter Platt calibration after closed-bar BE")
+        let ofDeltaExcluded = WinRateBreakdown.cryptoOrderFlowEdgeDelta(entries: [reconciledAfterLive])
+        XCTAssertEqual(ofDeltaExcluded.aligned.totalResolved + ofDeltaExcluded.neutral.totalResolved + ofDeltaExcluded.conflicting.totalResolved + ofDeltaExcluded.off.totalResolved, 0, "Sticky live-tick trade must be excluded from default cryptoOrderFlowEdgeDelta")
+        let ofDeltaIncluded = WinRateBreakdown.cryptoOrderFlowEdgeDelta(entries: [reconciledAfterLive], includeLiveTicks: true)
+        XCTAssertEqual(ofDeltaIncluded.off.totalResolved, 1, "Entry would be eligible when includeLiveTicks == true, proving exclusion is specifically due to sticky live-tick quarantine")
+
         // 2. Closed-candle reconciliation remains 100% eligible for calibration parity
         let closedTP1 = SignalJournalEngine.reconcile(
             entry: pending,

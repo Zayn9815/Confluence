@@ -113,6 +113,8 @@ public struct JournalForensicsPayload: Codable, Sendable, Equatable, Hashable {
     public var pendingBarsElapsed: Int?
     public var origin: SignalOrigin?
     public var signalBarCloseEpochSeconds: TimeInterval?
+    public var nearbyMacroEvents: [String]?
+    public var nearbyNewsHeadlines: [String]?
 
     public init(
         schemaVersion: Int = Self.currentVersion,
@@ -145,7 +147,9 @@ public struct JournalForensicsPayload: Codable, Sendable, Equatable, Hashable {
         runnerBarsElapsed: Int? = nil,
         pendingBarsElapsed: Int? = nil,
         origin: SignalOrigin? = nil,
-        signalBarCloseEpochSeconds: TimeInterval? = nil
+        signalBarCloseEpochSeconds: TimeInterval? = nil,
+        nearbyMacroEvents: [String]? = nil,
+        nearbyNewsHeadlines: [String]? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.quarantineReason = quarantineReason
@@ -178,6 +182,8 @@ public struct JournalForensicsPayload: Codable, Sendable, Equatable, Hashable {
         self.pendingBarsElapsed = pendingBarsElapsed
         self.origin = origin
         self.signalBarCloseEpochSeconds = signalBarCloseEpochSeconds
+        self.nearbyMacroEvents = nearbyMacroEvents
+        self.nearbyNewsHeadlines = nearbyNewsHeadlines
     }
 
     enum CodingKeys: String, CodingKey {
@@ -191,6 +197,7 @@ public struct JournalForensicsPayload: Codable, Sendable, Equatable, Hashable {
         case exitTriggerType, exitCandleTimestamp, exitCandleOHLC, exitReason
         case touchedByLiveTick, runnerBarsElapsed, pendingBarsElapsed
         case origin, signalBarCloseEpochSeconds
+        case nearbyMacroEvents, nearbyNewsHeadlines
     }
 
     public init(from decoder: Decoder) throws {
@@ -226,6 +233,8 @@ public struct JournalForensicsPayload: Codable, Sendable, Equatable, Hashable {
         pendingBarsElapsed = try c.decodeIfPresent(Int.self, forKey: .pendingBarsElapsed)
         origin = try c.decodeIfPresent(SignalOrigin.self, forKey: .origin)
         signalBarCloseEpochSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .signalBarCloseEpochSeconds)
+        nearbyMacroEvents = try c.decodeIfPresent([String].self, forKey: .nearbyMacroEvents)
+        nearbyNewsHeadlines = try c.decodeIfPresent([String].self, forKey: .nearbyNewsHeadlines)
     }
 }
 

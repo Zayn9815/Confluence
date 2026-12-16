@@ -828,6 +828,7 @@ public struct FullScreenChartSheet: View {
                         }
                         .pickerStyle(.segmented)
                         .frame(maxWidth: 210)
+                        .accessibilityIdentifier("chart.sheet.modePicker")
 
                         Spacer(minLength: DesignTokens.Spacing.xxs)
 
@@ -1002,6 +1003,7 @@ public struct FullScreenChartSheet: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
                         .fontWeight(.semibold)
+                        .accessibilityIdentifier("chart.sheet.done")
                 }
             }
             .task {

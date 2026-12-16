@@ -13,7 +13,7 @@
     "risk_state": { "enum": ["safe", "near_limit", "reduce"] },
     "agree": { "type": "boolean" },
     "catalyst_bias": { "enum": ["bullish", "bearish", "neutral", "none"] },
-    "invalidation_check": { "type": "string", "maxLength": 220 }
+    "invalidation_check": { "type": "string", "minLength": 1, "maxLength": 220 }
   },
   "additionalProperties": false
 }

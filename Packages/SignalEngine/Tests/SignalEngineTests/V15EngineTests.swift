@@ -281,38 +281,72 @@ final class V15EngineTests: XCTestCase {
 
     // MARK: - FormingCandleNeverReachesEngineTests
 
-    func testFormingCandleNeverReachesSignalEngineHygieneOrEvaluator() {
-        let base: TimeInterval = 1_760_000_400
+    func testFormingCandleNeverReachesSignalEngineHygieneOrEvaluator() throws {
+        let base: TimeInterval = 1_783_296_000 // Mon 2026-07-06T00:00:00Z
         let step: TimeInterval = 3_600
-        let now: TimeInterval = base + 60 * step
-        let closedBars = (0..<60).map { i in
-            let p = 60_000.0 + Double(i) * 40.0
-            return makeBar(openTime: base + Double(i) * step, open: p, high: p + 80, low: p - 50, close: p + 30)
+        let pattern: [(o: Double, c: Double, h: Double, l: Double, vol: Double)] = [
+            (0.0,  0.8,  1.1, -0.1, 400),
+            (0.8,  1.7,  2.0,  0.7, 400),
+            (1.7,  2.2,  2.55, 1.6, 400),
+            (2.2,  1.5,  2.3,  1.4, 400),
+            (1.5,  0.7,  1.6,  0.6, 400),
+            (0.7,  0.0,  0.8, -0.6, 400),
+            (0.0,  0.7,  0.9, -0.2, 400),
+            (0.7,  0.0,  0.85,-0.1, 400),
+            (0.0,  2.70, 2.85,-0.25, 1_200),
+            (2.70, 3.3,  3.5,  2.6, 400),
+            (3.3,  3.7,  3.9,  3.2, 400),
+            (3.7,  3.5,  3.8,  3.4, 400)
+        ]
+        let priceStep = 110.0
+        let closedBars: [Candle] = (0..<57).map { i in
+            let cyc = i / 12
+            let m = i % 12
+            let bp = 60_250.0 + Double(cyc) * 3.5 * priceStep
+            let p = pattern[m]
+            return makeBar(
+                openTime: base + Double(i) * step,
+                open: bp + p.o * priceStep,
+                high: bp + p.h * priceStep,
+                low: bp + p.l * priceStep,
+                close: bp + p.c * priceStep,
+                volume: p.vol
+            )
         }
-
-        // Produce a live forming bar from LiveCandleAggregator with an extreme move
-        var agg = LiveCandleAggregator(timeframe: .h1, seed: closedBars.last, marketClass: .crypto)
-        let update = agg.ingest(LiveTick(price: 65_000, epochSeconds: now + 120, volume: 10))
-        guard case .formingUpdated(let formingBar) = update else {
-            XCTFail("Expected forming bar")
-            return
-        }
-        XCTAssertFalse(formingBar.isClosed)
+        let now: TimeInterval = base + 57 * step
 
         let btc = WatchlistDefaults.descriptor(for: "BTC/USDT")!
+        let cfg = EngineConfig(minimumConfidencePercent: 55.0, minimumRiskReward: 1.2)
         let outWithoutForming = SignalEngine.analyze(
             asset: btc,
             rawEntryCandles: closedBars,
             rawHTFCandles: [],
             timeframe: .h1,
+            config: cfg,
             dataProvider: "Test",
             serverNowEpochSeconds: now + 120
         )
+        let sig = try XCTUnwrap(outWithoutForming.signal, "Expected deterministic signal from breakout closedBars")
+        let levels = try XCTUnwrap(sig.levels, "Expected numeric trade levels on deterministic signal")
+
+        // Produce a live forming bar from LiveCandleAggregator sweeping strictly across entry zone, SL, and TP1
+        var agg = LiveCandleAggregator(timeframe: .h1, seed: closedBars.last, marketClass: .crypto)
+        _ = agg.ingest(LiveTick(price: min(levels.stopLoss, levels.entryLow) - 500.0, epochSeconds: now + 60, volume: 10))
+        let update = agg.ingest(LiveTick(price: max(levels.tp1, levels.entryHigh) + 500.0, epochSeconds: now + 120, volume: 10))
+        guard case .formingUpdated(let formingBar) = update else {
+            XCTFail("Expected forming bar")
+            return
+        }
+        XCTAssertFalse(formingBar.isClosed)
+        XCTAssertLessThanOrEqual(formingBar.low, levels.stopLoss)
+        XCTAssertGreaterThanOrEqual(formingBar.high, levels.tp1)
+
         let outWithForming = SignalEngine.analyze(
             asset: btc,
             rawEntryCandles: closedBars + [formingBar],
             rawHTFCandles: [],
             timeframe: .h1,
+            config: cfg,
             dataProvider: "Test",
             serverNowEpochSeconds: now + 120
         )
@@ -322,11 +356,10 @@ final class V15EngineTests: XCTestCase {
         XCTAssertEqual(outWithoutForming.hygieneReport.closedCount, outWithForming.hygieneReport.closedCount)
         XCTAssertEqual(outWithoutForming.signal, outWithForming.signal)
 
-        // Forming bar MUST also be ignored by PassiveOutcomeEvaluator
-        if let sig = outWithoutForming.signal {
-            let evalWithout = PassiveOutcomeEvaluator.evaluate(signal: sig, subsequentClosedCandles: [])
-            let evalWith = PassiveOutcomeEvaluator.evaluate(signal: sig, subsequentClosedCandles: [formingBar])
-            XCTAssertEqual(evalWithout.status, evalWith.status)
-        }
+        // Forming bar MUST also be unconditionally ignored by PassiveOutcomeEvaluator even though its range crosses entry/SL/TP1
+        let evalWithout = PassiveOutcomeEvaluator.evaluate(signal: sig, subsequentClosedCandles: [])
+        let evalWith = PassiveOutcomeEvaluator.evaluate(signal: sig, subsequentClosedCandles: [formingBar])
+        XCTAssertEqual(evalWithout.status, .pending)
+        XCTAssertEqual(evalWith.status, .pending, "Forming bar must never fill or resolve PassiveOutcomeEvaluator")
     }
 }

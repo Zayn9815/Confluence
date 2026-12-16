@@ -987,6 +987,33 @@ final class ScoringAndCalibrationTests: XCTestCase {
         } / Double(records.count)
         XCTAssertLessThan(calBrier, rawBrier, "Platt scaling must improve Brier score on overconfident raw scores")
 
+        // 2b. Strictly causal expanding-window out-of-sample (OOS) Brier & ECE metrics
+        let oosBrier = try XCTUnwrap(fitted.oosBrierScore, "N=120 > 100 must populate causal OOS Brier score")
+        let oosECE = try XCTUnwrap(fitted.expectedCalibrationError, "N=120 > 100 must populate causal OOS ECE")
+        XCTAssertEqual(fitted.oosSampleCount, 20)
+        XCTAssertTrue(oosBrier.isFinite && oosECE.isFinite)
+        XCTAssertLessThan(oosBrier, rawBrier, "Causal OOS Platt Brier score must beat uncalibrated raw Brier")
+        XCTAssertGreaterThanOrEqual(oosECE, 0.0)
+        XCTAssertLessThanOrEqual(oosECE, 1.0)
+
+        // 2c. Flat/inverted 120-record dataset MUST converge cleanly at slopeA == 0.05 lower bound with empirical WR alignment
+        var invertedRecords: [SignalOutcomeRecord] = []
+        for i in 0..<120 {
+            let highBucket = (i % 2 == 0)
+            let score = highBucket ? 88.0 : 72.0
+            let mod = i % 20
+            let isWin = highBucket ? (mod < 7) : (mod < 13) // 35% at 88 vs 65% at 72 -> inverted, overall 50%
+            invertedRecords.append(makeSyntheticRecord(idx: 1_000 + i, rawScore: score, isWin: isWin))
+        }
+        let invertedFitted = ConfidenceCalibrator.fit(records: invertedRecords, filter: .headlineFixed)
+        XCTAssertTrue(invertedFitted.isActive)
+        XCTAssertEqual(invertedFitted.slopeA, 0.05, accuracy: 1e-6, "Inverted dataset must hit active-set lower bound slopeA == 0.05")
+        let empiricalWR = Double(invertedRecords.filter(\.isWin).count) / Double(invertedRecords.count)
+        let meanCalibratedProb = invertedRecords.compactMap {
+            invertedFitted.calibratedProbability(forRawScore: $0.predictedProbability * 100.0)
+        }.reduce(0.0, +) / Double(invertedRecords.count)
+        XCTAssertLessThan(abs(meanCalibratedProb - empiricalWR), 0.015, "Constrained intercept must stay aligned with empirical win rate")
+
         // 3. Pre-v1.4 legacy JSON decodes as legacy-immediate-fill and is excluded from headlineFixed
         let legacyJSON = """
         {

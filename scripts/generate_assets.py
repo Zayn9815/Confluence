@@ -266,18 +266,22 @@ def render_svg_to_opaque_png(svg_markup: str, out_path: Path, size: int = 1024) 
                     rgb = rgb.resize((size, size), Image.Resampling.LANCZOS)
                 rgb.save(out_path, format="PNG", optimize=True)
         except ImportError:
+            # Copy raw render; verify_png below will reject RGBA (color_type=6) if Pillow is unavailable.
             shutil.copyfile(raw_png, out_path)
 
 
 def verify_png(path: Path, expected_size: int = 1024) -> None:
     data = path.read_bytes()
-    if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n":
+    if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
         raise ValueError(f"{path} is not a valid PNG file")
     width, height, bit_depth, color_type = struct.unpack(">IIBB", data[16:26])
     if width != expected_size or height != expected_size:
         raise ValueError(f"{path} has dimensions {width}x{height}, expected {expected_size}x{expected_size}")
-    if bit_depth != 8 or color_type not in (2, 6):
-        raise ValueError(f"{path} has unsupported PNG format (bit_depth={bit_depth}, color_type={color_type})")
+    if bit_depth != 8 or color_type != 2:
+        raise ValueError(
+            f"{path} must be an opaque 8-bit RGB PNG (color_type=2) for iOS AppIcon compliance "
+            f"(got bit_depth={bit_depth}, color_type={color_type})"
+        )
 
 
 def generate_app_icon(assets_dir: Path, force: bool = False) -> None:

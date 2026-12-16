@@ -182,6 +182,7 @@ public struct OnboardingFlowView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         .tint(theme.accent)
+                        .accessibilityIdentifier("onboarding.disclosureToggle")
                         .padding(DesignTokens.Spacing.md)
                         .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
                     }
@@ -227,6 +228,7 @@ public struct OnboardingFlowView: View {
                                 .background(theme.accent, in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("onboarding.next")
                     } else {
                         let canFinish = isReplay || acceptedDisclosure
                         Button {
@@ -241,6 +243,7 @@ public struct OnboardingFlowView: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(!canFinish)
+                        .accessibilityIdentifier("onboarding.enterButton")
                     }
                 }
             }

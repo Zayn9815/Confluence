@@ -597,8 +597,8 @@ public final class TradeLedgerEntry {
         self.orderFlowStatus = orderFlowStatus
     }
 
-    public func toSnapshot() -> TradeLedgerSnapshot {
-        let ids = (try? JSONDecoder().decode([String].self, from: alignedStrategyIDsJSON)) ?? []
+    public func toSnapshot(decoder: JSONDecoder = JSONDecoder()) -> TradeLedgerSnapshot {
+        let ids = (try? decoder.decode([String].self, from: alignedStrategyIDsJSON)) ?? []
         return TradeLedgerSnapshot(
             fingerprint: fingerprint,
             symbol: symbol,
@@ -616,7 +616,7 @@ public final class TradeLedgerEntry {
             killzone: KillzoneSession(rawValue: killzoneRaw) ?? .offSession,
             dataProvider: dataProvider,
             alignedStrategyIDs: ids,
-            status: TradeLedgerStatus(rawValue: statusRaw) ?? .open,
+            status: TradeLedgerStatus(rawValue: statusRaw) ?? .pending,
             netRMultiple: netRMultiple,
             createdAt: createdAt,
             exitedAt: exitedAt,
@@ -917,6 +917,7 @@ public struct JournalEntrySnapshot: Codable, Sendable, Equatable, Identifiable, 
 
     public var effectiveRMultiple: Double? {
         if let explicit = actualRMultiple { return explicit }
+        guard direction == .long || direction == .short else { return nil }
         guard let exit = exitPrice else { return nil }
         let entry = actualFillPrice ?? plannedEntry
         let risk = abs(entry - stopLoss)
@@ -1058,9 +1059,9 @@ public final class JournalEntry {
         self.closedAt = closedAt
     }
 
-    public func toSnapshot() -> JournalEntrySnapshot {
-        let stratIDs = (try? JSONDecoder().decode([String].self, from: strategyIDsJSON)) ?? []
-        let tags = (try? JSONDecoder().decode([String].self, from: tagsJSON)) ?? []
+    public func toSnapshot(decoder: JSONDecoder = JSONDecoder()) -> JournalEntrySnapshot {
+        let stratIDs = (try? decoder.decode([String].self, from: strategyIDsJSON)) ?? []
+        let tags = (try? decoder.decode([String].self, from: tagsJSON)) ?? []
         return JournalEntrySnapshot(
             id: id,
             signalFingerprint: signalFingerprint,
@@ -1231,7 +1232,7 @@ public final class TrackedSignalJournalEntry {
     public var isLookaheadQuarantined: Bool = false
     public var forensicsJSON: Data? = nil
 
-    public init(from trade: TrackedJournalTrade) {
+    public init(from trade: TrackedJournalTrade, encoder: JSONEncoder = JSONEncoder()) {
         self.id = trade.id
         self.symbol = trade.symbol
         self.assetClassRaw = trade.assetClass.rawValue
@@ -1256,7 +1257,7 @@ public final class TrackedSignalJournalEntry {
         self.isWinLocked = trade.isWinLocked
         self.activeStrategyProfileKey = trade.activeStrategyProfileKey
         self.orderFlowStatus = trade.orderFlowStatus
-        self.orderFlowSummaryJSON = trade.orderFlowSummary.flatMap { try? JSONEncoder().encode($0) }
+        self.orderFlowSummaryJSON = trade.orderFlowSummary.flatMap { try? encoder.encode($0) }
         self.orderFlowCapturedAt = trade.orderFlowCapturedAt.map { Date(timeIntervalSince1970: $0) }
         self.createdAt = Date(timeIntervalSince1970: trade.createdAt)
         self.filledAt = trade.filledAt.map { Date(timeIntervalSince1970: $0) }
@@ -1266,10 +1267,10 @@ public final class TrackedSignalJournalEntry {
         self.filterReason = trade.filterReason
         self.matchedStrategyIDsCSV = trade.matchedStrategyIDs.joined(separator: ",")
         self.isLookaheadQuarantined = trade.isLookaheadQuarantined
-        self.forensicsJSON = try? JSONEncoder().encode(trade.resolvedForensicsPayload())
+        self.forensicsJSON = try? encoder.encode(trade.resolvedForensicsPayload())
     }
 
-    public func apply(from trade: TrackedJournalTrade) {
+    public func apply(from trade: TrackedJournalTrade, encoder: JSONEncoder = JSONEncoder()) {
         self.symbol = trade.symbol
         self.assetClassRaw = trade.assetClass.rawValue
         self.timeframeRaw = trade.timeframe.rawValue
@@ -1293,8 +1294,12 @@ public final class TrackedSignalJournalEntry {
         self.isWinLocked = trade.isWinLocked
         self.activeStrategyProfileKey = trade.activeStrategyProfileKey
         self.orderFlowStatus = trade.orderFlowStatus
-        if let summary = trade.orderFlowSummary, let data = try? JSONEncoder().encode(summary) {
-            self.orderFlowSummaryJSON = data
+        if let summary = trade.orderFlowSummary {
+            if let data = try? encoder.encode(summary) {
+                self.orderFlowSummaryJSON = data
+            }
+        } else {
+            self.orderFlowSummaryJSON = nil
         }
         self.orderFlowCapturedAt = trade.orderFlowCapturedAt.map { Date(timeIntervalSince1970: $0) }
         self.filledAt = trade.filledAt.map { Date(timeIntervalSince1970: $0) }
@@ -1304,17 +1309,17 @@ public final class TrackedSignalJournalEntry {
         self.filterReason = trade.filterReason
         self.matchedStrategyIDsCSV = trade.matchedStrategyIDs.joined(separator: ",")
         self.isLookaheadQuarantined = trade.isLookaheadQuarantined
-        if let encodedForensics = try? JSONEncoder().encode(trade.resolvedForensicsPayload()) {
+        if let encodedForensics = try? encoder.encode(trade.resolvedForensicsPayload()) {
             self.forensicsJSON = encodedForensics
         }
     }
 
-    public func toTrackedTrade() -> TrackedJournalTrade {
+    public func toTrackedTrade(decoder: JSONDecoder = JSONDecoder()) -> TrackedJournalTrade {
         let decodedOF: ChartOrderFlowSummary? = orderFlowSummaryJSON.flatMap {
-            try? JSONDecoder().decode(ChartOrderFlowSummary.self, from: $0)
+            try? decoder.decode(ChartOrderFlowSummary.self, from: $0)
         }
         let decodedForensics: JournalForensicsPayload? = forensicsJSON.flatMap {
-            try? JSONDecoder().decode(JournalForensicsPayload.self, from: $0)
+            try? decoder.decode(JournalForensicsPayload.self, from: $0)
         }
         let strategyIDs = matchedStrategyIDsCSV
             .split(separator: ",")
@@ -1359,8 +1364,52 @@ public final class TrackedSignalJournalEntry {
             canonicalKey: decodedForensics?.canonicalKey,
             trapKey: decodedForensics?.trapKey,
             fillSlippageR: decodedForensics?.fillSlippageR,
-            forensics: decodedForensics
+            forensics: decodedForensics,
+            origin: decodedForensics?.origin
         )
+    }
+}
+
+// MARK: - VersionedSchema & SchemaMigrationPlan Scaffolding (v2.3 Baseline)
+
+/// Frozen 13-table v2.3 schema baseline preserving all top-level v1.0–v1.6 `@Model` identities
+/// (including `JournalEntry` for legacy migration and backup decode).
+/// Uses computed read-only properties to satisfy Swift 6 strict concurrency with zero warnings.
+public enum ConfluenceSchemaV2_3: VersionedSchema {
+    public static var versionIdentifier: Schema.Version {
+        Schema.Version(2, 3, 0)
+    }
+
+    public static var models: [any PersistentModel.Type] {
+        [
+            PersistedSignalRecord.self,
+            StoredNotificationItem.self,
+            DiagnosticLogEntry.self,
+            TrapLogEntry.self,
+            TradeLedgerEntry.self,
+            TradeReplayCandleCache.self,
+            PersistedOutcomeRecord.self,
+            CrashLogEntry.self,
+            JournalEntry.self,
+            DemoWalletRecord.self,
+            DemoPositionRecord.self,
+            DemoWalletTransactionRecord.self,
+            TrackedSignalJournalEntry.self
+        ]
+    }
+}
+
+/// Scaffolding for future v2.4+ staged migrations. While `stages` is empty, `ConfluenceDataStore`
+/// opens `Schema(versionedSchema: ConfluenceSchemaV2_3.self)` without attaching `migrationPlan:`
+/// so existing unversioned v1.0–v1.6 SQLite stores upgrade via automatic lightweight migration
+/// without triggering Core Data error `134504`.
+public enum ConfluenceMigrationPlan: SchemaMigrationPlan {
+    public static var schemas: [any VersionedSchema.Type] {
+        [ConfluenceSchemaV2_3.self]
+    }
+
+    public static var stages: [MigrationStage] {
+        []
     }
 }
 

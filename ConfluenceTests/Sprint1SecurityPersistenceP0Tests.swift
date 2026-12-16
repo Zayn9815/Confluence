@@ -87,9 +87,8 @@ final class Sprint1SecurityPersistenceP0Tests: XCTestCase {
     @MainActor
     func testP007SoftDismissHidesCardPreservesFlagOnReUpsertAndResolvesOutcome() {
         let store = ConfluenceDataStore(inMemory: true)
-        let settings = AppSettingsStore()
-        let originalPayload = settings.payload
-        defer { settings.payload = originalPayload }
+        let (settings, defaults, suiteName) = makeIsolatedSettingsStore()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let base: TimeInterval = 1_760_000_000
         let sig = makeSignal(fingerprint: "fp-p007-dismiss", symbol: "BTC/USDT", timeframe: .h1, barClose: base)
@@ -433,11 +432,10 @@ final class Sprint1SecurityPersistenceP0Tests: XCTestCase {
         // 2. Build a v3 backup containing downgraded TP1 rows, different settings, a trap log, and a lookahead trap row
         let base: TimeInterval = 1_760_000_000
         let sourceStore = ConfluenceDataStore(inMemory: true)
-        let sourceSettings = AppSettingsStore()
-        let savedOriginalSettings = sourceSettings.payload
+        let (sourceSettings, sourceDefaults, sourceSuite) = makeIsolatedSettingsStore()
         let prevQuarantineFlag = UserDefaults.standard.object(forKey: ConfluenceDataStore.quarantineMigrationDefaultsKey)
         defer {
-            sourceSettings.payload = savedOriginalSettings
+            sourceDefaults.removePersistentDomain(forName: sourceSuite)
             if let prev = prevQuarantineFlag {
                 UserDefaults.standard.set(prev, forKey: ConfluenceDataStore.quarantineMigrationDefaultsKey)
             } else {
@@ -590,7 +588,8 @@ final class Sprint1SecurityPersistenceP0Tests: XCTestCase {
         //    AND already has quarantineMigrationDefaultsKey == true
         UserDefaults.standard.set(true, forKey: ConfluenceDataStore.quarantineMigrationDefaultsKey)
         let localStore = ConfluenceDataStore(inMemory: true)
-        let localSettings = AppSettingsStore()
+        let (localSettings, localDefaults, localSuite) = makeIsolatedSettingsStore()
+        defer { localDefaults.removePersistentDomain(forName: localSuite) }
         localSettings.payload.minimumConfidencePercent = 82.0
 
         let localTP2Outcome = SignalOutcomeRecord(
@@ -710,7 +709,8 @@ final class Sprint1SecurityPersistenceP0Tests: XCTestCase {
     @MainActor
     func testP001CurrentLivePricesMapNeverFallsBackToClosedCandlesAndExcludesOfflineQuotes() {
         let store = ConfluenceDataStore(inMemory: true)
-        let settings = AppSettingsStore()
+        let (settings, defaults, suiteName) = makeIsolatedSettingsStore()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
         let coordinator = MarketScannerCoordinator(settings: settings, store: store)
 
         let now: TimeInterval = 1_760_010_000
@@ -838,7 +838,8 @@ final class Sprint1SecurityPersistenceP0Tests: XCTestCase {
     @MainActor
     func testP013V3ArchiveRejectsAllSHA256IntegrityBypasses() throws {
         let store = ConfluenceDataStore(inMemory: true)
-        let settings = AppSettingsStore()
+        let (settings, defaults, suiteName) = makeIsolatedSettingsStore()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
         let archive = BackupArchiveService.buildArchive(
             settings: settings.payload,
             store: store,
@@ -900,9 +901,8 @@ final class Sprint1SecurityPersistenceP0Tests: XCTestCase {
     @MainActor
     func testP013MergeBlocksIntraArchiveCrossTableEqualRankAndJournalEntryDowngrades() throws {
         let base: TimeInterval = 1_760_000_000
-        let settings = AppSettingsStore()
-        let savedOriginal = settings.payload
-        defer { settings.payload = savedOriginal }
+        let (settings, defaults, suiteName) = makeIsolatedSettingsStore()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
 
         func makeOutcome(id: String, status: SignalOutcomeStatus, r: Double) -> SignalOutcomeRecord {
             SignalOutcomeRecord(
@@ -1282,7 +1282,8 @@ final class Sprint1SecurityPersistenceP0Tests: XCTestCase {
     @MainActor
     func testP003LegacyTrapKeyBackfillPrefersLatestActionableMatchingTrap() throws {
         let store = ConfluenceDataStore(inMemory: true)
-        let settings = AppSettingsStore()
+        let (settings, defaults, suiteName) = makeIsolatedSettingsStore()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
         let base: TimeInterval = 1_760_000_000
 
         let olderInvalidTrap = BehavioralTrap(
@@ -1402,11 +1403,10 @@ final class Sprint1SecurityPersistenceP0Tests: XCTestCase {
     @MainActor
     func testP013MergeUpgradesLocalTP1ToTP2AndExpiredToTP1WithoutCrossTableSplitBrain() throws {
         let base: TimeInterval = 1_760_000_000
-        let sourceSettings = AppSettingsStore()
-        let savedOriginalSettings = sourceSettings.payload
+        let (sourceSettings, sourceDefaults, sourceSuite) = makeIsolatedSettingsStore()
         let prevQuarantineFlag = UserDefaults.standard.object(forKey: ConfluenceDataStore.quarantineMigrationDefaultsKey)
         defer {
-            sourceSettings.payload = savedOriginalSettings
+            sourceDefaults.removePersistentDomain(forName: sourceSuite)
             if let prev = prevQuarantineFlag {
                 UserDefaults.standard.set(prev, forKey: ConfluenceDataStore.quarantineMigrationDefaultsKey)
             } else {
@@ -1489,7 +1489,8 @@ final class Sprint1SecurityPersistenceP0Tests: XCTestCase {
         )
         let encoded = try BackupArchiveService.encodeRedactedArchiveData(archive)
 
-        let localSettings = AppSettingsStore()
+        let (localSettings, localDefaults, localSuite) = makeIsolatedSettingsStore()
+        defer { localDefaults.removePersistentDomain(forName: localSuite) }
         let summary = try BackupArchiveService.restoreArchive(
             from: encoded,
             mode: .merge,

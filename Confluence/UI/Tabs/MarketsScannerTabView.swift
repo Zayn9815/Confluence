@@ -76,6 +76,7 @@ private struct MarketsWatchlistRowLeaf: View {
             .accessibilityElement(children: .combine)
             .accessibilityLabel("\(asset.symbol), \(asset.displayName), price \(priceText)")
             .accessibilityHint("Opens interactive chart")
+            .accessibilityIdentifier("markets.watchlist.row.\(asset.symbol)")
 
             // Data Point 3: Watchlist Toggle (44x44pt hit target)
             Button(action: onToggleWatchlist) {
