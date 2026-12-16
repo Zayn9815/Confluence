@@ -663,7 +663,8 @@ public actor MacroNewsCoordinator {
     public nonisolated static func nextReleasePollWindow(
         events: [EconomicEvent],
         nowEpochSeconds: TimeInterval,
-        minimumImportance: MacroImportance = .high
+        minimumImportance: MacroImportance = .high,
+        excludingClusterKeys: Set<String> = []
     ) -> MacroReleasePollWindow? {
         guard nowEpochSeconds.isFinite else { return nil }
 
@@ -679,8 +680,10 @@ public actor MacroNewsCoordinator {
                   ev.scheduledEpochSeconds.isFinite
             else { continue }
 
-            let elapsed = nowEpochSeconds - ev.scheduledEpochSeconds
             let clusterKey = "\(ev.currency)|\(Int(ev.scheduledEpochSeconds / 60.0))"
+            guard !excludingClusterKeys.contains(clusterKey) else { continue }
+
+            let elapsed = nowEpochSeconds - ev.scheduledEpochSeconds
 
             if elapsed >= 0.0 && elapsed <= 180.0 {
                 let candidate = MacroReleasePollWindow(
@@ -739,6 +742,13 @@ public actor MacroNewsCoordinator {
         max(0, Self.maxPollsPerCluster - releasePollsByCluster[key, default: 0])
     }
 
+    /// Returns all release cluster keys that have reached or exceeded `maxPollsPerCluster` (8).
+    public func exhaustedClusterKeys() -> Set<String> {
+        Set(releasePollsByCluster.compactMap { key, count in
+            count >= Self.maxPollsPerCluster ? key : nil
+        })
+    }
+
     public func resetReleasePollCounters() {
         releasePollsByCluster.removeAll(keepingCapacity: false)
     }
@@ -751,10 +761,12 @@ public actor MacroNewsCoordinator {
         minimumImportance: MacroImportance = .high
     ) async -> (result: MacroNewsRefreshResult, didPublishNewActual: Bool, window: MacroReleasePollWindow)? {
         guard !Task.isCancelled else { return nil }
+        let excluded = exhaustedClusterKeys()
         guard let window = Self.nextReleasePollWindow(
             events: currentEvents,
             nowEpochSeconds: nowEpochSeconds,
-            minimumImportance: minimumImportance
+            minimumImportance: minimumImportance,
+            excludingClusterKeys: excluded
         ), window.isActiveReleaseBoost else {
             return nil
         }
@@ -764,7 +776,20 @@ public actor MacroNewsCoordinator {
             return nil
         }
         if releasePollsByCluster.count >= 64 {
-            releasePollsByCluster.removeAll(keepingCapacity: true)
+            let cutoffMinute = Int((nowEpochSeconds - 3_600.0) / 60.0)
+            releasePollsByCluster = releasePollsByCluster.filter { key, _ in
+                guard let minutePart = key.split(separator: "|").last,
+                      let minute = Int(minutePart)
+                else { return false }
+                return minute >= cutoffMinute
+            }
+            if releasePollsByCluster.count >= 64 {
+                let activeKeys = Set(currentEvents.compactMap { ev -> String? in
+                    guard ev.scheduledEpochSeconds.isFinite else { return nil }
+                    return "\(ev.currency)|\(Int(ev.scheduledEpochSeconds / 60.0))"
+                })
+                releasePollsByCluster = releasePollsByCluster.filter { activeKeys.contains($0.key) }
+            }
         }
         releasePollsByCluster[window.clusterKey] = usedPolls + 1
 

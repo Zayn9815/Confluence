@@ -942,4 +942,278 @@ final class Sprint5DataAndServicesTests: XCTestCase {
         inbox.dismissQuietHoursDigest()
         XCTAssertNil(inbox.quietHoursDigest)
     }
+
+    // MARK: - 8. Exhausted Release Cluster Exclusion (Concurrent Active & Upcoming Scheduled Clusters)
+
+    func testExhaustedReleaseClusterDoesNotStarveConcurrentOrUpcomingClusters() async throws {
+        let releaseEpoch: TimeInterval = 1_783_300_020 // Exact minute boundary (29_721_667 * 60)
+        let releaseEpochC: TimeInterval = releaseEpoch + 1_800 // Subsequent release 30m later
+        let clusterKeyA = "USD|\(Int(releaseEpoch / 60.0))"
+        let clusterKeyB = "EUR|\(Int(releaseEpoch / 60.0))"
+        let clusterKeyC = "GBP|\(Int(releaseEpochC / 60.0))"
+
+        let eventA = EconomicEvent(
+            semanticKey: "US|cpi|us_cpi_y_y|\(Int(releaseEpoch / 60.0))",
+            source: .biquote,
+            countryCode: "US",
+            currency: "USD",
+            name: "US CPI y/y",
+            canonicalIndicator: .cpi,
+            importance: .high,
+            timeMode: .exact,
+            scheduledEpochSeconds: releaseEpoch,
+            actual: nil,
+            forecast: 3.1,
+            previous: 3.2,
+            supportsActualRelease: true
+        )
+        let eventB = EconomicEvent(
+            semanticKey: "EU|cpi|eurozone_cpi_y_y|\(Int(releaseEpoch / 60.0))",
+            source: .biquote,
+            countryCode: "EU",
+            currency: "EUR",
+            name: "Eurozone CPI y/y",
+            canonicalIndicator: .cpi,
+            importance: .high,
+            timeMode: .exact,
+            scheduledEpochSeconds: releaseEpoch,
+            actual: nil,
+            forecast: 2.4,
+            previous: 2.5,
+            supportsActualRelease: true
+        )
+        let eventC = EconomicEvent(
+            semanticKey: "GB|cpi|uk_cpi_y_y|\(Int(releaseEpochC / 60.0))",
+            source: .biquote,
+            countryCode: "GB",
+            currency: "GBP",
+            name: "UK CPI y/y",
+            canonicalIndicator: .cpi,
+            importance: .high,
+            timeMode: .exact,
+            scheduledEpochSeconds: releaseEpochC,
+            actual: nil,
+            forecast: 2.8,
+            previous: 2.9,
+            supportsActualRelease: true
+        )
+        let initialEvents = [eventA, eventB, eventC]
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("s5-m1-cal-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let publishBFlag = OSAllocatedUnfairLock(initialState: false)
+        let isoFormatter = ISO8601DateFormatter()
+        let isoAB = isoFormatter.string(from: Date(timeIntervalSince1970: releaseEpoch))
+        let isoC = isoFormatter.string(from: Date(timeIntervalSince1970: releaseEpochC))
+
+        let calStub = Sprint5StubHTTPTransport { req in
+            let url = req.url?.absoluteString ?? ""
+            XCTAssertFalse(url.contains("faireconomy.media"), "Release booster MUST NEVER hit Forex Factory!")
+            let eurActual = publishBFlag.withLock { $0 } ? "2.6" : "null"
+            let json = """
+            [
+              {"id":"ev-us","time":"\(isoAB)","countryCode":"US","currency":"USD","name":"US CPI y/y","importance":"high","actual":null,"forecast":3.1,"previous":3.2,"timeMode":"exact"},
+              {"id":"ev-eu","time":"\(isoAB)","countryCode":"EU","currency":"EUR","name":"Eurozone CPI y/y","importance":"high","actual":\(eurActual),"forecast":2.4,"previous":2.5,"timeMode":"exact"},
+              {"id":"ev-gb","time":"\(isoC)","countryCode":"GB","currency":"GBP","name":"UK CPI y/y","importance":"high","actual":null,"forecast":2.8,"previous":2.9,"timeMode":"exact"}
+            ]
+            """
+            return HTTPResponseData(data: Data(json.utf8), statusCode: 200, headers: [:], serverDate: Date(), latencyMs: 18)
+        }
+
+        let calService = EconomicCalendarService(http: calStub, cacheDirectory: tempDir)
+        let dummyHTTP = URLSessionHTTPClient()
+        let coord = MacroNewsCoordinator(
+            http: dummyHTTP,
+            calendarService: calService,
+            newsService: BreakingNewsService(http: calStub),
+            cryptoRouter: CryptoOHLCVRouter(http: calStub),
+            tradFiRouter: TradFiOHLCVRouter(http: calStub),
+            okxPositioning: OKXPositioningAdapter(http: calStub),
+            cftcCOT: CFTCCOTAdapter(http: calStub),
+            orderFlowAdapter: CryptoOrderFlowAdapter(http: calStub),
+            geminiClient: GeminiJudgeClient(http: calStub),
+            deepseekClient: OpenAICompatibleJudgeClient(provider: .deepseek, http: calStub),
+            openRouterClient: OpenAICompatibleJudgeClient(provider: .openrouter, http: calStub)
+        )
+
+        // Exhaust all 8 polls on Cluster A (USD) while both USD and EUR remain unpublished at timestamp T
+        for step in 1...MacroNewsCoordinator.maxPollsPerCluster {
+            let poll = await coord.pollForReleaseActualsIfDue(
+                currentEvents: initialEvents,
+                nowEpochSeconds: releaseEpoch + Double(step * 30)
+            )
+            XCTAssertNotNil(poll, "Poll \(step) should execute for Cluster A")
+            XCTAssertEqual(poll?.window.clusterKey, clusterKeyA)
+            XCTAssertEqual(poll?.didPublishNewActual, false)
+        }
+
+        let excludedAfterA = await coord.exhaustedClusterKeys()
+        XCTAssertTrue(excludedAfterA.contains(clusterKeyA), "Cluster A must be reported as exhausted after 8 polls")
+        XCTAssertFalse(excludedAfterA.contains(clusterKeyB))
+        XCTAssertFalse(excludedAfterA.contains(clusterKeyC))
+
+        // Excluding exhausted clusters immediately promotes concurrent active Cluster B (EUR) instead of starving it
+        let concurrentWindow = MacroNewsCoordinator.nextReleasePollWindow(
+            events: initialEvents,
+            nowEpochSeconds: releaseEpoch + 245,
+            minimumImportance: .high,
+            excludingClusterKeys: excludedAfterA
+        )
+        XCTAssertEqual(concurrentWindow?.clusterKey, clusterKeyB)
+        XCTAssertEqual(concurrentWindow?.isActiveReleaseBoost, true)
+        XCTAssertEqual(concurrentWindow?.nextPollDelaySeconds, 60.0)
+
+        // Poll 9 automatically targets Cluster B (EUR) and captures its published actual (USD stays strictly nil)
+        publishBFlag.withLock { $0 = true }
+        let poll9 = await coord.pollForReleaseActualsIfDue(
+            currentEvents: initialEvents,
+            nowEpochSeconds: releaseEpoch + 245
+        )
+        XCTAssertNotNil(poll9, "Poll 9 must immediately advance to concurrent active Cluster B")
+        XCTAssertEqual(poll9?.window.clusterKey, clusterKeyB)
+        XCTAssertEqual(poll9?.didPublishNewActual, true)
+
+        let updatedEvents = try XCTUnwrap(poll9?.result.calendarEvents)
+        let eurUpdated = try XCTUnwrap(updatedEvents.first(where: { $0.currency == "EUR" }))
+        let usdUpdated = try XCTUnwrap(updatedEvents.first(where: { $0.currency == "USD" }))
+        XCTAssertEqual(eurUpdated.actual ?? -1, 2.6, accuracy: 1e-6)
+        XCTAssertNil(usdUpdated.actual, "Unpublished USD actual must stay nil, never coerced to 0")
+
+        // Once Cluster B has published and Cluster A is exhausted, nextReleasePollWindow selects upcoming Cluster C (T + 1800s)
+        let excludedAfterB = await coord.exhaustedClusterKeys()
+        let upcomingWindow = MacroNewsCoordinator.nextReleasePollWindow(
+            events: updatedEvents,
+            nowEpochSeconds: releaseEpoch + 245,
+            minimumImportance: .high,
+            excludingClusterKeys: excludedAfterB
+        )
+        XCTAssertEqual(upcomingWindow?.clusterKey, clusterKeyC)
+        XCTAssertEqual(upcomingWindow?.isActiveReleaseBoost, false)
+        XCTAssertEqual(upcomingWindow?.nextPollDelaySeconds ?? -1, 1_560.0, accuracy: 0.1)
+
+        // At T_C + 5s, Cluster C becomes active and polls cleanly
+        let poll10 = await coord.pollForReleaseActualsIfDue(
+            currentEvents: updatedEvents,
+            nowEpochSeconds: releaseEpochC + 5
+        )
+        XCTAssertNotNil(poll10)
+        XCTAssertEqual(poll10?.window.clusterKey, clusterKeyC)
+        XCTAssertEqual(poll10?.window.isActiveReleaseBoost, true)
+        XCTAssertEqual(poll10?.window.nextPollDelaySeconds, 30.0)
+
+        // Verify exact request count and ZERO Forex Factory calls across the entire multi-cluster lifecycle
+        XCTAssertEqual(calStub.recordedRequests.count, 10)
+        XCTAssertTrue(
+            calStub.recordedRequests.allSatisfy { !($0.url?.absoluteString ?? "").contains("faireconomy.media") },
+            "Release booster must stay 100% biquote.io-only with zero Forex Factory calls"
+        )
+    }
+
+    // MARK: - 9. Anchored-at-Latest Historical Prepend Viewport & Ruler Index Shift
+
+    func testAnchoredViewportShiftPreservesAnchorWhileShiftingPrependedRulerIndices() {
+        let baseEpoch: TimeInterval = 1_760_000_000
+        let initialBars = makeCandles(count: 120, startEpoch: baseEpoch, timeframe: .h1, basePrice: 100.0)
+        let oldFirstEpoch = initialBars.first?.openTimeEpochSeconds
+
+        let olderStartEpoch = baseEpoch - 500.0 * Timeframe.h1.seconds
+        let olderBars = makeCandles(count: 500, startEpoch: olderStartEpoch, timeframe: .h1, basePrice: 80.0)
+        let mergedBars = olderBars + initialBars
+        XCTAssertEqual(mergedBars.count, 620)
+
+        // Start anchored at latest on 120 bars and pinch out to max visible bars (220),
+        // keeping isAnchoredAtLatest == true while crossing leftEdgeIndex <= 40.0
+        let initialVP = NativeChartHorizontalViewport.initial(totalBars: initialBars.count)
+        XCTAssertTrue(initialVP.isAnchoredAtLatest)
+        let zoomedOutVP = initialVP.pinched(scale: 0.1, anchorFraction: 0.5, totalBars: initialBars.count)
+        XCTAssertTrue(zoomedOutVP.isAnchoredAtLatest)
+        XCTAssertEqual(zoomedOutVP.visibleBars, NativeChartHorizontalViewport.maxVisibleBars, accuracy: 1e-6)
+        XCTAssertLessThanOrEqual(zoomedOutVP.leftEdgeIndex, 40.0)
+
+        // Place 2-point ruler anchors on bars 100 and 115 before historical prepend
+        let ptA = ChartRulerPoint(
+            barIndex: 100,
+            epochSeconds: initialBars[100].openTimeEpochSeconds,
+            price: initialBars[100].close
+        )
+        let ptB = ChartRulerPoint(
+            barIndex: 115,
+            epochSeconds: initialBars[115].openTimeEpochSeconds,
+            price: initialBars[115].close
+        )
+        let beforeMeasurement = ChartRulerMeasurement(start: ptA, end: ptB)
+
+        // Verify prepend detection returns exact 500 bars for prepend, and 0 for right-edge append or disjoint swap
+        let prepended = SwiftTradingViewAdapterView.prependedBarCount(
+            in: mergedBars,
+            previousFirstBarEpoch: oldFirstEpoch
+        )
+        XCTAssertEqual(prepended, 500)
+
+        let appendedBar = makeCandles(
+            count: 1,
+            startEpoch: baseEpoch + 120.0 * Timeframe.h1.seconds,
+            timeframe: .h1,
+            basePrice: 130.0
+        )
+        XCTAssertEqual(
+            SwiftTradingViewAdapterView.prependedBarCount(
+                in: initialBars + appendedBar,
+                previousFirstBarEpoch: oldFirstEpoch
+            ),
+            0,
+            "Right-edge append must never be misidentified as a historical prepend"
+        )
+        XCTAssertEqual(
+            SwiftTradingViewAdapterView.prependedBarCount(
+                in: olderBars,
+                previousFirstBarEpoch: oldFirstEpoch
+            ),
+            0,
+            "Disjoint older slice missing previousFirstBarEpoch must never trigger index shift"
+        )
+
+        // Shift anchored viewport + ruler points by +500
+        let shiftedVP = zoomedOutVP.shifted(byPrependedBars: prepended, newTotalBars: mergedBars.count)
+        XCTAssertTrue(shiftedVP.isAnchoredAtLatest, "Shifting an anchored viewport must preserve isAnchoredAtLatest == true")
+        XCTAssertEqual(shiftedVP.visibleBars, 220.0, accuracy: 1e-6)
+        let visibleRange = shiftedVP.visibleBarRange(totalBars: mergedBars.count)
+        XCTAssertEqual(visibleRange, 406..<620)
+
+        let shiftedA = SwiftTradingViewAdapterView.shiftedRulerPoint(
+            ptA,
+            prependedBars: prepended,
+            newTotalBars: mergedBars.count
+        )
+        let shiftedB = SwiftTradingViewAdapterView.shiftedRulerPoint(
+            ptB,
+            prependedBars: prepended,
+            newTotalBars: mergedBars.count
+        )
+        XCTAssertEqual(shiftedA.barIndex, 600)
+        XCTAssertEqual(shiftedB.barIndex, 615)
+        XCTAssertTrue(visibleRange.contains(shiftedA.barIndex))
+        XCTAssertTrue(visibleRange.contains(shiftedB.barIndex))
+        XCTAssertEqual(mergedBars[shiftedA.barIndex].openTimeEpochSeconds, shiftedA.epochSeconds, accuracy: 1e-6)
+        XCTAssertEqual(mergedBars[shiftedB.barIndex].openTimeEpochSeconds, shiftedB.epochSeconds, accuracy: 1e-6)
+
+        // Verify screen X-coordinate invariance before vs after prepend
+        let xABefore = zoomedOutVP.xPosition(forLogicalIndex: Double(ptA.barIndex) + 0.5, plotWidth: 360.0)
+        let xAAfter = shiftedVP.xPosition(forLogicalIndex: Double(shiftedA.barIndex) + 0.5, plotWidth: 360.0)
+        XCTAssertEqual(xAAfter, xABefore, accuracy: 1e-6)
+
+        // Verify ChartRulerMeasurement stays 100% invariant across historical prepend shift
+        let afterMeasurement = ChartRulerMeasurement(start: shiftedA, end: shiftedB)
+        XCTAssertEqual(afterMeasurement.barCount, beforeMeasurement.barCount)
+        XCTAssertEqual(afterMeasurement.priceDelta, beforeMeasurement.priceDelta, accuracy: 1e-9)
+        XCTAssertEqual(afterMeasurement.percentDelta, beforeMeasurement.percentDelta, accuracy: 1e-9)
+        XCTAssertEqual(afterMeasurement.durationSeconds, beforeMeasurement.durationSeconds, accuracy: 1e-9)
+        XCTAssertEqual(
+            afterMeasurement.rMultiple(entryPrice: 100.0, stopLoss: 98.0, direction: .long) ?? .nan,
+            beforeMeasurement.rMultiple(entryPrice: 100.0, stopLoss: 98.0, direction: .long) ?? .nan,
+            accuracy: 1e-9
+        )
+    }
 }

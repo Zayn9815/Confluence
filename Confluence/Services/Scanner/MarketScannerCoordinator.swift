@@ -1070,6 +1070,8 @@ public final class MarketScannerCoordinator {
             return
         }
 
+        // Fast-path: avoid spawning a foreground polling task if no biquote event lies in [-60m, +10m].
+        // Never flip isReleasePollingBoostActive = true before checking exhaustedClusterKeys() inside the task.
         guard let initialWindow = MacroNewsCoordinator.nextReleasePollWindow(
             events: calendarEvents,
             nowEpochSeconds: Date().timeIntervalSince1970,
@@ -1078,7 +1080,9 @@ public final class MarketScannerCoordinator {
             isReleasePollingBoostActive = false
             return
         }
-        isReleasePollingBoostActive = initialWindow.isActiveReleaseBoost
+        if !initialWindow.isActiveReleaseBoost {
+            isReleasePollingBoostActive = false
+        }
 
         releaseActualsPollTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -1087,33 +1091,41 @@ public final class MarketScannerCoordinator {
                     self.isReleasePollingBoostActive = false
                     return
                 }
+                let excluded = await self.macroNewsCoordinator.exhaustedClusterKeys()
+                guard !Task.isCancelled else { return }
+                guard self.isSceneForegroundActive, self.settings.payload.economicCalendarEnabled else {
+                    self.isReleasePollingBoostActive = false
+                    return
+                }
+
                 let nowEpoch = Date().timeIntervalSince1970
                 guard let window = MacroNewsCoordinator.nextReleasePollWindow(
                     events: self.calendarEvents,
                     nowEpochSeconds: nowEpoch,
-                    minimumImportance: .high
+                    minimumImportance: .high,
+                    excludingClusterKeys: excluded
                 ) else {
-                    self.isReleasePollingBoostActive = false
-                    return
-                }
-                let remaining = await self.macroNewsCoordinator.remainingPolls(forClusterKey: window.clusterKey)
-                guard remaining > 0 else {
                     self.isReleasePollingBoostActive = false
                     return
                 }
 
                 self.isReleasePollingBoostActive = window.isActiveReleaseBoost
                 if window.isActiveReleaseBoost {
-                    if let polled = await self.macroNewsCoordinator.pollForReleaseActualsIfDue(
+                    let polled = await self.macroNewsCoordinator.pollForReleaseActualsIfDue(
                         currentEvents: self.calendarEvents,
                         nowEpochSeconds: nowEpoch,
                         minimumImportance: .high
-                    ) {
+                    )
+                    guard !Task.isCancelled else { return }
+                    let didPoll: Bool
+                    if let polled {
+                        didPoll = true
                         await self.applyMacroRefreshResult(
                             polled.result,
                             isBackground: false,
                             rescheduleReleaseBooster: false
                         )
+                        guard !Task.isCancelled else { return }
                         if polled.didPublishNewActual {
                             self.diagnosticLog.log(
                                 .info,
@@ -1121,26 +1133,42 @@ public final class MarketScannerCoordinator {
                                 message: "biquote.io release booster captured published actual(s) for \(polled.window.targetEvent.name)."
                             )
                         }
+                    } else {
+                        didPoll = false
                     }
+
+                    guard self.isSceneForegroundActive, self.settings.payload.economicCalendarEnabled else {
+                        self.isReleasePollingBoostActive = false
+                        return
+                    }
+                    let nextExcluded = await self.macroNewsCoordinator.exhaustedClusterKeys()
                     guard !Task.isCancelled else { return }
+                    guard self.isSceneForegroundActive, self.settings.payload.economicCalendarEnabled else {
+                        self.isReleasePollingBoostActive = false
+                        return
+                    }
                     let postNow = Date().timeIntervalSince1970
                     guard let nextWindow = MacroNewsCoordinator.nextReleasePollWindow(
                         events: self.calendarEvents,
                         nowEpochSeconds: postNow,
-                        minimumImportance: .high
+                        minimumImportance: .high,
+                        excludingClusterKeys: nextExcluded
                     ) else {
                         self.isReleasePollingBoostActive = false
                         return
                     }
-                    let nextRemaining = await self.macroNewsCoordinator.remainingPolls(forClusterKey: nextWindow.clusterKey)
-                    guard nextRemaining > 0 else {
-                        self.isReleasePollingBoostActive = false
-                        return
-                    }
                     self.isReleasePollingBoostActive = nextWindow.isActiveReleaseBoost
-                    try? await Task.sleep(for: .seconds(max(1.0, nextWindow.nextPollDelaySeconds)))
+                    let sleepDelay: TimeInterval
+                    if !didPoll && nextWindow.isActiveReleaseBoost && nextWindow.clusterKey == window.clusterKey {
+                        sleepDelay = max(5.0, nextWindow.nextPollDelaySeconds)
+                    } else {
+                        sleepDelay = max(1.0, nextWindow.nextPollDelaySeconds)
+                    }
+                    try? await Task.sleep(for: .seconds(sleepDelay))
+                    guard !Task.isCancelled else { return }
                 } else {
                     try? await Task.sleep(for: .seconds(max(1.0, window.nextPollDelaySeconds)))
+                    guard !Task.isCancelled else { return }
                 }
             }
         }

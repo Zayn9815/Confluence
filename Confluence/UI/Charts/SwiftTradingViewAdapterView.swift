@@ -641,13 +641,11 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
             if !hasInitializedViewport && newCount > 0 {
                 viewport = NativeChartHorizontalViewport.initial(totalBars: newCount)
                 hasInitializedViewport = true
-            } else if let oldFirst,
-                      let curFirst = newFirst,
-                      curFirst < oldFirst - 0.5,
-                      !viewport.isAnchoredAtLatest {
-                // Older historical candles were prepended at index 0: locate oldFirst directly so
-                // concurrent forming-candle updates at the right edge never cause off-by-one drift.
-                let prepended = currentBars.prefix(while: { $0.openTimeEpochSeconds < oldFirst - 0.5 }).count
+            } else {
+                // Older historical candles were prepended at index 0 (whether viewport is anchored
+                // at latest during pinch-out or panned left): locate oldFirst directly so concurrent
+                // forming-candle updates at the right edge never cause off-by-one drift.
+                let prepended = Self.prependedBarCount(in: currentBars, previousFirstBarEpoch: oldFirst)
                 if prepended > 0 {
                     viewport = viewport.shifted(byPrependedBars: prepended, newTotalBars: newCount)
                     if let pStart = panStartViewport {
@@ -660,24 +658,14 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
                         inspectedBarIndex = min(max(newCount - 1, 0), idx + prepended)
                     }
                     if let ptA = rulerPointA {
-                        rulerPointA = ChartRulerPoint(
-                            barIndex: min(max(newCount - 1, 0), ptA.barIndex + prepended),
-                            epochSeconds: ptA.epochSeconds,
-                            price: ptA.price
-                        )
+                        rulerPointA = Self.shiftedRulerPoint(ptA, prependedBars: prepended, newTotalBars: newCount)
                     }
                     if let ptB = rulerPointB {
-                        rulerPointB = ChartRulerPoint(
-                            barIndex: min(max(newCount - 1, 0), ptB.barIndex + prepended),
-                            epochSeconds: ptB.epochSeconds,
-                            price: ptB.price
-                        )
+                        rulerPointB = Self.shiftedRulerPoint(ptB, prependedBars: prepended, newTotalBars: newCount)
                     }
                 } else {
                     viewport = viewport.synced(forTotalBars: newCount)
                 }
-            } else {
-                viewport = viewport.synced(forTotalBars: newCount)
             }
 
             if let pendingJump = viewportJumpRequest,
@@ -2214,6 +2202,43 @@ public struct SwiftTradingViewAdapterView: ConfluenceChartAdapter {
                 isForming: !bar.isClosed
             ))
         }
+    }
+
+    /// Computes how many older bars were prepended at index `0` relative to `previousFirstBarEpoch`,
+    /// independent of whether the horizontal viewport is anchored at the latest bar or panned left.
+    /// Returns `0` for appends, rolling evictions, or disjoint history swaps where `previousFirstBarEpoch` is absent.
+    nonisolated static func prependedBarCount(
+        in bars: [Candle],
+        previousFirstBarEpoch: TimeInterval?
+    ) -> Int {
+        guard let oldFirst = previousFirstBarEpoch,
+              let curFirst = bars.first?.openTimeEpochSeconds,
+              curFirst < oldFirst - 0.5
+        else {
+            return 0
+        }
+        let prepended = bars.prefix(while: { $0.openTimeEpochSeconds < oldFirst - 0.5 }).count
+        guard prepended > 0,
+              prepended < bars.count,
+              abs(bars[prepended].openTimeEpochSeconds - oldFirst) <= 0.5
+        else {
+            return 0
+        }
+        return prepended
+    }
+
+    /// Shifts a 2-point ruler anchor by `+prependedBars` clamped to `[0, newTotalBars - 1]`
+    /// while preserving its exact original timestamp and price.
+    nonisolated static func shiftedRulerPoint(
+        _ point: ChartRulerPoint,
+        prependedBars: Int,
+        newTotalBars: Int
+    ) -> ChartRulerPoint {
+        ChartRulerPoint(
+            barIndex: min(max(newTotalBars - 1, 0), point.barIndex + prependedBars),
+            epochSeconds: point.epochSeconds,
+            price: point.price
+        )
     }
 }
 
