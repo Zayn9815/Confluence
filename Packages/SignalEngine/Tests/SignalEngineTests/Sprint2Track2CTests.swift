@@ -678,7 +678,7 @@ final class Sprint2Track2CTests: XCTestCase {
             mixedEvents.append(EconomicEvent(
                 semanticKey: "US|med|\(i)", source: .biquote, countryCode: "US", currency: "USD",
                 name: "Medium Event \(i)", importance: .medium, timeMode: .exact,
-                scheduledEpochSeconds: now + Double(i) * 3_600.0
+                scheduledEpochSeconds: now + Double(i + 1) * 3_600.0 // >= +2h so 60m lead is strictly in the future
             ))
         }
         for i in 1...10 {

@@ -370,10 +370,17 @@ final class Sprint2SignalEngineCoreTests: XCTestCase {
             makeBar(openTime: base + Double(i) * 3_600, open: 100, high: 101, low: 99, close: 100.2)
         }
         fvgBars.append(makeBar(openTime: base + 12 * 3_600, open: 100, high: 101, low: 99, close: 100.5))
-        fvgBars.append(makeBar(openTime: base + 13 * 3_600, open: 102, high: 104, low: 101.5, close: 102)) // exact doji c1
+        // low = 100.5 overlaps bar 11's high (101) so no unrelated FVG forms at bar 13, while bar 12's high (101) < bar 14's low (103)
+        fvgBars.append(makeBar(openTime: base + 13 * 3_600, open: 102, high: 104, low: 100.5, close: 102)) // exact doji c1
         fvgBars.append(makeBar(openTime: base + 14 * 3_600, open: 103.5, high: 105, low: 103, close: 104.5)) // c0.high 101 < c2.low 103
         let ictDoji = CausalICTDetector.analyze(candles: fvgBars)
         XCTAssertTrue(ictDoji.fvgs.isEmpty, "Exact-doji middle candle must not create asymmetric Bullish FVG")
+
+        // Control: replacing exact-doji c1 with a strictly bullish bar DOES create the bar-14 Bullish FVG
+        fvgBars[13] = makeBar(openTime: base + 13 * 3_600, open: 101.5, high: 104, low: 100.5, close: 102.5)
+        let ictBullishC1 = CausalICTDetector.analyze(candles: fvgBars)
+        XCTAssertEqual(ictBullishC1.fvgs.count, 1)
+        XCTAssertEqual(ictBullishC1.fvgs.first?.formedAtIndex, 14)
 
         // Standalone EMA-20 exact equality yields .neutral trend bias
         let flatBars = (0..<25).map { i in
