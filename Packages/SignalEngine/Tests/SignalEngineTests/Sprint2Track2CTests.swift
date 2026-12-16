@@ -412,15 +412,18 @@ final class Sprint2Track2CTests: XCTestCase {
         }
 
         // 2. Extreme TFF institutional percentile badge must NOT say "Managed Money"
-        let tffRecords = (0..<10).map { i in
-            CFTCCOTRecord(
+        let tffRecords: [CFTCCOTRecord] = (0..<10).map { (i: Int) -> CFTCCOTRecord in
+            let reportDate = freshPub - Double(10 - i) * 7.0 * 86_400.0
+            let publishedAt = freshPub - Double(9 - i) * 7.0 * 86_400.0
+            let instLong = 60_000.0 + Double(i) * 10_000.0
+            return CFTCCOTRecord(
                 contractCode: "099741",
                 marketName: "EURO FX",
                 dataset: .tradersInFinancialFutures,
-                reportDateEpochSeconds: freshPub - Double(10 - i) * 7 * 86_400,
-                publishedAtEpochSeconds: freshPub - Double(9 - i) * 7 * 86_400,
+                reportDateEpochSeconds: reportDate,
+                publishedAtEpochSeconds: publishedAt,
                 openInterest: 200_000,
-                institutionalLong: 60_000 + Double(i) * 10_000,
+                institutionalLong: instLong,
                 institutionalShort: 40_000,
                 nonReportableLong: 20_000,
                 nonReportableShort: 25_000
@@ -507,12 +510,13 @@ final class Sprint2Track2CTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(cleanAudit.disciplineScorePercent, 90.0)
 
         // Per-symbol cadence: 10 distinct symbols with 1 trade each in 24h (> 6 total, but 1 per symbol) -> NO overtrading alarm
-        let multiSymbolOutcomes = (0..<10).map { i in
-            SignalOutcomeRecord(
+        let multiSymbolOutcomes: [SignalOutcomeRecord] = (0..<10).map { (i: Int) -> SignalOutcomeRecord in
+            let resolvedAt = base + Double(i) * 600.0
+            return SignalOutcomeRecord(
                 signalId: "sym-\(i)", symbol: "ASSET\(i)/USD", marketClass: .crypto, category: .strongSignal,
                 direction: .long, predictedProbability: 0.78, status: .hitTP1, netReturnPercent: 2.0,
                 rMultiple: 2.0, strategyIds: ["ict_bos"], hadMacroCatalyst: false,
-                resolvedAtEpochSeconds: base + Double(i) * 600, timeframe: .h1,
+                resolvedAtEpochSeconds: resolvedAt, timeframe: .h1,
                 lifecycleStatus: .resolved, isLegacyImmediateFill: false,
                 activeStrategyProfileKey: "ict_bos", orderFlowStatus: "aligned"
             )
@@ -525,12 +529,13 @@ final class Sprint2Track2CTests: XCTestCase {
         XCTAssertFalse(multiSymAudit.insights.contains { $0.id == "cadence_overtrading" }, "1 trade/day across 10 symbols must NOT trigger single-symbol cadence overtrading")
 
         // Same symbol firing 7 resolved 1H trades in 24h (> 6/day ceiling) -> DOES trigger cadence_overtrading
-        let singleSymOutcomes = (0..<7).map { i in
-            SignalOutcomeRecord(
+        let singleSymOutcomes: [SignalOutcomeRecord] = (0..<7).map { (i: Int) -> SignalOutcomeRecord in
+            let resolvedAt = base + Double(i) * 1_800.0
+            return SignalOutcomeRecord(
                 signalId: "btc-\(i)", symbol: "BTC/USDT", marketClass: .crypto, category: .strongSignal,
                 direction: .long, predictedProbability: 0.78, status: .hitTP1, netReturnPercent: 2.0,
                 rMultiple: 2.0, strategyIds: ["ict_bos"], hadMacroCatalyst: false,
-                resolvedAtEpochSeconds: base + Double(i) * 1_800, timeframe: .h1,
+                resolvedAtEpochSeconds: resolvedAt, timeframe: .h1,
                 lifecycleStatus: .resolved, isLegacyImmediateFill: false,
                 activeStrategyProfileKey: "ict_bos", orderFlowStatus: "aligned"
             )
