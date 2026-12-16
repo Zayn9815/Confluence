@@ -69,7 +69,6 @@ public final class SignalJournalCoordinator {
     @ObservationIgnored private var lastPersistedPriceByEntryID: [String: Double] = [:]
     @ObservationIgnored private var pendingQuotesBySymbol: [String: LivePriceQuote] = [:]
     @ObservationIgnored private var tickCoalesceTask: Task<Void, Never>?
-    @ObservationIgnored private var lastDiskSyncAt: TimeInterval = 0
 
     /// Returns the isolated `@Observable` tick slot for `entryID`.
     /// Safe to read inside SwiftUI `View.body` (backed by `@ObservationIgnored` storage).
@@ -121,29 +120,11 @@ public final class SignalJournalCoordinator {
     /// any existing `.trapAlerts` row with timestamp inversions or `createdAt - signalBarTimestamp > 2 * tf.seconds`.
     @discardableResult
     public func runLookaheadQuarantineMigrationIfNeeded(force: Bool = false) -> Int {
-        if !force && defaults.bool(forKey: Self.quarantineMigrationDefaultsKey) {
-            return 0
+        let count = store.runLookaheadQuarantineMigrationIfNeeded(force: force, defaults: defaults)
+        if count > 0 {
+            onDiagnosticWarning?("Lookahead quarantine migration flagged \(count) historical journal row(s).")
         }
-        let existing = store.loadTrackedJournalEntries()
-        var toQuarantine: [TrackedJournalTrade] = []
-        for var entry in existing where !entry.isLookaheadQuarantined {
-            if let reason = SignalJournalEngine.detectLookaheadQuarantineReason(entry) {
-                entry.isLookaheadQuarantined = true
-                entry.quarantineReason = reason
-                var forensics = entry.resolvedForensicsPayload()
-                forensics.quarantineReason = reason
-                entry.forensics = forensics
-                toQuarantine.append(entry)
-            }
-        }
-        if !toQuarantine.isEmpty {
-            _ = store.upsertTrackedJournalEntries(toQuarantine, allowQuarantinedWrite: true)
-            onDiagnosticWarning?("Lookahead quarantine migration flagged \(toQuarantine.count) historical journal row(s).")
-        }
-        if !force {
-            defaults.set(true, forKey: Self.quarantineMigrationDefaultsKey)
-        }
-        return toQuarantine.count
+        return count
     }
 
     public func loadFromStore() {
@@ -520,8 +501,6 @@ public final class SignalJournalCoordinator {
         }
     }
 
-    @ObservationIgnored private var liveEntryShadowById: [String: TrackedJournalTrade] = [:]
-
     private static func lifecycleRank(_ status: JournalTradeStatus) -> Int {
         switch status {
         case .pending: return 0
@@ -532,7 +511,7 @@ public final class SignalJournalCoordinator {
     }
 
     /// Monotonic non-regressing merge guard: never overwrite an already-closed entry, never regress lifecycle stage,
-    /// never drop `filledAt`, and never regress `isWinLocked == true` to `false`.
+    /// never drop `filledAt`, never regress `isWinLocked == true` to `false`, and never strip `touchedByLiveTick`.
     private static func canApplyUpdate(current: TrackedJournalTrade, candidate: TrackedJournalTrade) -> Bool {
         if current.isLookaheadQuarantined { return false }
         if !current.status.isOpen { return false }
@@ -540,117 +519,109 @@ public final class SignalJournalCoordinator {
         if current.isWinLocked && candidate.status == .loss { return false }
         if lifecycleRank(candidate.status) < lifecycleRank(current.status) { return false }
         if current.filledAt != nil && candidate.filledAt == nil { return false }
+        if current.forensics?.touchedByLiveTick == true && candidate.forensics?.touchedByLiveTick != true { return false }
         return true
     }
 
-    private func flushPendingLiveTicks() async {
+    /// Pure display-only live mark-to-market calculation for `JournalLiveTickSlot`.
+    /// Never mutates authoritative `TrackedJournalTrade` status, fill state, or calibration outcomes.
+    internal nonisolated static func computeDisplayLiveMetrics(
+        for entry: TrackedJournalTrade,
+        livePrice: Double
+    ) -> JournalLiveTickMetrics {
+        guard livePrice.isFinite, livePrice > 0 else {
+            return JournalLiveTickMetrics(
+                price: entry.currentPrice,
+                pnlPercent: entry.livePnLPercent,
+                rMultiple: entry.liveRMultiple
+            )
+        }
+        guard entry.status != .pending else {
+            return JournalLiveTickMetrics(price: livePrice, pnlPercent: 0.0, rMultiple: 0.0)
+        }
+        let anchor = entry.anchorEntryPrice
+        guard anchor.isFinite, anchor > 0 else {
+            return JournalLiveTickMetrics(price: livePrice, pnlPercent: 0.0, rMultiple: 0.0)
+        }
+        let plannedRiskPct = EntryFillPolicy.plannedRiskPercent(entryPrice: entry.entryPrice, stopLoss: entry.stopLoss)
+        let rValue: Double
+        if entry.status == .winTrackingTP2 && entry.hasDistinctTP2 {
+            rValue = EntryFillPolicy.blendedTrackingTP2LiveR(
+                tp1: entry.target1,
+                markPrice: livePrice,
+                fillAnchor: anchor,
+                entryPrice: entry.entryPrice,
+                stopLoss: entry.stopLoss,
+                direction: entry.direction,
+                roundTripCostBps: entry.assetClass.defaultRoundTripCostBps
+            )
+        } else {
+            rValue = EntryFillPolicy.grossR(
+                markPrice: livePrice,
+                fillAnchor: anchor,
+                entryPrice: entry.entryPrice,
+                stopLoss: entry.stopLoss,
+                direction: entry.direction
+            )
+        }
+        let safeR = rValue.isFinite ? rValue : 0.0
+        let rawPct = safeR * plannedRiskPct
+        let safePct = rawPct.isFinite ? rawPct : 0.0
+        return JournalLiveTickMetrics(price: livePrice, pnlPercent: safePct, rMultiple: safeR)
+    }
+
+    /// Flushes coalesced live quotes strictly into display-only `JournalLiveTickSlot` metrics.
+    /// Authoritative fill/TP/SL/expiry transitions are owned exclusively by closed-candle `reconcileClosedCandles`
+    /// so unclosed live ticks can NEVER contaminate calibration outcomes or strip `touchedByLiveTick`.
+    internal func flushPendingLiveTicks() async {
         let quotes = pendingQuotesBySymbol
         pendingQuotesBySymbol.removeAll(keepingCapacity: true)
         guard !quotes.isEmpty else { return }
 
-        let openToEval: [TrackedJournalTrade] = allEntries.compactMap { entry in
-            guard !entry.isLookaheadQuarantined, entry.status.isOpen, quotes[entry.symbol] != nil else { return nil }
-            return liveEntryShadowById[entry.id] ?? entry
+        let openToEval: [TrackedJournalTrade] = allEntries.filter { entry in
+            !entry.isLookaheadQuarantined && entry.status.isOpen && quotes[entry.symbol] != nil
         }
         guard !openToEval.isEmpty else { return }
 
-        let updatedBatch: [(original: TrackedJournalTrade, updated: TrackedJournalTrade)] = await Task.detached(priority: .utility) {
-            var results: [(TrackedJournalTrade, TrackedJournalTrade)] = []
+        let metricsBatch: [(entryID: String, metrics: JournalLiveTickMetrics)] = await Task.detached(priority: .utility) {
+            var results: [(String, JournalLiveTickMetrics)] = []
             results.reserveCapacity(openToEval.count)
             for entry in openToEval {
                 guard let quote = quotes[entry.symbol] else { continue }
-                let next = SignalJournalEngine.evaluateLiveTick(
-                    entry: entry,
-                    livePrice: quote.price,
-                    now: quote.asOfEpochSeconds
-                )
-                results.append((entry, next))
+                let metrics = SignalJournalCoordinator.computeDisplayLiveMetrics(for: entry, livePrice: quote.price)
+                results.append((entry.id, metrics))
             }
             return results
         }.value
 
-        var statusChanged = false
-        var entriesNeedingPersist: [TrackedJournalTrade] = []
-        var invalidatedTrapKeys: [(String, TimeInterval)] = []
-        let indexById = Dictionary(uniqueKeysWithValues: allEntries.enumerated().map { ($1.id, $0) })
-        let now = Date().timeIntervalSince1970
-        let shouldPeriodicDiskSync = (now - lastDiskSyncAt) >= 15.0
-
-        for (orig, next) in updatedBatch {
-            guard let idx = indexById[next.id] else { continue }
-            let latestInMemory = liveEntryShadowById[next.id] ?? allEntries[idx]
-            guard Self.canApplyUpdate(current: latestInMemory, candidate: next) else { continue }
-
-            // Preserve MFE/MAE excursions & previousPrice across ticks without triggering SwiftUI list redraws
-            if next.status.isOpen {
-                liveEntryShadowById[next.id] = next
-            } else {
-                liveEntryShadowById.removeValue(forKey: next.id)
-            }
-
-            let metrics = JournalLiveTickMetrics(
-                price: next.currentPrice,
-                pnlPercent: next.livePnLPercent,
-                rMultiple: next.liveRMultiple
-            )
-            updateTickSlot(entryID: next.id, metrics: metrics)
-            if orig.status != next.status || latestInMemory.status != next.status {
-                statusChanged = true
-                entriesNeedingPersist.append(next)
-                lastPersistedPriceByEntryID[next.id] = next.currentPrice
-                if next.section == .trapAlerts && next.status == .loss, let tk = next.trapKey {
-                    invalidatedTrapKeys.append((tk, next.closedAt ?? now))
-                }
-            } else if shouldPeriodicDiskSync && (
-                lastPersistedPriceByEntryID[next.id] != next.currentPrice ||
-                next.forensics?.mfeR != orig.forensics?.mfeR ||
-                next.forensics?.maeR != orig.forensics?.maeR
-            ) {
-                entriesNeedingPersist.append(next)
-                lastPersistedPriceByEntryID[next.id] = next.currentPrice
-            }
-        }
-
-        if !entriesNeedingPersist.isEmpty {
-            let violations = store.upsertTrackedJournalEntries(entriesNeedingPersist)
-            recordTimestampViolations(violations)
-            for (tk, ts) in invalidatedTrapKeys {
-                store.invalidateTrapLog(trapKey: tk, at: ts)
-            }
-            if statusChanged {
-                store.pruneClosedJournalEntries(keepingNewest: Self.maxClosedHistoryCount)
-            }
-            lastDiskSyncAt = now
-        }
-
-        if statusChanged {
-            applyEntries(store.loadTrackedJournalEntries())
-            onStatsChanged?()
+        let openIDs = Set(allEntries.filter { !$0.isLookaheadQuarantined && $0.status.isOpen }.map(\.id))
+        for (entryID, metrics) in metricsBatch where openIDs.contains(entryID) {
+            updateTickSlot(entryID: entryID, metrics: metrics)
         }
     }
 
-    /// Reconciles open non-quarantined entries strictly matching `candlesTimeframe` against closed candles
-    /// (run on foreground resume and after every scan).
+    /// Reconciles open non-quarantined entries strictly matching `candlesTimeframe` against authoritative
+    /// closed candles (`livePrice: nil` so unclosed/fallback prices never stamp `"live_tick_*"` outcomes),
+    /// then refreshes display-only `JournalLiveTickSlot` metrics from genuinely fresh `livePrices`.
     public func reconcileClosedCandles(
         candlesBySymbol: [String: [Candle]],
         candlesTimeframe: Timeframe,
         livePrices: [String: Double],
         now: TimeInterval = Date().timeIntervalSince1970
     ) async {
-        let openEntries = allEntries
-            .map { liveEntryShadowById[$0.id] ?? $0 }
-            .filter { !$0.isLookaheadQuarantined && $0.status.isOpen && $0.timeframe == candlesTimeframe }
+        let openEntries = allEntries.filter {
+            !$0.isLookaheadQuarantined && $0.status.isOpen && $0.timeframe == candlesTimeframe
+        }
         guard !openEntries.isEmpty else { return }
 
         let reconciled: [TrackedJournalTrade] = await Task.detached(priority: .utility) {
             var changed: [TrackedJournalTrade] = []
             for entry in openEntries {
                 let bars = candlesBySymbol[entry.symbol] ?? []
-                let liveP = livePrices[entry.symbol]
                 let next = SignalJournalEngine.reconcile(
                     entry: entry,
                     againstClosedCandles: bars,
-                    livePrice: liveP,
+                    livePrice: nil,
                     now: now
                 )
                 if next != entry {
@@ -660,24 +631,33 @@ public final class SignalJournalCoordinator {
             return changed
         }.value
 
-        guard !reconciled.isEmpty else { return }
-        let currentById = Dictionary(allEntries.map { ($0.id, liveEntryShadowById[$0.id] ?? $0) }, uniquingKeysWith: { first, _ in first })
-        let safeUpdates = reconciled.filter { candidate in
-            guard let current = currentById[candidate.id] else { return false }
-            return Self.canApplyUpdate(current: current, candidate: candidate)
-        }
-        guard !safeUpdates.isEmpty else { return }
-
-        let violations = store.upsertTrackedJournalEntries(safeUpdates)
-        recordTimestampViolations(violations)
-        for trade in safeUpdates where trade.section == .trapAlerts && trade.status == .loss {
-            if let tk = trade.trapKey {
-                store.invalidateTrapLog(trapKey: tk, at: trade.closedAt ?? now)
+        if !reconciled.isEmpty {
+            let currentById = Dictionary(allEntries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let safeUpdates = reconciled.filter { candidate in
+                guard let current = currentById[candidate.id] else { return false }
+                return Self.canApplyUpdate(current: current, candidate: candidate)
+            }
+            if !safeUpdates.isEmpty {
+                let violations = store.upsertTrackedJournalEntries(safeUpdates)
+                recordTimestampViolations(violations)
+                for trade in safeUpdates where trade.section == .trapAlerts && trade.status == .loss {
+                    if let tk = trade.trapKey {
+                        store.invalidateTrapLog(trapKey: tk, at: trade.closedAt ?? now)
+                    }
+                }
+                store.pruneClosedJournalEntries(keepingNewest: Self.maxClosedHistoryCount)
+                loadFromStore()
+                onStatsChanged?()
             }
         }
-        store.pruneClosedJournalEntries(keepingNewest: Self.maxClosedHistoryCount)
-        loadFromStore()
-        onStatsChanged?()
+
+        // Refresh display-only live tick slots for entries that remain open after closed-candle reconciliation
+        for entry in allEntries where !entry.isLookaheadQuarantined && entry.status.isOpen && entry.timeframe == candlesTimeframe {
+            if let liveP = livePrices[entry.symbol], liveP.isFinite, liveP > 0 {
+                let metrics = Self.computeDisplayLiveMetrics(for: entry, livePrice: liveP)
+                updateTickSlot(entryID: entry.id, metrics: metrics)
+            }
+        }
     }
 
     // MARK: - Private Helpers
@@ -727,42 +707,6 @@ public final class SignalJournalCoordinator {
         let sorted = entries.sorted { $0.createdAt > $1.createdAt }
         self.allEntries = sorted
         self.journalMutationVersion &+= 1
-        let openIDs = Set(sorted.filter(\.status.isOpen).map(\.id))
-        liveEntryShadowById = liveEntryShadowById.filter { openIDs.contains($0.key) }
-        for entry in sorted where entry.status.isOpen {
-            if let shadow = liveEntryShadowById[entry.id],
-               shadow.status == entry.status,
-               shadow.lastEvaluatedAt >= entry.lastEvaluatedAt {
-                var merged = entry
-                let mergedMfeR: Double? = switch (entry.forensics?.mfeR, shadow.forensics?.mfeR) {
-                case let (a?, b?): max(a, b)
-                case let (a?, nil): a
-                case let (nil, b?): b
-                case (nil, nil): nil
-                }
-                let mergedMaeR: Double? = switch (entry.forensics?.maeR, shadow.forensics?.maeR) {
-                case let (a?, b?): min(a, b)
-                case let (a?, nil): a
-                case let (nil, b?): b
-                case (nil, nil): nil
-                }
-                if mergedMfeR != nil || mergedMaeR != nil {
-                    var forensics = merged.resolvedForensicsPayload()
-                    forensics.mfeR = mergedMfeR
-                    forensics.maeR = mergedMaeR
-                    merged.forensics = forensics
-                }
-                if entry.currentPrice == lastPersistedPriceByEntryID[entry.id] {
-                    merged.currentPrice = shadow.currentPrice
-                    merged.livePnLPercent = shadow.livePnLPercent
-                    merged.liveRMultiple = shadow.liveRMultiple
-                    merged.lastEvaluatedAt = max(entry.lastEvaluatedAt, shadow.lastEvaluatedAt)
-                }
-                liveEntryShadowById[entry.id] = merged
-            } else {
-                liveEntryShadowById[entry.id] = entry
-            }
-        }
 
         var grouped: [JournalSection: [TrackedJournalTrade]] = [
             .strongSignals: [],
@@ -776,22 +720,27 @@ public final class SignalJournalCoordinator {
         for item in sorted {
             grouped[item.section, default: []].append(item)
             activeIDs.insert(item.id)
-            lastPersistedPriceByEntryID[item.id] = item.currentPrice
             if !item.isLookaheadQuarantined {
                 let canonicalKey = item.effectiveCanonicalKey
                 if canonicalStatusMap[canonicalKey] == nil {
                     canonicalStatusMap[canonicalKey] = item.status
                 }
             }
-            let displayItem = (item.status.isOpen ? liveEntryShadowById[item.id] : nil) ?? item
-            updateTickSlot(
-                entryID: item.id,
-                metrics: JournalLiveTickMetrics(
-                    price: displayItem.currentPrice,
-                    pnlPercent: displayItem.livePnLPercent,
-                    rMultiple: displayItem.liveRMultiple
-                )
+            let closedMetrics = JournalLiveTickMetrics(
+                price: item.currentPrice,
+                pnlPercent: item.livePnLPercent,
+                rMultiple: item.liveRMultiple
             )
+            // Keep fresher display-only live tick metrics on open trades if persisted closed price did not advance
+            let previousPersisted = lastPersistedPriceByEntryID[item.id]
+            lastPersistedPriceByEntryID[item.id] = item.currentPrice
+            if item.status.isOpen,
+               previousPersisted == item.currentPrice,
+               let existingLive = latestTicksCache[item.id] {
+                updateTickSlot(entryID: item.id, metrics: existingLive)
+            } else {
+                updateTickSlot(entryID: item.id, metrics: closedMetrics)
+            }
         }
         if latestTicksCache.count > activeIDs.count {
             latestTicksCache = latestTicksCache.filter { activeIDs.contains($0.key) }

@@ -227,15 +227,32 @@ public enum WinRateBreakdown {
         )
 
         // 3. Trap Alerts (trap outcome records + unique level-less TrapEvaluationHelper outcomes)
-        let trapResolved = eligibleByLegacy.filter {
-            $0.category == .trapAlert &&
-            filter.isCountedInWinRateDenominator($0.status)
+        let allTrapRecords = eligibleByLegacy.filter { $0.category == .trapAlert }
+        let trapResolved = allTrapRecords.filter { filter.isCountedInWinRateDenominator($0.status) }
+
+        var existingTrapKeys = Set<String>()
+        for rec in allTrapRecords {
+            existingTrapKeys.insert(rec.signalId)
+            if let ck = rec.canonicalKey, !ck.isEmpty {
+                existingTrapKeys.insert(ck)
+            }
+            if let computedCK = CanonicalSignalKey.make(for: rec), !computedCK.isEmpty {
+                existingTrapKeys.insert(computedCK)
+            }
+            if let tk = rec.trapKey, !tk.isEmpty {
+                existingTrapKeys.insert(tk)
+            }
         }
-        let existingTrapIds = Set(trapResolved.map(\.signalId))
+
         let levelTrapWins = trapResolved.filter { filter.isCountedWin($0.status) }.count
         let levelTrapLosses = trapResolved.count - levelTrapWins
 
-        let additionalTraps = trapOutcomes.filter { !existingTrapIds.contains($0.id) && ($0.outcome == .respected || $0.outcome == .invalidated) }
+        // Deduplicate trapOutcomes by id (keeping latest resolved status) before excluding already-tracked traps
+        var latestTrapById: [String: TrapOutcomeSummaryItem] = [:]
+        for item in trapOutcomes where item.outcome == .respected || item.outcome == .invalidated {
+            latestTrapById[item.id] = item
+        }
+        let additionalTraps = latestTrapById.values.filter { !existingTrapKeys.contains($0.id) }
         let trapWorked = additionalTraps.filter { $0.outcome == .respected }.count
         let trapFailed = additionalTraps.filter { $0.outcome == .invalidated }.count
 
@@ -385,13 +402,18 @@ public enum WinRateBreakdown {
     }
 
     /// Crypto-Only Order Flow Edge Delta directly over automatic `TrackedJournalTrade` entries.
+    /// Defaults to `.strongSignals` and closed-candle resolutions (`includeLiveTicks == false`) so
+    /// unclosed live ticks and weak/trap noise never contaminate Crypto Order Flow edge metrics.
     public static func cryptoOrderFlowEdgeDelta(
-        entries: [TrackedJournalTrade]
+        entries: [TrackedJournalTrade],
+        includeLiveTicks: Bool = false
     ) -> CryptoOrderFlowEdgeDelta {
-        let cryptoCounted = entries.filter {
-            !$0.isLookaheadQuarantined &&
-            $0.assetClass == .crypto &&
-            ($0.status.isCountedWin || $0.status.isCountedLoss)
+        let cryptoCounted = entries.filter { entry in
+            !entry.isLookaheadQuarantined &&
+            entry.assetClass == .crypto &&
+            entry.section == .strongSignals &&
+            (includeLiveTicks || !entry.isLiveTickDrivenResolution) &&
+            (entry.status.isCountedWin || entry.status.isCountedLoss)
         }
         let aligned = cryptoCounted.filter { $0.orderFlowStatus == OrderFlowAlignment.aligned.rawValue }
         let conflicting = cryptoCounted.filter { $0.orderFlowStatus == OrderFlowAlignment.conflicting.rawValue }

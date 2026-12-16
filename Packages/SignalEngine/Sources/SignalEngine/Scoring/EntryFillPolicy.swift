@@ -18,10 +18,10 @@ public enum EntryFillDecision: Sendable, Equatable {
 /// **Hard Invariants:**
 /// - `plannedRisk = abs(entryPrice - stopLoss)` is fixed at setup creation; `1R` NEVER shrinks to `abs(fillPrice - stopLoss)`.
 /// - `adverseTolerance = 0.10 * plannedRisk`.
-/// - **LONG:** valid fill only if `max(entryLow - adverseTolerance, stopLoss + .ulpOfOne) <= price <= entryHigh`.
+/// - **LONG:** valid fill only if `max(entryLow - adverseTolerance, stopLoss.nextUp) <= price <= entryHigh`.
 ///   If `price < adverseFloor` (or `bar.open < adverseFloor`), returns `.invalidatedPreEntry`.
 ///   If `price > entryHigh`, returns `.pending`.
-/// - **SHORT:** valid fill only if `entryLow <= price <= min(entryHigh + adverseTolerance, stopLoss - .ulpOfOne)`.
+/// - **SHORT:** valid fill only if `entryLow <= price <= min(entryHigh + adverseTolerance, stopLoss.nextDown)`.
 ///   If `price > adverseCeiling` (or `bar.open > adverseCeiling`), returns `.invalidatedPreEntry`.
 ///   If `price < entryLow`, returns `.pending`.
 public enum EntryFillPolicy: Sendable {
@@ -70,6 +70,8 @@ public enum EntryFillPolicy: Sendable {
         stopLoss: Double
     ) -> EntryFillDecision {
         guard price.isFinite, price > 0,
+              entryZoneLow.isFinite, entryZoneLow > 0,
+              entryZoneHigh.isFinite, entryZoneHigh > 0,
               entryPrice.isFinite, entryPrice > 0,
               stopLoss.isFinite, stopLoss > 0
         else { return .invalidatedPreEntry }
@@ -81,7 +83,8 @@ public enum EntryFillPolicy: Sendable {
 
         switch direction {
         case .long:
-            let adverseFloor = max(orderedLow - adverseTolerance, stopLoss + .ulpOfOne)
+            guard orderedHigh > stopLoss else { return .invalidatedPreEntry }
+            let adverseFloor = max(orderedLow - adverseTolerance, stopLoss.nextUp)
             if price < adverseFloor || price <= stopLoss {
                 return .invalidatedPreEntry
             }
@@ -92,7 +95,8 @@ public enum EntryFillPolicy: Sendable {
             return .pending
 
         case .short:
-            let adverseCeiling = min(orderedHigh + adverseTolerance, stopLoss - .ulpOfOne)
+            guard orderedLow < stopLoss else { return .invalidatedPreEntry }
+            let adverseCeiling = min(orderedHigh + adverseTolerance, stopLoss.nextDown)
             if price > adverseCeiling || price >= stopLoss {
                 return .invalidatedPreEntry
             }
@@ -117,7 +121,9 @@ public enum EntryFillPolicy: Sendable {
         stopLoss: Double
     ) -> EntryFillDecision {
         guard bar.open.isFinite, bar.high.isFinite, bar.low.isFinite, bar.close.isFinite,
-              bar.open > 0, bar.high >= bar.low,
+              bar.open > 0, bar.low > 0, bar.high >= bar.low,
+              entryZoneLow.isFinite, entryZoneLow > 0,
+              entryZoneHigh.isFinite, entryZoneHigh > 0,
               entryPrice.isFinite, entryPrice > 0,
               stopLoss.isFinite, stopLoss > 0
         else { return .invalidatedPreEntry }
@@ -129,7 +135,8 @@ public enum EntryFillPolicy: Sendable {
 
         switch direction {
         case .long:
-            let adverseFloor = max(orderedLow - adverseTolerance, stopLoss + .ulpOfOne)
+            guard orderedHigh > stopLoss else { return .invalidatedPreEntry }
+            let adverseFloor = max(orderedLow - adverseTolerance, stopLoss.nextUp)
             if bar.open < adverseFloor || bar.open <= stopLoss {
                 return .invalidatedPreEntry
             }
@@ -137,16 +144,17 @@ public enum EntryFillPolicy: Sendable {
                 let slip = signedSlippageR(fillPrice: bar.open, entryPrice: entryPrice, stopLoss: stopLoss, direction: .long)
                 return .fill(price: bar.open, slippageR: slip)
             }
-            // Bar opened on TP side (`bar.open > orderedHigh`): check pullback into entry band
+            // Bar opened on TP side (`bar.open > orderedHigh`): causal pullback crosses band at orderedHigh
             if bar.low <= orderedHigh {
-                let clampedFill = min(orderedHigh, max(max(bar.low, orderedLow), entryPrice))
-                let slip = signedSlippageR(fillPrice: clampedFill, entryPrice: entryPrice, stopLoss: stopLoss, direction: .long)
-                return .fill(price: clampedFill, slippageR: slip)
+                let fillPrice = orderedHigh
+                let slip = signedSlippageR(fillPrice: fillPrice, entryPrice: entryPrice, stopLoss: stopLoss, direction: .long)
+                return .fill(price: fillPrice, slippageR: slip)
             }
             return .pending
 
         case .short:
-            let adverseCeiling = min(orderedHigh + adverseTolerance, stopLoss - .ulpOfOne)
+            guard orderedLow < stopLoss else { return .invalidatedPreEntry }
+            let adverseCeiling = min(orderedHigh + adverseTolerance, stopLoss.nextDown)
             if bar.open > adverseCeiling || bar.open >= stopLoss {
                 return .invalidatedPreEntry
             }
@@ -154,11 +162,11 @@ public enum EntryFillPolicy: Sendable {
                 let slip = signedSlippageR(fillPrice: bar.open, entryPrice: entryPrice, stopLoss: stopLoss, direction: .short)
                 return .fill(price: bar.open, slippageR: slip)
             }
-            // Bar opened on TP side (`bar.open < orderedLow`): check rally back into entry band
+            // Bar opened on TP side (`bar.open < orderedLow`): causal rally crosses band at orderedLow
             if bar.high >= orderedLow {
-                let clampedFill = max(orderedLow, min(min(bar.high, orderedHigh), entryPrice))
-                let slip = signedSlippageR(fillPrice: clampedFill, entryPrice: entryPrice, stopLoss: stopLoss, direction: .short)
-                return .fill(price: clampedFill, slippageR: slip)
+                let fillPrice = orderedLow
+                let slip = signedSlippageR(fillPrice: fillPrice, entryPrice: entryPrice, stopLoss: stopLoss, direction: .short)
+                return .fill(price: fillPrice, slippageR: slip)
             }
             return .pending
 

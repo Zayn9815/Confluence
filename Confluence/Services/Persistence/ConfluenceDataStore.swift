@@ -3,7 +3,7 @@ import SwiftData
 import SignalEngine
 
 /// v1.0 persisted signal model — kept top-level and structurally unchanged so existing
-/// sideloaded iPhones migrate automatically to v1.1's additive tables with zero data loss.
+/// sideloaded iPhones migrate automatically to additive columns/tables with zero data loss.
 @Model
 public final class PersistedSignalRecord {
     @Attribute(.unique) public var fingerprint: String
@@ -16,6 +16,7 @@ public final class PersistedSignalRecord {
     public var activeStrategyProfileKey: String = ""
     public var enabledStrategyIDsCSV: String = ""
     public var orderFlowStatus: String = "off"
+    public var isDismissedFromFeed: Bool = false
 
     public init(
         fingerprint: String,
@@ -27,7 +28,8 @@ public final class PersistedSignalRecord {
         outcomeJSON: Data? = nil,
         activeStrategyProfileKey: String = "",
         enabledStrategyIDsCSV: String = "",
-        orderFlowStatus: String = "off"
+        orderFlowStatus: String = "off",
+        isDismissedFromFeed: Bool = false
     ) {
         self.fingerprint = fingerprint
         self.symbol = symbol
@@ -39,6 +41,7 @@ public final class PersistedSignalRecord {
         self.activeStrategyProfileKey = activeStrategyProfileKey
         self.enabledStrategyIDsCSV = enabledStrategyIDsCSV
         self.orderFlowStatus = orderFlowStatus
+        self.isDismissedFromFeed = isDismissedFromFeed
     }
 }
 
@@ -167,10 +170,10 @@ public final class ConfluenceDataStore {
         }
     }
 
-    // MARK: - Signals, Permanent Signal Deletion & Decoupled Outcomes
+    // MARK: - Signals, Soft-Dismiss Feed Removal & Decoupled Outcomes
 
     @discardableResult
-    public func upsertSignal(_ signal: TradeSignal) -> TradeSignal {
+    public func upsertSignal(_ signal: TradeSignal, unDismiss: Bool = false) -> TradeSignal {
         let fp = signal.fingerprint
         let descriptor = FetchDescriptor<PersistedSignalRecord>(
             predicate: #Predicate { $0.fingerprint == fp }
@@ -194,6 +197,10 @@ public final class ConfluenceDataStore {
             existing.activeStrategyProfileKey = signalToPersist.activeStrategyProfileKey
             existing.enabledStrategyIDsCSV = stratCSV
             existing.orderFlowStatus = signalToPersist.orderFlowStatus
+            if unDismiss {
+                existing.isDismissedFromFeed = false
+            }
+            // Otherwise preserve existing.isDismissedFromFeed so re-scans never resurrect dismissed cards.
         } else {
             signalToPersist = signal
             guard let encoded = try? JSONEncoder().encode(signalToPersist) else { return signalToPersist }
@@ -206,7 +213,8 @@ public final class ConfluenceDataStore {
                 signalJSON: encoded,
                 activeStrategyProfileKey: signalToPersist.activeStrategyProfileKey,
                 enabledStrategyIDsCSV: stratCSV,
-                orderFlowStatus: signalToPersist.orderFlowStatus
+                orderFlowStatus: signalToPersist.orderFlowStatus,
+                isDismissedFromFeed: false
             )
             context.insert(record)
         }
@@ -225,7 +233,7 @@ public final class ConfluenceDataStore {
         let fp = outcome.signalId
         guard let encoded = try? JSONEncoder().encode(outcome) else { return }
 
-        // Persist into decoupled PersistedOutcomeRecord (survives signal card deletion!)
+        // Persist into decoupled PersistedOutcomeRecord (survives signal card dismissal!)
         let outcomeDesc = FetchDescriptor<PersistedOutcomeRecord>(
             predicate: #Predicate { $0.signalId == fp }
         )
@@ -267,46 +275,83 @@ public final class ConfluenceDataStore {
         try? context.save()
     }
 
-    /// Permanently deletes a single signal card from the feed WITHOUT removing Calibration Stats or Trade Ledger entries.
-    public func deleteSignal(fingerprint: String) {
+    /// Soft-dismisses a single signal card from the feed while retaining its SwiftData row so
+    /// `PassiveOutcomeEvaluator`, `TradeLedgerEntry`, replay caches, and backups continue resolving it.
+    public func dismissSignal(fingerprint: String) {
         let desc = FetchDescriptor<PersistedSignalRecord>(
             predicate: #Predicate { $0.fingerprint == fingerprint }
         )
-        if let rows = try? context.fetch(desc) {
-            for r in rows { context.delete(r) }
+        if let rows = try? context.fetch(desc), !rows.isEmpty {
+            for r in rows { r.isDismissedFromFeed = true }
             try? context.save()
         }
     }
 
-    /// Permanently deletes a selected set of signal cards WITHOUT removing Calibration Stats or Trade Ledger entries.
-    public func deleteSignals(fingerprints: Set<String>) {
+    /// Soft-dismisses a set of signal cards from the feed without freezing unresolved SwiftData outcomes.
+    public func dismissSignals(fingerprints: Set<String>) {
         guard !fingerprints.isEmpty else { return }
         if let rows = try? context.fetch(FetchDescriptor<PersistedSignalRecord>()) {
-            for r in rows where fingerprints.contains(r.fingerprint) {
-                context.delete(r)
+            var changed = false
+            for r in rows where fingerprints.contains(r.fingerprint) && !r.isDismissedFromFeed {
+                r.isDismissedFromFeed = true
+                changed = true
             }
-            try? context.save()
+            if changed {
+                try? context.save()
+            }
         }
     }
 
-    /// Permanently deletes all signal cards in a specific tab category WITHOUT removing Calibration Stats.
-    public func deleteSignals(category: SignalCategory) {
+    /// Soft-dismisses all signal cards in a specific tab category without freezing unresolved SwiftData outcomes.
+    public func dismissSignals(category: SignalCategory) {
         let raw = category.rawValue
         let desc = FetchDescriptor<PersistedSignalRecord>(
             predicate: #Predicate { $0.categoryRaw == raw }
         )
-        if let rows = try? context.fetch(desc) {
-            for r in rows { context.delete(r) }
+        if let rows = try? context.fetch(desc), !rows.isEmpty {
+            for r in rows { r.isDismissedFromFeed = true }
             try? context.save()
         }
     }
 
-    /// Permanently clears all signal cards from the Signals feed WITHOUT removing Calibration Stats or Trade Ledger entries.
-    public func deleteAllSignals() {
-        if let rows = try? context.fetch(FetchDescriptor<PersistedSignalRecord>()) {
-            for r in rows { context.delete(r) }
+    /// Soft-dismisses all signal cards from the Signals feed without freezing unresolved SwiftData outcomes.
+    public func dismissAllSignals() {
+        let desc = FetchDescriptor<PersistedSignalRecord>(
+            predicate: #Predicate { $0.isDismissedFromFeed == false }
+        )
+        if let rows = try? context.fetch(desc), !rows.isEmpty {
+            for r in rows { r.isDismissedFromFeed = true }
             try? context.save()
         }
+    }
+
+    /// Returns all currently dismissed signal fingerprints (used on startup to avoid re-alerting dismissed cards).
+    public func fetchDismissedSignalFingerprints() -> Set<String> {
+        let desc = FetchDescriptor<PersistedSignalRecord>(
+            predicate: #Predicate { $0.isDismissedFromFeed == true }
+        )
+        let rows = (try? context.fetch(desc)) ?? []
+        return Set(rows.map(\.fingerprint))
+    }
+
+    /// Soft-dismisses a single signal card from the feed WITHOUT deleting unresolved SwiftData rows or Calibration Stats.
+    public func deleteSignal(fingerprint: String) {
+        dismissSignal(fingerprint: fingerprint)
+    }
+
+    /// Soft-dismisses a selected set of signal cards WITHOUT deleting unresolved SwiftData rows or Calibration Stats.
+    public func deleteSignals(fingerprints: Set<String>) {
+        dismissSignals(fingerprints: fingerprints)
+    }
+
+    /// Soft-dismisses all signal cards in a specific tab category WITHOUT deleting unresolved SwiftData rows.
+    public func deleteSignals(category: SignalCategory) {
+        dismissSignals(category: category)
+    }
+
+    /// Soft-dismisses all signal cards from the Signals feed WITHOUT deleting unresolved SwiftData rows.
+    public func deleteAllSignals() {
+        dismissAllSignals()
     }
 
     private func upsertTradeLedgerEntry(from signal: TradeSignal, levels: TradeLevels) {
@@ -394,19 +439,33 @@ public final class ConfluenceDataStore {
         try? context.save()
     }
 
-    public func fetchSignals(limit: Int = 200) -> [TradeSignal] {
-        var descriptor = FetchDescriptor<PersistedSignalRecord>(
-            sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-        )
-        descriptor.fetchLimit = limit
+    public func fetchSignals(limit: Int = 250, includeDismissed: Bool = false) -> [TradeSignal] {
+        var descriptor: FetchDescriptor<PersistedSignalRecord>
+        if includeDismissed {
+            descriptor = FetchDescriptor<PersistedSignalRecord>(
+                sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+            )
+        } else {
+            descriptor = FetchDescriptor<PersistedSignalRecord>(
+                predicate: #Predicate { $0.isDismissedFromFeed == false },
+                sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+            )
+        }
+        if limit > 0 {
+            descriptor.fetchLimit = limit
+        }
         guard let rows = try? context.fetch(descriptor) else { return [] }
         return rows.compactMap { try? JSONDecoder().decode(TradeSignal.self, from: $0.signalJSON) }
+    }
+
+    public func fetchAllSignals(includeDismissed: Bool = true) -> [TradeSignal] {
+        fetchSignals(limit: 0, includeDismissed: includeDismissed)
     }
 
     public func fetchOutcomeRecords() -> [SignalOutcomeRecord] {
         var bySignalId: [String: SignalOutcomeRecord] = [:]
 
-        // Primary decoupled source (survives signal card deletion)
+        // Primary decoupled source (survives signal card dismissal)
         let outcomeDesc = FetchDescriptor<PersistedOutcomeRecord>(
             sortBy: [SortDescriptor(\.resolvedAt, order: .reverse)]
         )
@@ -441,13 +500,15 @@ public final class ConfluenceDataStore {
         var descriptor = FetchDescriptor<TradeLedgerEntry>(
             sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
         )
-        descriptor.fetchLimit = limit
+        if limit > 0 {
+            descriptor.fetchLimit = limit
+        }
         guard let rows = try? context.fetch(descriptor) else { return [] }
         return rows.map { $0.toSnapshot() }
     }
 
     public func recentDeduplicationHistory() -> [(fingerprint: String, symbol: String, direction: TradeDirection, epochSeconds: TimeInterval)] {
-        fetchSignals(limit: 100).map { sig in
+        fetchSignals(limit: 100, includeDismissed: true).map { sig in
             (sig.fingerprint, sig.symbol, sig.direction, sig.generatedAtEpochSeconds)
         }
     }
@@ -712,9 +773,96 @@ public final class ConfluenceDataStore {
         var desc = FetchDescriptor<TrapLogEntry>(
             sortBy: [SortDescriptor(\.triggeredAt, order: .reverse)]
         )
-        desc.fetchLimit = limit
+        if limit > 0 {
+            desc.fetchLimit = limit
+        }
         guard let rows = try? context.fetch(desc) else { return [] }
         return rows.map { $0.toSnapshot() }
+    }
+
+    private static func trapStateRank(_ raw: String) -> Int {
+        switch TrapLifecycleState(rawValue: raw) {
+        case .trigger: return 0
+        case .active: return 1
+        case .returned: return 2
+        case .invalid: return 3
+        case nil: return 0
+        }
+    }
+
+    private static func trapOutcomeRank(_ raw: String) -> Int {
+        switch TrapRespectOutcome(rawValue: raw) {
+        case .pending: return 0
+        case .respected: return 2
+        case .invalidated: return 3
+        case nil: return 0
+        }
+    }
+
+    /// Inserts or monotonically updates a `TrapLogEntry` from a v3 backup archive snapshot.
+    /// In `mergeMode`, never downgrades `.invalidated` -> `.respected`/`.pending` or regresses lifecycle state.
+    @discardableResult
+    public func upsertTrapLogSnapshot(_ snapshot: TrapLogSnapshot, mergeMode: Bool = false) -> Bool {
+        let key = snapshot.trapKey
+        let desc = FetchDescriptor<TrapLogEntry>(
+            predicate: #Predicate { $0.trapKey == key }
+        )
+        if let existing = try? context.fetch(desc).first {
+            if mergeMode {
+                let localOutRank = Self.trapOutcomeRank(existing.postTrapOutcomeRaw)
+                let candOutRank = Self.trapOutcomeRank(snapshot.postTrapOutcome.rawValue)
+                let localStateRank = Self.trapStateRank(existing.currentStateRaw)
+                let candStateRank = Self.trapStateRank(snapshot.currentState.rawValue)
+                if candOutRank < localOutRank || candStateRank < localStateRank {
+                    return false
+                }
+                if candOutRank > localOutRank {
+                    existing.postTrapOutcomeRaw = snapshot.postTrapOutcome.rawValue
+                }
+                if candStateRank > localStateRank {
+                    existing.currentStateRaw = snapshot.currentState.rawValue
+                }
+                if existing.activatedAt == nil { existing.activatedAt = snapshot.activatedAt }
+                if existing.returnedAt == nil { existing.returnedAt = snapshot.returnedAt }
+                if existing.invalidatedAt == nil { existing.invalidatedAt = snapshot.invalidatedAt }
+                try? context.save()
+                return true
+            }
+            existing.symbol = snapshot.symbol
+            existing.timeframeRaw = snapshot.timeframe.rawValue
+            existing.directionRaw = snapshot.direction.rawValue
+            existing.triggerKindRaw = snapshot.triggerKind.rawValue
+            existing.priceLevel = snapshot.priceLevel
+            existing.positioningContext = snapshot.positioningContext
+            existing.triggeredAt = snapshot.triggeredAt
+            existing.activatedAt = snapshot.activatedAt
+            existing.returnedAt = snapshot.returnedAt
+            existing.invalidatedAt = snapshot.invalidatedAt
+            existing.currentStateRaw = snapshot.currentState.rawValue
+            existing.postTrapOutcomeRaw = snapshot.postTrapOutcome.rawValue
+            existing.isBackfilled = snapshot.isBackfilled
+            try? context.save()
+            return true
+        }
+        let row = TrapLogEntry(
+            trapKey: snapshot.trapKey,
+            symbol: snapshot.symbol,
+            timeframeRaw: snapshot.timeframe.rawValue,
+            directionRaw: snapshot.direction.rawValue,
+            triggerKindRaw: snapshot.triggerKind.rawValue,
+            priceLevel: snapshot.priceLevel,
+            positioningContext: snapshot.positioningContext,
+            triggeredAt: snapshot.triggeredAt,
+            activatedAt: snapshot.activatedAt,
+            returnedAt: snapshot.returnedAt,
+            invalidatedAt: snapshot.invalidatedAt,
+            currentStateRaw: snapshot.currentState.rawValue,
+            postTrapOutcomeRaw: snapshot.postTrapOutcome.rawValue,
+            isBackfilled: snapshot.isBackfilled
+        )
+        context.insert(row)
+        try? context.save()
+        return true
     }
 
     private func pruneTrapLogsIfNeeded() {
@@ -744,8 +892,8 @@ public final class ConfluenceDataStore {
         return try? JSONDecoder().decode(TradeSignal.self, from: row.signalJSON)
     }
 
-    public func fetchSignalsByFingerprint(limit: Int = 500) -> [String: TradeSignal] {
-        let all = fetchSignals(limit: limit)
+    public func fetchSignalsByFingerprint(limit: Int = 500, includeDismissed: Bool = true) -> [String: TradeSignal] {
+        let all = fetchSignals(limit: limit, includeDismissed: includeDismissed)
         var map: [String: TradeSignal] = [:]
         map.reserveCapacity(all.count)
         for s in all {
@@ -940,7 +1088,9 @@ public final class ConfluenceDataStore {
         var desc = FetchDescriptor<JournalEntry>(
             sortBy: [SortDescriptor(\.takenAt, order: .reverse)]
         )
-        desc.fetchLimit = limit
+        if limit > 0 {
+            desc.fetchLimit = limit
+        }
         guard let rows = try? context.fetch(desc) else { return [] }
         return rows.map { $0.toSnapshot() }
     }
@@ -971,6 +1121,40 @@ public final class ConfluenceDataStore {
     }
 
     // MARK: - Automatic 3-Section Signal Journal (v1.6 Purely Additive)
+
+    public static let quarantineMigrationDefaultsKey = "journal_migration_v2_quarantine_lookahead"
+
+    /// Idempotent lookahead-quarantine migration over persisted `TrackedSignalJournalEntry` rows.
+    /// Pass `force: true` (e.g. immediately after restoring a backup archive) to re-audit all rows
+    /// regardless of whether the one-time `UserDefaults` migration flag was already set.
+    @discardableResult
+    public func runLookaheadQuarantineMigrationIfNeeded(
+        force: Bool = false,
+        defaults: UserDefaults = .standard
+    ) -> Int {
+        if !force && defaults.bool(forKey: Self.quarantineMigrationDefaultsKey) {
+            return 0
+        }
+        let existing = loadTrackedJournalEntries()
+        var toQuarantine: [TrackedJournalTrade] = []
+        for var entry in existing where !entry.isLookaheadQuarantined {
+            if let reason = SignalJournalEngine.detectLookaheadQuarantineReason(entry) {
+                entry.isLookaheadQuarantined = true
+                entry.quarantineReason = reason
+                var forensics = entry.resolvedForensicsPayload()
+                forensics.quarantineReason = reason
+                entry.forensics = forensics
+                toQuarantine.append(entry)
+            }
+        }
+        if !toQuarantine.isEmpty {
+            _ = upsertTrackedJournalEntries(toQuarantine, allowQuarantinedWrite: true)
+        }
+        if !force {
+            defaults.set(true, forKey: Self.quarantineMigrationDefaultsKey)
+        }
+        return toQuarantine.count
+    }
 
     public func loadTrackedJournalEntries() -> [TrackedJournalTrade] {
         let desc = FetchDescriptor<TrackedSignalJournalEntry>(
@@ -1124,7 +1308,7 @@ public final class ConfluenceDataStore {
     }
 
     public func exportCalibrationJSON() -> URL? {
-        let signals = fetchSignals(limit: 500)
+        let signals = fetchAllSignals(includeDismissed: true)
         let outcomes = fetchOutcomeRecords()
         let summary = PassiveOutcomeEvaluator.summarize(records: outcomes, filter: .headlineFixed)
         let bundle = CalibrationExportBundle(

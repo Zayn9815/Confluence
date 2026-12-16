@@ -893,7 +893,15 @@ final class AdapterIntegrationTests: XCTestCase {
     @MainActor
     func testBackupArchiveMergeReplaceZeroSecretsAndCSVEscaping() throws {
         let store = ConfluenceDataStore(inMemory: true)
-        let settings = AppSettingsStore()
+        let sourceSuite = "test.adapter.backup.source.\(UUID().uuidString)"
+        let targetSuite = "test.adapter.backup.target.\(UUID().uuidString)"
+        let sourceDefaults = try XCTUnwrap(UserDefaults(suiteName: sourceSuite))
+        let targetDefaults = try XCTUnwrap(UserDefaults(suiteName: targetSuite))
+        defer {
+            sourceDefaults.removePersistentDomain(forName: sourceSuite)
+            targetDefaults.removePersistentDomain(forName: targetSuite)
+        }
+        let settings = AppSettingsStore(defaults: sourceDefaults)
         settings.payload.minimumConfidencePercent = 77.0
         settings.payload.use24HourTime = true
 
@@ -931,7 +939,8 @@ final class AdapterIntegrationTests: XCTestCase {
 
         // 3. Merge vs Replace restore
         let targetStore = ConfluenceDataStore(inMemory: true)
-        let targetSettings = AppSettingsStore()
+        let targetSettings = AppSettingsStore(defaults: targetDefaults)
+        XCTAssertEqual(targetSettings.payload.minimumConfidencePercent, 70.0, accuracy: 1e-6)
         targetStore.upsertJournalEntry(JournalEntrySnapshot(
             id: "j-existing-local", symbol: "BTC/USDT", marketClass: .crypto, timeframe: .h4,
             direction: .short, plannedEntry: 95_000, stopLoss: 96_000, tp1: 92_000
@@ -942,7 +951,8 @@ final class AdapterIntegrationTests: XCTestCase {
         )
         XCTAssertEqual(mergeSummary.journalImported, 1)
         XCTAssertEqual(targetStore.fetchJournalEntries().count, 2, "Merge mode must keep pre-existing local entries")
-        XCTAssertEqual(targetSettings.payload.minimumConfidencePercent, 77.0, accuracy: 1e-6)
+        XCTAssertFalse(mergeSummary.settingsRestored, "Merge mode must preserve local settings by default")
+        XCTAssertEqual(targetSettings.payload.minimumConfidencePercent, 70.0, accuracy: 1e-6)
 
         let replaceSummary = try BackupArchiveService.restoreArchive(
             from: archiveData, mode: .replace, settingsStore: targetSettings, dataStore: targetStore
@@ -950,6 +960,8 @@ final class AdapterIntegrationTests: XCTestCase {
         XCTAssertEqual(replaceSummary.journalImported, 1)
         XCTAssertEqual(targetStore.fetchJournalEntries().count, 1, "Replace mode must clear pre-existing local entries")
         XCTAssertEqual(targetStore.fetchJournalEntries().first?.id, "j-secret-test")
+        XCTAssertTrue(replaceSummary.settingsRestored, "Replace mode must restore archived settings")
+        XCTAssertEqual(targetSettings.payload.minimumConfidencePercent, 77.0, accuracy: 1e-6)
 
         // 4. RFC-4180 CSV escaping & redaction
         let csv = BackupArchiveService.buildJournalCSV(entries: [j1])

@@ -2,6 +2,192 @@ import Foundation
 import Observation
 import SignalEngine
 
+internal enum BybitParsedBookLevelChange: Sendable, Equatable {
+    case upsert(price: Double, quantity: Double)
+    case remove(price: Double)
+}
+
+internal enum BybitParsedWebSocketEvent: Sendable, Equatable {
+    case orderBook(
+        isSnapshot: Bool,
+        seq: Int64?,
+        bids: [BybitParsedBookLevelChange],
+        asks: [BybitParsedBookLevelChange]
+    )
+    case trades([OrderFlowTrade])
+    case liquidations([OrderFlowLiquidation])
+}
+
+internal enum BinanceParsedWebSocketEvent: Sendable, Equatable {
+    case depth(bids: [OrderBookLevel], asks: [OrderBookLevel])
+    case trade(OrderFlowTrade)
+    case liquidation(OrderFlowLiquidation)
+}
+
+internal enum LiveOrderFlowParser {
+    static func parseBybitMessage(
+        _ text: String,
+        priceDivisor: Double = 1.0,
+        nowEpochSeconds: TimeInterval = Date().timeIntervalSince1970
+    ) -> BybitParsedWebSocketEvent? {
+        guard let data = text.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let topic = root["topic"] as? String
+        else { return nil }
+
+        let safeDivisor = (priceDivisor.isFinite && priceDivisor > 0) ? priceDivisor : 1.0
+
+        if topic.hasPrefix("orderbook."), let payload = root["data"] as? [String: Any] {
+            let msgType = (root["type"] as? String)?.lowercased() ?? "delta"
+            let seq = (payload["seq"] as? Int64) ?? (payload["seq"] as? Int).map(Int64.init)
+            var bidChanges: [BybitParsedBookLevelChange] = []
+            if let bRows = payload["b"] as? [[Any]] {
+                bidChanges.reserveCapacity(bRows.count)
+                for row in bRows where row.count >= 2 {
+                    guard let rawPx = CryptoOrderFlowAdapter.parsePositiveDouble(row[0]) else { continue }
+                    let px = rawPx / safeDivisor
+                    guard px.isFinite, px > 0 else { continue }
+                    if let rawQty = CryptoOrderFlowAdapter.parsePositiveDouble(row[1]) {
+                        let qty = rawQty * safeDivisor
+                        if qty.isFinite && qty > 0 {
+                            bidChanges.append(.upsert(price: px, quantity: qty))
+                        }
+                    } else {
+                        bidChanges.append(.remove(price: px))
+                    }
+                }
+            }
+            var askChanges: [BybitParsedBookLevelChange] = []
+            if let aRows = payload["a"] as? [[Any]] {
+                askChanges.reserveCapacity(aRows.count)
+                for row in aRows where row.count >= 2 {
+                    guard let rawPx = CryptoOrderFlowAdapter.parsePositiveDouble(row[0]) else { continue }
+                    let px = rawPx / safeDivisor
+                    guard px.isFinite, px > 0 else { continue }
+                    if let rawQty = CryptoOrderFlowAdapter.parsePositiveDouble(row[1]) {
+                        let qty = rawQty * safeDivisor
+                        if qty.isFinite && qty > 0 {
+                            askChanges.append(.upsert(price: px, quantity: qty))
+                        }
+                    } else {
+                        askChanges.append(.remove(price: px))
+                    }
+                }
+            }
+            return .orderBook(
+                isSnapshot: msgType == "snapshot",
+                seq: seq,
+                bids: bidChanges,
+                asks: askChanges
+            )
+        }
+
+        if topic.hasPrefix("publicTrade."), let rows = root["data"] as? [[String: Any]] {
+            var trades: [OrderFlowTrade] = []
+            trades.reserveCapacity(rows.count)
+            for row in rows {
+                guard let rawPx = CryptoOrderFlowAdapter.parsePositiveDouble(row["p"]),
+                      let rawSz = CryptoOrderFlowAdapter.parsePositiveDouble(row["v"]),
+                      let side = (row["S"] as? String)?.lowercased()
+                else { continue }
+                let px = rawPx / safeDivisor
+                let sz = rawSz * safeDivisor
+                guard px.isFinite, px > 0, sz.isFinite, sz > 0 else { continue }
+                let tsMs = CryptoOrderFlowAdapter.parsePositiveDouble(row["T"]) ?? (nowEpochSeconds * 1_000.0)
+                trades.append(OrderFlowTrade(
+                    price: px,
+                    quantity: sz,
+                    isBuyerMaker: (side == "sell"),
+                    timestampEpochSeconds: tsMs / 1_000.0
+                ))
+            }
+            return .trades(trades)
+        }
+
+        if topic.hasPrefix("allLiquidation."), let rows = root["data"] as? [[String: Any]] {
+            var liqs: [OrderFlowLiquidation] = []
+            liqs.reserveCapacity(rows.count)
+            for row in rows {
+                guard let rawPx = CryptoOrderFlowAdapter.parsePositiveDouble(row["p"]),
+                      let rawSz = CryptoOrderFlowAdapter.parsePositiveDouble(row["v"]),
+                      let side = (row["S"] as? String)?.lowercased()
+                else { continue }
+                let px = rawPx / safeDivisor
+                let sz = rawSz * safeDivisor
+                guard px.isFinite, px > 0, sz.isFinite, sz > 0 else { continue }
+                let tsMs = CryptoOrderFlowAdapter.parsePositiveDouble(row["T"]) ?? (nowEpochSeconds * 1_000.0)
+                liqs.append(OrderFlowLiquidation(
+                    price: px,
+                    sizeInSameUnits: sz,
+                    isLongLiquidation: (side == "sell"),
+                    timestampEpochSeconds: tsMs / 1_000.0
+                ))
+            }
+            return .liquidations(liqs)
+        }
+
+        return nil
+    }
+
+    static func parseBinanceMessage(
+        _ text: String,
+        expectedSymbol: String,
+        priceDivisor: Double = 1.0,
+        nowEpochSeconds: TimeInterval = Date().timeIntervalSince1970
+    ) -> BinanceParsedWebSocketEvent? {
+        guard let data = text.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let stream = root["stream"] as? String,
+              let payload = root["data"] as? [String: Any]
+        else { return nil }
+
+        let safeDivisor = (priceDivisor.isFinite && priceDivisor > 0) ? priceDivisor : 1.0
+
+        if stream.contains("@depth") {
+            let bids = CryptoOrderFlowAdapter.parseStringTupleLevels(payload["b"] as? [[Any]], priceDivisor: safeDivisor)
+            let asks = CryptoOrderFlowAdapter.parseStringTupleLevels(payload["a"] as? [[Any]], priceDivisor: safeDivisor)
+            return .depth(bids: bids, asks: asks)
+        }
+
+        if stream.contains("@aggTrade") {
+            guard let rawPx = CryptoOrderFlowAdapter.parsePositiveDouble(payload["p"]),
+                  let rawQty = CryptoOrderFlowAdapter.parsePositiveDouble(payload["q"]),
+                  let isBuyerMaker = payload["m"] as? Bool
+            else { return nil }
+            let px = rawPx / safeDivisor
+            let qty = rawQty * safeDivisor
+            guard px.isFinite, px > 0, qty.isFinite, qty > 0 else { return nil }
+            let tsMs = CryptoOrderFlowAdapter.parsePositiveDouble(payload["T"]) ?? (nowEpochSeconds * 1_000.0)
+            return .trade(OrderFlowTrade(
+                price: px,
+                quantity: qty,
+                isBuyerMaker: isBuyerMaker,
+                timestampEpochSeconds: tsMs / 1_000.0
+            ))
+        }
+
+        if stream.contains("forceOrder"), let o = payload["o"] as? [String: Any] {
+            guard (o["s"] as? String)?.uppercased() == expectedSymbol.uppercased(),
+                  let rawPx = CryptoOrderFlowAdapter.parsePositiveDouble(o["p"]),
+                  let rawQty = CryptoOrderFlowAdapter.parsePositiveDouble(o["q"]),
+                  let side = (o["S"] as? String)?.uppercased()
+            else { return nil }
+            let px = rawPx / safeDivisor
+            let qty = rawQty * safeDivisor
+            guard px.isFinite, px > 0, qty.isFinite, qty > 0 else { return nil }
+            let tsMs = CryptoOrderFlowAdapter.parsePositiveDouble(o["T"]) ?? (nowEpochSeconds * 1_000.0)
+            return .liquidation(OrderFlowLiquidation(
+                price: px,
+                sizeInSameUnits: qty,
+                isLongLiquidation: (side == "SELL"),
+                timestampEpochSeconds: tsMs / 1_000.0
+            ))
+        }
+
+        return nil
+    }
+}
+
 private struct OrderFlowFocusConfig: Sendable, Equatable {
     var isEnabled: Bool
     var assetClass: MarketClass
@@ -320,7 +506,7 @@ private actor OrderFlowStreamProcessor {
                 case .data(let d): text = String(data: d, encoding: .utf8) ?? ""
                 @unknown default: continue
                 }
-                let result = handleBybitMessage(text)
+                let result = handleBybitMessage(text, priceDivisor: venueSymbols.bybitLinearPriceDivisor)
                 if result.needsResync {
                     if let deep = await adapter.fetchDeepBook(symbol: symbol, assetClass: .crypto, venue: "Bybit") {
                         guard !Task.isCancelled, generation == myGen else { break }
@@ -390,7 +576,11 @@ private actor OrderFlowStreamProcessor {
                 case .data(let d): text = String(data: d, encoding: .utf8) ?? ""
                 @unknown default: continue
                 }
-                if handleBinanceMessage(text, expectedSymbol: venueSymbols.binanceFuturesSymbol) {
+                if handleBinanceMessage(
+                    text,
+                    expectedSymbol: venueSymbols.binanceFuturesSymbol,
+                    priceDivisor: venueSymbols.binanceFuturesPriceDivisor
+                ) {
                     receivedAny = true
                     if !markedStreaming {
                         markedStreaming = true
@@ -476,17 +666,15 @@ private actor OrderFlowStreamProcessor {
         }
     }
 
-    private func handleBybitMessage(_ text: String) -> (didUpdate: Bool, needsResync: Bool) {
-        guard let data = text.data(using: .utf8),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let topic = root["topic"] as? String
-        else { return (false, false) }
+    private func handleBybitMessage(_ text: String, priceDivisor: Double) -> (didUpdate: Bool, needsResync: Bool) {
+        guard let event = LiveOrderFlowParser.parseBybitMessage(text, priceDivisor: priceDivisor) else {
+            return (false, false)
+        }
 
-        if topic.hasPrefix("orderbook."), let payload = root["data"] as? [String: Any] {
-            let msgType = (root["type"] as? String)?.lowercased() ?? "delta"
-            let seq = (payload["seq"] as? Int64) ?? (payload["seq"] as? Int).map(Int64.init)
+        switch event {
+        case .orderBook(let isSnapshot, let seq, let bids, let asks):
             var needsResync = false
-            if msgType == "snapshot" {
+            if isSnapshot {
                 liveBids.removeAll(keepingCapacity: true)
                 liveAsks.removeAll(keepingCapacity: true)
                 bybitLastSeq = seq
@@ -498,103 +686,58 @@ private actor OrderFlowStreamProcessor {
                 bybitLastSeq = curr
             }
 
-            if let bRows = payload["b"] as? [[Any]] {
-                for row in bRows where row.count >= 2 {
-                    guard let px = CryptoOrderFlowAdapter.parsePositiveDouble(row[0]) else { continue }
-                    let qty = (row[1] as? String).flatMap(Double.init) ?? (row[1] as? Double) ?? 0
-                    if qty > 0 && qty.isFinite { liveBids[px] = qty } else { liveBids.removeValue(forKey: px) }
+            for change in bids {
+                switch change {
+                case .upsert(let px, let qty):
+                    liveBids[px] = qty
+                case .remove(let px):
+                    liveBids.removeValue(forKey: px)
                 }
             }
-            if let aRows = payload["a"] as? [[Any]] {
-                for row in aRows where row.count >= 2 {
-                    guard let px = CryptoOrderFlowAdapter.parsePositiveDouble(row[0]) else { continue }
-                    let qty = (row[1] as? String).flatMap(Double.init) ?? (row[1] as? Double) ?? 0
-                    if qty > 0 && qty.isFinite { liveAsks[px] = qty } else { liveAsks.removeValue(forKey: px) }
+            for change in asks {
+                switch change {
+                case .upsert(let px, let qty):
+                    liveAsks[px] = qty
+                case .remove(let px):
+                    liveAsks.removeValue(forKey: px)
                 }
             }
             return (true, needsResync)
-        }
 
-        if topic.hasPrefix("publicTrade."), let rows = root["data"] as? [[String: Any]] {
-            for row in rows {
-                guard let px = CryptoOrderFlowAdapter.parsePositiveDouble(row["p"]),
-                      let sz = CryptoOrderFlowAdapter.parsePositiveDouble(row["v"]),
-                      let side = (row["S"] as? String)?.lowercased()
-                else { continue }
-                let tsMs = CryptoOrderFlowAdapter.parsePositiveDouble(row["T"]) ?? (Date().timeIntervalSince1970 * 1000.0)
-                appendTrade(OrderFlowTrade(
-                    price: px,
-                    quantity: sz,
-                    isBuyerMaker: (side == "sell"),
-                    timestampEpochSeconds: tsMs / 1000.0
-                ))
+        case .trades(let trades):
+            for trade in trades {
+                appendTrade(trade)
+            }
+            return (true, false)
+
+        case .liquidations(let liqs):
+            for liq in liqs {
+                appendLiquidation(liq)
             }
             return (true, false)
         }
-
-        if topic.hasPrefix("allLiquidation."), let rows = root["data"] as? [[String: Any]] {
-            for row in rows {
-                guard let px = CryptoOrderFlowAdapter.parsePositiveDouble(row["p"]),
-                      let sz = CryptoOrderFlowAdapter.parsePositiveDouble(row["v"]),
-                      let side = (row["S"] as? String)?.lowercased()
-                else { continue }
-                let tsMs = CryptoOrderFlowAdapter.parsePositiveDouble(row["T"]) ?? (Date().timeIntervalSince1970 * 1000.0)
-                appendLiquidation(OrderFlowLiquidation(
-                    price: px,
-                    sizeInSameUnits: sz,
-                    isLongLiquidation: (side == "sell"),
-                    timestampEpochSeconds: tsMs / 1000.0
-                ))
-            }
-            return (true, false)
-        }
-
-        return (false, false)
     }
 
-    private func handleBinanceMessage(_ text: String, expectedSymbol: String) -> Bool {
-        guard let data = text.data(using: .utf8),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let stream = root["stream"] as? String,
-              let payload = root["data"] as? [String: Any]
-        else { return false }
+    private func handleBinanceMessage(_ text: String, expectedSymbol: String, priceDivisor: Double) -> Bool {
+        guard let event = LiveOrderFlowParser.parseBinanceMessage(
+            text,
+            expectedSymbol: expectedSymbol,
+            priceDivisor: priceDivisor
+        ) else {
+            return false
+        }
 
-        if stream.contains("@depth") {
-            let bids = CryptoOrderFlowAdapter.parseStringTupleLevels(payload["b"] as? [[Any]])
-            let asks = CryptoOrderFlowAdapter.parseStringTupleLevels(payload["a"] as? [[Any]])
+        switch event {
+        case .depth(let bids, let asks):
             mergeTopOfBook(bids: bids, asks: asks)
             return true
-        }
-        if stream.contains("@aggTrade") {
-            guard let px = CryptoOrderFlowAdapter.parsePositiveDouble(payload["p"]),
-                  let qty = CryptoOrderFlowAdapter.parsePositiveDouble(payload["q"]),
-                  let isBuyerMaker = payload["m"] as? Bool
-            else { return false }
-            let tsMs = CryptoOrderFlowAdapter.parsePositiveDouble(payload["T"]) ?? (Date().timeIntervalSince1970 * 1000.0)
-            appendTrade(OrderFlowTrade(
-                price: px,
-                quantity: qty,
-                isBuyerMaker: isBuyerMaker,
-                timestampEpochSeconds: tsMs / 1000.0
-            ))
+        case .trade(let trade):
+            appendTrade(trade)
+            return true
+        case .liquidation(let liq):
+            appendLiquidation(liq)
             return true
         }
-        if stream.contains("forceOrder"), let o = payload["o"] as? [String: Any] {
-            guard (o["s"] as? String)?.uppercased() == expectedSymbol.uppercased(),
-                  let px = CryptoOrderFlowAdapter.parsePositiveDouble(o["p"]),
-                  let qty = CryptoOrderFlowAdapter.parsePositiveDouble(o["q"]),
-                  let side = (o["S"] as? String)?.uppercased()
-            else { return false }
-            let tsMs = CryptoOrderFlowAdapter.parsePositiveDouble(o["T"]) ?? (Date().timeIntervalSince1970 * 1000.0)
-            appendLiquidation(OrderFlowLiquidation(
-                price: px,
-                sizeInSameUnits: qty,
-                isLongLiquidation: (side == "SELL"),
-                timestampEpochSeconds: tsMs / 1000.0
-            ))
-            return true
-        }
-        return false
     }
 
     // MARK: - Buffer, Wall Persistence & Battery-Safe Coalescing

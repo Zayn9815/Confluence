@@ -223,10 +223,16 @@ public enum ConfluenceScorer {
 
         let killzone = SessionCalendar.killzone(for: asset.marketClass, at: lastBar.closeTimeEpochSeconds)
 
-        // Hard per-strategy gate: disabled detectors contribute zero contributions, zero traps and 0 score.
+        // Hard per-strategy gate: disabled detectors and sub-50% ghost noise traps contribute zero traps and zero vetoes.
         let enabled = config.enabledStrategies
         let traps = traps.filter { trap in
-            StrategyID.forTrapKind(trap.triggerKind).map { enabled.contains($0) } ?? false
+            guard StrategyID.forTrapKind(trap.triggerKind).map({ enabled.contains($0) }) ?? false else {
+                return false
+            }
+            if trap.isActionable, let score = trap.computedScore, score < 50.0 {
+                return false
+            }
+            return true
         }
         let positioning: PositioningAssessment? = positioning.flatMap { pos in
             enabled.contains(pos.provenance == .okxFundingOI ? .positioningOkx : .positioningCot) ? pos : nil
@@ -248,7 +254,7 @@ public enum ConfluenceScorer {
         case .h4: trapFreshnessBars = 3
         case .d1: trapFreshnessBars = 2
         }
-        let actionableTraps = effectiveTraps.filter(\.isActionable)
+        let actionableTraps = effectiveTraps.filter { $0.isActionable && ($0.computedScore ?? 50.0) >= 50.0 }
         let freshTrap = actionableTraps.last(where: { candles.count - 1 - $0.triggerBarIndex <= trapFreshnessBars || $0.state == .returned })
         if let trap = freshTrap {
             let trapSID = StrategyID.forTrapKind(trap.triggerKind)
@@ -496,10 +502,49 @@ public enum ConfluenceScorer {
         let finalOrderFlowEval: OrderFlowAssessment
         let finalOrderFlowStatus: String
 
+        func applyTrapConvictionFloor(
+            to base: SignalStrengthBreakdown,
+            isTrapCategory: Bool
+        ) -> (breakdown: SignalStrengthBreakdown, confidence: Double) {
+            guard isTrapCategory, let trapScore = freshTrap?.computedScore, trapScore.isFinite else {
+                return (base, base.finalConfidencePercent)
+            }
+            let cappedTrapScore = isMarketClosed ? min(trapScore, 72.0) : min(92.0, trapScore)
+            let lifted = max(base.finalConfidencePercent, cappedTrapScore)
+            guard lifted > base.finalConfidencePercent + 1e-6 else {
+                return (base, base.finalConfidencePercent)
+            }
+            let liftedLabel: String
+            if lifted >= 80.0 {
+                liftedLabel = "Institutional A+"
+            } else if lifted >= 73.0 {
+                liftedLabel = "Strong"
+            } else if lifted >= 65.0 {
+                liftedLabel = "Moderate"
+            } else {
+                liftedLabel = "Weak"
+            }
+            let updatedBreakdown = SignalStrengthBreakdown(
+                technicalScore: base.technicalScore,
+                psychologyScore: base.psychologyScore,
+                newsMacroScore: base.newsMacroScore,
+                regimeRiskAdjustment: base.regimeRiskAdjustment,
+                finalConfidencePercent: lifted,
+                strengthLabel: liftedLabel,
+                notes: base.notes + ["Behavioral trap conviction aligned (\(Int(lifted.rounded())))"],
+                moduleContributions: base.moduleContributions,
+                activeModuleCount: base.activeModuleCount,
+                totalApplicableModuleCount: base.totalApplicableModuleCount,
+                orderFlowScore: base.orderFlowScore,
+                orderFlowStatus: base.orderFlowStatus
+            )
+            return (updatedBreakdown, lifted)
+        }
+
         if category == .trapAlert, let td = trapDir, td.institutionalDirection != dominantDirection {
             finalDirection = td.institutionalDirection
             finalAligned = opposing
-            finalLevels = TradeLevelCalculator.calculate(
+            let calculatedLevels = TradeLevelCalculator.calculate(
                 direction: finalDirection,
                 candles: candles,
                 ict: ict,
@@ -514,6 +559,19 @@ public enum ConfluenceScorer {
                 timeframe: timeframe,
                 marketClass: asset.marketClass
             )
+            if let calculatedLevels {
+                finalLevels = calculatedLevels
+            } else if let trap = freshTrap {
+                finalLevels = TradeLevelCalculator.synthesizeTrapLevels(
+                    trap: trap,
+                    candles: candles,
+                    atr: momentum.atr14,
+                    marketClass: asset.marketClass,
+                    timeframe: timeframe
+                )
+            } else {
+                finalLevels = nil
+            }
             finalOrderFlowEval = OrderFlowAnalyzer.evaluate(
                 snapshot: isLiveEvaluation ? orderFlowSnapshot : nil,
                 marketClass: asset.marketClass,
@@ -530,6 +588,36 @@ public enum ConfluenceScorer {
                 if !isLiveEvaluation || finalOrderFlowEval.alignment == .unavailable { return "unavailable" }
                 return finalOrderFlowEval.alignment.rawValue
             }()
+
+            // Clear stale opposing pre-flip rejections and recompute post-flip validations strictly for `finalDirection`
+            rejectionReasons = []
+            if htfBias == finalDirection.opposite {
+                rejectionReasons.append("Counter-HTF structure (\(htfTimeframe.rawValue) bias is \(htfBias.rawValue))")
+            }
+            if let lv = finalLevels {
+                if lv.riskRewardRatio < config.minimumRiskReward - 1e-6 {
+                    rejectionReasons.append("R:R 1:\(String(format: "%.2f", lv.riskRewardRatio)) below 1:\(String(format: "%.1f", config.minimumRiskReward)) floor")
+                }
+                let maxSL = config.maxStopLossPercent(for: asset.marketClass)
+                if lv.riskPercent > maxSL {
+                    rejectionReasons.append("Stop-loss \(String(format: "%.2f", lv.riskPercent))% exceeds \(String(format: "%.1f", maxSL))% cap")
+                }
+            } else {
+                rejectionReasons.append("Could not anchor structural invalidation levels")
+            }
+            if let shield = preNewsShield, shield.isBlackoutActive && config.pauseSignalsDuringPreNewsWindow {
+                rejectionReasons.append("Pre-News Volatility Shield active (\(shield.badgeText))")
+            }
+            if let imp = macroImpulse, imp.isWhipsawCautionActive {
+                rejectionReasons.append("Post-news 5m whipsaw / mixed-print caution active")
+            } else if let postWhipsaw = postNewsWhipsaw, config.pauseSignalsDuringPreNewsWindow {
+                rejectionReasons.append("Post-News Whipsaw Guard active (\(postWhipsaw.badgeText))")
+            }
+            if let postFlipOpposingTrap = actionableTraps.last(where: { $0.direction.institutionalDirection == finalDirection.opposite }) {
+                let priceFmt = ChartPricePrecision.resolve(symbol: asset.symbol, marketClass: asset.marketClass, referencePrice: postFlipOpposingTrap.level)
+                rejectionReasons.append("Opposing unresolved \(postFlipOpposingTrap.direction.rawValue) active at \(priceFmt.format(postFlipOpposingTrap.level))")
+            }
+
             let isPostFlipOrderFlowHardVeto = config.isOrderFlowEnabled
                 && asset.marketClass == .crypto
                 && isLiveEvaluation
@@ -540,7 +628,7 @@ public enum ConfluenceScorer {
                 category = .weakSignal
                 tier = .weakFiltered
             }
-            finalBreakdown = computeStrengthBreakdown(
+            let rawFlipBreakdown = computeStrengthBreakdown(
                 aligned: opposing,
                 opposing: aligned,
                 dominantDirection: finalDirection,
@@ -562,15 +650,30 @@ public enum ConfluenceScorer {
                 orderFlowStatus: finalOrderFlowStatus,
                 reliabilityWeights: config.historicalReliabilityWeights
             )
-            finalConfidence = finalBreakdown.finalConfidencePercent
+            let resolved = applyTrapConvictionFloor(to: rawFlipBreakdown, isTrapCategory: category == .trapAlert)
+            finalBreakdown = resolved.breakdown
+            finalConfidence = resolved.confidence
         } else {
             finalDirection = dominantDirection
-            finalLevels = levels
+            if let levels {
+                finalLevels = levels
+            } else if category == .trapAlert, let trap = freshTrap {
+                finalLevels = TradeLevelCalculator.synthesizeTrapLevels(
+                    trap: trap,
+                    candles: candles,
+                    atr: momentum.atr14,
+                    marketClass: asset.marketClass,
+                    timeframe: timeframe
+                )
+            } else {
+                finalLevels = nil
+            }
             finalAligned = aligned
-            finalBreakdown = breakdown
-            finalConfidence = confidence
             finalOrderFlowEval = orderFlowEval
             finalOrderFlowStatus = orderFlowStatusString
+            let resolved = applyTrapConvictionFloor(to: breakdown, isTrapCategory: category == .trapAlert)
+            finalBreakdown = resolved.breakdown
+            finalConfidence = resolved.confidence
         }
 
         // Hard minimum confirmation floor: NEVER emit any signal (Traps, Filtered, or Strong) below 50%.

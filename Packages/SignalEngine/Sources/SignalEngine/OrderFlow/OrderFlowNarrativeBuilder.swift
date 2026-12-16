@@ -148,6 +148,11 @@ public enum OrderFlowNarrativeBuilder {
             entry: entry,
             target1: target1
         )
+        let blockingWallPrice = resolvedBlockingWallPrice(
+            summary: summary,
+            direction: direction,
+            wallBlocksTP1: wallBlocksTP1
+        )
 
         let bidPct = Int((summary.bidPressureFraction * 100.0).rounded())
         let askPct = 100 - bidPct
@@ -159,7 +164,9 @@ public enum OrderFlowNarrativeBuilder {
             direction: direction,
             divergence: divergence,
             absorption: absorption,
-            wallBlocksTP1: wallBlocksTP1
+            wallBlocksTP1: wallBlocksTP1,
+            blockingWallPrice: blockingWallPrice,
+            precision: precision
         )
 
         // 2. Resting Book & Aggressive Flow plain-English summaries
@@ -196,6 +203,8 @@ public enum OrderFlowNarrativeBuilder {
         let wallComparisons = buildWallComparisons(
             summary: summary,
             direction: direction,
+            wallBlocksTP1: wallBlocksTP1,
+            blockingWallPrice: blockingWallPrice,
             entry: entry,
             stopLoss: stopLoss,
             target1: target1,
@@ -210,6 +219,7 @@ public enum OrderFlowNarrativeBuilder {
             divergence: divergence,
             absorption: absorption,
             wallBlocksTP1: wallBlocksTP1,
+            blockingWallPrice: blockingWallPrice,
             precision: precision
         )
 
@@ -268,7 +278,8 @@ public enum OrderFlowNarrativeBuilder {
             capturedAtEpochSeconds: assessment.timestampEpochSeconds,
             divergenceRaw: assessment.divergence.rawValue,
             absorptionRaw: assessment.absorptionState.rawValue,
-            isLowLiquidity: assessment.isLowLiquidity
+            isLowLiquidity: assessment.isLowLiquidity,
+            blockingWallPrice: assessment.blockingWall?.price
         )
         return build(
             summary: fallback,
@@ -327,13 +338,49 @@ public enum OrderFlowNarrativeBuilder {
             return explicit
         }
         guard let e = entry, let t1 = target1, e.isFinite, t1.isFinite else { return false }
-        if direction == .long, let aw = summary.askWallPrice, summary.askWallConfirmed {
-            return aw > e && aw < t1
+        if direction == .long {
+            if let bw = summary.blockingWallPrice, bw.isFinite, bw > e, bw < t1 {
+                return true
+            }
+            if let aw = summary.askWallPrice, summary.askWallConfirmed {
+                return aw > e && aw < t1
+            }
         }
-        if direction == .short, let bw = summary.bidWallPrice, summary.bidWallConfirmed {
-            return bw < e && bw > t1
+        if direction == .short {
+            if let bw = summary.blockingWallPrice, bw.isFinite, bw < e, bw > t1 {
+                return true
+            }
+            if let bw = summary.bidWallPrice, summary.bidWallConfirmed {
+                return bw < e && bw > t1
+            }
         }
         return false
+    }
+
+    private static func resolvedBlockingWallPrice(
+        summary: ChartOrderFlowSummary,
+        direction: TradeDirection,
+        wallBlocksTP1: Bool
+    ) -> Double? {
+        guard wallBlocksTP1 else { return nil }
+        if let explicit = summary.blockingWallPrice, explicit.isFinite, explicit > 0 {
+            return explicit
+        }
+        // Backwards-compatible fallback for legacy persisted summaries lacking `blockingWallPrice`:
+        // only fall back to `askWallPrice`/`bidWallPrice` when that nearest wall is confirmed.
+        if direction == .long, summary.askWallConfirmed, let aw = summary.askWallPrice, aw.isFinite, aw > 0 {
+            return aw
+        }
+        if direction == .short, summary.bidWallConfirmed, let bw = summary.bidWallPrice, bw.isFinite, bw > 0 {
+            return bw
+        }
+        return nil
+    }
+
+    private static func computedDistanceBps(from reference: Double?, to price: Double) -> Double? {
+        guard let ref = reference, ref.isFinite, ref > 0, price.isFinite, price > 0 else { return nil }
+        let bps = (abs(price - ref) / ref) * 10_000.0
+        return bps.isFinite ? bps : nil
     }
 
     private static func buildHeroVerdict(
@@ -341,18 +388,21 @@ public enum OrderFlowNarrativeBuilder {
         direction: TradeDirection,
         divergence: OrderFlowDivergence,
         absorption: OrderFlowAbsorptionState,
-        wallBlocksTP1: Bool
+        wallBlocksTP1: Bool,
+        blockingWallPrice: Double?,
+        precision: ChartPricePrecision
     ) -> String {
         if summary.isLowLiquidity == true || summary.alignment == OrderFlowAlignment.unavailable.rawValue {
             return "Thin Order Book — Order Flow Unavailable for Confirmation"
         }
         if wallBlocksTP1 {
+            let priceSuffix = blockingWallPrice.map { " at \(precision.format($0))" } ?? ""
             if direction == .long {
-                return "Caution: Confirmed Ask Wall Blocking Target 1"
+                return "Caution: Confirmed Ask Wall\(priceSuffix) Blocking Target 1"
             } else if direction == .short {
-                return "Caution: Confirmed Bid Wall Blocking Target 1"
+                return "Caution: Confirmed Bid Wall\(priceSuffix) Blocking Target 1"
             }
-            return "Caution: Confirmed Liquidity Wall Blocking Target 1"
+            return "Caution: Confirmed Liquidity Wall\(priceSuffix) Blocking Target 1"
         }
         if absorption == .bullishAbsorption {
             return direction == .short
@@ -529,6 +579,8 @@ public enum OrderFlowNarrativeBuilder {
     private static func buildWallComparisons(
         summary: ChartOrderFlowSummary,
         direction: TradeDirection,
+        wallBlocksTP1: Bool,
+        blockingWallPrice: Double?,
         entry: Double?,
         stopLoss: Double?,
         target1: Double?,
@@ -537,13 +589,32 @@ public enum OrderFlowNarrativeBuilder {
     ) -> [OrderFlowWallComparison] {
         var list: [OrderFlowWallComparison] = []
 
-        if let bidPrice = summary.bidWallPrice, bidPrice.isFinite, bidPrice > 0 {
-            let distBps = summary.bidWallDistanceBps ?? entry.map { abs($0 - bidPrice) / max($0, Double.leastNormalMagnitude) * 10_000.0 }
-            let blocksShortTP1 = (direction == .short && entry != nil && target1 != nil && bidPrice < entry! && bidPrice > target1!)
+        // Prefer the actual confirmed blocking wall on the target-facing side when a confirmed wall blocks TP1
+        // so an unconfirmed flash wall (or non-blocking nearest wall) never shadows the blocking wall card.
+        let useBlockingForBid = (direction == .short && wallBlocksTP1 && blockingWallPrice != nil)
+        let effectiveBidPrice: Double? = useBlockingForBid ? blockingWallPrice : summary.bidWallPrice
+        if let bidPrice = effectiveBidPrice, bidPrice.isFinite, bidPrice > 0 {
+            let matchesNearestBid: Bool = {
+                guard let nearest = summary.bidWallPrice, nearest.isFinite, nearest > 0 else { return false }
+                let tol = max(bidPrice * 0.0005, 1e-8)
+                return abs(nearest - bidPrice) <= tol
+            }()
+            let bidConfirmed = useBlockingForBid ? true : summary.bidWallConfirmed
+            let distBps: Double? = (useBlockingForBid && !matchesNearestBid)
+                ? computedDistanceBps(from: entry, to: bidPrice)
+                : (summary.bidWallDistanceBps ?? computedDistanceBps(from: entry, to: bidPrice))
+            let sizeMultiple: Double? = (useBlockingForBid && !matchesNearestBid) ? nil : summary.bidWallSizeMultiple
+            let blocksShortTP1: Bool = {
+                if useBlockingForBid { return true }
+                guard direction == .short, let e = entry, let t1 = target1 else { return false }
+                return bidPrice < e && bidPrice > t1
+            }()
+            let isBlocking = blocksShortTP1 && bidConfirmed
             let relation = describeWallRelation(
                 wallPrice: bidPrice,
                 isBidWall: true,
-                isConfirmed: summary.bidWallConfirmed,
+                isConfirmed: bidConfirmed,
+                isBlockingTarget: isBlocking,
                 direction: direction,
                 entry: entry,
                 stopLoss: stopLoss,
@@ -557,21 +628,38 @@ public enum OrderFlowNarrativeBuilder {
                 price: bidPrice,
                 formattedPrice: precision.format(bidPrice),
                 distanceBps: distBps,
-                sizeMultiple: summary.bidWallSizeMultiple,
-                isConfirmed: summary.bidWallConfirmed,
-                statusBadge: summary.bidWallConfirmed ? "Confirmed 6s+" : "Unconfirmed Flash",
+                sizeMultiple: sizeMultiple,
+                isConfirmed: bidConfirmed,
+                statusBadge: bidConfirmed ? "Confirmed 6s+" : "Unconfirmed Flash",
                 levelRelation: relation,
-                isBlockingTarget: blocksShortTP1 && summary.bidWallConfirmed
+                isBlockingTarget: isBlocking
             ))
         }
 
-        if let askPrice = summary.askWallPrice, askPrice.isFinite, askPrice > 0 {
-            let distBps = summary.askWallDistanceBps ?? entry.map { abs(askPrice - $0) / max($0, Double.leastNormalMagnitude) * 10_000.0 }
-            let blocksLongTP1 = (direction == .long && entry != nil && target1 != nil && askPrice > entry! && askPrice < target1!)
+        let useBlockingForAsk = (direction == .long && wallBlocksTP1 && blockingWallPrice != nil)
+        let effectiveAskPrice: Double? = useBlockingForAsk ? blockingWallPrice : summary.askWallPrice
+        if let askPrice = effectiveAskPrice, askPrice.isFinite, askPrice > 0 {
+            let matchesNearestAsk: Bool = {
+                guard let nearest = summary.askWallPrice, nearest.isFinite, nearest > 0 else { return false }
+                let tol = max(askPrice * 0.0005, 1e-8)
+                return abs(nearest - askPrice) <= tol
+            }()
+            let askConfirmed = useBlockingForAsk ? true : summary.askWallConfirmed
+            let distBps: Double? = (useBlockingForAsk && !matchesNearestAsk)
+                ? computedDistanceBps(from: entry, to: askPrice)
+                : (summary.askWallDistanceBps ?? computedDistanceBps(from: entry, to: askPrice))
+            let sizeMultiple: Double? = (useBlockingForAsk && !matchesNearestAsk) ? nil : summary.askWallSizeMultiple
+            let blocksLongTP1: Bool = {
+                if useBlockingForAsk { return true }
+                guard direction == .long, let e = entry, let t1 = target1 else { return false }
+                return askPrice > e && askPrice < t1
+            }()
+            let isBlocking = blocksLongTP1 && askConfirmed
             let relation = describeWallRelation(
                 wallPrice: askPrice,
                 isBidWall: false,
-                isConfirmed: summary.askWallConfirmed,
+                isConfirmed: askConfirmed,
+                isBlockingTarget: isBlocking,
                 direction: direction,
                 entry: entry,
                 stopLoss: stopLoss,
@@ -585,12 +673,35 @@ public enum OrderFlowNarrativeBuilder {
                 price: askPrice,
                 formattedPrice: precision.format(askPrice),
                 distanceBps: distBps,
-                sizeMultiple: summary.askWallSizeMultiple,
-                isConfirmed: summary.askWallConfirmed,
-                statusBadge: summary.askWallConfirmed ? "Confirmed 6s+" : "Unconfirmed Flash",
+                sizeMultiple: sizeMultiple,
+                isConfirmed: askConfirmed,
+                statusBadge: askConfirmed ? "Confirmed 6s+" : "Unconfirmed Flash",
                 levelRelation: relation,
-                isBlockingTarget: blocksLongTP1 && summary.askWallConfirmed
+                isBlockingTarget: isBlocking
             ))
+        }
+
+        if direction == .neutral, wallBlocksTP1, let bp = blockingWallPrice, bp.isFinite, bp > 0 {
+            let tol = max(bp * 0.0005, 1e-8)
+            let alreadyShown = list.contains { abs($0.price - bp) <= tol }
+            if !alreadyShown {
+                let distBps = computedDistanceBps(from: entry, to: bp)
+                let relation = target1.map {
+                    "Confirmed liquidity wall at \(precision.format(bp)) sits in front of TP1 (\(precision.format($0))) — may block Target 1."
+                } ?? "Confirmed liquidity wall at \(precision.format(bp)) stands in front of Target 1."
+                list.append(OrderFlowWallComparison(
+                    id: "blocking_wall",
+                    side: "Blocking Wall",
+                    price: bp,
+                    formattedPrice: precision.format(bp),
+                    distanceBps: distBps,
+                    sizeMultiple: nil,
+                    isConfirmed: true,
+                    statusBadge: "Confirmed 6s+",
+                    levelRelation: relation,
+                    isBlockingTarget: true
+                ))
+            }
         }
 
         return list
@@ -600,6 +711,7 @@ public enum OrderFlowNarrativeBuilder {
         wallPrice: Double,
         isBidWall: Bool,
         isConfirmed: Bool,
+        isBlockingTarget: Bool,
         direction: TradeDirection,
         entry: Double?,
         stopLoss: Double?,
@@ -608,7 +720,12 @@ public enum OrderFlowNarrativeBuilder {
         precision: ChartPricePrecision
     ) -> String {
         let wallQuality = isConfirmed ? "persistent resting liquidity" : "unconfirmed flash liquidity"
-        guard let e = entry, let sl = stopLoss, let t1 = target1 else {
+        guard let e = entry, let t1 = target1 else {
+            if isBlockingTarget {
+                return isBidWall
+                    ? "Confirmed buy wall at \(precision.format(wallPrice)) sits directly between Entry and Target 1 — may block Target 1."
+                    : "Confirmed sell wall at \(precision.format(wallPrice)) sits directly between Entry and Target 1 — may block Target 1."
+            }
             return isBidWall
                 ? "Resting bid support (\(wallQuality)) near \(precision.format(wallPrice))."
                 : "Resting ask resistance (\(wallQuality)) near \(precision.format(wallPrice))."
@@ -616,7 +733,7 @@ public enum OrderFlowNarrativeBuilder {
 
         if direction == .long {
             if !isBidWall {
-                if wallPrice > e && wallPrice < t1 {
+                if isBlockingTarget || (wallPrice > e && wallPrice < t1) {
                     return isConfirmed
                         ? "Sits directly between Entry and TP1 (\(precision.format(t1))) — heavy sell wall may block Target 1."
                         : "Appears between Entry and TP1 (\(precision.format(t1))) — watch if it persists past 6s."
@@ -626,17 +743,21 @@ public enum OrderFlowNarrativeBuilder {
                 }
                 return "Overhead ask liquidity above targets (\(wallQuality))."
             } else {
-                if wallPrice <= e && wallPrice >= sl {
-                    return "Cushions between Entry and Stop Loss (\(precision.format(sl))) — supports your downside protection."
-                }
-                if wallPrice < sl {
-                    return "Sits below Stop Loss (\(precision.format(sl))) — secondary support outside trade invalidation."
+                if let sl = stopLoss {
+                    if wallPrice <= e && wallPrice >= sl {
+                        return "Cushions between Entry and Stop Loss (\(precision.format(sl))) — supports your downside protection."
+                    }
+                    if wallPrice < sl {
+                        return "Sits below Stop Loss (\(precision.format(sl))) — secondary support outside trade invalidation."
+                    }
+                } else if wallPrice <= e {
+                    return "Cushions below Entry (\(precision.format(e))) — supports your downside protection."
                 }
                 return "Bid liquidity stepping up above Entry (\(wallQuality))."
             }
         } else if direction == .short {
             if isBidWall {
-                if wallPrice < e && wallPrice > t1 {
+                if isBlockingTarget || (wallPrice < e && wallPrice > t1) {
                     return isConfirmed
                         ? "Sits directly between Entry and TP1 (\(precision.format(t1))) — heavy buy wall may block Target 1."
                         : "Appears between Entry and TP1 (\(precision.format(t1))) — watch if it persists past 6s."
@@ -646,11 +767,15 @@ public enum OrderFlowNarrativeBuilder {
                 }
                 return "Lower bid liquidity beyond targets (\(wallQuality))."
             } else {
-                if wallPrice >= e && wallPrice <= sl {
-                    return "Caps price between Entry and Stop Loss (\(precision.format(sl))) — reinforces your invalidation wall."
-                }
-                if wallPrice > sl {
-                    return "Sits above Stop Loss (\(precision.format(sl))) — secondary supply outside trade invalidation."
+                if let sl = stopLoss {
+                    if wallPrice >= e && wallPrice <= sl {
+                        return "Caps price between Entry and Stop Loss (\(precision.format(sl))) — reinforces your invalidation wall."
+                    }
+                    if wallPrice > sl {
+                        return "Sits above Stop Loss (\(precision.format(sl))) — secondary supply outside trade invalidation."
+                    }
+                } else if wallPrice >= e {
+                    return "Caps price above Entry (\(precision.format(e))) — reinforces your invalidation wall."
                 }
                 return "Ask liquidity pressing down below Entry (\(wallQuality))."
             }
@@ -667,12 +792,15 @@ public enum OrderFlowNarrativeBuilder {
         divergence: OrderFlowDivergence,
         absorption: OrderFlowAbsorptionState,
         wallBlocksTP1: Bool,
+        blockingWallPrice: Double?,
         precision: ChartPricePrecision
     ) -> String {
         let dirLabel = direction == .neutral ? "setup" : direction.rawValue.uppercased()
         if wallBlocksTP1 {
-            let wallPrice = (direction == .long ? summary.askWallPrice : summary.bidWallPrice).map { precision.format($0) } ?? "nearby"
-            return "A confirmed liquidity wall at \(wallPrice) stands in front of TP1 for this \(dirLabel).\nWait for the wall to pull or absorb before expecting clean follow-through."
+            if let wp = blockingWallPrice {
+                return "A confirmed liquidity wall at \(precision.format(wp)) stands in front of TP1 for this \(dirLabel).\nWait for the wall to pull or absorb before expecting clean follow-through."
+            }
+            return "A confirmed liquidity wall stands in front of TP1 for this \(dirLabel).\nWait for the wall to pull or absorb before expecting clean follow-through."
         }
         if summary.alignment == OrderFlowAlignment.aligned.rawValue {
             if absorption.isDetected {

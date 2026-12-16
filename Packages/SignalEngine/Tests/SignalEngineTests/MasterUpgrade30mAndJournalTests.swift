@@ -313,7 +313,8 @@ final class MasterUpgrade30mAndJournalTests: XCTestCase {
             now: barOpen + 3_600
         )
         XCTAssertEqual(reconciledLoss.status, .loss)
-        XCTAssertEqual(reconciledLoss.realizedR ?? 0, -1.075, accuracy: 1e-6)
+        XCTAssertEqual(reconciledLoss.fillPrice ?? 0, 100.2, accuracy: 1e-6)
+        XCTAssertEqual(reconciledLoss.realizedR ?? 0, -1.175, accuracy: 1e-6)
 
         //    - Same-candle TP2 + breakeven pullback while .winTrackingTP2 -> conservative .winTP1 (never .loss)
         guard var trackingReconcile = SignalJournalEngine.createEntry(from: longSig, section: .strongSignals, currentPrice: 100.0, now: created) else {
@@ -330,7 +331,7 @@ final class MasterUpgrade30mAndJournalTests: XCTestCase {
         XCTAssertEqual(trackingReconcile.status, .winTP1)
         XCTAssertTrue(trackingReconcile.isWinLocked)
 
-        // 7. 3-Section WinRateBreakdown & Crypto Order Flow Edge Delta (includes live-tick Journal wins/losses)
+        // 7. 3-Section WinRateBreakdown & Crypto Order Flow Edge Delta (default excludes live-tick t1; includeLiveTicks: true includes it)
         let stats = WinRateBreakdown.byJournalSection(entries: [t1, reconciledLoss, missedTP1, trackingReconcile])
         XCTAssertEqual(stats.count, 3)
         let strongStat = stats.first { $0.section == .strongSignals }
@@ -342,9 +343,13 @@ final class MasterUpgrade30mAndJournalTests: XCTestCase {
         XCTAssertEqual(weakStat?.totalResolved, 0, "Expired entries must be excluded from Win Rate denominator")
         XCTAssertEqual(weakStat?.expiredCount, 1)
 
-        let ofDelta = WinRateBreakdown.cryptoOrderFlowEdgeDelta(entries: [t1, reconciledLoss, trackingReconcile])
-        XCTAssertEqual(ofDelta.aligned.totalResolved, 3)
-        XCTAssertTrue(ofDelta.isLowConfidence)
+        let ofDeltaClosedOnly = WinRateBreakdown.cryptoOrderFlowEdgeDelta(entries: [t1, reconciledLoss, trackingReconcile])
+        XCTAssertEqual(ofDeltaClosedOnly.aligned.totalResolved, 2, "Default cryptoOrderFlowEdgeDelta must exclude live-tick resolution t1")
+        XCTAssertTrue(ofDeltaClosedOnly.isLowConfidence)
+
+        let ofDeltaWithLive = WinRateBreakdown.cryptoOrderFlowEdgeDelta(entries: [t1, reconciledLoss, trackingReconcile], includeLiveTicks: true)
+        XCTAssertEqual(ofDeltaWithLive.aligned.totalResolved, 3)
+        XCTAssertTrue(ofDeltaWithLive.isLowConfidence)
     }
 
     func testSignalJournalLimitFillWhenPriceBehindEntryAndSLCountsAsLoss() {

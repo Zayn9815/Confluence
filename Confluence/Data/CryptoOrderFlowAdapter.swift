@@ -11,6 +11,30 @@ public struct CryptoOrderFlowVenueSymbols: Sendable, Equatable {
     public let bybitLinearSymbol: String
     public let bybitSpotSymbol: String
     public let binanceFuturesSymbol: String
+    public let bybitLinearPriceDivisor: Double
+    public let binanceFuturesPriceDivisor: Double
+
+    public init(
+        base: String,
+        okxSwapInstId: String,
+        okxSpotInstId: String,
+        okxUnderlying: String,
+        bybitLinearSymbol: String,
+        bybitSpotSymbol: String,
+        binanceFuturesSymbol: String,
+        bybitLinearPriceDivisor: Double = 1.0,
+        binanceFuturesPriceDivisor: Double = 1.0
+    ) {
+        self.base = base
+        self.okxSwapInstId = okxSwapInstId
+        self.okxSpotInstId = okxSpotInstId
+        self.okxUnderlying = okxUnderlying
+        self.bybitLinearSymbol = bybitLinearSymbol
+        self.bybitSpotSymbol = bybitSpotSymbol
+        self.binanceFuturesSymbol = binanceFuturesSymbol
+        self.bybitLinearPriceDivisor = bybitLinearPriceDivisor
+        self.binanceFuturesPriceDivisor = binanceFuturesPriceDivisor
+    }
 
     private static let thousandMultiplierBases: Set<String> = [
         "PEPE", "SHIB", "FLOKI", "BONK", "LUNC", "XEC", "SATS", "RATS", "CAT", "WHY"
@@ -35,8 +59,16 @@ public struct CryptoOrderFlowVenueSymbols: Sendable, Equatable {
             base = cleaned
         }
 
-        let normalizedBase = base.hasPrefix("1000") ? String(base.dropFirst(4)) : base
+        let normalizedBase: String
+        if base.hasPrefix("1000") && base.count > 4 {
+            normalizedBase = String(base.dropFirst(4))
+        } else if base.hasSuffix("1000") && thousandMultiplierBases.contains(String(base.dropLast(4))) {
+            normalizedBase = String(base.dropLast(4))
+        } else {
+            normalizedBase = base
+        }
         let uses1000Perp = thousandMultiplierBases.contains(normalizedBase)
+        let perpDivisor = uses1000Perp ? 1_000.0 : 1.0
         let binancePerpBase = uses1000Perp ? "1000\(normalizedBase)" : normalizedBase
         let bybitLinearBase = (normalizedBase == "SHIB") ? "SHIB1000" : binancePerpBase
 
@@ -47,7 +79,9 @@ public struct CryptoOrderFlowVenueSymbols: Sendable, Equatable {
             okxUnderlying: "\(normalizedBase)-USDT",
             bybitLinearSymbol: "\(bybitLinearBase)USDT",
             bybitSpotSymbol: "\(normalizedBase)USDT",
-            binanceFuturesSymbol: "\(binancePerpBase)USDT"
+            binanceFuturesSymbol: "\(binancePerpBase)USDT",
+            bybitLinearPriceDivisor: perpDivisor,
+            binanceFuturesPriceDivisor: perpDivisor
         )
     }
 }
@@ -119,12 +153,23 @@ public actor CryptoOrderFlowAdapter {
             }
             return await fetchOKXOrderBook(instId: syms.okxSpotInstId)
         case "Bybit":
-            if let linear = await fetchBybitOrderBook(category: "linear", symbol: syms.bybitLinearSymbol) {
+            if let linear = await fetchBybitOrderBook(
+                category: "linear",
+                symbol: syms.bybitLinearSymbol,
+                priceDivisor: syms.bybitLinearPriceDivisor
+            ) {
                 return linear
             }
-            return await fetchBybitOrderBook(category: "spot", symbol: syms.bybitSpotSymbol)
+            return await fetchBybitOrderBook(
+                category: "spot",
+                symbol: syms.bybitSpotSymbol,
+                priceDivisor: 1.0
+            )
         case "Binance":
-            return await fetchBinanceFuturesOrderBook(symbol: syms.binanceFuturesSymbol)
+            return await fetchBinanceFuturesOrderBook(
+                symbol: syms.binanceFuturesSymbol,
+                priceDivisor: syms.binanceFuturesPriceDivisor
+            )
         default:
             return nil
         }
@@ -238,15 +283,17 @@ public actor CryptoOrderFlowAdapter {
     private func fetchBybitSnapshot(symbols: CryptoOrderFlowVenueSymbols) async -> OrderFlowSnapshot? {
         var category = "linear"
         var sym = symbols.bybitLinearSymbol
-        var book = await fetchBybitOrderBook(category: category, symbol: sym)
+        var divisor = symbols.bybitLinearPriceDivisor
+        var book = await fetchBybitOrderBook(category: category, symbol: sym, priceDivisor: divisor)
         if book == nil {
             category = "spot"
             sym = symbols.bybitSpotSymbol
-            book = await fetchBybitOrderBook(category: category, symbol: sym)
+            divisor = 1.0
+            book = await fetchBybitOrderBook(category: category, symbol: sym, priceDivisor: divisor)
         }
         guard let validBook = book else { return nil }
 
-        let trades = await fetchBybitTrades(category: category, symbol: sym)
+        let trades = await fetchBybitTrades(category: category, symbol: sym, priceDivisor: divisor)
         return Self.buildValidatedSnapshot(
             venue: "Bybit",
             isLiveWebSocket: false,
@@ -257,7 +304,11 @@ public actor CryptoOrderFlowAdapter {
         )
     }
 
-    private func fetchBybitOrderBook(category: String, symbol: String) async -> (bids: [OrderBookLevel], asks: [OrderBookLevel])? {
+    private func fetchBybitOrderBook(
+        category: String,
+        symbol: String,
+        priceDivisor: Double = 1.0
+    ) async -> (bids: [OrderBookLevel], asks: [OrderBookLevel])? {
         guard let url = URL(string: "https://api.bybit.com/v5/market/orderbook?category=\(category)&symbol=\(symbol)&limit=50") else { return nil }
         guard let data = await sendFastGET(url: url),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -265,13 +316,17 @@ public actor CryptoOrderFlowAdapter {
               let result = root["result"] as? [String: Any]
         else { return nil }
 
-        let bids = Self.parseStringTupleLevels(result["b"] as? [[Any]])
-        let asks = Self.parseStringTupleLevels(result["a"] as? [[Any]])
+        let bids = Self.parseStringTupleLevels(result["b"] as? [[Any]], priceDivisor: priceDivisor)
+        let asks = Self.parseStringTupleLevels(result["a"] as? [[Any]], priceDivisor: priceDivisor)
         guard !bids.isEmpty, !asks.isEmpty else { return nil }
         return (bids, asks)
     }
 
-    private func fetchBybitTrades(category: String, symbol: String) async -> [OrderFlowTrade] {
+    private func fetchBybitTrades(
+        category: String,
+        symbol: String,
+        priceDivisor: Double = 1.0
+    ) async -> [OrderFlowTrade] {
         guard let url = URL(string: "https://api.bybit.com/v5/market/recent-trade?category=\(category)&symbol=\(symbol)&limit=100") else { return [] }
         guard let data = await sendFastGET(url: url),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -280,13 +335,17 @@ public actor CryptoOrderFlowAdapter {
               let list = result["list"] as? [[String: Any]]
         else { return [] }
 
+        let safeDivisor = (priceDivisor.isFinite && priceDivisor > 0) ? priceDivisor : 1.0
         var out: [OrderFlowTrade] = []
         out.reserveCapacity(list.count)
         for row in list {
-            guard let px = Self.parsePositiveDouble(row["price"]),
-                  let sz = Self.parsePositiveDouble(row["size"]),
+            guard let rawPx = Self.parsePositiveDouble(row["price"]),
+                  let rawSz = Self.parsePositiveDouble(row["size"]),
                   let side = (row["side"] as? String)?.lowercased()
             else { continue }
+            let px = rawPx / safeDivisor
+            let sz = rawSz * safeDivisor
+            guard px.isFinite, px > 0, sz.isFinite, sz > 0 else { continue }
             let tsMs = Self.parsePositiveDouble(row["time"]) ?? (Date().timeIntervalSince1970 * 1000.0)
             out.append(OrderFlowTrade(
                 price: px,
@@ -301,10 +360,16 @@ public actor CryptoOrderFlowAdapter {
     // MARK: - Venue 3: Binance USD-M Futures Public (Instant Failover on HTTP 451/403)
 
     private func fetchBinanceSnapshot(symbols: CryptoOrderFlowVenueSymbols) async -> OrderFlowSnapshot? {
-        guard let book = await fetchBinanceFuturesOrderBook(symbol: symbols.binanceFuturesSymbol) else {
+        guard let book = await fetchBinanceFuturesOrderBook(
+            symbol: symbols.binanceFuturesSymbol,
+            priceDivisor: symbols.binanceFuturesPriceDivisor
+        ) else {
             return nil
         }
-        let trades = await fetchBinanceFuturesAggTrades(symbol: symbols.binanceFuturesSymbol)
+        let trades = await fetchBinanceFuturesAggTrades(
+            symbol: symbols.binanceFuturesSymbol,
+            priceDivisor: symbols.binanceFuturesPriceDivisor
+        )
         return Self.buildValidatedSnapshot(
             venue: "Binance",
             isLiveWebSocket: false,
@@ -315,31 +380,41 @@ public actor CryptoOrderFlowAdapter {
         )
     }
 
-    private func fetchBinanceFuturesOrderBook(symbol: String) async -> (bids: [OrderBookLevel], asks: [OrderBookLevel])? {
+    private func fetchBinanceFuturesOrderBook(
+        symbol: String,
+        priceDivisor: Double = 1.0
+    ) async -> (bids: [OrderBookLevel], asks: [OrderBookLevel])? {
         guard let url = URL(string: "https://fapi.binance.com/fapi/v1/depth?symbol=\(symbol)&limit=100") else { return nil }
         guard let data = await sendFastGET(url: url),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return nil }
 
-        let bids = Self.parseStringTupleLevels(root["bids"] as? [[Any]])
-        let asks = Self.parseStringTupleLevels(root["asks"] as? [[Any]])
+        let bids = Self.parseStringTupleLevels(root["bids"] as? [[Any]], priceDivisor: priceDivisor)
+        let asks = Self.parseStringTupleLevels(root["asks"] as? [[Any]], priceDivisor: priceDivisor)
         guard !bids.isEmpty, !asks.isEmpty else { return nil }
         return (bids, asks)
     }
 
-    private func fetchBinanceFuturesAggTrades(symbol: String) async -> [OrderFlowTrade] {
+    private func fetchBinanceFuturesAggTrades(
+        symbol: String,
+        priceDivisor: Double = 1.0
+    ) async -> [OrderFlowTrade] {
         guard let url = URL(string: "https://fapi.binance.com/fapi/v1/aggTrades?symbol=\(symbol)&limit=100") else { return [] }
         guard let data = await sendFastGET(url: url),
               let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
         else { return [] }
 
+        let safeDivisor = (priceDivisor.isFinite && priceDivisor > 0) ? priceDivisor : 1.0
         var out: [OrderFlowTrade] = []
         out.reserveCapacity(rows.count)
         for row in rows {
-            guard let px = Self.parsePositiveDouble(row["p"]),
-                  let qty = Self.parsePositiveDouble(row["q"]),
+            guard let rawPx = Self.parsePositiveDouble(row["p"]),
+                  let rawQty = Self.parsePositiveDouble(row["q"]),
                   let isBuyerMaker = row["m"] as? Bool
             else { continue }
+            let px = rawPx / safeDivisor
+            let qty = rawQty * safeDivisor
+            guard px.isFinite, px > 0, qty.isFinite, qty > 0 else { continue }
             let tsMs = Self.parsePositiveDouble(row["T"]) ?? (Date().timeIntervalSince1970 * 1000.0)
             out.append(OrderFlowTrade(
                 price: px,
@@ -384,15 +459,19 @@ public actor CryptoOrderFlowAdapter {
         return v
     }
 
-    public static func parseStringTupleLevels(_ raw: [[Any]]?) -> [OrderBookLevel] {
+    public static func parseStringTupleLevels(_ raw: [[Any]]?, priceDivisor: Double = 1.0) -> [OrderBookLevel] {
         guard let raw else { return [] }
+        let safeDivisor = (priceDivisor.isFinite && priceDivisor > 0) ? priceDivisor : 1.0
         var out: [OrderBookLevel] = []
         out.reserveCapacity(raw.count)
         for entry in raw {
             guard entry.count >= 2,
-                  let px = parsePositiveDouble(entry[0]),
-                  let qty = parsePositiveDouble(entry[1])
+                  let rawPx = parsePositiveDouble(entry[0]),
+                  let rawQty = parsePositiveDouble(entry[1])
             else { continue }
+            let px = rawPx / safeDivisor
+            let qty = rawQty * safeDivisor
+            guard px.isFinite, px > 0, qty.isFinite, qty > 0 else { continue }
             out.append(OrderBookLevel(price: px, quantity: qty))
         }
         return out

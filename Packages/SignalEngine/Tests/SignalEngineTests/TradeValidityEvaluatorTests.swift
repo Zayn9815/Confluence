@@ -799,9 +799,11 @@ final class TradeValidityEvaluatorTests: XCTestCase {
             return XCTFail("Expected pending journal trade")
         }
 
-        // 1. Live-tick fill & TP1 hit MUST NOT leak into PassiveOutcomeEvaluator or ConfidenceCalibrator
+        // 1. Live-tick fill & TP1 hit MUST enforce fill-bar SL-only containment and MUST NOT leak into PassiveOutcomeEvaluator or ConfidenceCalibrator
         let tickFilled = SignalJournalEngine.evaluateLiveTick(entry: pending, livePrice: 100.0, now: base + 4_000)
-        let tickTP1 = SignalJournalEngine.evaluateLiveTick(entry: tickFilled, livePrice: 102.5, now: base + 4_500)
+        let sameBarTickTP1 = SignalJournalEngine.evaluateLiveTick(entry: tickFilled, livePrice: 102.5, now: base + 4_500)
+        XCTAssertEqual(sameBarTickTP1.status, .live, "Fill-bar live tick must NOT lock TP1 before fill bar closes (base + 7_200)")
+        let tickTP1 = SignalJournalEngine.evaluateLiveTick(entry: sameBarTickTP1, livePrice: 102.5, now: base + 7_500)
         XCTAssertEqual(tickTP1.status, .winTrackingTP2)
         XCTAssertTrue(tickTP1.isLiveTickDrivenResolution)
 

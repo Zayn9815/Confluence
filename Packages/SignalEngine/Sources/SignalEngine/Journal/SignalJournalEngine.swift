@@ -108,6 +108,9 @@ public struct JournalForensicsPayload: Codable, Sendable, Equatable, Hashable {
     public var exitCandleTimestamp: TimeInterval?
     public var exitCandleOHLC: String?
     public var exitReason: String?
+    public var touchedByLiveTick: Bool?
+    public var runnerBarsElapsed: Int?
+    public var pendingBarsElapsed: Int?
 
     public init(
         schemaVersion: Int = Self.currentVersion,
@@ -135,7 +138,10 @@ public struct JournalForensicsPayload: Codable, Sendable, Equatable, Hashable {
         exitTriggerType: String? = nil,
         exitCandleTimestamp: TimeInterval? = nil,
         exitCandleOHLC: String? = nil,
-        exitReason: String? = nil
+        exitReason: String? = nil,
+        touchedByLiveTick: Bool? = nil,
+        runnerBarsElapsed: Int? = nil,
+        pendingBarsElapsed: Int? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.quarantineReason = quarantineReason
@@ -163,6 +169,9 @@ public struct JournalForensicsPayload: Codable, Sendable, Equatable, Hashable {
         self.exitCandleTimestamp = exitCandleTimestamp
         self.exitCandleOHLC = exitCandleOHLC
         self.exitReason = exitReason
+        self.touchedByLiveTick = touchedByLiveTick
+        self.runnerBarsElapsed = runnerBarsElapsed
+        self.pendingBarsElapsed = pendingBarsElapsed
     }
 
     enum CodingKeys: String, CodingKey {
@@ -174,6 +183,7 @@ public struct JournalForensicsPayload: Codable, Sendable, Equatable, Hashable {
         case fillTriggerType, fillCandleTimestamp
         case mfeR, maeR, barsHeld
         case exitTriggerType, exitCandleTimestamp, exitCandleOHLC, exitReason
+        case touchedByLiveTick, runnerBarsElapsed, pendingBarsElapsed
     }
 
     public init(from decoder: Decoder) throws {
@@ -204,6 +214,9 @@ public struct JournalForensicsPayload: Codable, Sendable, Equatable, Hashable {
         exitCandleTimestamp = try c.decodeIfPresent(TimeInterval.self, forKey: .exitCandleTimestamp)
         exitCandleOHLC = try c.decodeIfPresent(String.self, forKey: .exitCandleOHLC)
         exitReason = try c.decodeIfPresent(String.self, forKey: .exitReason)
+        touchedByLiveTick = try c.decodeIfPresent(Bool.self, forKey: .touchedByLiveTick)
+        runnerBarsElapsed = try c.decodeIfPresent(Int.self, forKey: .runnerBarsElapsed)
+        pendingBarsElapsed = try c.decodeIfPresent(Int.self, forKey: .pendingBarsElapsed)
     }
 }
 
@@ -426,8 +439,10 @@ public struct TrackedJournalTrade: Codable, Sendable, Equatable, Hashable, Ident
     /// rather than strictly closed candles. Excluded from closed-candle `PassiveOutcomeEvaluator` and
     /// `ConfidenceCalibrator` statistics so live ticks never contaminate Win Rate or Brier calibration.
     public var isLiveTickDrivenResolution: Bool {
+        if forensics?.touchedByLiveTick == true { return true }
+        let fillTrigger = forensics?.fillTriggerType ?? ""
         let exitTrigger = forensics?.exitTriggerType ?? ""
-        return exitTrigger.hasPrefix("live_tick_")
+        return fillTrigger.hasPrefix("live_tick_") || exitTrigger.hasPrefix("live_tick_")
     }
 
     /// Consolidated `JournalForensicsPayload` reflecting current trade metadata for SwiftData persistence.
@@ -898,7 +913,10 @@ public enum SignalJournalEngine {
     }
 
     /// Evaluates a single live price tick against an open journal trade.
-    /// **Hard Invariant:** Once `isWinLocked == true` (TP1 reached), the trade can NEVER transition to `.loss`.
+    /// **Hard Invariants:**
+    /// - Enforces Fill-Bar SL-Only containment (`now >= fillBarCloseEpoch`) before locking any TP1/TP2 win.
+    /// - Stamps sticky `forensics.touchedByLiveTick = true` on every live-tick state transition (never cleared by later `reconcile`).
+    /// - Once `isWinLocked == true` (TP1 reached), the trade can NEVER transition to `.loss`.
     public static func evaluateLiveTick(
         entry: TrackedJournalTrade,
         livePrice: Double,
@@ -918,7 +936,7 @@ public enum SignalJournalEngine {
         switch updated.status {
         case .pending:
             if updated.assetClass == .crypto && (now - updated.createdAt) >= pendingExpirySeconds(for: updated.timeframe) {
-                expirePending(&updated, closedAt: now, reason: "Fill window expired")
+                expirePending(&updated, closedAt: now, reason: "Fill window expired", triggerType: "live_tick_expired")
                 return updated
             }
 
@@ -934,7 +952,7 @@ public enum SignalJournalEngine {
             switch decision {
             case .invalidatedPreEntry:
                 // Falling knife / gapped past adverse tolerance floor/ceiling: invalidate pre-entry (never market-fill falling knives)
-                expirePending(&updated, closedAt: now, reason: "Invalidated pre-entry (beyond adverse tolerance)")
+                expirePending(&updated, closedAt: now, reason: "Invalidated pre-entry (beyond adverse tolerance)", triggerType: "live_tick_expired")
                 return updated
 
             case .fill(let fillP, let slippageR):
@@ -946,6 +964,7 @@ public enum SignalJournalEngine {
                     f.fillSlippageR = slippageR
                     f.fillTriggerType = "live_tick_zone_fill"
                     f.fillCandleTimestamp = now
+                    f.touchedByLiveTick = true
                 }
                 applyLiveMetrics(&updated, markPrice: livePrice)
                 return updated
@@ -976,6 +995,7 @@ public enum SignalJournalEngine {
                             f.fillSlippageR = slippageR
                             f.fillTriggerType = "live_tick_cross_fill"
                             f.fillCandleTimestamp = now
+                            f.touchedByLiveTick = true
                         }
                         applyLiveMetrics(&updated, markPrice: livePrice)
                         return updated
@@ -984,7 +1004,7 @@ public enum SignalJournalEngine {
 
                 // Pre-fill miss on TP side: price hit TP1 without ever pulling back to entry -> .expired
                 if isTargetHit(price: livePrice, target: updated.target1, direction: updated.direction) {
-                    expirePending(&updated, closedAt: now, reason: "Invalidated pre-entry (TP1 touched before fill)")
+                    expirePending(&updated, closedAt: now, reason: "Invalidated pre-entry (TP1 touched before fill)", triggerType: "live_tick_expired")
                     return updated
                 }
 
@@ -997,13 +1017,18 @@ public enum SignalJournalEngine {
             updateExcursion(&updated, price: livePrice)
             applyLiveMetrics(&updated, markPrice: livePrice)
 
-            // Pessimistic: check SL first
+            // Pessimistic: check SL first (always allowed on fill bar and subsequent bars)
             if isStopLossHit(price: livePrice, stopLoss: updated.stopLoss, direction: updated.direction) {
                 applyLoss(&updated, closedAt: now, triggerType: "live_tick_sl", candle: nil)
                 return updated
             }
 
-            // TP1 reached -> lock WIN!
+            // Fill-Bar SL-Only containment: never award TP1/TP2 on an unclosed live tick inside the fill candle
+            guard now >= fillBarCloseEpoch(for: updated) else {
+                return updated
+            }
+
+            // TP1 reached on post-fill bar -> lock WIN!
             if isTargetHit(price: livePrice, target: updated.target1, direction: updated.direction) {
                 updated.isWinLocked = true
                 updated.tp1HitAt = updated.tp1HitAt ?? now
@@ -1023,7 +1048,13 @@ public enum SignalJournalEngine {
                         roundTripCostBps: updated.assetClass.defaultRoundTripCostBps,
                         hasDistinctTP2: true
                     )
-                    updateForensics(&updated) { $0.exitTriggerType = "live_tick_tp1_tracking" }
+                    updateForensics(&updated) { f in
+                        f.exitTriggerType = "live_tick_tp1_tracking"
+                        f.touchedByLiveTick = true
+                        if f.runnerBarsElapsed == nil {
+                            f.runnerBarsElapsed = 0
+                        }
+                    }
                     applyLiveMetrics(&updated, markPrice: livePrice)
                 }
             }
@@ -1041,14 +1072,16 @@ public enum SignalJournalEngine {
                 return updated
             }
 
-            // Pullback to entry/breakeven or SL, OR runner expiry (2x pending window) -> lock WIN (TP1)
+            // Pullback to entry/breakeven or SL, OR crypto wall-clock runner expiry (non-crypto expires by closed bar count only)
             let pulledBackToBreakeven = isPullbackToBreakevenOrSL(price: livePrice, entry: updated)
             let runnerOrigin = updated.tp1HitAt ?? updated.filledAt ?? updated.createdAt
-            let runnerExpired = (now - runnerOrigin) >= tp2RunnerExpirySeconds(for: updated.timeframe)
+            let runnerExpired = (updated.assetClass == .crypto)
+                && ((now - runnerOrigin) >= tp2RunnerExpirySeconds(for: updated.timeframe))
 
             if pulledBackToBreakeven || runnerExpired {
                 let reason = pulledBackToBreakeven ? "TP1 locked; runner stopped at breakeven" : "TP1 locked; runner window expired"
-                applyTP1Win(&updated, closedAt: now, triggerType: pulledBackToBreakeven ? "live_tick_be" : "runner_expiry", candle: nil, reason: reason)
+                let trigger = pulledBackToBreakeven ? "live_tick_be" : "live_tick_runner_expiry"
+                applyTP1Win(&updated, closedAt: now, triggerType: trigger, candle: nil, reason: reason)
             }
             return updated
 
@@ -1061,6 +1094,8 @@ public enum SignalJournalEngine {
     /// - Evaluates `.pending` fills and expiry strictly on closed bars with `bar.openTimeEpochSeconds >= (signalBarTimestamp + timeframe.seconds)`.
     /// - Evaluates `.live` / `.winTrackingTP2` exits strictly on closed bars with `bar.closeTimeEpochSeconds > filledAt`,
     ///   preserving the fill-bar SL-only containment guard (`filledAt > bar.openTimeEpochSeconds && filledAt <= bar.closeTimeEpochSeconds`).
+    /// - Non-crypto `.winTrackingTP2` runners expire strictly by strictly post-TP1 closed bar count (`2 * defaultFillWindowBars`),
+    ///   never by wall-clock seconds across weekends or overnight market closures.
     public static func reconcile(
         entry: TrackedJournalTrade,
         againstClosedCandles candles: [Candle],
@@ -1086,7 +1121,7 @@ public enum SignalJournalEngine {
             $0.openTimeEpochSeconds >= firstPostSignalBarOpen &&
             $0.closeTimeEpochSeconds <= current.lastEvaluatedAt
         }.count
-        var postSignalClosedBarsProcessed = priorPostSignalClosedBars
+        var postSignalClosedBarsProcessed = max(priorPostSignalClosedBars, current.forensics?.pendingBarsElapsed ?? 0)
 
         for bar in eligible {
             guard current.status.isOpen else { break }
@@ -1097,6 +1132,7 @@ public enum SignalJournalEngine {
 
             switch current.status {
             case .pending:
+                updateForensics(&current) { $0.pendingBarsElapsed = postSignalClosedBarsProcessed }
                 let expiryCutoff = firstPostSignalBarOpen + pendingExpirySeconds(for: current.timeframe)
                 let isBarExpired: Bool = (current.assetClass == .crypto)
                     ? (bar.openTimeEpochSeconds >= expiryCutoff)
@@ -1216,7 +1252,10 @@ public enum SignalJournalEngine {
                             roundTripCostBps: current.assetClass.defaultRoundTripCostBps,
                             hasDistinctTP2: true
                         )
-                        updateForensics(&current) { $0.exitTriggerType = "closed_bar_tp1_tracking" }
+                        updateForensics(&current) { f in
+                            f.exitTriggerType = "closed_bar_tp1_tracking"
+                            f.runnerBarsElapsed = 0
+                        }
                         applyLiveMetrics(&current, markPrice: bar.close)
                     }
                 } else {
@@ -1236,7 +1275,18 @@ public enum SignalJournalEngine {
                     ? (bar.high >= current.target2)
                     : (bar.low <= current.target2))
                 let runnerOrigin = current.tp1HitAt ?? current.filledAt ?? current.createdAt
-                let runnerExpired = (barClose - runnerOrigin) >= tp2RunnerExpirySeconds(for: current.timeframe)
+                let maxRunnerBars = 2 * maxFillBars
+                let runnerExpired: Bool
+                if current.assetClass == .crypto {
+                    runnerExpired = (barClose - runnerOrigin) >= tp2RunnerExpirySeconds(for: current.timeframe)
+                } else {
+                    var elapsedRunnerBars = current.forensics?.runnerBarsElapsed ?? 0
+                    if barClose > runnerOrigin {
+                        elapsedRunnerBars += 1
+                        updateForensics(&current) { $0.runnerBarsElapsed = elapsedRunnerBars }
+                    }
+                    runnerExpired = elapsedRunnerBars >= maxRunnerBars
+                }
 
                 // Conservative same-bar TP2 + breakeven/SL -> lock WIN (TP1) (never .loss!)
                 if pullbackHit {
@@ -1254,13 +1304,13 @@ public enum SignalJournalEngine {
             }
         }
 
-        // Check elapsed-time expiries as of `now` even if no new closed bar arrived yet
+        // Check elapsed-time expiries as of `now` even if no new closed bar arrived yet (strictly 24/7 crypto only)
         if current.status == .pending && current.assetClass == .crypto && (now - current.createdAt) >= pendingExpirySeconds(for: current.timeframe) {
             expirePending(&current, closedAt: now, reason: "Fill window expired")
             current.lastEvaluatedAt = max(current.lastEvaluatedAt, now)
             return current
         }
-        if current.status == .winTrackingTP2 {
+        if current.status == .winTrackingTP2 && current.assetClass == .crypto {
             let runnerOrigin = current.tp1HitAt ?? current.filledAt ?? current.createdAt
             if (now - runnerOrigin) >= tp2RunnerExpirySeconds(for: current.timeframe) {
                 applyTP1Win(&current, closedAt: now, triggerType: "runner_expiry", candle: nil, reason: "TP1 locked; runner window expired")
@@ -1281,11 +1331,31 @@ public enum SignalJournalEngine {
 
     // MARK: - Private Math, Partial-TP & Forensics Helpers
 
+    private static func fillBarCloseEpoch(for entry: TrackedJournalTrade) -> TimeInterval {
+        let step = max(entry.timeframe.seconds, 1.0)
+        if entry.forensics?.fillTriggerType == "closed_bar_zone_fill" {
+            if let fillOpen = entry.forensics?.fillCandleTimestamp, fillOpen.isFinite {
+                return fillOpen + step
+            }
+            if let filledAt = entry.filledAt, filledAt.isFinite {
+                return filledAt
+            }
+        }
+        let fillRef = entry.filledAt ?? entry.createdAt
+        guard fillRef.isFinite, entry.signalBarTimestamp.isFinite else {
+            return fillRef
+        }
+        let elapsedFromSignalOpen = max(0.0, fillRef - entry.signalBarTimestamp)
+        let barIndex = floor(elapsedFromSignalOpen / step)
+        return entry.signalBarTimestamp + (barIndex + 1.0) * step
+    }
+
     private static func expirePending(
         _ entry: inout TrackedJournalTrade,
         closedAt: TimeInterval,
         reason: String,
-        candle: Candle? = nil
+        candle: Candle? = nil,
+        triggerType: String = "expired"
     ) {
         entry.status = .expired
         entry.closedAt = max(closedAt, entry.createdAt)
@@ -1294,10 +1364,13 @@ public enum SignalJournalEngine {
         entry.liveRMultiple = 0.0
         let exitTimestamp = candle?.openTimeEpochSeconds ?? entry.closedAt
         updateForensics(&entry) { f in
-            f.exitTriggerType = "expired"
+            f.exitTriggerType = triggerType
             f.exitCandleTimestamp = exitTimestamp
             f.exitCandleOHLC = candle.map(formatOHLC)
             f.exitReason = reason
+            if triggerType.hasPrefix("live_tick_") {
+                f.touchedByLiveTick = true
+            }
         }
     }
 
@@ -1365,6 +1438,9 @@ public enum SignalJournalEngine {
             f.exitCandleTimestamp = exitTimestamp
             f.exitCandleOHLC = candle.map(formatOHLC)
             f.exitReason = reason
+            if triggerType.hasPrefix("live_tick_") {
+                f.touchedByLiveTick = true
+            }
         }
     }
 
@@ -1399,6 +1475,9 @@ public enum SignalJournalEngine {
             f.exitCandleTimestamp = exitTimestamp
             f.exitCandleOHLC = candle.map(formatOHLC)
             f.exitReason = "Target 2 reached (50/50 blended TP1+TP2)"
+            if triggerType.hasPrefix("live_tick_") {
+                f.touchedByLiveTick = true
+            }
         }
     }
 
@@ -1410,7 +1489,8 @@ public enum SignalJournalEngine {
     ) {
         // Defense in depth: locked winners can NEVER become .loss
         guard !entry.isWinLocked else {
-            applyTP1Win(&entry, closedAt: closedAt, triggerType: "locked_win_guard", candle: candle, reason: "TP1 locked; runner stopped at breakeven")
+            let guardTrigger = triggerType.hasPrefix("live_tick_") ? "live_tick_locked_win_guard" : "locked_win_guard"
+            applyTP1Win(&entry, closedAt: closedAt, triggerType: guardTrigger, candle: candle, reason: "TP1 locked; runner stopped at breakeven")
             return
         }
         let finalR = EntryFillPolicy.finalizedLossNetR(
@@ -1434,6 +1514,9 @@ public enum SignalJournalEngine {
             f.exitCandleTimestamp = exitTimestamp
             f.exitCandleOHLC = candle.map(formatOHLC)
             f.exitReason = "Stop loss hit"
+            if triggerType.hasPrefix("live_tick_") {
+                f.touchedByLiveTick = true
+            }
         }
     }
 

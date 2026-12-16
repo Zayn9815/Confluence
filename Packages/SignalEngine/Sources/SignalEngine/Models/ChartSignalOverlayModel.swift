@@ -107,6 +107,7 @@ public struct ChartOrderFlowSummary: Codable, Sendable, Equatable, Hashable {
     public let divergenceRaw: String?
     public let absorptionRaw: String?
     public let isLowLiquidity: Bool?
+    public let blockingWallPrice: Double?
 
     public init(
         obiWeighted: Double,
@@ -134,7 +135,8 @@ public struct ChartOrderFlowSummary: Codable, Sendable, Equatable, Hashable {
         capturedAtEpochSeconds: TimeInterval? = nil,
         divergenceRaw: String? = nil,
         absorptionRaw: String? = nil,
-        isLowLiquidity: Bool? = nil
+        isLowLiquidity: Bool? = nil,
+        blockingWallPrice: Double? = nil
     ) {
         self.obiWeighted = obiWeighted.isFinite ? min(1.0, max(-1.0, obiWeighted)) : 0.0
         self.cvdRatio = cvdRatio.isFinite ? min(1.0, max(-1.0, cvdRatio)) : 0.0
@@ -162,6 +164,7 @@ public struct ChartOrderFlowSummary: Codable, Sendable, Equatable, Hashable {
         self.divergenceRaw = divergenceRaw
         self.absorptionRaw = absorptionRaw
         self.isLowLiquidity = isLowLiquidity
+        self.blockingWallPrice = (blockingWallPrice != nil && blockingWallPrice!.isFinite && blockingWallPrice! > 0) ? blockingWallPrice : nil
     }
 
     enum CodingKeys: String, CodingKey {
@@ -170,7 +173,7 @@ public struct ChartOrderFlowSummary: Codable, Sendable, Equatable, Hashable {
         case spreadBps, bidWallDistanceBps, askWallDistanceBps, bidWallSizeMultiple, askWallSizeMultiple
         case longLiquidationRatio, shortLiquidationRatio, liquidationExhaustionDirectionRaw
         case compositeScore, confirmedWallBlocksTP1, tradeSampleCount, capturedAtEpochSeconds
-        case divergenceRaw, absorptionRaw, isLowLiquidity
+        case divergenceRaw, absorptionRaw, isLowLiquidity, blockingWallPrice
     }
 
     public init(from decoder: Decoder) throws {
@@ -201,7 +204,8 @@ public struct ChartOrderFlowSummary: Codable, Sendable, Equatable, Hashable {
             capturedAtEpochSeconds: try c.decodeIfPresent(TimeInterval.self, forKey: .capturedAtEpochSeconds),
             divergenceRaw: try c.decodeIfPresent(String.self, forKey: .divergenceRaw),
             absorptionRaw: try c.decodeIfPresent(String.self, forKey: .absorptionRaw),
-            isLowLiquidity: try c.decodeIfPresent(Bool.self, forKey: .isLowLiquidity)
+            isLowLiquidity: try c.decodeIfPresent(Bool.self, forKey: .isLowLiquidity),
+            blockingWallPrice: try c.decodeIfPresent(Double.self, forKey: .blockingWallPrice)
         )
     }
 

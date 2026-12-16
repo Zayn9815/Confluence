@@ -109,6 +109,25 @@ public actor EconomicCalendarService {
         }
     }
 
+    /// Builds a collision-free macro event semantic key combining country, canonical indicator tag,
+    /// normalized title slug, and UTC minute bucket so simultaneous releases (e.g., CPI m/m & CPI y/y,
+    /// Initial & Continuing Jobless Claims, Retail Sales & Core Retail Sales) stay distinct while
+    /// exact duplicate rows collapse deterministically.
+    public static func makeSemanticKey(
+        countryCode: String,
+        name: String,
+        canonical: CanonicalMacroIndicator?,
+        date: Date
+    ) -> String {
+        let titleSlug = name
+            .lowercased()
+            .replacingOccurrences(of: #"[^a-z0-9]+"#, with: "_", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        let minuteBucket = Int(date.timeIntervalSince1970 / 60.0)
+        let canonicalPrefix = canonical?.rawValue ?? "other"
+        return "\(countryCode.uppercased())|\(canonicalPrefix)|\(titleSlug)|\(minuteBucket)"
+    }
+
     public static func parseBiquoteCalendarJSON(data: Data) throws -> [EconomicEvent] {
         struct Row: Decodable {
             let id: String?
@@ -131,10 +150,6 @@ public actor EconomicCalendarService {
         let isoFrac = ISO8601DateFormatter()
         isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let isoStd = ISO8601DateFormatter()
-        let dayFmt = DateFormatter()
-        dayFmt.locale = Locale(identifier: "en_US_POSIX")
-        dayFmt.timeZone = TimeZone(secondsFromGMT: 0)
-        dayFmt.dateFormat = "yyyy-MM-dd"
 
         var dedup: [String: EconomicEvent] = [:]
         for r in rows {
@@ -142,9 +157,12 @@ public actor EconomicCalendarService {
             let imp = MacroImportance(rawValue: r.importance.lowercased()) ?? .low
             let mode = CalendarTimeMode(rawValue: (r.timeMode ?? "exact").lowercased()) ?? .tentative
             let canonical = MacroPolarityTable.canonicalIndicator(for: r.name)
-            let dayStr = dayFmt.string(from: date)
-            let nameSlug = (canonical?.rawValue ?? r.name.lowercased().replacingOccurrences(of: " ", with: "_"))
-            let semanticKey = "\(r.countryCode.uppercased())|\(nameSlug)|\(dayStr)"
+            let semanticKey = makeSemanticKey(
+                countryCode: r.countryCode,
+                name: r.name,
+                canonical: canonical,
+                date: date
+            )
 
             let ev = EconomicEvent(
                 semanticKey: semanticKey,
@@ -165,9 +183,20 @@ public actor EconomicCalendarService {
                 revisedPrevious: r.revisedPrevious?.value,
                 supportsActualRelease: true
             )
-            dedup[semanticKey] = ev
+            if let existing = dedup[semanticKey] {
+                if existing.actual == nil || ev.actual != nil {
+                    dedup[semanticKey] = ev
+                }
+            } else {
+                dedup[semanticKey] = ev
+            }
         }
-        return dedup.values.sorted { $0.scheduledEpochSeconds < $1.scheduledEpochSeconds }
+        return dedup.values.sorted { lhs, rhs in
+            if lhs.scheduledEpochSeconds != rhs.scheduledEpochSeconds {
+                return lhs.scheduledEpochSeconds < rhs.scheduledEpochSeconds
+            }
+            return lhs.semanticKey < rhs.semanticKey
+        }
     }
 
     private var lastFFAttemptDate: Date? = nil
@@ -255,7 +284,7 @@ public actor EconomicCalendarService {
         dayFmt.timeZone = TimeZone(secondsFromGMT: 0)
         dayFmt.dateFormat = "yyyy-MM-dd"
 
-        var out: [EconomicEvent] = []
+        var dedup: [String: EconomicEvent] = [:]
         for r in rows {
             let trimmedDate = r.date.trimmingCharacters(in: .whitespacesAndNewlines)
             let hasTimeComponent = trimmedDate.contains("T")
@@ -301,11 +330,15 @@ public actor EconomicCalendarService {
             default: countryCode = String(ccy.prefix(2))
             }
             let canonical = MacroPolarityTable.canonicalIndicator(for: r.title)
-            let slug = canonical?.rawValue ?? r.title.lowercased().replacingOccurrences(of: " ", with: "_")
-            let key = "\(countryCode)|\(slug)|\(dayFmt.string(from: date))"
+            let semanticKey = makeSemanticKey(
+                countryCode: countryCode,
+                name: r.title,
+                canonical: canonical,
+                date: date
+            )
 
-            out.append(EconomicEvent(
-                semanticKey: key,
+            let ev = EconomicEvent(
+                semanticKey: semanticKey,
                 source: .forexFactory,
                 countryCode: countryCode,
                 currency: ccy,
@@ -318,9 +351,23 @@ public actor EconomicCalendarService {
                 forecast: parsedForecast,
                 previous: parsedPrevious,
                 supportsActualRelease: false
-            ))
+            )
+            if let existing = dedup[semanticKey] {
+                let existingScore = (existing.isExactClock ? 2 : 0) + (existing.forecast != nil ? 1 : 0) + (existing.previous != nil ? 1 : 0)
+                let incomingScore = (ev.isExactClock ? 2 : 0) + (ev.forecast != nil ? 1 : 0) + (ev.previous != nil ? 1 : 0)
+                if incomingScore >= existingScore {
+                    dedup[semanticKey] = ev
+                }
+            } else {
+                dedup[semanticKey] = ev
+            }
         }
-        return out.sorted { $0.scheduledEpochSeconds < $1.scheduledEpochSeconds }
+        return dedup.values.sorted { lhs, rhs in
+            if lhs.scheduledEpochSeconds != rhs.scheduledEpochSeconds {
+                return lhs.scheduledEpochSeconds < rhs.scheduledEpochSeconds
+            }
+            return lhs.semanticKey < rhs.semanticKey
+        }
     }
 
     private static func parseNumericString(_ raw: String?) -> Double? {

@@ -46,7 +46,23 @@ public protocol HTTPTransport: Sendable {
 }
 
 public actor URLSessionHTTPClient: HTTPTransport {
+    public static let authoritativeClockHosts: Set<String> = [
+        "okx.com",
+        "bybit.com",
+        "binance.com",
+        "binance.vision",
+        "kraken.com",
+        "query1.finance.yahoo.com",
+        "query2.finance.yahoo.com",
+        "biquote.io"
+    ]
+    public static let maxClockSkewLatencyMs: Double = 5_000.0
+    public static let maxClockSkewAgeSeconds: Double = 10.0
+    public static let clockSkewMedianWindowSize: Int = 5
+
     private let session: URLSession
+    private let clock = ContinuousClock()
+    private var clockSkewSamples: [TimeInterval] = []
     private var latestClockSkewSeconds: TimeInterval = 0.0
 
     public init(timeoutSeconds: TimeInterval = 15.0) {
@@ -61,16 +77,104 @@ public actor URLSessionHTTPClient: HTTPTransport {
         latestClockSkewSeconds
     }
 
+    public static func isAuthoritativeClockHost(_ host: String?) -> Bool {
+        guard let host else { return false }
+        let normalized = host
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !normalized.isEmpty else { return false }
+        for domain in authoritativeClockHosts {
+            if normalized == domain || normalized.hasSuffix(".\(domain)") {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func parseAgeHeaderSeconds(_ raw: String?) -> Double? {
+        guard let raw else { return 0.0 }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return 0.0 }
+        guard let parsed = Double(trimmed), parsed.isFinite, parsed >= 0.0 else {
+            return nil
+        }
+        return parsed
+    }
+
+    public static func median(of values: [TimeInterval]) -> TimeInterval {
+        let finite = values.filter(\.isFinite).sorted()
+        guard !finite.isEmpty else { return 0.0 }
+        let mid = finite.count / 2
+        if finite.count % 2 == 1 {
+            return finite[mid]
+        }
+        return (finite[mid - 1] + finite[mid]) * 0.5
+    }
+
+    public static func computeClockSkewSample(
+        host: String?,
+        statusCode: Int,
+        headers: [String: String],
+        serverDate: Date?,
+        receiveDate: Date,
+        latencyMs: Double
+    ) -> TimeInterval? {
+        guard (200...299).contains(statusCode) else { return nil }
+        guard isAuthoritativeClockHost(host) else { return nil }
+        guard latencyMs.isFinite, latencyMs >= 0.0, latencyMs < maxClockSkewLatencyMs else { return nil }
+        let rawAge = headers["age"] ?? headers.first(where: { $0.key.lowercased() == "age" })?.value
+        guard let ageSeconds = parseAgeHeaderSeconds(rawAge), ageSeconds <= maxClockSkewAgeSeconds else {
+            return nil
+        }
+        guard let serverDate else { return nil }
+        // RTT midpoint adjustment: server Date header is generated around request midpoint,
+        // so server time at local receiveDate is serverDate + (latencySeconds / 2.0).
+        let adjustedSkew = serverDate.timeIntervalSince(receiveDate) + (latencyMs / 2_000.0)
+        guard adjustedSkew.isFinite else { return nil }
+        return adjustedSkew
+    }
+
+    @discardableResult
+    public func recordClockSkewSampleIfEligible(
+        host: String?,
+        statusCode: Int,
+        headers: [String: String],
+        serverDate: Date?,
+        receiveDate: Date = Date(),
+        latencyMs: Double
+    ) -> Bool {
+        guard let sample = Self.computeClockSkewSample(
+            host: host,
+            statusCode: statusCode,
+            headers: headers,
+            serverDate: serverDate,
+            receiveDate: receiveDate,
+            latencyMs: latencyMs
+        ) else {
+            return false
+        }
+        clockSkewSamples.append(sample)
+        if clockSkewSamples.count > Self.clockSkewMedianWindowSize {
+            clockSkewSamples.removeFirst(clockSkewSamples.count - Self.clockSkewMedianWindowSize)
+        }
+        latestClockSkewSeconds = Self.median(of: clockSkewSamples)
+        return true
+    }
+
     public func send(_ request: URLRequest, maxRetries: Int = 2) async throws -> HTTPResponseData {
         var attempt = 0
         var lastError: Error = NetworkAdapterError.httpStatus(0, "No attempt executed")
 
         while attempt <= maxRetries {
             try Task.checkCancellation()
-            let start = Date()
+            let requestStart = clock.now
             do {
                 let (data, response) = try await session.data(for: request)
-                let latencyMs = Date().timeIntervalSince(start) * 1000.0
+                let receiveDate = Date()
+                let elapsed = clock.now - requestStart
+                let elapsedSeconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+                let latencyMs = max(0.0, elapsedSeconds * 1_000.0)
                 guard let http = response as? HTTPURLResponse else {
                     throw NetworkAdapterError.httpStatus(0, "Non-HTTP response")
                 }
@@ -81,9 +185,6 @@ public actor URLSessionHTTPClient: HTTPTransport {
                 }
 
                 let serverDate = lowerHeaders["date"].flatMap(Self.parseHTTPDate)
-                if let sDate = serverDate {
-                    latestClockSkewSeconds = sDate.timeIntervalSince(Date())
-                }
 
                 if http.statusCode == 429 || http.statusCode == 503 {
                     let rawRetry = lowerHeaders["retry-after"].flatMap(Double.init)
@@ -106,6 +207,16 @@ public actor URLSessionHTTPClient: HTTPTransport {
                     let snippet = SecretRedactor.redact(String(data: data.prefix(160), encoding: .utf8) ?? "")
                     throw NetworkAdapterError.httpStatus(http.statusCode, snippet)
                 }
+
+                let responseHost = http.url?.host ?? request.url?.host
+                recordClockSkewSampleIfEligible(
+                    host: responseHost,
+                    statusCode: http.statusCode,
+                    headers: lowerHeaders,
+                    serverDate: serverDate,
+                    receiveDate: receiveDate,
+                    latencyMs: latencyMs
+                )
 
                 return HTTPResponseData(
                     data: data,
@@ -147,7 +258,7 @@ public actor URLSessionHTTPClient: HTTPTransport {
         throw lastError
     }
 
-    private static func parseHTTPDate(_ header: String) -> Date? {
+    internal static func parseHTTPDate(_ header: String) -> Date? {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(secondsFromGMT: 0)

@@ -72,8 +72,10 @@ final class ForensicAuditRegressionTests: XCTestCase {
             orderFlowSummary: nil
         )
 
-        // 1. Causal post-fill live tick hitting TP1 locks WIN immediately (even within fill candle bucket),
-        //    and a subsequent drop below SL locks .winTP1 (never .loss).
+        // 1. P0-01 Fill-Bar SL-Only containment: an unclosed live tick hitting TP1 inside the fill candle bucket
+        //    (`created + 300 < created + 3600`) MUST NOT lock TP1; once the fill candle closes (`>= created + 3600`),
+        //    a post-fill live tick hitting TP1 locks `.winTrackingTP2` with sticky `touchedByLiveTick == true`,
+        //    and a subsequent drop below SL locks `.winTP1` (never `.loss`).
         guard var liveTrade = SignalJournalEngine.createEntry(
             from: sig,
             section: .strongSignals,
@@ -85,12 +87,19 @@ final class ForensicAuditRegressionTests: XCTestCase {
         XCTAssertEqual(liveTrade.status, .live)
 
         liveTrade = SignalJournalEngine.evaluateLiveTick(entry: liveTrade, livePrice: 105.0, now: created + 300)
+        XCTAssertEqual(liveTrade.status, .live, "Fill-bar live tick must NOT award TP1 before fill bar closes")
+        XCTAssertFalse(liveTrade.isWinLocked)
+
+        liveTrade = SignalJournalEngine.evaluateLiveTick(entry: liveTrade, livePrice: 105.0, now: created + 3_600)
         XCTAssertEqual(liveTrade.status, .winTrackingTP2)
         XCTAssertTrue(liveTrade.isWinLocked)
+        XCTAssertTrue(liveTrade.isLiveTickDrivenResolution)
+        XCTAssertEqual(liveTrade.forensics?.touchedByLiveTick, true)
 
-        liveTrade = SignalJournalEngine.evaluateLiveTick(entry: liveTrade, livePrice: 97.5, now: created + 600)
+        liveTrade = SignalJournalEngine.evaluateLiveTick(entry: liveTrade, livePrice: 97.5, now: created + 3_900)
         XCTAssertEqual(liveTrade.status, .winTP1)
         XCTAssertTrue(liveTrade.isWinLocked)
+        XCTAssertTrue(liveTrade.isLiveTickDrivenResolution)
 
         // 2. Closed-bar reconcile MUST still enforce the fill-bar SL-only rule (never award TP1 on fill candle)
         guard let pending = SignalJournalEngine.createEntry(

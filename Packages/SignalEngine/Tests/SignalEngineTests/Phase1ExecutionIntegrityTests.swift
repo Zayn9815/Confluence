@@ -287,21 +287,22 @@ final class Phase1ExecutionIntegrityTests: XCTestCase {
             return XCTFail("Expected pending entry")
         }
 
-        // Case A: TP2 win -> Journal & PassiveOutcomeEvaluator MUST produce identical net R (2.675R)
+        // Case A: TP2 win -> Journal & PassiveOutcomeEvaluator MUST produce identical causal net R (2.575R @ orderedHigh=100.2 fill)
         let journalTP2 = SignalJournalEngine.reconcile(entry: pending, againstClosedCandles: [fillBar, tp1Bar, tp2Bar], livePrice: nil, now: base + 14_400)
         let passiveTP2 = PassiveOutcomeEvaluator.evaluate(signal: sig, subsequentClosedCandles: [fillBar, tp1Bar, tp2Bar])
         XCTAssertEqual(journalTP2.status, .winTP2)
         XCTAssertEqual(passiveTP2.status, .hitTP2)
+        XCTAssertEqual(journalTP2.fillPrice ?? 0, 100.2, accuracy: 1e-6)
         XCTAssertEqual(journalTP2.realizedR ?? 0, passiveTP2.rMultiple, accuracy: 1e-6)
-        XCTAssertEqual(journalTP2.realizedR ?? 0, 2.675, accuracy: 1e-6)
+        XCTAssertEqual(journalTP2.realizedR ?? 0, 2.575, accuracy: 1e-6)
 
-        // Case B: TP1 hit then BE pullback -> Journal & PassiveOutcomeEvaluator MUST produce identical net R (0.925R)
+        // Case B: TP1 hit then BE pullback -> Journal & PassiveOutcomeEvaluator MUST produce identical causal net R (0.875R @ orderedHigh=100.2 fill)
         let journalTP1 = SignalJournalEngine.reconcile(entry: pending, againstClosedCandles: [fillBar, tp1Bar, beBar], livePrice: nil, now: base + 14_400)
         let passiveTP1 = PassiveOutcomeEvaluator.evaluate(signal: sig, subsequentClosedCandles: [fillBar, tp1Bar, beBar])
         XCTAssertEqual(journalTP1.status, .winTP1)
         XCTAssertEqual(passiveTP1.status, .hitTP1)
         XCTAssertEqual(journalTP1.realizedR ?? 0, passiveTP1.rMultiple, accuracy: 1e-6)
-        XCTAssertEqual(journalTP1.realizedR ?? 0, 0.925, accuracy: 1e-6)
+        XCTAssertEqual(journalTP1.realizedR ?? 0, 0.875, accuracy: 1e-6)
 
         // Case C: Canonical reconciliation credits .winTrackingTP2 (active TP1 hit) into calibration summary
         let journalTracking = SignalJournalEngine.reconcile(entry: pending, againstClosedCandles: [fillBar, tp1Bar], livePrice: nil, now: base + 10_800)

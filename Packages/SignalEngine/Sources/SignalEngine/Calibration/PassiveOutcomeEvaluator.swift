@@ -192,6 +192,7 @@ public struct SignalOutcomeRecord: Codable, Sendable, Equatable, Identifiable {
     public let orderFlowStatus: String
     public let canonicalKey: String?
     public let fillSlippageR: Double?
+    public var trapKey: String?
 
     public init(
         signalId: String,
@@ -221,7 +222,8 @@ public struct SignalOutcomeRecord: Codable, Sendable, Equatable, Identifiable {
         enabledStrategyIDsCSV: String = "",
         orderFlowStatus: String = "off",
         canonicalKey: String? = nil,
-        fillSlippageR: Double? = nil
+        fillSlippageR: Double? = nil,
+        trapKey: String? = nil
     ) {
         self.signalId = signalId
         self.symbol = symbol
@@ -251,6 +253,7 @@ public struct SignalOutcomeRecord: Codable, Sendable, Equatable, Identifiable {
         self.orderFlowStatus = orderFlowStatus
         self.canonicalKey = canonicalKey
         self.fillSlippageR = fillSlippageR
+        self.trapKey = trapKey
     }
 
     enum CodingKeys: String, CodingKey {
@@ -260,7 +263,7 @@ public struct SignalOutcomeRecord: Codable, Sendable, Equatable, Identifiable {
         case riskRewardRatio, entryBarCloseEpochSeconds
         case lifecycleStatus, filledAtEpochSeconds, fillWindowBars, isLegacyImmediateFill
         case origin, activeStrategyProfileKey, enabledStrategyIDsCSV, orderFlowStatus
-        case canonicalKey, fillSlippageR
+        case canonicalKey, fillSlippageR, trapKey
     }
 
     public init(from decoder: Decoder) throws {
@@ -293,6 +296,7 @@ public struct SignalOutcomeRecord: Codable, Sendable, Equatable, Identifiable {
         orderFlowStatus = (try? c.decodeIfPresent(String.self, forKey: .orderFlowStatus)) ?? "off"
         canonicalKey = try c.decodeIfPresent(String.self, forKey: .canonicalKey)
         fillSlippageR = try c.decodeIfPresent(Double.self, forKey: .fillSlippageR)
+        trapKey = try c.decodeIfPresent(String.self, forKey: .trapKey)
     }
 
     /// Treats pre-upgrade records with empty `activeStrategyProfileKey` as `"legacy_baseline"`.
@@ -652,6 +656,14 @@ public enum PassiveOutcomeEvaluator {
         let hasMacro = signal.postNewsCatalystBadge != nil
         let effectiveFillWindow = fillWindowBars ?? defaultFillWindowBars(for: signal.timeframe)
         let canonical = CanonicalSignalKey.make(for: signal)
+        let resolvedTrapKey: String? = {
+            guard signal.category == .trapAlert,
+                  let td = signal.trapDirection,
+                  let matchingTrap = signal.overlays.traps.last(where: { $0.direction == td && $0.isActionable })
+                    ?? signal.overlays.traps.last(where: { $0.direction == td })
+            else { return nil }
+            return "\(matchingTrap.symbol)|\(signal.timeframe.rawValue)|\(matchingTrap.direction.rawValue)|\(Int(matchingTrap.triggerEpochSeconds))"
+        }()
 
         func makeRecord(
             status: SignalOutcomeStatus,
@@ -690,7 +702,8 @@ public enum PassiveOutcomeEvaluator {
                 enabledStrategyIDsCSV: signal.matchedStrategyIDs.map(\.rawValue).sorted().joined(separator: ","),
                 orderFlowStatus: signal.orderFlowStatus,
                 canonicalKey: canonical,
-                fillSlippageR: fillSlippageR
+                fillSlippageR: fillSlippageR,
+                trapKey: resolvedTrapKey
             )
         }
 
@@ -1158,7 +1171,8 @@ public enum PassiveOutcomeEvaluator {
                 enabledStrategyIDsCSV: trade.matchedStrategyIDs.sorted().joined(separator: ","),
                 orderFlowStatus: trade.orderFlowStatus,
                 canonicalKey: key,
-                fillSlippageR: trade.fillSlippageR
+                fillSlippageR: trade.fillSlippageR,
+                trapKey: trade.trapKey ?? trade.forensics?.trapKey
             )
 
             let existingIdx: Int? = indexByCanonical[key] ?? merged.firstIndex(where: {
@@ -1167,7 +1181,7 @@ public enum PassiveOutcomeEvaluator {
 
             if let idx = existingIdx {
                 let existing = merged[idx]
-                // Upgrade non-resolved record when journal has a resolved outcome (e.g. live tick / .winTrackingTP2)
+                // Upgrade non-resolved record when journal has a resolved outcome (e.g. .winTrackingTP2)
                 if !existing.isResolved && journalRecord.isResolved {
                     let combinedStrategies = existing.strategyIds.isEmpty ? journalRecord.strategyIds : existing.strategyIds
                     merged[idx] = SignalOutcomeRecord(
@@ -1198,8 +1212,13 @@ public enum PassiveOutcomeEvaluator {
                         enabledStrategyIDsCSV: existing.enabledStrategyIDsCSV.isEmpty ? journalRecord.enabledStrategyIDsCSV : existing.enabledStrategyIDsCSV,
                         orderFlowStatus: existing.orderFlowStatus == "off" ? journalRecord.orderFlowStatus : existing.orderFlowStatus,
                         canonicalKey: key,
-                        fillSlippageR: existing.fillSlippageR ?? journalRecord.fillSlippageR
+                        fillSlippageR: existing.fillSlippageR ?? journalRecord.fillSlippageR,
+                        trapKey: existing.trapKey ?? journalRecord.trapKey
                     )
+                } else if existing.trapKey == nil, let jtKey = journalRecord.trapKey, !jtKey.isEmpty {
+                    var enriched = existing
+                    enriched.trapKey = jtKey
+                    merged[idx] = enriched
                 }
             } else {
                 indexByCanonical[key] = merged.count

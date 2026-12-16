@@ -331,32 +331,63 @@ public enum LocaleDecimalParser {
             .replacingOccurrences(of: "\u{202F}", with: "")
         guard !s.isEmpty else { return nil }
 
-        let hasComma = s.contains(",")
-        let hasDot = s.contains(".")
-
-        if hasComma && hasDot {
-            if let lastComma = s.lastIndex(of: ","), let lastDot = s.lastIndex(of: ".") {
-                if lastComma > lastDot {
-                    s = s.replacingOccurrences(of: ".", with: "").replacingOccurrences(of: ",", with: ".")
-                } else {
-                    s = s.replacingOccurrences(of: ",", with: "")
-                }
-            }
-        } else if hasComma {
-            let parts = s.split(separator: ",", omittingEmptySubsequences: false)
-            if parts.count > 2 || locale.decimalSeparator == "." {
-                s = s.replacingOccurrences(of: ",", with: "")
-            } else {
-                s = s.replacingOccurrences(of: ",", with: ".")
-            }
-        } else if hasDot {
-            let parts = s.split(separator: ".", omittingEmptySubsequences: false)
-            if parts.count > 2 {
-                s = s.replacingOccurrences(of: ".", with: "")
-            }
+        // Preserve optional leading sign (+ or -) for negative broker price offsets
+        var signPrefix = ""
+        if s.hasPrefix("-") || s.hasPrefix("+") {
+            signPrefix = String(s.removeFirst())
+        }
+        guard !s.isEmpty, s.allSatisfy({ $0.isASCII && ($0.isNumber || $0 == "." || $0 == ",") }) else {
+            return nil
         }
 
-        guard let value = Double(s), value.isFinite else { return nil }
+        func isValidThousandsGrouping(_ parts: [Substring]) -> Bool {
+            guard parts.count >= 2,
+                  (1...3).contains(parts[0].count),
+                  parts[0].first != Character("0"),
+                  parts[0].allSatisfy(\.isNumber),
+                  parts.dropFirst().allSatisfy({ $0.count == 3 && $0.allSatisfy(\.isNumber) })
+            else { return false }
+            return true
+        }
+
+        let hasComma = s.contains(",")
+        let hasDot = s.contains(".")
+        let normalized: String
+        if hasComma && hasDot {
+            guard let lastComma = s.lastIndex(of: ","), let lastDot = s.lastIndex(of: ".") else {
+                return nil
+            }
+            let decimalSep: Character = (lastComma > lastDot) ? "," : "."
+            let groupSep: Character = (decimalSep == ",") ? "." : ","
+            let decParts = s.split(separator: decimalSep, omittingEmptySubsequences: false)
+            guard decParts.count == 2, !decParts[1].isEmpty, decParts[1].allSatisfy(\.isNumber) else {
+                return nil
+            }
+            let grpParts = decParts[0].split(separator: groupSep, omittingEmptySubsequences: false)
+            guard isValidThousandsGrouping(grpParts) else { return nil }
+            normalized = "\(grpParts.joined()).\(decParts[1])"
+        } else if hasComma || hasDot {
+            let sep: Character = hasComma ? "," : "."
+            let parts = s.split(separator: sep, omittingEmptySubsequences: false)
+            if parts.count > 2 {
+                guard isValidThousandsGrouping(parts) else { return nil } // rejects "100.50.2"
+                normalized = parts.joined()
+            } else {
+                // 2 parts: treat as thousands ONLY if valid 3-digit grouping AND sep != locale decimalSeparator
+                let localeDec = locale.decimalSeparator ?? "."
+                let sepIsGrouping = String(sep) != localeDec
+                if sepIsGrouping && isValidThousandsGrouping(parts) {
+                    normalized = parts.joined() // "10.000" in de_DE -> 10000; "10,000" in en_US -> 10000
+                } else {
+                    guard parts.count == 2, !parts[1].isEmpty else { return nil }
+                    normalized = "\(parts[0]).\(parts[1])" // "1,5" -> 1.5; "0.001" -> 0.001
+                }
+            }
+        } else {
+            normalized = s
+        }
+
+        guard let value = Double(signPrefix + normalized), value.isFinite else { return nil }
         return value
     }
 }

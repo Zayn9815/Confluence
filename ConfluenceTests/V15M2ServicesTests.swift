@@ -385,7 +385,7 @@ final class V15M2ServicesTests: XCTestCase {
         store.upsertTrackedJournalEntry(sampleTracked)
 
         let archive = BackupArchiveService.buildArchive(settings: settings.payload, store: store, appVersion: "1.5.0")
-        XCTAssertEqual(archive.schemaVersion, 2)
+        XCTAssertEqual(archive.schemaVersion, 3)
         XCTAssertEqual(archive.trackedJournalEntries.count, 1)
         let encoded = try BackupArchiveService.encodeRedactedArchiveData(archive)
 
@@ -397,7 +397,7 @@ final class V15M2ServicesTests: XCTestCase {
             settingsStore: targetSettings,
             dataStore: targetStore
         )
-        XCTAssertEqual(summary.schemaVersion, 2)
+        XCTAssertEqual(summary.schemaVersion, 3)
         XCTAssertEqual(targetStore.loadTrackedJournalEntries().first?.id, "tj-backup-1")
 
         let csv = BackupArchiveService.buildTrackedJournalCSV(entries: [sampleTracked])

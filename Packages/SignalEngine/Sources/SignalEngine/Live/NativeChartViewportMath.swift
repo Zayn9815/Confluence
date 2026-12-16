@@ -306,8 +306,8 @@ public enum NativeChartVerticalBounds {
         maxStrategyExpansion: Double = defaultMaxStrategyExpansion,
         paddingFraction: Double = defaultPaddingFraction
     ) -> NativeChartVerticalBoundsResult {
-        var minY = Double.greatestFiniteMagnitude
-        var maxY = -Double.greatestFiniteMagnitude
+        var minY = Double.infinity
+        var maxY = -Double.infinity
         var refClose: Double? = nil
 
         for bar in visibleCandles {
@@ -316,8 +316,18 @@ public enum NativeChartVerticalBounds {
             if bar.close.isFinite && bar.close > 0 { refClose = bar.close }
         }
 
-        if !minY.isFinite || !maxY.isFinite {
-            let fallback = overlayModel.entryPrice ?? overlayModel.livePrice ?? 1.0
+        if !minY.isFinite || !maxY.isFinite || minY > maxY {
+            let candidateFallback: Double? = overlayModel.entryPrice
+                ?? overlayModel.livePrice
+                ?? overlayModel.entryLow
+                ?? overlayModel.entryHigh
+                ?? (includeSetupLevels ? (overlayModel.stopLoss ?? overlayModel.takeProfit1) : nil)
+            let fallback: Double
+            if let candidate = candidateFallback, candidate.isFinite, candidate > 0 {
+                fallback = candidate
+            } else {
+                fallback = 1.0
+            }
             minY = fallback * 0.99
             maxY = fallback * 1.01
             refClose = fallback
@@ -352,7 +362,7 @@ public enum NativeChartVerticalBounds {
 
         var edgeNotice: OffScreenStrategyEdgeNotice? = nil
         if let focus = focusedStrategyRange,
-           focus.low.isFinite, focus.high.isFinite, focus.low > 0, focus.high > 0 {
+           focus.low.isFinite, focus.high.isFinite, focus.low > 0, focus.high > 0, focus.low <= focus.high {
             let expandedMin = min(minY, focus.low)
             let expandedMax = max(maxY, focus.high)
             let expandedSpan = expandedMax - expandedMin
@@ -674,12 +684,12 @@ public enum XAxisTickLayout {
 
         let firstAligned = ((visibleRange.lowerBound + barStep - 1) / barStep) * barStep
         var placements: [XAxisTickPlacement] = []
-        var lastPlacedX = -Double.greatestFiniteMagnitude
+        var lastPlacedX = -Double.infinity
 
         var idx = firstAligned
         while idx < visibleRange.upperBound {
             let cx = viewport.xPosition(forLogicalIndex: Double(idx) + 0.5, plotWidth: plotWidth)
-            if cx >= minCenterX && cx <= maxCenterX && (cx - lastPlacedX) >= requiredPixelStep {
+            if cx.isFinite && cx >= minCenterX && cx <= maxCenterX && (cx - lastPlacedX) >= requiredPixelStep {
                 placements.append(XAxisTickPlacement(barIndex: idx, x: cx))
                 lastPlacedX = cx
             }

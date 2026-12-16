@@ -166,39 +166,72 @@ public struct ConfidenceCalibrator: Codable, Sendable, Equatable {
                 hAB += w * x
             }
 
-            let det = hAA * hBB - hAB * hAB
-            guard det.isFinite, abs(det) > 1e-12 else { break }
+            // Active-set box constraints: a in [0.05, 10.0], b in [-8.0, 8.0]
+            let aAtLow = (a <= 0.05 + 1e-12) && (gA > 0)
+            let aAtHigh = (a >= 10.0 - 1e-12) && (gA < 0)
+            let bAtLow = (b <= -8.0 + 1e-12) && (gB > 0)
+            let bAtHigh = (b >= 8.0 - 1e-12) && (gB < 0)
+            let aFixed = aAtLow || aAtHigh
+            let bFixed = bAtLow || bAtHigh
 
-            let stepA = (hBB * gA - hAB * gB) / det
-            let stepB = (-hAB * gA + hAA * gB) / det
-
-            let currentLoss = loss(a, b)
-            var alpha = 1.0
-            var acceptedA = a
-            var acceptedB = b
-            var improved = false
-
-            for _ in 0..<12 {
-                let candA = max(0.05, min(10.0, a - alpha * stepA))
-                let candB = max(-8.0, min(8.0, b - alpha * stepB))
-                let candLoss = loss(candA, candB)
-                let dA = candA - a
-                let dB = candB - b
-                let directionalDeriv = gA * dA + gB * dB
-                if candLoss.isFinite && candLoss <= currentLoss + 1e-4 * directionalDeriv {
-                    acceptedA = candA
-                    acceptedB = candB
-                    improved = true
-                    break
-                }
-                alpha *= 0.5
+            let projectedGradNorm = (aFixed ? 0.0 : abs(gA)) + (bFixed ? 0.0 : abs(gB))
+            if (aFixed && bFixed) || projectedGradNorm < 1e-7 {
+                break
             }
 
-            if !improved { break }
-            let delta = abs(acceptedA - a) + abs(acceptedB - b)
-            a = acceptedA
-            b = acceptedB
-            if delta < 1e-7 { break }
+            let stepA: Double
+            let stepB: Double
+            if aFixed {
+                stepA = 0.0
+                stepB = gB / max(hBB, 1e-12)
+            } else if bFixed {
+                stepA = gA / max(hAA, 1e-12)
+                stepB = 0.0
+            } else {
+                let det = hAA * hBB - hAB * hAB
+                if det.isFinite && abs(det) > 1e-12 {
+                    stepA = (hBB * gA - hAB * gB) / det
+                    stepB = (-hAB * gA + hAA * gB) / det
+                } else {
+                    stepA = gA / max(hAA, 1e-12)
+                    stepB = gB / max(hBB, 1e-12)
+                }
+            }
+
+            let currentLoss = loss(a, b)
+
+            func armijoSearch(dirA: Double, dirB: Double) -> (improved: Bool, nextA: Double, nextB: Double) {
+                var alpha = 1.0
+                for _ in 0..<20 {
+                    let candA = max(0.05, min(10.0, a - alpha * dirA))
+                    let candB = max(-8.0, min(8.0, b - alpha * dirB))
+                    let dA = candA - a
+                    let dB = candB - b
+                    let directionalDeriv = gA * dA + gB * dB
+                    if directionalDeriv < 0.0 {
+                        let candLoss = loss(candA, candB)
+                        if candLoss.isFinite && candLoss <= currentLoss + 1e-4 * directionalDeriv {
+                            return (true, candA, candB)
+                        }
+                    }
+                    alpha *= 0.5
+                }
+                return (false, a, b)
+            }
+
+            var result = armijoSearch(dirA: stepA, dirB: stepB)
+            if !result.improved {
+                // Diagonally preconditioned projected gradient fallback guarantees descent under box projection
+                let pgA = aFixed ? 0.0 : (gA / max(hAA, 1e-12))
+                let pgB = bFixed ? 0.0 : (gB / max(hBB, 1e-12))
+                result = armijoSearch(dirA: pgA, dirB: pgB)
+            }
+
+            if !result.improved { break }
+            let delta = abs(result.nextA - a) + abs(result.nextB - b)
+            a = result.nextA
+            b = result.nextB
+            if delta < 1e-8 { break }
         }
 
         return ConfidenceCalibrator(

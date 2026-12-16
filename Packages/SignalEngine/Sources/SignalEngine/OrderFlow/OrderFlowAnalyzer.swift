@@ -195,6 +195,8 @@ public struct OrderFlowAssessment: Codable, Sendable, Equatable, Hashable {
     public let unavailableReason: String?
     public let opposingDivergence: Bool
     public let opposingAbsorption: Bool
+    /// The specific confirmed resting liquidity wall strictly between Entry and TP1 when `confirmedWallBlocksTP1 == true`.
+    public let blockingWall: OrderFlowWallInfo?
 
     public init(
         timestampEpochSeconds: TimeInterval,
@@ -220,7 +222,8 @@ public struct OrderFlowAssessment: Codable, Sendable, Equatable, Hashable {
         warningNote: String?,
         unavailableReason: String? = nil,
         opposingDivergence: Bool = false,
-        opposingAbsorption: Bool = false
+        opposingAbsorption: Bool = false,
+        blockingWall: OrderFlowWallInfo? = nil
     ) {
         self.timestampEpochSeconds = timestampEpochSeconds
         self.venue = venue
@@ -246,6 +249,7 @@ public struct OrderFlowAssessment: Codable, Sendable, Equatable, Hashable {
         self.unavailableReason = unavailableReason
         self.opposingDivergence = opposingDivergence
         self.opposingAbsorption = opposingAbsorption
+        self.blockingWall = blockingWall
     }
 
     public var directionalBias: TradeDirection {
@@ -292,7 +296,8 @@ public struct OrderFlowAssessment: Codable, Sendable, Equatable, Hashable {
             capturedAtEpochSeconds: timestampEpochSeconds,
             divergenceRaw: divergence.rawValue,
             absorptionRaw: absorptionState.rawValue,
-            isLowLiquidity: isLowLiquidity
+            isLowLiquidity: isLowLiquidity,
+            blockingWallPrice: blockingWall?.price
         )
     }
 
@@ -705,7 +710,8 @@ public enum OrderFlowAnalyzer {
             warningNote: warningNote,
             unavailableReason: nil,
             opposingDivergence: opposingDivergence,
-            opposingAbsorption: opposingAbsorption
+            opposingAbsorption: opposingAbsorption,
+            blockingWall: blockingConfirmedWall
         )
     }
 

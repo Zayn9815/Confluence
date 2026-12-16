@@ -163,10 +163,11 @@ public struct StrategyChartEvidence: Codable, Sendable, Equatable, Hashable, Ide
         signalTimeframe != chartTimeframe
     }
 
-    /// Price envelope of the strategy's primary zone/line for anti-squash vertical framing checks.
+    /// Price envelope of the strategy's primary zone/line (or causal candle high/low fallback)
+    /// for anti-squash vertical framing checks.
     public var focusPriceRange: StrategyFocusPriceRange? {
-        var lo = Double.greatestFiniteMagnitude
-        var hi = -Double.greatestFiniteMagnitude
+        var lo = Double.infinity
+        var hi = -Double.infinity
         for z in zones {
             if z.bottom.isFinite && z.bottom > 0 { lo = min(lo, z.bottom) }
             if z.top.isFinite && z.top > 0 { hi = max(hi, z.top) }
@@ -181,13 +182,24 @@ public struct StrategyChartEvidence: Codable, Sendable, Equatable, Hashable, Ide
                 hi = max(hi, l.endPrice)
             }
         }
-        if !lo.isFinite || !hi.isFinite {
+        if !lo.isFinite || !hi.isFinite || lo > hi {
+            lo = Double.infinity
+            hi = -Double.infinity
+            for c in causalCandles {
+                if c.low.isFinite && c.low > 0 { lo = min(lo, c.low) }
+                if c.high.isFinite && c.high > 0 { hi = max(hi, c.high) }
+            }
+        }
+        if !lo.isFinite || !hi.isFinite || lo > hi {
             if indicatorAnchor.price.isFinite && indicatorAnchor.price > 0 {
                 lo = indicatorAnchor.price
                 hi = indicatorAnchor.price
             } else {
                 return nil
             }
+        }
+        guard lo.isFinite, hi.isFinite, lo > 0, hi > 0, lo <= hi else {
+            return nil
         }
         return StrategyFocusPriceRange(
             strategyID: chip.id,

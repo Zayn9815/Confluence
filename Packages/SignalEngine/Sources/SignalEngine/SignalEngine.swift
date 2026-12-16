@@ -182,12 +182,68 @@ public enum SignalEngine {
         ).signal
     }
 
+    internal struct ReplayBarEvaluation: Sendable {
+        let signal: TradeSignal?
+        let activeTraps: [BehavioralTrap]
+        let atr14: Double
+    }
+
+    internal static func evaluateSanitizedWithReplayContext(
+        asset: AssetDescriptor,
+        entryCandles: [Candle],
+        htfCandles: [Candle],
+        timeframe: Timeframe,
+        htfTimeframe: Timeframe,
+        positioning: PositioningAssessment?,
+        calendarEvents: [EconomicEvent],
+        breakingNews: [BreakingNewsItem] = [],
+        fearGreed: FearGreedSnapshot? = nil,
+        config: EngineConfig,
+        dataProvider: String,
+        isMarketClosed: Bool,
+        marketClosedReason: String? = nil,
+        nowEpochSeconds: TimeInterval,
+        orderFlowSnapshot: OrderFlowSnapshot? = nil,
+        isLiveEvaluation: Bool = false
+    ) -> ReplayBarEvaluation {
+        guard entryCandles.count >= CandleHygieneEngine.minimumRequiredBars else {
+            return ReplayBarEvaluation(signal: nil, activeTraps: [], atr14: 0.0)
+        }
+        let effectiveOrderFlow: OrderFlowSnapshot? = (isLiveEvaluation && asset.marketClass == .crypto && config.isOrderFlowEnabled)
+            ? orderFlowSnapshot
+            : nil
+        let eval = evaluateSanitizedDetailed(
+            asset: asset,
+            entryCandles: entryCandles,
+            htfCandles: htfCandles,
+            timeframe: timeframe,
+            htfTimeframe: htfTimeframe,
+            positioning: positioning,
+            calendarEvents: calendarEvents,
+            breakingNews: breakingNews,
+            fearGreed: fearGreed,
+            config: config,
+            dataProvider: dataProvider,
+            isMarketClosed: isMarketClosed,
+            marketClosedReason: marketClosedReason,
+            nowEpochSeconds: nowEpochSeconds,
+            orderFlowSnapshot: effectiveOrderFlow,
+            isLiveEvaluation: isLiveEvaluation
+        )
+        return ReplayBarEvaluation(
+            signal: eval.signal,
+            activeTraps: eval.traps.filter { $0.isActionable && ($0.computedScore ?? 0.0) >= 50.0 },
+            atr14: eval.atr14
+        )
+    }
+
     private struct DetailedSanitizedEvaluation: Sendable {
         let signal: TradeSignal?
         let regime: RegimeAssessment
         let traps: [BehavioralTrap]
         let preShield: PreNewsShieldStatus?
         let latestMacro: MacroClusterImpulse?
+        let atr14: Double
     }
 
     private static func evaluateSanitizedDetailed(
@@ -301,6 +357,9 @@ public enum SignalEngine {
             return trap.withScore(scored.score, alignedPillarCount: scored.alignedPillarCount)
         }
 
+        // Exclude sub-50% actionable ghost noise traps before scoring so they match activeTraps 1:1
+        let qualifiedTraps = traps.filter { !$0.isActionable || ($0.computedScore ?? 0.0) >= 50.0 }
+
         let signal = ConfluenceScorer.score(
             asset: asset,
             timeframe: timeframe,
@@ -312,7 +371,7 @@ public enum SignalEngine {
             candlestickContributions: candlestick,
             momentum: momentum,
             regimeAssessment: regime,
-            traps: traps,
+            traps: qualifiedTraps,
             positioning: positioning,
             preNewsShield: preShield,
             macroImpulse: latestMacro,
@@ -332,7 +391,8 @@ public enum SignalEngine {
             regime: regime,
             traps: traps,
             preShield: preShield,
-            latestMacro: latestMacro
+            latestMacro: latestMacro,
+            atr14: momentum.atr14
         )
     }
 
