@@ -805,7 +805,8 @@ final class Sprint2DataAndAITests: XCTestCase {
             return HTTPResponseData(data: Data(body.utf8), statusCode: 200, headers: [:], serverDate: Date(), latencyMs: 8)
         }
         let adapter = CryptoOrderFlowAdapter(http: transport)
-        let snap = try XCTUnwrap(await adapter.fetchSnapshot(symbol: "BTC/USDT", assetClass: .crypto, preferredVenue: "OKX"))
+        let fetchedSnap = await adapter.fetchSnapshot(symbol: "BTC/USDT", assetClass: .crypto, preferredVenue: "OKX")
+        let snap = try XCTUnwrap(fetchedSnap)
         XCTAssertEqual(snap.recentLiquidations.count, 1)
         XCTAssertTrue(snap.recentLiquidations[0].isLongLiquidation)
     }
