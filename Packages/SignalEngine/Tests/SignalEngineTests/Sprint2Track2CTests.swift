@@ -1426,6 +1426,584 @@ final class Sprint2Track2CTests: XCTestCase {
         XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: baileyItem, asset: gbpusd), 0.0)
     }
 
+    func testHeadlineBarrierKindCBPrefixesParentheticalsAndFourTierDisambiguation() throws {
+        let now: TimeInterval = 1_760_000_000
+        let eurusd = try XCTUnwrap(WatchlistDefaults.descriptor(for: "EUR/USD"))
+        let gbpusd = try XCTUnwrap(WatchlistDefaults.descriptor(for: "GBP/USD"))
+        let usdjpy = try XCTUnwrap(WatchlistDefaults.descriptor(for: "USD/JPY"))
+        let us500 = try XCTUnwrap(WatchlistDefaults.descriptor(for: "US500"))
+        let audusd = AssetDescriptor(
+            symbol: "AUD/USD", displayName: "AUD/USD", marketClass: .forex,
+            baseCurrency: "AUD", quoteCurrency: "USD", roundNumberStep: 0.01, priceDecimals: 4
+        )
+        let nzdusd = AssetDescriptor(
+            symbol: "NZD/USD", displayName: "NZD/USD", marketClass: .forex,
+            baseCurrency: "NZD", quoteCurrency: "USD", roundNumberStep: 0.01, priceDecimals: 4
+        )
+
+        func classifyHeadline(_ title: String, summary: String? = nil, id: String) -> BreakingNewsItem {
+            HeadlineSentimentClassifier.classify(
+                id: id, title: title, summary: summary, source: "Wire", publishedEpochSeconds: now - 300
+            )
+        }
+
+        // 1. Colon 1-modifier, timestamp, pre-stance currency, and single-quoted stance cases
+        let ecb1430 = classifyHeadline("ECB: 14:30 rate hike rattles dollar", id: "i4-col-1")
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: ecb1430, asset: eurusd), 0.0)
+        XCTAssertEqual(HeadlineSentimentClassifier.currencyAwarePolarity(for: ecb1430, asset: usdjpy), 0.0, accuracy: 1e-9)
+
+        let eurColonCases = [
+            "ECB: surprise rate hike rattles dollar",
+            "ECB: June rate hike hits dollar",
+            "ECB: 25bp rate hike rattles dollar",
+            "ECB's Lagarde: 25bp rate hike rattles dollar",
+            "ECB: dollar drops on rate hike",
+            "ECB: 'No rate cuts' rattles dollar"
+        ]
+        for (idx, headline) in eurColonCases.enumerated() {
+            let item = classifyHeadline(headline, id: "i4-col-eur-\(idx)")
+            XCTAssertGreaterThan(
+                HeadlineSentimentClassifier.currencyAwarePolarity(for: item, asset: eurusd),
+                0.0,
+                "Expected EUR hawkish attribution for: \(headline)"
+            )
+        }
+
+        let usdColonCases = [
+            "Fed: surprise rate hike hits euro",
+            "Fed: June rate hike hits yen",
+            "Fed's Powell: 25bp rate hike hits euro",
+            "Fed: euro drops on rate hike"
+        ]
+        for (idx, headline) in usdColonCases.enumerated() {
+            let item = classifyHeadline(headline, id: "i4-col-usd-\(idx)")
+            XCTAssertLessThan(
+                HeadlineSentimentClassifier.currencyAwarePolarity(for: item, asset: eurusd),
+                0.0,
+                "Expected USD hawkish attribution for: \(headline)"
+            )
+        }
+
+        let boe25 = classifyHeadline("BoE: 25bp rate hike hits dollar", id: "i4-col-boe-1")
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: boe25, asset: gbpusd), 0.0)
+        XCTAssertEqual(HeadlineSentimentClassifier.currencyAwarePolarity(for: boe25, asset: eurusd), 0.0, accuracy: 1e-9)
+
+        let boeBailey25 = classifyHeadline("BoE's Bailey: 25bp rate hike hits dollar", id: "i4-col-boe-2")
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: boeBailey25, asset: gbpusd), 0.0)
+
+        let bojUeda25 = classifyHeadline("BoJ's Ueda: 25bp rate hike hits dollar", id: "i4-col-boj-1")
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: bojUeda25, asset: usdjpy), 0.0)
+
+        let bojSlides = classifyHeadline("BoJ: dollar slides on hawkish pivot", id: "i4-col-boj-2")
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: bojSlides, asset: usdjpy), 0.0)
+
+        // 2. Non-head speakers, institutional titles, parenthetical & merged-barrier colons
+        let eurSpeakerColonCases = [
+            "ECB's Lane: hawkish stance hits dollar",
+            "ECB President: rate hike rattles dollar",
+            "ECB official: rate hike rattles dollar",
+            "ECB's chief economist Lane: 25bp rate hike rattles dollar",
+            "ECB (Eurozone): rate hike rattles dollar",
+            "[ECB]: 14:30 rate hike rattles dollar",
+            "ECB: [Flash] rate hike rattles dollar",
+            "ECB: (14:30) rate hike rattles dollar",
+            "ECB: 0.25%\u{2013}0.50% rate hike rattles dollar"
+        ]
+        for (idx, headline) in eurSpeakerColonCases.enumerated() {
+            let item = classifyHeadline(headline, id: "i4-spk-eur-\(idx)")
+            XCTAssertGreaterThan(
+                HeadlineSentimentClassifier.currencyAwarePolarity(for: item, asset: eurusd),
+                0.0,
+                "Expected EUR colon speaker attribution for: \(headline)"
+            )
+        }
+
+        let usdSpeakerColonCases = [
+            "Fed's Waller: hawkish stance hits euro",
+            "Fed Chair: rate hike hits euro",
+            "Fed Vice Chair Jefferson: 25bp rate hike hits euro"
+        ]
+        for (idx, headline) in usdSpeakerColonCases.enumerated() {
+            let item = classifyHeadline(headline, id: "i4-spk-usd-\(idx)")
+            XCTAssertLessThan(
+                HeadlineSentimentClassifier.currencyAwarePolarity(for: item, asset: eurusd),
+                0.0,
+                "Expected USD colon speaker attribution for: \(headline)"
+            )
+        }
+
+        let boePill = classifyHeadline("BoE's Pill: hawkish stance hits dollar", id: "i4-spk-boe-1")
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: boePill, asset: gbpusd), 0.0)
+        XCTAssertEqual(HeadlineSentimentClassifier.currencyAwarePolarity(for: boePill, asset: eurusd), 0.0, accuracy: 1e-9)
+
+        let boeGov = classifyHeadline("BoE Governor: hawkish stance hits dollar", id: "i4-spk-boe-2")
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: boeGov, asset: gbpusd), 0.0)
+
+        let bojUchida = classifyHeadline("BoJ's Uchida: hawkish pivot hits dollar", id: "i4-spk-boj-1")
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: bojUchida, asset: usdjpy), 0.0)
+        XCTAssertEqual(HeadlineSentimentClassifier.currencyAwarePolarity(for: bojUchida, asset: eurusd), 0.0, accuracy: 1e-9)
+
+        // 3. Trailing-colon title+summary, hard-seam precedence, degenerate colon safety, and comma-vs-semicolon after colon
+        let ecbTitleColon = classifyHeadline("ECB:", summary: "Rate hike rattles dollar", id: "i4-ts-1")
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: ecbTitleColon, asset: eurusd), 0.0)
+
+        let bojTitleColon = classifyHeadline("BoJ:", summary: "Hawkish pivot hits dollar", id: "i4-ts-2")
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: bojTitleColon, asset: usdjpy), 0.0)
+
+        let ecbParenTitleColon = classifyHeadline("ECB (Eurozone):", summary: "Rate hike rattles dollar", id: "i4-ts-3")
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: ecbParenTitleColon, asset: eurusd), 0.0)
+
+        let ecbTitleHardBreak = classifyHeadline("ECB:", summary: "Growth slows. Hotter inflation lifts dollar", id: "i4-ts-4")
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: ecbTitleHardBreak, asset: eurusd), 0.0)
+
+        let ecbDotColonSeam = classifyHeadline("ECB.:", summary: "Dollar rises on rate hike", id: "i4-ts-5")
+        XCTAssertLessThan(
+            HeadlineSentimentClassifier.currencyAwarePolarity(for: ecbDotColonSeam, asset: eurusd),
+            0.0,
+            "Coalesced '. :' must retain hard barrier precedence so ECB does not leak across title->summary"
+        )
+
+        let ecbNonColonSeam = classifyHeadline("ECB: rates steady", summary: "Dollar rises on rate hike", id: "i4-ts-6")
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: ecbNonColonSeam, asset: eurusd), 0.0)
+
+        let degenerateColon = classifyHeadline("ECB:", summary: nil, id: "i4-ts-7")
+        XCTAssertEqual(degenerateColon.sentiment, .volatileNeutral)
+        XCTAssertEqual(degenerateColon.polarityScore, 0.0, accuracy: 1e-9)
+
+        let ecbCommaAfterColon = classifyHeadline("ECB: rates steady, hawkish tone hits dollar", id: "i4-cc-1")
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: ecbCommaAfterColon, asset: eurusd), 0.0)
+
+        let ecbSemiAfterColon = classifyHeadline("ECB: rates steady; dollar rises on rate hike", id: "i4-cc-2")
+        XCTAssertLessThan(
+            HeadlineSentimentClassifier.currencyAwarePolarity(for: ecbSemiAfterColon, asset: eurusd),
+            0.0,
+            "Hard semicolon after colon must break colon prefix scope"
+        )
+
+        let fedCommaAfterColon = classifyHeadline("Fed: growth slows, hawkish tone hits euro", id: "i4-cc-3")
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: fedCommaAfterColon, asset: eurusd), 0.0)
+
+        let bojCommaAfterColon = classifyHeadline("BoJ: inflation steady, hawkish pivot hits dollar", id: "i4-cc-4")
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: bojCommaAfterColon, asset: usdjpy), 0.0)
+
+        // 4. Parenthetical acronym / bracket / dash CB prefixes + strict soft-barrier verb-em-dash non-leakage
+        let eurSoftPrefixCases = [
+            "European Central Bank (ECB) rate hike rattles dollar",
+            "[ECB] rate hike rattles dollar",
+            "ECB - rate hike rattles dollar",
+            "ECB \u{2014} rate hike rattles dollar"
+        ]
+        for (idx, headline) in eurSoftPrefixCases.enumerated() {
+            let item = classifyHeadline(headline, id: "i4-soft-eur-\(idx)")
+            XCTAssertGreaterThan(
+                HeadlineSentimentClassifier.currencyAwarePolarity(for: item, asset: eurusd),
+                0.0,
+                "Expected EUR soft-barrier prefix attribution for: \(headline)"
+            )
+        }
+
+        let usdSoftPrefixCases = [
+            "Federal Reserve (Fed) rate hike hits euro",
+            "(Fed) rate hike hits euro"
+        ]
+        for (idx, headline) in usdSoftPrefixCases.enumerated() {
+            let item = classifyHeadline(headline, id: "i4-soft-usd-\(idx)")
+            XCTAssertLessThan(
+                HeadlineSentimentClassifier.currencyAwarePolarity(for: item, asset: eurusd),
+                0.0,
+                "Expected USD soft-barrier prefix attribution for: \(headline)"
+            )
+        }
+
+        let bojParen = classifyHeadline("Bank of Japan (BoJ) hawkish pivot hits dollar", id: "i4-soft-boj")
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: bojParen, asset: usdjpy), 0.0)
+        XCTAssertEqual(HeadlineSentimentClassifier.currencyAwarePolarity(for: bojParen, asset: eurusd), 0.0, accuracy: 1e-9)
+
+        let boeParen = classifyHeadline("Bank of England (BoE) rate hike weighs on dollar", id: "i4-soft-boe")
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: boeParen, asset: gbpusd), 0.0)
+        XCTAssertEqual(HeadlineSentimentClassifier.currencyAwarePolarity(for: boeParen, asset: eurusd), 0.0, accuracy: 1e-9)
+
+        let rbaParen = classifyHeadline("Reserve Bank of Australia (RBA) rate hike lifts USD", id: "i4-soft-rba")
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: rbaParen, asset: audusd), 0.0)
+        XCTAssertEqual(HeadlineSentimentClassifier.currencyAwarePolarity(for: rbaParen, asset: eurusd), 0.0, accuracy: 1e-9)
+
+        let rbnzParen = classifyHeadline("Reserve Bank of New Zealand (RBNZ) rate hike lifts USD", id: "i4-soft-rbnz")
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: rbnzParen, asset: nzdusd), 0.0)
+        XCTAssertEqual(HeadlineSentimentClassifier.currencyAwarePolarity(for: rbnzParen, asset: eurusd), 0.0, accuracy: 1e-9)
+
+        // Non-leakage guards: verb + em-dash, hard period after parenthetical, and parenthetical negation barrier
+        let softNonLeakageUSD = [
+            "ECB pauses \u{2014} hotter inflation lifts dollar",
+            "ECB holds steady \u{2014} hotter inflation lifts dollar",
+            "ECB (Eurozone) pauses \u{2014} hotter inflation lifts dollar",
+            "ECB (Eurozone). U.S. CPI surges"
+        ]
+        for (idx, headline) in softNonLeakageUSD.enumerated() {
+            let item = classifyHeadline(headline, id: "i4-noleak-\(idx)")
+            XCTAssertLessThan(
+                HeadlineSentimentClassifier.currencyAwarePolarity(for: item, asset: eurusd),
+                0.0,
+                "ECB must not leak across verb+em-dash or hard period on: \(headline)"
+            )
+        }
+
+        let stocksDropPowell = classifyHeadline("Stocks drop (hawkish Powell)", id: "i4-noleak-powell")
+        XCTAssertEqual(stocksDropPowell.sentiment, .bearish)
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: stocksDropPowell, asset: us500), 0.0)
+
+        // 5. 4-tier CB disambiguation & multi-CB same-clause ranking
+        let fourTierEUR = [
+            "ECB: surprise rate hike hits Fed outlook",
+            "ECB: 14:30 surprise 25bp rate hike hits Fed outlook",
+            "European Central Bank (ECB) surprise rate hike hits Fed outlook",
+            "ECB: rates steady, rate hike hits Fed outlook",
+            "ECB signals surprise rate hike hitting dollar",
+            "Fed warns ECB rate hike could slow growth",
+            "Fed: ECB: rate hike rattles dollar",
+            "Dollar drops as rate hike by ECB rattles markets"
+        ]
+        for (idx, headline) in fourTierEUR.enumerated() {
+            let item = classifyHeadline(headline, id: "i4-4t-eur-\(idx)")
+            XCTAssertGreaterThan(
+                HeadlineSentimentClassifier.currencyAwarePolarity(for: item, asset: eurusd),
+                0.0,
+                "Expected EUR via 4-tier CB disambiguation for: \(headline)"
+            )
+        }
+
+        let fourTierUSD = [
+            "ECB: Fed rate hike hits euro",
+            "ECB: rates steady, hawkish Fed lifts dollar",
+            "ECB pauses: U.S. CPI surges",
+            "BoJ eyes U.S. rate hike",
+            "U.S. rate hike hits ECB outlook",
+            "ECB echoes Fed rate hike warning"
+        ]
+        for (idx, headline) in fourTierUSD.enumerated() {
+            let item = classifyHeadline(headline, id: "i4-4t-usd-\(idx)")
+            XCTAssertLessThan(
+                HeadlineSentimentClassifier.currencyAwarePolarity(for: item, asset: eurusd),
+                0.0,
+                "Expected USD via 4-tier CB disambiguation for: \(headline)"
+            )
+        }
+
+        let boeUnexpected = classifyHeadline("BoE delivers unexpected rate hike rattling dollar", id: "i4-4t-boe")
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: boeUnexpected, asset: gbpusd), 0.0)
+        XCTAssertEqual(HeadlineSentimentClassifier.currencyAwarePolarity(for: boeUnexpected, asset: eurusd), 0.0, accuracy: 1e-9)
+    }
+
+    func testHeadlineCompoundNounNegatorGuardsUnicodeApostropheAmpersandRangesAndParityCompleteness() throws {
+        let now: TimeInterval = 1_760_000_000
+        let eurusd = try XCTUnwrap(WatchlistDefaults.descriptor(for: "EUR/USD"))
+        let gbpusd = try XCTUnwrap(WatchlistDefaults.descriptor(for: "GBP/USD"))
+        let xauusd = try XCTUnwrap(WatchlistDefaults.descriptor(for: "XAU/USD"))
+
+        func classifyHeadline(_ title: String, id: String) -> BreakingNewsItem {
+            HeadlineSentimentClassifier.classify(
+                id: id, title: title, source: "Wire", publishedEpochSeconds: now - 300
+            )
+        }
+
+        // 1. Bare "end" / "block" compound-noun guards (non-negated + double-negation trap fixes) & verbal preservations
+        let compoundNounExpected: [(String, NewsSentiment)] = [
+            ("Year-end rally lifts S&P 500", .bullish),
+            ("Month-end selloff hits tech stocks", .bearish),
+            ("Quarter-end outflows accelerate", .bearish),
+            ("Long-end Treasury selloff deepens", .bearish),
+            ("Front-end yields surge on CPI", .bullish),
+            ("End-of-year rally builds momentum", .bullish),
+            ("End of month selloff weighs on BTC", .bearish),
+            ("No year-end rally expected", .bearish),
+            ("No month-end selloff seen", .bullish),
+            ("Block Inc. earnings beat lifts fintech", .bullish),
+            ("Block shares surge after guidance", .bullish),
+            ("Bitcoin block size upgrade approved", .bullish),
+            ("Block trade triggers selloff", .bearish)
+        ]
+        for (idx, (headline, expected)) in compoundNounExpected.enumerated() {
+            let item = classifyHeadline(headline, id: "i4-noun-\(idx)")
+            XCTAssertEqual(item.sentiment, expected, "Compound-noun end/block guard failed for: \(headline)")
+        }
+
+        let yearEndECB = classifyHeadline("Year-end ECB rate hike rattles dollar", id: "i4-noun-ecb")
+        XCTAssertEqual(yearEndECB.sentiment, .bearish)
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: yearEndECB, asset: eurusd), 0.0)
+
+        let verbalEndBlockExpected: [(String, NewsSentiment)] = [
+            ("SEC ends lawsuit", .bullish),
+            ("Fed ends rate hikes", .bullish),
+            ("Regulator blocks ETF approval", .bearish),
+            ("Regulators block ETF approval", .bearish),
+            ("SEC will not end lawsuit", .bearish),
+            ("SEC cannot block ETF approval", .bullish),
+            ("Fed unlikely to end rate hikes", .bearish),
+            ("Regulator moves to block ETF approval", .bearish),
+            ("Fed does not yet end rate hikes", .bearish)
+        ]
+        for (idx, (headline, expected)) in verbalEndBlockExpected.enumerated() {
+            let item = classifyHeadline(headline, id: "i4-verb-\(idx)")
+            XCTAssertEqual(item.sentiment, expected, "Verbal end/block preservation failed for: \(headline)")
+        }
+        let fedNotYetEnd = classifyHeadline("Fed does not yet end rate hikes", id: "i4-verb-notyet")
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: fedNotYetEnd, asset: eurusd), 0.0)
+
+        // 2. U+02BC (ʼ) modifier-letter apostrophe parity with ASCII '
+        let u02bcContraction = classifyHeadline("Fed doesn\u{02BC}t rule out rate hike", id: "i4-u02bc-1")
+        XCTAssertEqual(u02bcContraction.sentiment, .bearish)
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: u02bcContraction, asset: eurusd), 0.0)
+
+        let u02bcBoE = classifyHeadline("BoE\u{02BC}s hawkish USD view", id: "i4-u02bc-2")
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: u02bcBoE, asset: gbpusd), 0.0)
+        XCTAssertEqual(HeadlineSentimentClassifier.currencyAwarePolarity(for: u02bcBoE, asset: eurusd), 0.0, accuracy: 1e-9)
+
+        let u02bcSEC = classifyHeadline("SEC\u{02BC}s lawsuit", id: "i4-u02bc-3")
+        XCTAssertEqual(u02bcSEC.polarityScore, -1.8, accuracy: 1e-9)
+
+        // 3. Standalone "&" clause barrier (zero regression on S&P 500)
+        let ampCases = [
+            "Bitcoin drops & crashes below $60k",
+            "Stocks drop & selloff deepens",
+            "Fed rejects & denies rate cut"
+        ]
+        for (idx, headline) in ampCases.enumerated() {
+            let item = classifyHeadline(headline, id: "i4-amp-\(idx)")
+            XCTAssertEqual(item.sentiment, .bearish, "Standalone '&' barrier failed for: \(headline)")
+        }
+        let goldAmp = classifyHeadline("Gold drops & hotter inflation lifts dollar", id: "i4-amp-gold")
+        XCTAssertEqual(goldAmp.sentiment, .bearish)
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: goldAmp, asset: xauusd), 0.0)
+
+        // 4. Formatted en-dash numeric ranges (single-token merge) vs spaced/word-adjacent dash barriers
+        let fedRangeCut = classifyHeadline("Fed rules out 0.25%\u{2013}0.50% rate cut", id: "i4-rng-1")
+        XCTAssertEqual(fedRangeCut.sentiment, .bearish)
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: fedRangeCut, asset: eurusd), 0.0)
+
+        let fedRangePause = classifyHeadline("Fed pauses 5.25%\u{2013}5.50% rate hikes", id: "i4-rng-2")
+        XCTAssertEqual(fedRangePause.sentiment, .bullish)
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: fedRangePause, asset: eurusd), 0.0)
+
+        let fedRangeHoldOff = classifyHeadline("Fed holds off on 0.25%\u{2013}0.50% rate cut", id: "i4-rng-3")
+        XCTAssertEqual(fedRangeHoldOff.sentiment, .bearish)
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: fedRangeHoldOff, asset: eurusd), 0.0)
+
+        let formattedRangeBearish = [
+            "No 0.25%\u{2013}0.50% July rate cut",
+            "No $90,000\u{2013}$100,000 breakout yet",
+            "No \u{20AC}1.05\u{2013}\u{20AC}1.10 breakout yet",
+            "No $90k\u{2013}$100k breakout yet",
+            "Fed rules out 25bp\u{2013}50bp rate cut",
+            "Apple drops 4% \u{2013} earnings miss",
+            "Bitcoin drops\u{2013}exchange hack"
+        ]
+        for (idx, headline) in formattedRangeBearish.enumerated() {
+            let item = classifyHeadline(headline, id: "i4-rng-b-\(idx)")
+            XCTAssertEqual(item.sentiment, .bearish, "Formatted en-dash range/barrier failed for: \(headline)")
+        }
+
+        // 5. Outer-hop "for"/"that", "denying"/"never", causal participles, conjunctions (not "yet"), and "prevent*"
+        let parityExpected: [(String, NewsSentiment)] = [
+            ("Fed sees no need for pausing rate hikes", .bearish),
+            ("Powell is not for pausing rate hikes", .bearish),
+            ("Powell denies that Fed paused rate hikes", .bearish),
+            ("Fed denies that it ruled out rate hike", .bearish),
+            ("CEO denies that SEC dropped lawsuit", .bearish),
+            ("Fed says it's unlikely that SEC drops lawsuit", .bearish),
+            ("Fed does not deny that SEC dropped lawsuit", .bullish),
+            ("CEO denying that exchange hack occurred", .bullish),
+            ("Powell was never that hawkish", .bullish),
+            ("Powell isn t that hawkish", .bullish),
+            ("Exchange halts withdrawals citing hack", .bearish),
+            ("Bank halts withdrawals citing insolvency", .bearish),
+            ("Fed pauses citing hotter inflation", .bearish),
+            ("Gold drops though hotter inflation persists", .bearish),
+            ("Bitcoin drops although outflows accelerate", .bearish),
+            ("Fed pauses then rate hike resumes", .bearish),
+            ("Fed does not yet rule out rate hike", .bearish),
+            ("Exchange fails to prevent exploit", .bearish),
+            ("Fed cannot prevent rate hike", .bearish),
+            ("Circuit breaker prevents crash", .bullish),
+            ("Hotter inflation prevents Fed from pausing rate hikes", .bearish),
+            ("Court prevents SEC from blocking ETF approval", .bullish)
+        ]
+        for (idx, (headline, expected)) in parityExpected.enumerated() {
+            let item = classifyHeadline(headline, id: "i4-par-\(idx)")
+            XCTAssertEqual(item.sentiment, expected, "Negation parity/barrier case failed for: \(headline)")
+        }
+
+        let noNeedPausing = classifyHeadline("Fed sees no need for pausing rate hikes", id: "i4-par-eur-1")
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: noNeedPausing, asset: eurusd), 0.0)
+
+        let neverHawkish = classifyHeadline("Powell was never that hawkish", id: "i4-par-eur-2")
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: neverHawkish, asset: eurusd), 0.0)
+
+        let fedCitingInflation = classifyHeadline("Fed pauses citing hotter inflation", id: "i4-par-eur-3")
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: fedCitingInflation, asset: eurusd), 0.0)
+
+        let goldThoughInflation = classifyHeadline("Gold drops though hotter inflation persists", id: "i4-par-xau-1")
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: goldThoughInflation, asset: xauusd), 0.0)
+
+        let notYetRuleOut = classifyHeadline("Fed does not yet rule out rate hike", id: "i4-par-eur-4")
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: notYetRuleOut, asset: eurusd), 0.0)
+
+        let cannotPreventHike = classifyHeadline("Fed cannot prevent rate hike", id: "i4-par-eur-5")
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: cannotPreventHike, asset: eurusd), 0.0)
+
+        let preventFromPausing = classifyHeadline("Hotter inflation prevents Fed from pausing rate hikes", id: "i4-par-eur-6")
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: preventFromPausing, asset: eurusd), 0.0)
+
+        // Inner-search "from" guard: "outflows" after "from" must stay un-negated
+        let bailoutFromOutflows = classifyHeadline("Bailout prevents bankruptcy from outflows", id: "i4-par-from-guard")
+        XCTAssertEqual(bailoutFromOutflows.sentiment, .bullish)
+        XCTAssertTrue(bailoutFromOutflows.matchedKeywords.contains("negated:bankruptcy"))
+        XCTAssertTrue(bailoutFromOutflows.matchedKeywords.contains("outflows"))
+        XCTAssertFalse(bailoutFromOutflows.matchedKeywords.contains("negated:outflows"))
+    }
+
+    func testHeadlineHigherForLongerEurozoneAndDownstreamNewsTradeAnalyzerParity() throws {
+        let now: TimeInterval = 1_760_000_000
+        let eurusd = try XCTUnwrap(WatchlistDefaults.descriptor(for: "EUR/USD"))
+        let gbpusd = try XCTUnwrap(WatchlistDefaults.descriptor(for: "GBP/USD"))
+        let usdjpy = try XCTUnwrap(WatchlistDefaults.descriptor(for: "USD/JPY"))
+        let xauusd = try XCTUnwrap(WatchlistDefaults.descriptor(for: "XAU/USD"))
+
+        // 1. "higher for longer" bearishTerms parity across classify, analyzeNewsCatalyst, and NewsTradeAnalyzer.summarize
+        let powellHFL = HeadlineSentimentClassifier.classify(
+            id: "i4-hfl-1", title: "Powell signals higher for longer", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(powellHFL.sentiment, .bearish)
+        XCTAssertEqual(powellHFL.polarityScore, -1.6, accuracy: 1e-9)
+        let powellHFLSummary = NewsTradeAnalyzer.summarize(newsItem: powellHFL)
+        XCTAssertEqual(powellHFLSummary.assetImpacts.first { $0.symbol == "EUR/USD" }?.direction, .bearish)
+        XCTAssertEqual(powellHFLSummary.assetImpacts.first { $0.symbol == "XAU/USD" }?.direction, .bearish)
+        XCTAssertEqual(powellHFLSummary.assetImpacts.first { $0.symbol == "USD/JPY" }?.direction, .bullish)
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.analyzeNewsCatalyst(for: eurusd, breakingNews: [powellHFL], fearGreed: nil, nowEpochSeconds: now)?.direction,
+            .short
+        )
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.analyzeNewsCatalyst(for: xauusd, breakingNews: [powellHFL], fearGreed: nil, nowEpochSeconds: now)?.direction,
+            .short
+        )
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.analyzeNewsCatalyst(for: usdjpy, breakingNews: [powellHFL], fearGreed: nil, nowEpochSeconds: now)?.direction,
+            .long
+        )
+
+        let fomcHFL = HeadlineSentimentClassifier.classify(
+            id: "i4-hfl-2", title: "FOMC signals higher for longer", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(fomcHFL.sentiment, .bearish)
+        let fomcHFLSummary = NewsTradeAnalyzer.summarize(newsItem: fomcHFL)
+        XCTAssertEqual(fomcHFLSummary.assetImpacts.first { $0.symbol == "EUR/USD" }?.direction, .bearish)
+        XCTAssertEqual(fomcHFLSummary.assetImpacts.first { $0.symbol == "USD/JPY" }?.direction, .bullish)
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.analyzeNewsCatalyst(for: eurusd, breakingNews: [fomcHFL], fearGreed: nil, nowEpochSeconds: now)?.direction,
+            .short
+        )
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.analyzeNewsCatalyst(for: usdjpy, breakingNews: [fomcHFL], fearGreed: nil, nowEpochSeconds: now)?.direction,
+            .long
+        )
+
+        let powellGBP = HeadlineSentimentClassifier.classify(
+            id: "i4-hfl-3", title: "Powell: higher for longer weighs on GBP/USD", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(powellGBP.sentiment, .bearish)
+        XCTAssertEqual(NewsTradeAnalyzer.summarize(newsItem: powellGBP).assetImpacts.first { $0.symbol == "GBP/USD" }?.direction, .bearish)
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.analyzeNewsCatalyst(for: gbpusd, breakingNews: [powellGBP], fearGreed: nil, nowEpochSeconds: now)?.direction,
+            .short
+        )
+
+        let hflMixed = HeadlineSentimentClassifier.classify(
+            id: "i4-hfl-4", title: "Powell signals higher for longer despite cooler inflation", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(hflMixed.sentiment, .volatileNeutral)
+        XCTAssertEqual(hflMixed.polarityScore, 0.0, accuracy: 1e-9)
+        let hflMixedSummary = NewsTradeAnalyzer.summarize(newsItem: hflMixed)
+        XCTAssertEqual(hflMixedSummary.headlineBias, .twoWayWhipsaw)
+        XCTAssertEqual(hflMixedSummary.assetImpacts.first { $0.symbol == "EUR/USD" }?.direction, .twoWayWhipsaw)
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.analyzeNewsCatalyst(for: eurusd, breakingNews: [hflMixed], fearGreed: nil, nowEpochSeconds: now)?.direction,
+            .neutral
+        )
+
+        // 2. "eurozone" assetMatchers parity for EUR/USD
+        let eurozoneHike = HeadlineSentimentClassifier.classify(
+            id: "i4-ez-1", title: "Eurozone rate hike looms", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertTrue(eurozoneHike.affectedAssets.contains("EUR/USD"))
+        XCTAssertEqual(NewsTradeAnalyzer.summarize(newsItem: eurozoneHike).assetImpacts.first { $0.symbol == "EUR/USD" }?.direction, .bullish)
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.analyzeNewsCatalyst(for: eurusd, breakingNews: [eurozoneHike], fearGreed: nil, nowEpochSeconds: now)?.direction,
+            .long
+        )
+
+        let eurozoneCut = HeadlineSentimentClassifier.classify(
+            id: "i4-ez-2", title: "Eurozone rate cut looms", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertTrue(eurozoneCut.affectedAssets.contains("EUR/USD"))
+        XCTAssertEqual(NewsTradeAnalyzer.summarize(newsItem: eurozoneCut).assetImpacts.first { $0.symbol == "EUR/USD" }?.direction, .bearish)
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.analyzeNewsCatalyst(for: eurusd, breakingNews: [eurozoneCut], fearGreed: nil, nowEpochSeconds: now)?.direction,
+            .short
+        )
+
+        // 3. Cross-field summary, bare FX pair, parenthetical CB, and non-exposed currency isolation parity
+        let jacksonHole = HeadlineSentimentClassifier.classify(
+            id: "i4-par-jh",
+            title: "Powell speaks at Jackson Hole",
+            summary: "Rate hike weighs on EUR/USD",
+            source: "RSS",
+            publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(NewsTradeAnalyzer.summarize(newsItem: jacksonHole).assetImpacts.first { $0.symbol == "EUR/USD" }?.direction, .bearish)
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.analyzeNewsCatalyst(for: eurusd, breakingNews: [jacksonHole], fearGreed: nil, nowEpochSeconds: now)?.direction,
+            .short
+        )
+
+        let rateCutLiftsEUR = HeadlineSentimentClassifier.classify(
+            id: "i4-par-rc", title: "Rate cut lifts EUR/USD", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(NewsTradeAnalyzer.summarize(newsItem: rateCutLiftsEUR).assetImpacts.first { $0.symbol == "EUR/USD" }?.direction, .bullish)
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.analyzeNewsCatalyst(for: eurusd, breakingNews: [rateCutLiftsEUR], fearGreed: nil, nowEpochSeconds: now)?.direction,
+            .long
+        )
+
+        let ecbEurozoneColon = HeadlineSentimentClassifier.classify(
+            id: "i4-par-ecb", title: "ECB (Eurozone): rate hike rattles dollar", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        let ecbEurozoneSummary = NewsTradeAnalyzer.summarize(newsItem: ecbEurozoneColon)
+        XCTAssertEqual(ecbEurozoneSummary.assetImpacts.first { $0.symbol == "EUR/USD" }?.direction, .bullish)
+        XCTAssertEqual(ecbEurozoneSummary.assetImpacts.first { $0.symbol == "USD/JPY" }?.direction, .neutral)
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.analyzeNewsCatalyst(for: eurusd, breakingNews: [ecbEurozoneColon], fearGreed: nil, nowEpochSeconds: now)?.direction,
+            .long
+        )
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.analyzeNewsCatalyst(for: usdjpy, breakingNews: [ecbEurozoneColon], fearGreed: nil, nowEpochSeconds: now)?.direction,
+            .neutral
+        )
+
+        let boeParenParity = HeadlineSentimentClassifier.classify(
+            id: "i4-par-boe", title: "Bank of England (BoE) rate hike weighs on dollar", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        let boeParenSummary = NewsTradeAnalyzer.summarize(newsItem: boeParenParity)
+        XCTAssertEqual(boeParenSummary.assetImpacts.first { $0.symbol == "GBP/USD" }?.direction, .bullish)
+        XCTAssertEqual(boeParenSummary.assetImpacts.first { $0.symbol == "EUR/USD" }?.direction, .neutral)
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.analyzeNewsCatalyst(for: gbpusd, breakingNews: [boeParenParity], fearGreed: nil, nowEpochSeconds: now)?.direction,
+            .long
+        )
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.analyzeNewsCatalyst(for: eurusd, breakingNews: [boeParenParity], fearGreed: nil, nowEpochSeconds: now)?.direction,
+            .neutral
+        )
+    }
+
     func testNewsTradeAnalyzerExpiredTTLForexFactoryPendingOrderFlowOriginAndNeutralVerdict() {
         let now: TimeInterval = 1_760_000_000
         let btc = WatchlistDefaults.descriptor(for: "BTC/USDT")!

@@ -46,6 +46,7 @@ public enum HeadlineSentimentClassifier {
         ("exchange hack", -2.2), ("hack", -1.6), ("exploit", -2.0), ("drained", -1.9), ("insolvency", -2.2),
         ("bankruptcy", -2.2), ("sec lawsuit", -1.8), ("lawsuit", -1.4), ("indictment", -1.8), ("etf rejected", -2.0),
         ("rate hike", -1.8), ("rate hikes", -1.8), ("hawkish", -1.6), ("hotter inflation", -1.6), ("cpi surges", -1.6),
+        ("higher for longer", -1.6),
         ("earnings miss", -1.5), ("misses estimates", -1.5), ("outflows", -1.3),
         ("liquidation cascade", -1.5), ("downgrade", -1.1), ("downgrades", -1.1),
         ("ban", -1.4), ("banned", -1.4), ("sanction", -1.2), ("sanctions", -1.2),
@@ -68,15 +69,24 @@ public enum HeadlineSentimentClassifier {
         "denies", "denied", "deny", "denying",
         "rejects", "rejected", "reject", "rejecting",
         "avoids", "avoided", "avoid", "avoiding",
+        "prevents", "prevented", "prevent", "preventing",
         // Normalized single-token n't contractions emitted by `clauseTokenize`
         "doesn't", "don't", "didn't", "won't", "wouldn't",
         "can't", "couldn't", "isn't", "aren't", "wasn't", "weren't",
         "hasn't", "haven't", "hadn't", "shouldn't", "mustn't", "mightn't", "needn't", "ain't"
     ]
 
+    /// Transitive `"prevent*"` verb forms allowed to span `<actor> from <inner-negator>` on outer hops
+    /// (e.g., `"Hotter inflation prevents Fed from pausing rate hikes"`, `"Court prevents SEC from blocking ETF approval"`).
+    private static let preventNegators: Set<String> = [
+        "prevents", "prevented", "prevent", "preventing"
+    ]
+
     /// Transitive action-verb negators that negate their direct object (inner negator, e.g., `"SEC drops lawsuit"`),
     /// and can be inverted by an outer negator (`"SEC does not drop lawsuit"`),
     /// but cannot serve as an outer negator inverting another negator across missing punctuation.
+    /// Bare `"end"` and `"block"` are gated separately by `isVerbCuedBareNegator(_:at:)` to avoid
+    /// inverting compound nouns (`"Year-end rally"`, `"Long-end selloff"`, `"Block Inc."`, `"Block trade"`).
     private static let innerOnlySingleNegators: Set<String> = [
         "delays", "delayed", "delay", "delaying",
         "pauses", "paused", "pause", "pausing",
@@ -84,9 +94,43 @@ public enum HeadlineSentimentClassifier {
         "drops", "dropped", "drop", "dropping",
         "dismisses", "dismissed", "dismiss", "dismissing",
         "cancels", "canceled", "cancelled", "cancel", "canceling", "cancelling",
-        "blocks", "blocked", "block", "blocking",
+        "blocks", "blocked", "blocking",
         "quashes", "quashed", "quash", "quashing",
-        "ends", "ended", "end", "ending"
+        "ends", "ended", "ending"
+    ]
+
+    /// Bare verb stems that are also high-frequency financial/crypto nouns; honored as inner-only negators
+    /// strictly when verb-cued (`isVerbCuedBareNegator(_:at:)`).
+    private static let bareNounAmbiguousInnerNegators: Set<String> = [
+        "end", "block"
+    ]
+
+    /// Preceding tokens that unambiguously cue bare `"end"` / `"block"` as a verb
+    /// (infinitive `"to"`, modals/auxiliaries, direct logical negators, and plural institutional actors).
+    private static let bareVerbDirectCues: Set<String> = [
+        "to", "will", "would", "could", "can", "may", "might", "should", "must", "shall",
+        "do", "does", "did",
+        "not", "cannot", "never",
+        "regulators", "lawmakers", "courts", "judges", "officials",
+        "policymakers", "senators", "ministers", "authorities", "agencies", "banks"
+    ]
+
+    /// Single intervening adverbs allowed between a verb cue and bare `"end"` / `"block"`
+    /// (e.g., `"Fed will soon end rate hikes"`, `"Fed does not yet end rate hikes"`, `"SEC could still block ETF approval"`).
+    private static let bareVerbInterveningAdverbs: Set<String> = [
+        "soon", "still", "likely", "yet", "finally", "quickly",
+        "immediately", "effectively", "permanently", "temporarily",
+        "abruptly", "also", "further", "potentially", "reportedly"
+    ]
+
+    /// Following tokens that mark bare `"block"` as a corporate, trading, or blockchain noun phrase
+    /// rather than a transitive verb (`"Will Block shares surge?"`, `"Could block trade trigger selloff?"`).
+    private static let blockNounFollowers: Set<String> = [
+        "inc", "corp", "ltd", "llc", "plc",
+        "shares", "stock", "stocks", "earnings", "guidance", "revenue", "profit", "results",
+        "q1", "q2", "q3", "q4", "ceo", "cfo",
+        "trade", "trades", "sale", "sales", "order", "orders", "deal", "deals",
+        "size", "reward", "rewards", "time", "height", "space", "explorer", "production"
     ]
 
     /// Split-apostrophe `n't` contraction stems (resilient fallback for space-split tokens).
@@ -106,7 +150,7 @@ public enum HeadlineSentimentClassifier {
         ("ETH/USDT", ["ethereum", "eth", "ether"]),
         ("SOL/USDT", ["solana", "sol"]),
         ("XAU/USD", ["gold", "xau", "bullion"]),
-        ("EUR/USD", ["euro", "ecb", "european central bank", "lagarde", "eur usd", "eurusd"]),
+        ("EUR/USD", ["euro", "eurozone", "ecb", "european central bank", "lagarde", "eur usd", "eurusd"]),
         ("GBP/USD", ["pound", "sterling", "boe", "bank of england", "bailey", "gbp usd", "gbpusd"]),
         ("USD/JPY", ["yen", "boj", "bank of japan", "ueda", "usd jpy", "usdjpy"]),
         ("US500", ["s&p 500", "s&p500", "sp500", "wall street"]),
@@ -195,11 +239,36 @@ public enum HeadlineSentimentClassifier {
 
     // MARK: - Clause-Aware Lexer (`Unicode.Scalar` Single-Pass O(N))
 
+    private enum BarrierKind: Int, Sendable {
+        case soft = 0   // ( ) [ ] — ― non-numeric –/‒ spaced/double -
+        case comma = 1  // ,
+        case colon = 2  // :
+        case hard = 3   // . ; ! ? \n \r \u{0085} \u{2028} \u{2029} | … (and non-colon title->summary join)
+    }
+
+    private struct ClauseSegment: Sendable {
+        let tokens: [String]
+        let colonSentinelIndices: Set<Int>
+        let commaSentinelIndices: Set<Int>
+        let softBarrierIndices: Set<Int>
+        let endedWithColon: Bool
+
+        static let empty = ClauseSegment(
+            tokens: [],
+            colonSentinelIndices: [],
+            commaSentinelIndices: [],
+            softBarrierIndices: [],
+            endedWithColon: false
+        )
+    }
+
     private struct ClauseTokenization: Sendable {
         let normalized: String
         let tokens: [String]
         let clauseIDs: [Int]
         let colonSentinelIndices: Set<Int>
+        let commaSentinelIndices: Set<Int>
+        let softBarrierIndices: Set<Int>
     }
 
     private static let clauseBarrierToken = "|"
@@ -228,13 +297,36 @@ public enum HeadlineSentimentClassifier {
         return v >= 0x61 && v <= 0x7A
     }
 
+    private static func isApostropheScalar(_ scalar: Unicode.Scalar?) -> Bool {
+        guard let v = scalar?.value else { return false }
+        switch v {
+        case 0x0027, 0x2019, 0x2018, 0x02BC, 0xFF07:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isCurrencySymbolScalar(_ scalar: Unicode.Scalar?) -> Bool {
+        guard let v = scalar?.value else { return false }
+        switch v {
+        case 0x0024, // $
+             0x20AC, // €
+             0x00A3, // £
+             0x00A5: // ¥
+            return true
+        default:
+            return false
+        }
+    }
+
     private static func isAlnumScalar(_ scalar: Unicode.Scalar?) -> Bool {
-        guard let s = scalar else { return false }
+        guard let s = scalar, !isApostropheScalar(s) else { return false }
         return CharacterSet.alphanumerics.contains(s)
     }
 
     private static func isWordScalar(_ scalar: Unicode.Scalar?) -> Bool {
-        guard let s = scalar else { return false }
+        guard let s = scalar, !isApostropheScalar(s) else { return false }
         return CharacterSet.alphanumerics.contains(s) || s.value == 0x26 // '&'
     }
 
@@ -243,16 +335,50 @@ public enum HeadlineSentimentClassifier {
         return CharacterSet.whitespacesAndNewlines.contains(s)
     }
 
-    private static func isApostropheScalar(_ scalar: Unicode.Scalar) -> Bool {
-        switch scalar.value {
-        case 0x0027, 0x2019, 0x2018, 0x02BC, 0xFF07:
-            return true
-        default:
+    private static let numericRangeUnitSuffixes: Set<String> = [
+        "k", "m", "b", "bn", "mln", "bln", "t", "bp", "bps", "pct", "x", "yr", "y"
+    ]
+
+    /// True if the final segment of `token` (after any prior `–`/`‒`) is a numeric literal
+    /// optionally followed by a financial unit suffix (e.g., `"90k"`, `"25bp"`, `"25bps"`, `"100m"`).
+    private static func isNumericTokenWithUnitSuffix(_ token: String) -> Bool {
+        guard !token.isEmpty else { return false }
+        let scalars = token.unicodeScalars
+        var start = scalars.startIndex
+        var cursor = start
+        while cursor < scalars.endIndex {
+            let v = scalars[cursor].value
+            let nextIdx = scalars.index(after: cursor)
+            if v == 0x2013 || v == 0x2012 {
+                start = nextIdx
+            }
+            cursor = nextIdx
+        }
+        guard start < scalars.endIndex else { return false }
+        let first = scalars[start]
+        if first.value == 0x002E {
+            let secondIdx = scalars.index(after: start)
+            guard secondIdx < scalars.endIndex, isASCIIDigit(scalars[secondIdx]) else { return false }
+        } else if !isASCIIDigit(first) {
             return false
         }
+        var idx = start
+        while idx < scalars.endIndex {
+            let v = scalars[idx].value
+            if (v >= 0x30 && v <= 0x39) || v == 0x002E || v == 0x002C {
+                idx = scalars.index(after: idx)
+            } else {
+                break
+            }
+        }
+        if idx == scalars.endIndex {
+            return true
+        }
+        let suffix = String(token[idx...])
+        return numericRangeUnitSuffixes.contains(suffix)
     }
 
-    private static func isAlwaysClauseBarrierScalar(_ scalar: Unicode.Scalar) -> Bool {
+    private static func isHardClauseBarrierScalar(_ scalar: Unicode.Scalar) -> Bool {
         switch scalar.value {
         case 0x003B, // ;
              0x0021, // !
@@ -262,10 +388,18 @@ public enum HeadlineSentimentClassifier {
              0x0085, // NEXT LINE
              0x2028, // LINE SEPARATOR
              0x2029, // PARAGRAPH SEPARATOR
-             0x2014, // — em-dash
-             0x2015, // ― horizontal bar
              0x007C, // | literal pipe
-             0x2026, // … horizontal ellipsis
+             0x2026: // … horizontal ellipsis
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isSoftClauseBarrierScalar(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x2014, // — em-dash
+             0x2015, // ― horizontal bar
              0x0028, // (
              0x0029, // )
              0x005B, // [
@@ -276,32 +410,55 @@ public enum HeadlineSentimentClassifier {
         }
     }
 
-    private static func tokenizeClauseSegment(_ segment: String) -> (tokens: [String], colonSentinelIndices: Set<Int>) {
+    private static func tokenizeClauseSegment(_ segment: String) -> ClauseSegment {
         let scalars = Array(segment.precomposedStringWithCanonicalMapping.lowercased().unicodeScalars)
         let count = scalars.count
-        guard count > 0 else { return (tokens: [], colonSentinelIndices: []) }
+        guard count > 0 else { return .empty }
 
         var tokens: [String] = []
         tokens.reserveCapacity(max(8, count / 5))
         var colonIndices = Set<Int>()
+        var commaIndices = Set<Int>()
+        var softIndices = Set<Int>()
         var currentToken = String()
         currentToken.reserveCapacity(16)
+        var lastBarrierKind: BarrierKind? = nil
 
         func flushToken() {
             if !currentToken.isEmpty {
                 tokens.append(currentToken)
                 currentToken.removeAll(keepingCapacity: true)
+                lastBarrierKind = nil
             }
         }
 
-        func emitBarrier(isColon: Bool = false) {
+        func emitBarrier(_ kind: BarrierKind) {
             flushToken()
-            if let last = tokens.last {
-                if last != clauseBarrierToken {
-                    if isColon { colonIndices.insert(tokens.count) }
-                    tokens.append(clauseBarrierToken)
-                } else if isColon {
-                    colonIndices.insert(tokens.count - 1)
+            guard !tokens.isEmpty else { return }
+            if tokens.last != clauseBarrierToken {
+                let idx = tokens.count
+                tokens.append(clauseBarrierToken)
+                lastBarrierKind = kind
+                switch kind {
+                case .colon: colonIndices.insert(idx)
+                case .comma: commaIndices.insert(idx)
+                case .soft: softIndices.insert(idx)
+                case .hard: break
+                }
+            } else if let prevKind = lastBarrierKind, kind.rawValue > prevKind.rawValue {
+                let idx = tokens.count - 1
+                switch prevKind {
+                case .colon: colonIndices.remove(idx)
+                case .comma: commaIndices.remove(idx)
+                case .soft: softIndices.remove(idx)
+                case .hard: break
+                }
+                lastBarrierKind = kind
+                switch kind {
+                case .colon: colonIndices.insert(idx)
+                case .comma: commaIndices.insert(idx)
+                case .soft: softIndices.insert(idx)
+                case .hard: break
                 }
             }
         }
@@ -313,14 +470,9 @@ public enum HeadlineSentimentClassifier {
             let next: Unicode.Scalar? = (i + 1 < count) ? scalars[i + 1] : nil
             let next2: Unicode.Scalar? = (i + 2 < count) ? scalars[i + 2] : nil
 
-            if isWordScalar(scalar) {
-                currentToken.unicodeScalars.append(scalar)
-                i += 1
-                continue
-            }
-
+            // Check apostrophes BEFORE word scalars so U+02BC (Unicode category Lm) is reachable.
             if isApostropheScalar(scalar) {
-                // 1. Word-final possessive 's (Fed's, Powell’s, S&P 500's, U.S.'s) -> strip 's
+                // 1. Word-final possessive 's (Fed's, Powell’s, BoEʼs, S&P 500's, U.S.'s) -> strip 's
                 let hasWordBefore = !currentToken.isEmpty
                     || (prev?.value == 0x002E && tokens.last != nil && tokens.last != clauseBarrierToken)
                 if hasWordBefore && next?.value == 0x0073 && !isWordScalar(next2) {
@@ -328,7 +480,7 @@ public enum HeadlineSentimentClassifier {
                     i += 2
                     continue
                 }
-                // 2. Negative n't contraction (doesn't, won’t, can't, don't, didn't, isn't, ...) -> single ASCII token
+                // 2. Negative n't contraction (doesn't, won’t, doesnʼt, can't, ...) -> single ASCII token
                 if !currentToken.isEmpty && prev?.value == 0x006E && next?.value == 0x0074 && !isWordScalar(next2) {
                     currentToken.append("'t")
                     i += 2
@@ -336,6 +488,12 @@ public enum HeadlineSentimentClassifier {
                 }
                 // 3. Single quotes ('no rate cuts'), plural possessives (markets'), other contractions -> plain separator
                 flushToken()
+                i += 1
+                continue
+            }
+
+            if isWordScalar(scalar) {
+                currentToken.unicodeScalars.append(scalar)
                 i += 1
                 continue
             }
@@ -364,7 +522,7 @@ public enum HeadlineSentimentClassifier {
                     }
                 }
                 // 4. Sentence-ending period (or 5%., 3.0., "drops"., ...)
-                emitBarrier()
+                emitBarrier(.hard)
                 i += 1
                 continue
             }
@@ -375,7 +533,7 @@ public enum HeadlineSentimentClassifier {
                     i += 1
                     continue
                 }
-                emitBarrier()
+                emitBarrier(.comma)
                 i += 1
                 continue
             }
@@ -386,25 +544,42 @@ public enum HeadlineSentimentClassifier {
                     i += 1
                     continue
                 }
-                emitBarrier(isColon: true)
+                emitBarrier(.colon)
                 i += 1
                 continue
             }
 
             if scalar.value == 0x2013 || scalar.value == 0x2012 { // '–' en-dash / '‒' figure dash
-                if isASCIIDigit(prev) && isASCIIDigit(next) {
+                let prev2: Unicode.Scalar? = i >= 2 ? scalars[i - 2] : nil
+                let next3: Unicode.Scalar? = (i + 3 < count) ? scalars[i + 3] : nil
+
+                let leftIsDigit = isASCIIDigit(prev) && !currentToken.isEmpty
+                let leftIsPctDigit = (prev?.value == 0x0025) && isASCIIDigit(prev2)
+                    && currentToken.isEmpty && tokens.last != nil && tokens.last != clauseBarrierToken
+                let leftIsUnitNum = !currentToken.isEmpty && isNumericTokenWithUnitSuffix(currentToken)
+                let leftIsNumeric = leftIsDigit || leftIsPctDigit || leftIsUnitNum
+
+                let rightIsPlainNum = isASCIIDigit(next) || (next?.value == 0x002E && isASCIIDigit(next2))
+                let rightIsCurrencyNum = isCurrencySymbolScalar(next)
+                    && (isASCIIDigit(next2) || (next2?.value == 0x002E && isASCIIDigit(next3)))
+
+                if leftIsNumeric && (rightIsPlainNum || rightIsCurrencyNum) {
+                    if leftIsPctDigit {
+                        currentToken = tokens.removeLast()
+                    }
                     currentToken.unicodeScalars.append(scalar)
-                    i += 1
+                    i += rightIsCurrencyNum ? 2 : 1
                     continue
                 }
-                emitBarrier()
+
+                emitBarrier(.soft)
                 i += 1
                 continue
             }
 
             if scalar.value == 0x002D { // '-'
                 if (isWhitespaceScalar(prev) && isWhitespaceScalar(next)) || prev?.value == 0x002D || next?.value == 0x002D {
-                    emitBarrier()
+                    emitBarrier(.soft)
                 } else {
                     flushToken()
                 }
@@ -412,8 +587,14 @@ public enum HeadlineSentimentClassifier {
                 continue
             }
 
-            if isAlwaysClauseBarrierScalar(scalar) {
-                emitBarrier()
+            if isHardClauseBarrierScalar(scalar) {
+                emitBarrier(.hard)
+                i += 1
+                continue
+            }
+
+            if isSoftClauseBarrierScalar(scalar) {
+                emitBarrier(.soft)
                 i += 1
                 continue
             }
@@ -423,24 +604,45 @@ public enum HeadlineSentimentClassifier {
         }
 
         flushToken()
+        let endedWithColon = (tokens.last == clauseBarrierToken) && colonIndices.contains(tokens.count - 1)
         while tokens.last == clauseBarrierToken {
-            colonIndices.remove(tokens.count - 1)
+            let removedIdx = tokens.count - 1
+            colonIndices.remove(removedIdx)
+            commaIndices.remove(removedIdx)
+            softIndices.remove(removedIdx)
             tokens.removeLast()
         }
-        return (tokens: tokens, colonSentinelIndices: colonIndices)
+        return ClauseSegment(
+            tokens: tokens,
+            colonSentinelIndices: colonIndices,
+            commaSentinelIndices: commaIndices,
+            softBarrierIndices: softIndices,
+            endedWithColon: endedWithColon
+        )
     }
 
     private static func clauseTokenize(title: String, summary: String?) -> ClauseTokenization {
         let titleSeg = tokenizeClauseSegment(title)
-        let summarySeg: (tokens: [String], colonSentinelIndices: Set<Int>) = summary.map(tokenizeClauseSegment)
-            ?? (tokens: [], colonSentinelIndices: Set<Int>())
+        let summarySeg = summary.map(tokenizeClauseSegment) ?? .empty
 
         let tokens: [String]
         var colonIndices = titleSeg.colonSentinelIndices
+        var commaIndices = titleSeg.commaSentinelIndices
+        var softIndices = titleSeg.softBarrierIndices
         if !titleSeg.tokens.isEmpty && !summarySeg.tokens.isEmpty {
-            let offset = titleSeg.tokens.count + 1
+            let joinIdx = titleSeg.tokens.count
+            if titleSeg.endedWithColon {
+                colonIndices.insert(joinIdx)
+            }
+            let offset = joinIdx + 1
             for idx in summarySeg.colonSentinelIndices {
                 colonIndices.insert(idx + offset)
+            }
+            for idx in summarySeg.commaSentinelIndices {
+                commaIndices.insert(idx + offset)
+            }
+            for idx in summarySeg.softBarrierIndices {
+                softIndices.insert(idx + offset)
             }
             tokens = titleSeg.tokens + [clauseBarrierToken] + summarySeg.tokens
         } else if !titleSeg.tokens.isEmpty {
@@ -448,6 +650,8 @@ public enum HeadlineSentimentClassifier {
         } else {
             tokens = summarySeg.tokens
             colonIndices = summarySeg.colonSentinelIndices
+            commaIndices = summarySeg.commaSentinelIndices
+            softIndices = summarySeg.softBarrierIndices
         }
 
         var clauseIDs: [Int] = []
@@ -467,24 +671,30 @@ public enum HeadlineSentimentClassifier {
             normalized: normalized,
             tokens: tokens,
             clauseIDs: clauseIDs,
-            colonSentinelIndices: colonIndices
+            colonSentinelIndices: colonIndices,
+            commaSentinelIndices: commaIndices,
+            softBarrierIndices: softIndices
         )
     }
 
-    /// Clause boundaries (`"|"`), prepositions, and coordinating conjunctions that bound negation scope.
+    /// Clause boundaries (`"|"`), prepositions, and coordinating/subordinating conjunctions that bound negation scope.
+    /// Deliberately excludes `"yet"` so `"Fed does not yet rule out rate hike"` and `"Powell not yet hawkish"` remain intact.
     private static let negationClauseBarriers: Set<String> = [
         clauseBarrierToken,
         "on", "after", "as", "amid", "amidst", "following", "over", "because",
         "despite", "while", "when", "if", "but", "from", "due",
         "with", "in", "into", "before", "by", "for", "than", "that",
-        "and", "or",
+        "and", "or", "&",
+        "though", "although", "then",
         "during", "under", "ahead", "toward", "towards", "through", "against", "until", "since"
     ]
 
-    /// Causal participial verbs opening a result phrase (`"Bitcoin drops sparking selloff"`).
-    /// Direct `not`/`never`/`n't` immediately preceding them (`"not sparking rally"`) remains honored.
+    /// Causal/attribution participial verbs opening a result or reason phrase
+    /// (`"Bitcoin drops sparking selloff"`, `"Exchange halts withdrawals citing hack"`).
+    /// Direct `not`/`never`/`n't` immediately preceding them (`"not sparking rally"`, `"not fearing crash"`) remains honored.
     private static let causalParticipleBarriers: Set<String> = [
-        "sparking", "triggering", "causing", "fueling", "fuelling", "prompting"
+        "sparking", "triggering", "causing", "fueling", "fuelling", "prompting",
+        "citing", "blaming", "fearing"
     ]
 
     /// Affirmative idioms where `"no <word>"` asserts rather than negates (`"No doubt rate hike is coming"`).
@@ -498,10 +708,10 @@ public enum HeadlineSentimentClassifier {
         "need", "rush", "case", "room", "urgency", "appetite"
     ]
 
-    /// Tokens immediately before `"that"` that genuinely negate the complement clause.
+    /// Verbs/adjectives immediately before `"that"` that genuinely negate the complement clause
+    /// (logical negators `"not"`, `"never"`, and contractions are handled via `matchDirectLogicalBefore`).
     private static let directThatNegators: Set<String> = [
-        "unlikely", "denies", "denied", "deny", "not",
-        "isn't", "wasn't", "aren't", "weren't"
+        "unlikely", "denies", "denied", "deny", "denying"
     ]
 
     private static func isSplitContraction(_ tokens: [String], endingAt idx: Int) -> Bool {
@@ -563,6 +773,69 @@ public enum HeadlineSentimentClassifier {
         return nil
     }
 
+    private static func isBareVerbCueEnding(at pos: Int, in tokens: [String]) -> Bool {
+        guard pos >= 0, pos < tokens.count else { return false }
+        let prev = tokens[pos]
+        if bareVerbDirectCues.contains(prev) || isApostropheContraction(prev) {
+            return true
+        }
+        return isSplitContraction(tokens, endingAt: pos)
+    }
+
+    private static func isVerbCuedBareNegator(_ tokens: [String], at idx: Int) -> Bool {
+        let tok = tokens[idx]
+        if tok == "end" {
+            if idx + 1 < tokens.count && tokens[idx + 1] == "of" {
+                return false
+            }
+        } else if tok == "block" {
+            if idx + 1 < tokens.count && blockNounFollowers.contains(tokens[idx + 1]) {
+                return false
+            }
+        } else {
+            return false
+        }
+
+        if idx >= 1 && isBareVerbCueEnding(at: idx - 1, in: tokens) {
+            return true
+        }
+        if idx >= 2 && bareVerbInterveningAdverbs.contains(tokens[idx - 1])
+            && isBareVerbCueEnding(at: idx - 2, in: tokens) {
+            return true
+        }
+        return false
+    }
+
+    private static func isInnerOnlyNegator(_ tokens: [String], at idx: Int) -> Bool {
+        let tok = tokens[idx]
+        if innerOnlySingleNegators.contains(tok) {
+            return true
+        }
+        if bareNounAmbiguousInnerNegators.contains(tok) {
+            return isVerbCuedBareNegator(tokens, at: idx)
+        }
+        return false
+    }
+
+    /// Matches `prevent* [<0..2 non-barrier object tokens>] from` on outer hops (`!isInnerSearch`)
+    /// so `"Hotter inflation prevents Fed from pausing rate hikes"` and
+    /// `"Court prevents SEC from blocking ETF approval"` preserve double-negation parity
+    /// without crossing `"from"` on inner-search nouns (`"Bailout prevents bankruptcy from outflows"`).
+    private static func matchPreventBeforeFrom(_ tokens: [String], fromIdx: Int) -> Int? {
+        for dist in 1...3 {
+            let pos = fromIdx - dist
+            guard pos >= 0 else { break }
+            let cand = tokens[pos]
+            if preventNegators.contains(cand) {
+                return pos
+            }
+            if negationClauseBarriers.contains(cand) || causalParticipleBarriers.contains(cand) {
+                return nil
+            }
+        }
+        return nil
+    }
+
     /// Clause-scoped negation parity evaluator.
     /// Scans backward from `matchStart` in chained 3-token hops within the same clause (bounded by `"|"`
     /// and preposition/conjunction barriers), counting distinct negators without double-counting multi-word
@@ -591,10 +864,16 @@ public enum HeadlineSentimentClassifier {
                             foundNegatorStart = idx - 2
                             break
                         }
+                        if tok == "from", !isInnerSearch,
+                           let preventStart = matchPreventBeforeFrom(tokens, fromIdx: idx) {
+                            negatorCount += 1
+                            foundNegatorStart = preventStart
+                            break
+                        }
                         return (negatorCount % 2) == 1
                     }
 
-                    if tok == "for" && isInnerSearch {
+                    if tok == "for" {
                         if let directStart = matchDirectLogicalBefore(tokens, barrierIdx: idx) {
                             negatorCount += 1
                             foundNegatorStart = directStart
@@ -617,7 +896,12 @@ public enum HeadlineSentimentClassifier {
                         return (negatorCount % 2) == 1
                     }
 
-                    if tok == "that" && isInnerSearch {
+                    if tok == "that" {
+                        if let directStart = matchDirectLogicalBefore(tokens, barrierIdx: idx) {
+                            negatorCount += 1
+                            foundNegatorStart = directStart
+                            break
+                        }
                         if idx >= 1 && directThatNegators.contains(tokens[idx - 1]) {
                             negatorCount += 1
                             foundNegatorStart = idx - 1
@@ -685,7 +969,7 @@ public enum HeadlineSentimentClassifier {
                     break
                 }
 
-                if innerOnlySingleNegators.contains(tok) {
+                if isInnerOnlyNegator(tokens, at: idx) {
                     if isInnerSearch {
                         negatorCount += 1
                         foundNegatorStart = idx
@@ -846,8 +1130,9 @@ public enum HeadlineSentimentClassifier {
 
     /// Single shared currency-aware central-bank & macro polarity resolver used by BOTH
     /// `HeadlineSentimentClassifier` and `NewsTradeAnalyzer`.
-    /// Applies clause-scoped negation parity, FX-pair cue suppression, colon-CB speaker-prefix scoping,
-    /// and clause/distance/priority-ordered central-bank attribution (avoiding the English `" us "` pronoun bug).
+    /// Applies clause-scoped negation parity, FX-pair cue suppression, O(1) dual colon/soft-barrier
+    /// speaker-prefix scoping, and 4-tier clause/word-distance/priority-ordered central-bank attribution
+    /// (avoiding the English `" us "` pronoun bug).
     public static func currencyAwarePolarity(for item: BreakingNewsItem, asset: AssetDescriptor) -> Double {
         let tokenized = clauseTokenize(title: item.title, summary: item.summary)
         let tokens = tokenized.tokens
@@ -906,13 +1191,80 @@ public enum HeadlineSentimentClassifier {
         let stance: MacroStance = hasHawkish ? .hawkish : .dovish
         let anchorSpans = hasHawkish ? hawkishAnchors : dovishAnchors
 
-        // Clause- and proximity-based central-bank attribution:
-        // rank strictly by (effectiveClauseDistance asc, distance asc, priority desc, isBeforeAnchor, tokenIndex asc).
+        // Precompute O(1) prefix counts for non-barrier word distance & barrier-kind range queries.
+        let tokenCount = tokens.count
+        var nonBarrierPrefix = [Int](repeating: 0, count: tokenCount + 1)
+        var hardPrefix = [Int](repeating: 0, count: tokenCount + 1)
+        var commaPrefix = [Int](repeating: 0, count: tokenCount + 1)
+        var colonPrefix = [Int](repeating: 0, count: tokenCount + 1)
+        var softPrefix = [Int](repeating: 0, count: tokenCount + 1)
+        var lastColonBefore = [Int](repeating: -1, count: tokenCount + 1)
+        var nextSoftBarrier = [Int](repeating: tokenCount, count: tokenCount + 1)
+
+        for i in 0..<tokenCount {
+            let isBarrier = (tokens[i] == clauseBarrierToken)
+            let isColon = isBarrier && tokenized.colonSentinelIndices.contains(i)
+            let isComma = isBarrier && tokenized.commaSentinelIndices.contains(i)
+            let isSoft = isBarrier && tokenized.softBarrierIndices.contains(i)
+            let isHard = isBarrier && !isColon && !isComma && !isSoft
+            nonBarrierPrefix[i + 1] = nonBarrierPrefix[i] + (isBarrier ? 0 : 1)
+            hardPrefix[i + 1] = hardPrefix[i] + (isHard ? 1 : 0)
+            commaPrefix[i + 1] = commaPrefix[i] + (isComma ? 1 : 0)
+            colonPrefix[i + 1] = colonPrefix[i] + (isColon ? 1 : 0)
+            softPrefix[i + 1] = softPrefix[i] + (isSoft ? 1 : 0)
+            lastColonBefore[i + 1] = isColon ? i : lastColonBefore[i]
+        }
+        for i in stride(from: tokenCount - 1, through: 0, by: -1) {
+            let isSoft = (tokens[i] == clauseBarrierToken) && tokenized.softBarrierIndices.contains(i)
+            nextSoftBarrier[i] = isSoft ? i : nextSoftBarrier[i + 1]
+        }
+
+        func isPrefixScopedCB(cueEnd: Int, anchorStart: Int) -> Bool {
+            let scanStart = cueEnd + 1
+            guard scanStart < anchorStart else { return false }
+
+            // 1. Colon speaker prefix: last colon strictly in scanStart..<anchorStart,
+            //    <= 3 non-barrier tokens from cueEnd to colon, only soft/colon barriers before colon,
+            //    and only comma/soft barriers after colon (no hard '.', ';', '!', '?', or title->summary seam).
+            let colonIdx = lastColonBefore[anchorStart]
+            if colonIdx >= scanStart {
+                let wordsBeforeColon = nonBarrierPrefix[colonIdx] - nonBarrierPrefix[scanStart]
+                let hardOrCommaBeforeColon = (hardPrefix[colonIdx] - hardPrefix[scanStart])
+                    + (commaPrefix[colonIdx] - commaPrefix[scanStart])
+                let hardOrColonAfterColon = (hardPrefix[anchorStart] - hardPrefix[colonIdx + 1])
+                    + (colonPrefix[anchorStart] - colonPrefix[colonIdx + 1])
+                if wordsBeforeColon <= 3 && hardOrCommaBeforeColon == 0 && hardOrColonAfterColon == 0 {
+                    return true
+                }
+            }
+
+            // 2. Soft-barrier prefix (no colon): ONLY soft barriers in scanStart..<anchorStart,
+            //    0 non-barrier tokens before the first soft barrier, and at most 2 soft barriers total
+            //    (e.g., "European Central Bank (ECB) ...", "[ECB] ...", "(Fed) ...", "ECB — ...",
+            //    while blocking verb+em-dash two-clause splits like "ECB pauses — hotter inflation lifts dollar").
+            let nonSoftBarriers = (hardPrefix[anchorStart] - hardPrefix[scanStart])
+                + (commaPrefix[anchorStart] - commaPrefix[scanStart])
+                + (colonPrefix[anchorStart] - colonPrefix[scanStart])
+            let firstSoft = nextSoftBarrier[scanStart]
+            if nonSoftBarriers == 0 && firstSoft < anchorStart {
+                let wordsBeforeSoft = nonBarrierPrefix[firstSoft] - nonBarrierPrefix[scanStart]
+                let softCount = softPrefix[anchorStart] - softPrefix[scanStart]
+                if wordsBeforeSoft == 0 && softCount <= 2 {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        // Clause-, 4-tier-, and non-barrier word-distance central-bank attribution:
+        // rank strictly by (effectiveClauseDistance asc, tier asc, wordDistance asc, priority desc, isBeforeAnchor, tokenIndex asc).
         struct CBCandidate {
             let currency: String
             let tokenIndex: Int
             let effectiveClauseDistance: Int
-            let distance: Int
+            let tier: Int
+            let wordDistance: Int
             let priority: Int
             let isBeforeAnchor: Bool
         }
@@ -926,35 +1278,61 @@ public enum HeadlineSentimentClassifier {
                 let cueEnd = pos + cue.phrase.count - 1
                 let cueClause = tokenized.clauseIDs[pos]
                 var bestClauseDist = Int.max
-                var bestDist = Int.max
+                var bestTier = Int.max
+                var bestWordDist = Int.max
                 var beforeBest = false
 
                 for anchor in anchorSpans {
-                    let isColonCBPrefix = (cue.priority == 2)
-                        && (cueClause == anchor.clause - 1)
-                        && tokenized.colonSentinelIndices.contains(cueEnd + 1)
-                    let effClauseDist = isColonCBPrefix ? 0 : abs(cueClause - anchor.clause)
-                    let dist: Int
+                    let isNativeSameClause = (cueClause == anchor.clause)
+                    let isPrefixCB = (cue.priority == 2)
+                        && (cueClause < anchor.clause)
+                        && isPrefixScopedCB(cueEnd: cueEnd, anchorStart: anchor.start)
+                    let effClauseDist = (isNativeSameClause || isPrefixCB) ? 0 : abs(cueClause - anchor.clause)
+
+                    let wordDist: Int
                     if cueEnd < anchor.start {
-                        dist = anchor.start - cueEnd
+                        wordDist = 1 + (nonBarrierPrefix[anchor.start] - nonBarrierPrefix[cueEnd + 1])
                     } else if pos > anchor.end {
-                        dist = pos - anchor.end
+                        wordDist = 1 + (nonBarrierPrefix[pos] - nonBarrierPrefix[anchor.end + 1])
                     } else {
-                        dist = 0
+                        wordDist = 0
                     }
                     let isBefore = cueEnd <= anchor.start
+
+                    let tier: Int
+                    if effClauseDist == 0 {
+                        if isNativeSameClause {
+                            if cue.priority == 2 {
+                                // Native subject or directly adjacent adjective-modifier CB -> tier 0;
+                                // trailing non-adjacent object CB ("... hits Fed outlook") -> tier 2.
+                                tier = (isBefore || wordDist <= 1) ? 0 : 2
+                            } else {
+                                // Direct pre-anchor modifier ("U.S. CPI surges", "BoJ eyes U.S. rate hike") -> tier 0;
+                                // all other same-clause priority == 1 currencies -> tier 3.
+                                tier = (isBefore && wordDist == 1) ? 0 : 3
+                            }
+                        } else {
+                            // Prefix-scoped priority == 2 CB (colon speaker prefix or soft-barrier prefix).
+                            tier = 1
+                        }
+                    } else {
+                        tier = 3
+                    }
 
                     let isBetter: Bool
                     if effClauseDist != bestClauseDist {
                         isBetter = effClauseDist < bestClauseDist
-                    } else if dist != bestDist {
-                        isBetter = dist < bestDist
+                    } else if tier != bestTier {
+                        isBetter = tier < bestTier
+                    } else if wordDist != bestWordDist {
+                        isBetter = wordDist < bestWordDist
                     } else {
                         isBetter = isBefore && !beforeBest
                     }
                     if isBetter {
                         bestClauseDist = effClauseDist
-                        bestDist = dist
+                        bestTier = tier
+                        bestWordDist = wordDist
                         beforeBest = isBefore
                     }
                 }
@@ -963,7 +1341,8 @@ public enum HeadlineSentimentClassifier {
                     currency: cue.currency,
                     tokenIndex: pos,
                     effectiveClauseDistance: bestClauseDist,
-                    distance: bestDist,
+                    tier: bestTier,
+                    wordDistance: bestWordDist,
                     priority: cue.priority,
                     isBeforeAnchor: beforeBest
                 ))
@@ -974,8 +1353,11 @@ public enum HeadlineSentimentClassifier {
             if lhs.effectiveClauseDistance != rhs.effectiveClauseDistance {
                 return lhs.effectiveClauseDistance < rhs.effectiveClauseDistance
             }
-            if lhs.distance != rhs.distance {
-                return lhs.distance < rhs.distance
+            if lhs.tier != rhs.tier {
+                return lhs.tier < rhs.tier
+            }
+            if lhs.wordDistance != rhs.wordDistance {
+                return lhs.wordDistance < rhs.wordDistance
             }
             if lhs.priority != rhs.priority {
                 return lhs.priority > rhs.priority
