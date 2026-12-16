@@ -469,13 +469,13 @@ public struct FullScreenChartSheet: View {
 
             if let chipID = selectedStrategyChipID,
                let sig = sourceSignal,
-               let chip = availableStrategyChips.first(where: { $0.id == chipID }) {
-                let rawEvidence = StrategyChartEvidenceBuilder.build(
-                    chip: chip,
-                    signal: sig,
-                    chartCandles: session.closedCandles,
-                    chartTimeframe: session.timeframe
-                )
+               let chip = availableStrategyChips.first(where: { $0.id == chipID }),
+               let rawEvidence = StrategyChartEvidenceBuilder.build(
+                   chip: chip,
+                   signal: sig,
+                   chartCandles: session.closedCandles,
+                   chartTimeframe: session.timeframe
+               ) {
                 memoizedStrategyEvidence = (abs(delta) > 1e-12)
                     ? Self.shiftStrategyEvidence(rawEvidence, by: delta)
                     : rawEvidence
