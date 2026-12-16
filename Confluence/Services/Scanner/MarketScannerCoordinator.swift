@@ -401,11 +401,17 @@ public final class MarketScannerCoordinator {
             calendarCurrentlyEmpty: calendarEvents.isEmpty,
             maxWaitSeconds: macroWait
         ) {
+            macroObserverTask?.cancel()
+            macroObserverTask = nil
             await applyMacroRefreshResult(macroRes, isBackground: isBackground)
         } else if !isBackground {
             macroObserverTask?.cancel()
             macroObserverTask = Task { @MainActor [weak self] in
-                guard let self, let late = await self.macroNewsCoordinator.awaitActiveRefresh() else { return }
+                guard let self,
+                      !Task.isCancelled,
+                      let late = await self.macroNewsCoordinator.awaitActiveRefresh(),
+                      !Task.isCancelled
+                else { return }
                 await self.applyMacroRefreshResult(late, isBackground: false)
             }
         }

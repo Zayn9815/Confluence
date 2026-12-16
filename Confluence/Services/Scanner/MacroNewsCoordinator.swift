@@ -116,6 +116,11 @@ public actor MacroNewsCoordinator {
         }()
 
         if !isStale && activeRefreshTask == nil {
+            guard !Task.isCancelled else { return nil }
+            if let pending = undeliveredResult {
+                undeliveredResult = nil
+                return pending.result
+            }
             return nil
         }
 
@@ -172,37 +177,49 @@ public actor MacroNewsCoordinator {
         guard let task = activeRefreshTask else { return nil }
         let token = activeRefreshToken
 
-        guard let limit = maxWaitSeconds else {
-            let result = await task.value
-            if result != nil && undeliveredResult?.generation == token {
-                undeliveredResult = nil
+        let waitResult: MacroNewsRefreshResult?
+        if let limit = maxWaitSeconds {
+            guard !limit.isNaN, limit > 0 else {
+                return nil
             }
-            return result
-        }
-        guard limit > 0 else {
-            return nil
+            if limit.isFinite {
+                waitResult = await Self.waitForTask(task, timeoutSeconds: min(limit, 86_400))
+            } else {
+                waitResult = await task.value
+            }
+        } else {
+            waitResult = await task.value
         }
 
-        let result = await Self.waitForTask(task, timeoutSeconds: limit)
-        if result != nil && undeliveredResult?.generation == token {
+        guard !Task.isCancelled else { return nil }
+        if waitResult != nil && undeliveredResult?.generation == token {
             undeliveredResult = nil
         }
-        return result
+        return refreshGeneration == token ? waitResult : nil
     }
 
     /// Awaits any currently running background macro/news refresh — or atomically consumes a completed
     /// `undeliveredResult` that finished after a timeout or before the observer task hopped onto this actor.
     public func awaitActiveRefresh() async -> MacroNewsRefreshResult? {
+        guard !Task.isCancelled else { return nil }
+
         if let task = activeRefreshTask {
-            let token = activeRefreshToken
+            let awaitedToken = activeRefreshToken
             let result = await task.value
-            if result != nil && undeliveredResult?.generation == token {
-                undeliveredResult = nil
-            }
+            guard !Task.isCancelled else { return nil }
             if let result {
-                return result
+                if undeliveredResult?.generation == awaitedToken {
+                    undeliveredResult = nil
+                }
+                return refreshGeneration == awaitedToken ? result : nil
             }
+            if let pending = undeliveredResult, pending.generation == awaitedToken {
+                undeliveredResult = nil
+                return pending.result
+            }
+            return nil
         }
+
         if let pending = undeliveredResult {
             undeliveredResult = nil
             return pending.result

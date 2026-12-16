@@ -1003,69 +1003,78 @@ internal enum ConfluencePersistenceOperations {
             candidates = Array(candidates.sorted { $0.timestamp > $1.timestamp }.prefix(cap))
         }
 
-        var newEntries: [DiagnosticLogSnapshot] = []
-        newEntries.reserveCapacity(candidates.count)
+        let finalCandidates = candidates
 
-        if candidates.count <= 32 {
-            for entry in candidates {
-                let targetId = entry.id
-                let desc = FetchDescriptor<DiagnosticLogEntry>(
-                    predicate: #Predicate { $0.id == targetId }
-                )
-                if (try? context.fetch(desc).first) == nil {
+        func executeAppend(telemetry: inout PersistenceTelemetry) -> Bool {
+            if let shouldCommit, !shouldCommit() {
+                return false
+            }
+            // Reset any cached persistent snapshots inside commitLock so concurrent sync flushes
+            // or wipes committed right before lock acquisition are always observed cleanly.
+            context.rollback()
+
+            var newEntries: [DiagnosticLogSnapshot] = []
+            newEntries.reserveCapacity(finalCandidates.count)
+
+            if finalCandidates.count <= 32 {
+                for entry in finalCandidates {
+                    let targetId = entry.id
+                    let desc = FetchDescriptor<DiagnosticLogEntry>(
+                        predicate: #Predicate { $0.id == targetId }
+                    )
+                    if (try? context.fetch(desc).first) == nil {
+                        newEntries.append(entry)
+                    }
+                }
+            } else {
+                let existingRows = (try? context.fetch(FetchDescriptor<DiagnosticLogEntry>())) ?? []
+                let existingIDs = Set(existingRows.map(\.id))
+                for entry in finalCandidates where !existingIDs.contains(entry.id) {
                     newEntries.append(entry)
                 }
             }
-        } else {
-            let existingRows = (try? context.fetch(FetchDescriptor<DiagnosticLogEntry>())) ?? []
-            let existingIDs = Set(existingRows.map(\.id))
-            for entry in candidates where !existingIDs.contains(entry.id) {
-                newEntries.append(entry)
-            }
-        }
 
-        guard !newEntries.isEmpty else { return true }
+            guard !newEntries.isEmpty else { return true }
 
-        let existingCount = (try? context.fetchCount(FetchDescriptor<DiagnosticLogEntry>())) ?? 0
-        let excess = (existingCount + newEntries.count) - cap
-        if excess > 0 && existingCount > 0 {
-            var pruneDesc = FetchDescriptor<DiagnosticLogEntry>(
-                sortBy: [SortDescriptor(\.timestamp, order: .forward)]
-            )
-            pruneDesc.fetchLimit = min(excess, existingCount)
-            if let overflow = try? context.fetch(pruneDesc) {
-                for stale in overflow {
-                    context.delete(stale)
+            let existingCount = (try? context.fetchCount(FetchDescriptor<DiagnosticLogEntry>())) ?? 0
+            let excess = (existingCount + newEntries.count) - cap
+            if excess > 0 && existingCount > 0 {
+                var pruneDesc = FetchDescriptor<DiagnosticLogEntry>(
+                    sortBy: [SortDescriptor(\.timestamp, order: .forward)]
+                )
+                pruneDesc.fetchLimit = min(excess, existingCount)
+                if let overflow = try? context.fetch(pruneDesc) {
+                    for stale in overflow {
+                        context.delete(stale)
+                    }
                 }
             }
-        }
 
-        for entry in newEntries {
-            let model = DiagnosticLogEntry(
-                id: entry.id,
-                timestamp: entry.timestamp,
-                severityRaw: entry.severity.rawValue,
-                categoryRaw: entry.category.rawValue,
-                message: entry.message,
-                detail: entry.detail
-            )
-            context.insert(model)
+            for entry in newEntries {
+                let model = DiagnosticLogEntry(
+                    id: entry.id,
+                    timestamp: entry.timestamp,
+                    severityRaw: entry.severity.rawValue,
+                    categoryRaw: entry.category.rawValue,
+                    message: entry.message,
+                    detail: entry.detail
+                )
+                context.insert(model)
+            }
+
+            if let shouldCommit, !shouldCommit() {
+                context.rollback()
+                return false
+            }
+            return commitOrRollback(context: context, operation: "appendDiagnosticLogs", telemetry: &telemetry)
         }
 
         if let commitLock {
             return commitLock.withLock {
-                if let shouldCommit, !shouldCommit() {
-                    context.rollback()
-                    return false
-                }
-                return commitOrRollback(context: context, operation: "appendDiagnosticLogs", telemetry: &telemetry)
+                executeAppend(telemetry: &telemetry)
             }
         }
-        if let shouldCommit, !shouldCommit() {
-            context.rollback()
-            return false
-        }
-        return commitOrRollback(context: context, operation: "appendDiagnosticLogs", telemetry: &telemetry)
+        return executeAppend(telemetry: &telemetry)
     }
 
     internal static func fetchDiagnosticLogs(limit: Int, in context: ModelContext) -> [DiagnosticLogSnapshot] {
@@ -2944,7 +2953,8 @@ public actor ConfluencePersistenceActor {
         return withTelemetry { telemetry in
             if let commitLock {
                 return commitLock.withLock {
-                    ConfluencePersistenceOperations.clearDiagnosticLogs(
+                    modelContext.rollback()
+                    return ConfluencePersistenceOperations.clearDiagnosticLogs(
                         in: modelContext,
                         telemetry: &telemetry
                     )
@@ -3189,7 +3199,8 @@ public actor ConfluencePersistenceActor {
         return withTelemetry { telemetry in
             if let commitLock {
                 return commitLock.withLock {
-                    ConfluencePersistenceOperations.restoreBackupArchive(
+                    modelContext.rollback()
+                    return ConfluencePersistenceOperations.restoreBackupArchive(
                         archive,
                         mode: mode,
                         in: modelContext,
@@ -3222,7 +3233,8 @@ public actor ConfluencePersistenceActor {
         return withTelemetry { telemetry in
             if let commitLock {
                 return commitLock.withLock {
-                    ConfluencePersistenceOperations.resetCalibrationAndHistory(
+                    modelContext.rollback()
+                    return ConfluencePersistenceOperations.resetCalibrationAndHistory(
                         in: modelContext,
                         telemetry: &telemetry
                     )

@@ -1708,4 +1708,754 @@ final class ZeroCoverageDataAndThemeTests: XCTestCase {
         let benign = #"{"note": "profileKey=default_all trapKey=BTC/USDT|1H|Bull Trap|1700000000 semanticKey=US|cpi|2026-07-06"}"#
         XCTAssertEqual(SecretRedactor.redact(benign), benign, "Benign profileKey=/trapKey=/semanticKey= must be preserved verbatim")
     }
+
+    // MARK: - 17. Concurrent 500-Row Diagnostic Append, Sync Flush & Sync Clear (Zero Failed Saves / Zero Resurrection)
+
+    @MainActor
+    func testDiagnosticLogConcurrent500RowAppendSyncFlushAndSyncClearHasZeroFailedSaves() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("confluence_diag_500_race_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let (_, isolatedDefaults, suiteName) = makeIsolatedSettingsStore()
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+
+        let storeURL = tmpDir.appendingPathComponent("diag_500_race.store")
+        let store = ConfluenceDataStore(inMemory: false, customStoreURL: storeURL, defaults: isolatedDefaults)
+        let base: TimeInterval = 1_783_296_000
+
+        // Seed steady-state 500-row ring buffer so every subsequent append triggers oldest-row pruning
+        let initial500: [DiagnosticLogSnapshot] = (0..<ConfluenceDataStore.maxStoredLogs).map { i in
+            DiagnosticLogSnapshot(
+                id: String(format: "init-%04d", i),
+                timestamp: Date(timeIntervalSince1970: base + Double(i)),
+                severity: .info,
+                category: .engine,
+                message: "Initial diagnostic row \(i)"
+            )
+        }
+        store.appendDiagnosticLogs(initial500)
+        XCTAssertEqual(store.fetchDiagnosticLogs(limit: 600).count, ConfluenceDataStore.maxStoredLogs)
+
+        let actor = await store.persistenceActor()
+
+        // 17a. Concurrent background actor append + MainActor sync flush + overlapping duplicate ID at 500-row cap
+        let bgAppendTask = Task.detached(priority: .userInitiated) { () -> [Bool] in
+            var results: [Bool] = []
+            results.reserveCapacity(25)
+            for i in 0..<25 {
+                let bgEntry = DiagnosticLogSnapshot(
+                    id: "bg-cap-\(i)",
+                    timestamp: Date(timeIntervalSince1970: base + 1_000.0 + Double(i)),
+                    severity: .error,
+                    category: .feed,
+                    message: "Background 500-cap error \(i)"
+                )
+                let sharedDup = DiagnosticLogSnapshot(
+                    id: "dup-shared-\(i)",
+                    timestamp: Date(timeIntervalSince1970: base + 1_500.0 + Double(i)),
+                    severity: .warn,
+                    category: .engine,
+                    message: "Duplicate race entry \(i)"
+                )
+                let ok = await actor.appendDiagnosticLogs([bgEntry, sharedDup], epoch: 0)
+                results.append(ok)
+            }
+            return results
+        }
+
+        for i in 0..<25 {
+            let mainEntry = DiagnosticLogSnapshot(
+                id: "main-cap-\(i)",
+                timestamp: Date(timeIntervalSince1970: base + 2_000.0 + Double(i)),
+                severity: .info,
+                category: .engine,
+                message: "MainActor sync flush row \(i)"
+            )
+            let sharedDup = DiagnosticLogSnapshot(
+                id: "dup-shared-\(i)",
+                timestamp: Date(timeIntervalSince1970: base + 1_500.0 + Double(i)),
+                severity: .warn,
+                category: .engine,
+                message: "Duplicate race entry \(i)"
+            )
+            store.appendDiagnosticLog(mainEntry)
+            store.flushDiagnosticLogs()
+            store.appendDiagnosticLogs([sharedDup])
+            if i % 3 == 0 {
+                await Task.yield()
+            }
+        }
+
+        let bgResults = await bgAppendTask.value
+        XCTAssertEqual(bgResults.count, 25)
+        XCTAssertTrue(
+            bgResults.allSatisfy { $0 },
+            "Every concurrent background append at 500-row cap must succeed without NSMergeConflict"
+        )
+
+        let healthAfterAppend = await store.persistenceHealthSnapshot()
+        XCTAssertEqual(
+            healthAfterAppend.failedSaveCount,
+            0,
+            "Concurrent 500-row append + sync flush must produce 0 failed saves (last error: \(healthAfterAppend.lastSaveErrorDescription ?? "none"))"
+        )
+        let rowsAfterAppend = await store.fetchDiagnosticLogsAsync(limit: 600)
+        XCTAssertLessThanOrEqual(rowsAfterAppend.count, ConfluenceDataStore.maxStoredLogs)
+        XCTAssertEqual(rowsAfterAppend.count, ConfluenceDataStore.maxStoredLogs, "Ring buffer must stay exactly at 500 rows without overflow or silent loss")
+        XCTAssertTrue(rowsAfterAppend.contains { $0.id == "bg-cap-24" })
+        XCTAssertTrue(rowsAfterAppend.contains { $0.id == "main-cap-24" })
+        XCTAssertTrue(rowsAfterAppend.contains { $0.id == "dup-shared-24" })
+
+        // 17b. Concurrent stale-epoch background appends at 500-row cap + sync clearDiagnosticLogs() + post-clear sync flush
+        let bgClearRace = Task.detached(priority: .userInitiated) {
+            for i in 0..<25 {
+                let stale = DiagnosticLogSnapshot(
+                    id: "pre-clear-race-\(i)",
+                    timestamp: Date(timeIntervalSince1970: base + 3_000.0 + Double(i)),
+                    severity: .error,
+                    category: .feed,
+                    message: "Pre-clear concurrent append \(i)"
+                )
+                _ = await actor.appendDiagnosticLogs([stale], epoch: 0)
+            }
+        }
+
+        try? await Task.sleep(for: .milliseconds(5))
+        store.clearDiagnosticLogs()
+        let postClearSurvivor = DiagnosticLogSnapshot(
+            id: "post-clear-survivor",
+            timestamp: Date(timeIntervalSince1970: base + 5_000.0),
+            severity: .info,
+            category: .engine,
+            message: "Post-clear survivor"
+        )
+        store.appendDiagnosticLog(postClearSurvivor)
+        store.flushDiagnosticLogs()
+
+        await bgClearRace.value
+        await store.flushDiagnosticLogsAsync()
+
+        let healthAfterSyncClear = await store.persistenceHealthSnapshot()
+        XCTAssertEqual(
+            healthAfterSyncClear.failedSaveCount,
+            0,
+            "Concurrent 500-row append + sync clear must produce 0 failed saves (last error: \(healthAfterSyncClear.lastSaveErrorDescription ?? "none"))"
+        )
+        let rowsAfterSyncClear = await store.fetchDiagnosticLogsAsync(limit: 600)
+        XCTAssertLessThanOrEqual(rowsAfterSyncClear.count, ConfluenceDataStore.maxStoredLogs)
+        XCTAssertTrue(rowsAfterSyncClear.contains { $0.id == "post-clear-survivor" }, "Post-clear log must be preserved cleanly")
+        XCTAssertFalse(
+            rowsAfterSyncClear.contains {
+                $0.id.hasPrefix("pre-clear-race-")
+                    || $0.id.hasPrefix("init-")
+                    || $0.id.hasPrefix("bg-cap-")
+                    || $0.id.hasPrefix("main-cap-")
+            },
+            "Zero pre-clear diagnostic rows may resurrect after sync clearDiagnosticLogs()"
+        )
+
+        // 17c. Concurrent clearDiagnosticLogsAsync() + MainActor sync flushDiagnosticLogs() at 500-row cap
+        let reseed500: [DiagnosticLogSnapshot] = (0..<ConfluenceDataStore.maxStoredLogs).map { i in
+            DiagnosticLogSnapshot(
+                id: String(format: "reseed-%04d", i),
+                timestamp: Date(timeIntervalSince1970: base + 6_000.0 + Double(i)),
+                severity: .info,
+                category: .engine,
+                message: "Reseeded row \(i)"
+            )
+        }
+        store.appendDiagnosticLogs(reseed500)
+        XCTAssertEqual(store.fetchDiagnosticLogs(limit: 600).count, ConfluenceDataStore.maxStoredLogs)
+
+        let asyncClearTask = Task { @MainActor in
+            await store.clearDiagnosticLogsAsync()
+        }
+        for i in 0..<6 {
+            store.appendDiagnosticLog(DiagnosticLogSnapshot(
+                id: "during-async-clear-\(i)",
+                timestamp: Date(timeIntervalSince1970: base + 7_000.0 + Double(i)),
+                severity: .info,
+                category: .engine,
+                message: "Sync flush overlapping async clear \(i)"
+            ))
+            store.flushDiagnosticLogs()
+            await Task.yield()
+        }
+        let asyncClearOK = await asyncClearTask.value
+        XCTAssertTrue(asyncClearOK)
+
+        let finalHealth = await store.persistenceHealthSnapshot()
+        XCTAssertEqual(
+            finalHealth.failedSaveCount,
+            0,
+            "Concurrent clearDiagnosticLogsAsync + sync flushDiagnosticLogs at 500-row cap must produce 0 failed saves (last error: \(finalHealth.lastSaveErrorDescription ?? "none"))"
+        )
+        let finalRows = await store.fetchDiagnosticLogsAsync(limit: 600)
+        XCTAssertLessThanOrEqual(finalRows.count, ConfluenceDataStore.maxStoredLogs)
+        XCTAssertFalse(finalRows.contains { $0.id.hasPrefix("reseed-") }, "Zero pre-clear reseed rows may survive async clear")
+    }
+
+    // MARK: - 18. Opposing trapDirection Veto Safety & Single-Sided Chop Dedup Across Scans
+
+    @MainActor
+    func testSignalJournalCoordinatorOpposingTrapVetoDoesNotSuppressStep2AndSingleSidedChopBlocksAcrossScans() throws {
+        let (_, isolatedDefaults, suiteName) = makeIsolatedSettingsStore()
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+
+        let base: TimeInterval = 1_783_296_000
+        let btcCandles: [Candle] = (0..<30).map { i in
+            let ts = base + Double(i) * 3_600
+            if i == 29 {
+                return Candle(openTimeEpochSeconds: ts, closeTimeEpochSeconds: ts + 3_600, open: 60_000, high: 60_500, low: 59_900, close: 59_980, volume: 120, isClosed: true)
+            }
+            return Candle(openTimeEpochSeconds: ts, closeTimeEpochSeconds: ts + 3_600, open: 60_000, high: 60_350, low: 59_750, close: 60_020, volume: 100, isClosed: true)
+        }
+        let ethCandles: [Candle] = (0..<30).map { i in
+            let ts = base + Double(i) * 3_600
+            if i == 29 {
+                return Candle(openTimeEpochSeconds: ts, closeTimeEpochSeconds: ts + 3_600, open: 3_000, high: 3_020, low: 2_950, close: 3_005, volume: 120, isClosed: true)
+            }
+            return Candle(openTimeEpochSeconds: ts, closeTimeEpochSeconds: ts + 3_600, open: 3_000, high: 3_025, low: 2_980, close: 3_002, volume: 100, isClosed: true)
+        }
+        let barClose = btcCandles[29].closeTimeEpochSeconds
+        let scanNow = barClose + 60.0
+
+        let psych = PsychologyReport(
+            signalCategory: .weakSignal,
+            proDirection: .short,
+            retailCrowdDirection: .long,
+            provenanceBadge: "Test",
+            whatHappened: "Test",
+            beginnerPsychology: "Test",
+            proPsychology: "Test",
+            behavioralBadges: [],
+            evidence: []
+        )
+
+        let btcBullTrap = BehavioralTrap(
+            id: "opposing-bull-trap-btc",
+            symbol: "BTC/USDT",
+            direction: .bullTrap,
+            triggerKind: .liquiditySwingSweep,
+            level: 60_100,
+            extremePrice: 60_500,
+            triggerBarIndex: 29,
+            triggerEpochSeconds: barClose,
+            state: .active,
+            expiresAtEpochSeconds: barClose + 86_400,
+            pierceATRMultiple: 0.7,
+            detail: "Swept 60100 swing high",
+            computedScore: 72.0,
+            alignedPillarCount: 2
+        )
+        let opposingVetoedLongWeakBTC = TradeSignal(
+            id: "sig-opposing-veto-long-btc",
+            fingerprint: "fp-opposing-veto-long-btc",
+            symbol: "BTC/USDT",
+            displayName: "Bitcoin",
+            marketClass: .crypto,
+            timeframe: .h1,
+            htfTimeframe: .h4,
+            category: .weakSignal,
+            direction: .long,
+            trapDirection: .bullTrap, // Opposing trap veto (.short institutionalDirection vs .long signal)
+            tier: .weakFiltered,
+            confidencePercent: 62.0,
+            regime: .trending,
+            riskState: .safe,
+            killzone: .newYork,
+            htfBias: .long,
+            generatedAtEpochSeconds: scanNow,
+            barCloseEpochSeconds: barClose,
+            levels: TradeLevels(
+                entryLow: 59_900,
+                entryHigh: 60_050,
+                entryMid: 59_975,
+                stopLoss: 59_500,
+                tp1: 60_925,
+                tp2: 61_400,
+                riskPercent: 0.79,
+                reward1Percent: 1.58,
+                reward2Percent: 2.37,
+                riskRewardRatio: 2.0,
+                tp2RiskRewardRatio: 3.0
+            ),
+            alignedStrategies: [],
+            rejectionReasons: ["Opposing active Bull Trap veto"],
+            psychologyReport: psych,
+            overlays: ChartOverlayData(traps: [btcBullTrap]),
+            recentCandles: btcCandles,
+            dataProvider: "Binance Vision"
+        )
+
+        // 18a. Opposing trapDirection (.bullTrap) on Step-1 LONG .weakAndFiltered MUST leave trapKey == nil
+        //      and MUST NOT suppress the qualifying SHORT Bull Trap in Step 2.
+        let store = ConfluenceDataStore(inMemory: true)
+        let coord = SignalJournalCoordinator(store: store, defaults: isolatedDefaults, runInitialLoad: false)
+        _ = coord.captureFromScan(
+            signals: [opposingVetoedLongWeakBTC],
+            traps: [btcBullTrap],
+            candlesBySymbol: ["BTC/USDT": btcCandles],
+            livePrices: [:],
+            timeframe: .h1,
+            now: scanNow
+        )
+
+        let btcLongWeak = try XCTUnwrap(
+            coord.entries(for: .weakAndFiltered).first { $0.symbol == "BTC/USDT" && $0.direction == .long },
+            "Step-1 opposing-vetoed LONG weak signal must still be journaled in .weakAndFiltered"
+        )
+        XCTAssertNil(btcLongWeak.trapKey, "Opposing .bullTrap veto on a LONG .weakAndFiltered row must NEVER stamp SHORT trapKey")
+        XCTAssertNil(btcLongWeak.forensics?.trapKey, "Persisted forensics.trapKey must also stay nil for opposing-direction trap veto")
+
+        let btcCapturedTraps = coord.entries(for: .trapAlerts).filter { $0.symbol == "BTC/USDT" && $0.direction == .short }
+        XCTAssertEqual(btcCapturedTraps.count, 1, "Qualifying SHORT Bull Trap MUST be captured in .trapAlerts despite opposing LONG weak signal")
+        XCTAssertEqual(btcCapturedTraps.first?.trapKey, "BTC/USDT|1H|Bull Trap|\(Int(barClose))")
+
+        // 18b. Same opposing-vetoed LONG weak signal (.bullTrap) must ALSO not suppress a co-occurring LONG Bear Trap
+        let ethBearTrap = BehavioralTrap(
+            id: "cooccurring-bear-trap-eth",
+            symbol: "ETH/USDT",
+            direction: .bearTrap,
+            triggerKind: .liquiditySwingSweep,
+            level: 2_990,
+            extremePrice: 2_950,
+            triggerBarIndex: 29,
+            triggerEpochSeconds: barClose,
+            state: .active,
+            expiresAtEpochSeconds: barClose + 86_400,
+            pierceATRMultiple: 0.8,
+            detail: "Swept 2990 swing low",
+            computedScore: 74.0,
+            alignedPillarCount: 2
+        )
+        let opposingVetoedLongWeakETH = TradeSignal(
+            id: "sig-opposing-veto-long-eth",
+            fingerprint: "fp-opposing-veto-long-eth",
+            symbol: "ETH/USDT",
+            displayName: "Ethereum",
+            marketClass: .crypto,
+            timeframe: .h1,
+            htfTimeframe: .h4,
+            category: .weakSignal,
+            direction: .long,
+            trapDirection: .bullTrap, // Opposing trap veto
+            tier: .weakFiltered,
+            confidencePercent: 60.0,
+            regime: .trending,
+            riskState: .safe,
+            killzone: .newYork,
+            htfBias: .long,
+            generatedAtEpochSeconds: scanNow,
+            barCloseEpochSeconds: barClose,
+            levels: TradeLevels(
+                entryLow: 2_990,
+                entryHigh: 3_010,
+                entryMid: 3_000,
+                stopLoss: 2_945,
+                tp1: 3_110,
+                tp2: 3_165,
+                riskPercent: 1.83,
+                reward1Percent: 3.66,
+                reward2Percent: 5.50,
+                riskRewardRatio: 2.0,
+                tp2RiskRewardRatio: 3.0
+            ),
+            alignedStrategies: [],
+            rejectionReasons: ["Opposing active Bull Trap veto"],
+            psychologyReport: psych,
+            overlays: ChartOverlayData(traps: [ethBearTrap]),
+            recentCandles: ethCandles,
+            dataProvider: "Binance Vision"
+        )
+        _ = coord.captureFromScan(
+            signals: [opposingVetoedLongWeakETH],
+            traps: [ethBearTrap],
+            candlesBySymbol: ["ETH/USDT": ethCandles],
+            livePrices: [:],
+            timeframe: .h1,
+            now: scanNow
+        )
+
+        let ethLongWeak = try XCTUnwrap(
+            coord.entries(for: .weakAndFiltered).first { $0.symbol == "ETH/USDT" && $0.direction == .long }
+        )
+        XCTAssertNil(ethLongWeak.trapKey)
+        let ethCapturedTraps = coord.entries(for: .trapAlerts).filter { $0.symbol == "ETH/USDT" && $0.direction == .long }
+        XCTAssertEqual(ethCapturedTraps.count, 1, "Co-occurring LONG Bear Trap must NOT be suppressed by an opposing .bullTrap veto on a LONG weak signal")
+
+        // 18c. Single-sided persisted "Direction conflict chop" row (ONLY LONG persisted because SHORT failed createEntry)
+        //      MUST still block opposing SHORT Bull Trap resurrection across subsequent scans.
+        let chopStore = ConfluenceDataStore(inMemory: true)
+        let chopCoord = SignalJournalCoordinator(store: chopStore, defaults: isolatedDefaults, runInitialLoad: false)
+        let strongLong = TradeSignal(
+            id: "sig-single-chop-long",
+            fingerprint: "fp-single-chop-long",
+            symbol: "BTC/USDT",
+            displayName: "Bitcoin",
+            marketClass: .crypto,
+            timeframe: .h1,
+            htfTimeframe: .h4,
+            category: .strongSignal,
+            direction: .long,
+            tier: .aPlusInstitutional,
+            confidencePercent: 75.0,
+            regime: .trending,
+            riskState: .safe,
+            killzone: .newYork,
+            htfBias: .long,
+            generatedAtEpochSeconds: scanNow,
+            barCloseEpochSeconds: barClose,
+            levels: TradeLevels(
+                entryLow: 59_900,
+                entryHigh: 60_050,
+                entryMid: 59_975,
+                stopLoss: 59_500,
+                tp1: 60_925,
+                tp2: 61_400,
+                riskPercent: 0.79,
+                reward1Percent: 1.58,
+                reward2Percent: 2.37,
+                riskRewardRatio: 2.0,
+                tp2RiskRewardRatio: 3.0
+            ),
+            alignedStrategies: [],
+            rejectionReasons: [],
+            psychologyReport: psych,
+            recentCandles: btcCandles,
+            dataProvider: "Binance Vision"
+        )
+        // Pre-entry invalidated SHORT (close 59_980 > stopLoss 59_800) fails createEntry while chop-demoting strongLong
+        let preInvalidatedTrapAlertShort = TradeSignal(
+            id: "sig-single-chop-short-invalid",
+            fingerprint: "fp-single-chop-short-invalid",
+            symbol: "BTC/USDT",
+            displayName: "Bitcoin",
+            marketClass: .crypto,
+            timeframe: .h1,
+            htfTimeframe: .h4,
+            category: .trapAlert,
+            direction: .short,
+            trapDirection: .bullTrap,
+            tier: .trapWarning,
+            confidencePercent: 72.0,
+            regime: .trending,
+            riskState: .safe,
+            killzone: .newYork,
+            htfBias: .short,
+            generatedAtEpochSeconds: scanNow,
+            barCloseEpochSeconds: barClose,
+            levels: TradeLevels(
+                entryLow: 59_500,
+                entryHigh: 59_600,
+                entryMid: 59_550,
+                stopLoss: 59_800,
+                tp1: 59_050,
+                tp2: 58_800,
+                riskPercent: 0.42,
+                reward1Percent: 0.84,
+                reward2Percent: 1.26,
+                riskRewardRatio: 2.0,
+                tp2RiskRewardRatio: 3.0
+            ),
+            alignedStrategies: [],
+            rejectionReasons: [],
+            psychologyReport: psych,
+            overlays: ChartOverlayData(traps: [btcBullTrap]),
+            recentCandles: btcCandles,
+            dataProvider: "Binance Vision"
+        )
+
+        _ = chopCoord.captureFromScan(
+            signals: [strongLong, preInvalidatedTrapAlertShort],
+            traps: [btcBullTrap],
+            candlesBySymbol: ["BTC/USDT": btcCandles],
+            livePrices: [:],
+            timeframe: .h1,
+            now: scanNow
+        )
+        XCTAssertEqual(chopCoord.entries(for: .weakAndFiltered).count, 1, "Only the valid LONG chop-demoted side should persist")
+        XCTAssertEqual(chopCoord.entries(for: .weakAndFiltered).first?.direction, .long)
+        XCTAssertTrue(
+            chopCoord.entries(for: .weakAndFiltered).first?.filterReason?.localizedCaseInsensitiveContains("Direction conflict chop") == true
+        )
+        XCTAssertTrue(chopCoord.entries(for: .trapAlerts).isEmpty, "Scan 1 must not resurrect chop-demoted Bull Trap")
+
+        // Scan 2 on a freshly reloaded coordinator (empty in-memory step1HandledTrapBarKeys, signals: [])
+        let scan2Coord = SignalJournalCoordinator(store: chopStore, defaults: isolatedDefaults, runInitialLoad: true)
+        _ = scan2Coord.captureFromScan(
+            signals: [],
+            traps: [btcBullTrap],
+            candlesBySymbol: ["BTC/USDT": btcCandles],
+            livePrices: [:],
+            timeframe: .h1,
+            now: scanNow + 30.0
+        )
+        XCTAssertTrue(
+            scan2Coord.entries(for: .trapAlerts).isEmpty,
+            "Single-sided persisted LONG 'Direction conflict chop' row MUST block opposing SHORT Bull Trap resurrection on Scan 2"
+        )
+    }
+
+    // MARK: - 19. MacroNewsCoordinator !isStale Buffered Delivery & Generation-Safe awaitActiveRefresh
+
+    func testMacroNewsCoordinatorNotStaleDeliversBufferedResultAndSupersededWaiterDoesNotStealNewerGeneration() async throws {
+        let gen1Body = """
+        [
+          {
+            "id": "ev-cpi-gen1",
+            "time": "2026-07-06T12:30:00Z",
+            "countryCode": "US",
+            "currency": "USD",
+            "name": "US CPI y/y",
+            "importance": "high",
+            "actual": null,
+            "forecast": 2.9,
+            "previous": 3.0,
+            "timeMode": "exact"
+          }
+        ]
+        """
+        let gen2Body = """
+        [
+          {
+            "id": "ev-nfp-gen2",
+            "time": "2026-07-06T13:30:00Z",
+            "countryCode": "US",
+            "currency": "USD",
+            "name": "US Non-Farm Payrolls",
+            "importance": "high",
+            "actual": null,
+            "forecast": 180.0,
+            "previous": 175.0,
+            "timeMode": "exact"
+          }
+        ]
+        """
+
+        func makeCoordinator(transport: any HTTPTransport, cacheDir: URL) -> MacroNewsCoordinator {
+            let dummyHTTP = URLSessionHTTPClient()
+            let calSvc = EconomicCalendarService(http: transport, cacheDirectory: cacheDir)
+            let newsSvc = BreakingNewsService(http: transport)
+            return MacroNewsCoordinator(
+                http: dummyHTTP,
+                calendarService: calSvc,
+                newsService: newsSvc,
+                cryptoRouter: CryptoOHLCVRouter(http: dummyHTTP),
+                tradFiRouter: TradFiOHLCVRouter(http: dummyHTTP),
+                okxPositioning: OKXPositioningAdapter(http: dummyHTTP),
+                cftcCOT: CFTCCOTAdapter(http: dummyHTTP),
+                orderFlowAdapter: CryptoOrderFlowAdapter(http: dummyHTTP),
+                geminiClient: GeminiJudgeClient(http: dummyHTTP),
+                deepseekClient: OpenAICompatibleJudgeClient(provider: .deepseek, http: dummyHTTP),
+                openRouterClient: OpenAICompatibleJudgeClient(provider: .openrouter, http: dummyHTTP)
+            )
+        }
+
+        actor CompletionLatch {
+            private var done = false
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+
+            func markDone() {
+                done = true
+                for w in waiters { w.resume() }
+                waiters.removeAll()
+            }
+
+            func waitDone() async {
+                guard !done else { return }
+                await withCheckedContinuation { cont in
+                    waiters.append(cont)
+                }
+            }
+        }
+
+        // 19a. Timed-out background refresh completes -> subsequent !isStale refreshIfStale MUST deliver buffered undeliveredResult immediately
+        let dir1 = FileManager.default.temporaryDirectory.appendingPathComponent("macro_notstale_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir1, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir1) }
+
+        let callCounter = OSAllocatedUnfairLock(initialState: 0)
+        let latch1 = CompletionLatch()
+        let stub1 = AsyncStubHTTPTransport { _ in
+            callCounter.withLock { $0 += 1 }
+            try? await Task.sleep(for: .milliseconds(220))
+            await latch1.markDone()
+            return HTTPResponseData(
+                data: Data(gen1Body.utf8),
+                statusCode: 200,
+                headers: [:],
+                serverDate: Date(),
+                latencyMs: 220.0
+            )
+        }
+        let coord1 = makeCoordinator(transport: stub1, cacheDir: dir1)
+
+        // Simulate background scan hitting timeout without spawning a foreground macroObserverTask
+        let bgTimedOut = await coord1.refreshIfStale(
+            calendarEnabled: true,
+            breakingNewsEnabled: false,
+            calendarCurrentlyEmpty: true,
+            maxWaitSeconds: 0.05
+        )
+        XCTAssertNil(bgTimedOut, "Initial call exceeding maxWaitSeconds must time out with nil")
+
+        await latch1.waitDone()
+        // Allow background refresh task to finish completeRefreshTask() and populate undeliveredResult + lastRefreshAt
+        try? await Task.sleep(for: .milliseconds(120))
+
+        // Next warm non-stale scan (calendarCurrentlyEmpty: false, within 15m TTL) MUST immediately receive buffered gen1 snapshot
+        let immediateDelivered = await coord1.refreshIfStale(
+            calendarEnabled: true,
+            breakingNewsEnabled: false,
+            calendarCurrentlyEmpty: false,
+            force: false,
+            maxWaitSeconds: 0.0
+        )
+        XCTAssertNotNil(immediateDelivered, "!isStale refreshIfStale must immediately deliver buffered undeliveredResult after timeout")
+        XCTAssertEqual(immediateDelivered?.calendarEvents?.first?.id, "ev-cpi-gen1")
+        XCTAssertEqual(callCounter.withLock { $0 }, 1, "Buffered delivery must not trigger a redundant network fetch")
+
+        let secondNotStale = await coord1.refreshIfStale(
+            calendarEnabled: true,
+            breakingNewsEnabled: false,
+            calendarCurrentlyEmpty: false,
+            force: false,
+            maxWaitSeconds: 0.0
+        )
+        XCTAssertNil(secondNotStale, "Buffered undeliveredResult must be consumed atomically once")
+
+        // 19b. Superseded awaitActiveRefresh() (gen 1 cancelled by force: true gen 2) and cancelled observers
+        //      MUST NOT steal gen 2's undeliveredResult.
+        actor SupersededGate {
+            private var callIndex = 0
+            private var gen1Started = false
+            private var gen1Released = false
+            private var gen2Returned = false
+            private var startWaiters: [CheckedContinuation<Void, Never>] = []
+            private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+            private var gen2Waiters: [CheckedContinuation<Void, Never>] = []
+
+            func nextCall() -> Int {
+                callIndex += 1
+                return callIndex
+            }
+
+            func blockGen1UntilReleased() async {
+                gen1Started = true
+                for w in startWaiters { w.resume() }
+                startWaiters.removeAll()
+                guard !gen1Released else { return }
+                await withCheckedContinuation { cont in
+                    releaseWaiters.append(cont)
+                }
+            }
+
+            func waitUntilGen1Started() async {
+                guard !gen1Started else { return }
+                await withCheckedContinuation { cont in
+                    startWaiters.append(cont)
+                }
+            }
+
+            func releaseGen1() {
+                gen1Released = true
+                for w in releaseWaiters { w.resume() }
+                releaseWaiters.removeAll()
+            }
+
+            func markGen2Returned() {
+                gen2Returned = true
+                for w in gen2Waiters { w.resume() }
+                gen2Waiters.removeAll()
+            }
+
+            func waitUntilGen2Returned() async {
+                guard !gen2Returned else { return }
+                await withCheckedContinuation { cont in
+                    gen2Waiters.append(cont)
+                }
+            }
+        }
+
+        let dir2 = FileManager.default.temporaryDirectory.appendingPathComponent("macro_superseded_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir2, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir2) }
+
+        let gate = SupersededGate()
+        let stub2 = AsyncStubHTTPTransport { _ in
+            let idx = await gate.nextCall()
+            if idx == 1 {
+                await gate.blockGen1UntilReleased()
+                return HTTPResponseData(
+                    data: Data(gen1Body.utf8),
+                    statusCode: 200,
+                    headers: [:],
+                    serverDate: Date(),
+                    latencyMs: 50.0
+                )
+            } else {
+                await gate.markGen2Returned()
+                return HTTPResponseData(
+                    data: Data(gen2Body.utf8),
+                    statusCode: 200,
+                    headers: [:],
+                    serverDate: Date(),
+                    latencyMs: 5.0
+                )
+            }
+        }
+        let coord2 = makeCoordinator(transport: stub2, cacheDir: dir2)
+
+        // Start gen 1 refresh and attach observer1 awaiting gen 1
+        let gen1Start = await coord2.refreshIfStale(
+            calendarEnabled: true,
+            breakingNewsEnabled: false,
+            calendarCurrentlyEmpty: true,
+            maxWaitSeconds: 0.0
+        )
+        XCTAssertNil(gen1Start)
+        await gate.waitUntilGen1Started()
+
+        let observer1 = Task {
+            await coord2.awaitActiveRefresh()
+        }
+        // Allow observer1 to enter awaitActiveRefresh() and suspend on gen 1 task.value
+        try? await Task.sleep(for: .milliseconds(60))
+
+        // Caller 2 triggers force: true (cancels gen 1, starts gen 2 which completes quickly into undeliveredResult)
+        let forceStart = await coord2.refreshIfStale(
+            calendarEnabled: true,
+            breakingNewsEnabled: false,
+            calendarCurrentlyEmpty: true,
+            force: true,
+            maxWaitSeconds: 0.0
+        )
+        XCTAssertNil(forceStart)
+        await gate.waitUntilGen2Returned()
+        // Allow gen 2 task to store undeliveredResult = (2, gen2) and clear activeRefreshTask
+        try? await Task.sleep(for: .milliseconds(120))
+
+        // Now let cancelled gen 1 finish and unwind observer1
+        await gate.releaseGen1()
+        let obs1Result = await observer1.value
+        XCTAssertNil(obs1Result, "Superseded gen-1 awaitActiveRefresh() MUST return nil and MUST NOT steal gen-2 undeliveredResult")
+
+        // A cancelled observer task must also return nil without consuming gen-2 undeliveredResult
+        let cancelledObserver = Task<MacroNewsRefreshResult?, Never> {
+            try? await Task.sleep(for: .milliseconds(25))
+            return await coord2.awaitActiveRefresh()
+        }
+        cancelledObserver.cancel()
+        let cancelledResult = await cancelledObserver.value
+        XCTAssertNil(cancelledResult, "Cancelled awaitActiveRefresh() must return nil without consuming undeliveredResult")
+
+        // Caller 2's observer must still receive gen-2's intact undeliveredResult
+        let gen2Delivered = await coord2.awaitActiveRefresh()
+        XCTAssertNotNil(gen2Delivered, "Gen-2 undeliveredResult must remain intact after gen-1 unwind and cancelled observer")
+        XCTAssertEqual(gen2Delivered?.calendarEvents?.first?.id, "ev-nfp-gen2")
+        let afterGen2Consume = await coord2.awaitActiveRefresh()
+        XCTAssertNil(afterGen2Consume)
+    }
 }
