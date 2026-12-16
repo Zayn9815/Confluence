@@ -584,11 +584,13 @@ public final class TradingViewWebSessionManager {
     @ObservationIgnored internal private(set) var cookieWriteGeneration: UInt64 = 0
     @ObservationIgnored private var reseedToken: UInt64 = 0
     @ObservationIgnored internal private(set) var isReseedingCookies: Bool = false
+    @ObservationIgnored internal private(set) var isInitialLoadPending: Bool = false
     @ObservationIgnored internal private(set) var reseedTask: Task<Void, Never>?
     @ObservationIgnored internal private(set) var cookieFlushTask: Task<Void, Never>?
     @ObservationIgnored internal private(set) var backgroundFlushTask: Task<Void, Never>?
     @ObservationIgnored internal private(set) var idleTeardownTask: Task<Void, Never>?
     @ObservationIgnored private var backgroundFlushTaskID: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private var backgroundFlushToken: UInt64 = 0
     private let cookieVault: CookieVaultStorage
     private let cookieRecordsProvider: (@MainActor () async -> [PersistedWebCookieRecord])?
     private let idleTeardownDelay: Duration
@@ -633,7 +635,7 @@ public final class TradingViewWebSessionManager {
             existing.customUserAgent = nil
             existing.configuration.defaultWebpagePreferences.preferredContentMode = preferDesktop ? .desktop : .mobile
             applyTheme(isDark: isDark, chartPalette: chartPalette, to: existing)
-            if !hasLoadedInitialPage {
+            if !hasLoadedInitialPage || isInitialLoadPending || isReseedingCookies {
                 seedCookiesAndLoadInitial(
                     webView: existing,
                     fallbackSymbol: initialSymbol,
@@ -734,6 +736,7 @@ public final class TradingViewWebSessionManager {
         reseedTask?.cancel()
         reseedTask = nil
         isReseedingCookies = false
+        isInitialLoadPending = false
         cookieFlushTask?.cancel()
         cookieFlushTask = nil
         idleTeardownTask?.cancel()
@@ -829,6 +832,8 @@ public final class TradingViewWebSessionManager {
 
     /// Synchronizes the persistent WebView to `(symbol, timeframe, isDark)` ONLY when the target tuple
     /// differs from `lastSyncedKey`, preserving any saved user chart layout path (`/chart/<layoutId>/`).
+    /// While initial cookie reseed or load is pending, delegates through `seedCookiesAndLoadInitial` so
+    /// navigation never bypasses cookie restoration or strands `hasCompletedInitialCookieReseed`.
     public func syncIfNeeded(symbol: String, timeframe: Timeframe, isDark: Bool = true) {
         let key = Self.syncKey(for: symbol, timeframe: timeframe, isDark: isDark)
         guard lastSyncedKey != key else { return }
@@ -840,6 +845,15 @@ public final class TradingViewWebSessionManager {
     public func syncToSymbol(_ symbol: String, timeframe: Timeframe, isDark: Bool = true) {
         guard let wv = webView else { return }
         loadErrorMessage = nil
+        if isInitialLoadPending || isReseedingCookies {
+            seedCookiesAndLoadInitial(
+                webView: wv,
+                fallbackSymbol: symbol,
+                fallbackTimeframe: timeframe,
+                isDark: isDark
+            )
+            return
+        }
         lastSyncedKey = Self.syncKey(for: symbol, timeframe: timeframe, isDark: isDark)
         let targetURL = Self.buildSyncURL(
             symbol: symbol,
@@ -893,13 +907,18 @@ public final class TradingViewWebSessionManager {
         idleTeardownTask?.cancel()
         idleTeardownTask = nil
 
+        backgroundFlushToken &+= 1
+        let flushToken = backgroundFlushToken
         if backgroundFlushTaskID != .invalid {
             UIApplication.shared.endBackgroundTask(backgroundFlushTaskID)
             backgroundFlushTaskID = .invalid
         }
         let taskID = UIApplication.shared.beginBackgroundTask(withName: "ConfluenceTVCookieFlush") { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, self.backgroundFlushTaskID != .invalid else { return }
+                guard let self,
+                      self.backgroundFlushToken == flushToken,
+                      self.backgroundFlushTaskID != .invalid
+                else { return }
                 UIApplication.shared.endBackgroundTask(self.backgroundFlushTaskID)
                 self.backgroundFlushTaskID = .invalid
             }
@@ -911,7 +930,7 @@ public final class TradingViewWebSessionManager {
             if !Task.isCancelled, self.lifecycleGeneration == gen, self.webView?.superview == nil {
                 await self.teardownWebViewKeepingCookies(expectedGeneration: gen, persistCookiesFirst: false)
             }
-            if self.backgroundFlushTaskID == taskID, taskID != .invalid {
+            if self.backgroundFlushToken == flushToken, self.backgroundFlushTaskID == taskID, taskID != .invalid {
                 UIApplication.shared.endBackgroundTask(taskID)
                 self.backgroundFlushTaskID = .invalid
             }
@@ -1042,12 +1061,14 @@ public final class TradingViewWebSessionManager {
         reseedTask?.cancel()
         reseedTask = nil
         isReseedingCookies = false
+        isInitialLoadPending = false
         cookieFlushTask?.cancel()
         cookieFlushTask = nil
         backgroundFlushTask?.cancel()
         backgroundFlushTask = nil
         idleTeardownTask?.cancel()
         idleTeardownTask = nil
+        backgroundFlushToken &+= 1
         if backgroundFlushTaskID != .invalid {
             UIApplication.shared.endBackgroundTask(backgroundFlushTaskID)
             backgroundFlushTaskID = .invalid
@@ -1137,6 +1158,7 @@ public final class TradingViewWebSessionManager {
         let expectedKey = Self.syncKey(for: fallbackSymbol, timeframe: fallbackTimeframe, isDark: isDark)
         hasLoadedInitialPage = true
         hasCompletedInitialCookieReseed = false
+        isInitialLoadPending = true
         lastSyncedKey = expectedKey
         let initialURL = Self.buildSyncURL(
             symbol: fallbackSymbol,
@@ -1155,6 +1177,7 @@ public final class TradingViewWebSessionManager {
                   let wv,
                   wv === self.webView
             else { return }
+            self.isInitialLoadPending = false
             if self.autoLoadInitialRequest {
                 wv.load(URLRequest(url: initialURL))
             }
@@ -1316,6 +1339,7 @@ public final class TradingViewWebSessionManager {
             return
         }
         consecutiveCrashReloadCount += 1
+        isInitialLoadPending = true
         let gen = lifecycleGeneration
         reseedToken &+= 1
         let token = reseedToken
@@ -1335,6 +1359,7 @@ public final class TradingViewWebSessionManager {
                 self.hasCompletedInitialCookieReseed = true
             }
             guard let wv, wv === self.webView, wv.window != nil else { return }
+            self.isInitialLoadPending = false
             if self.autoLoadInitialRequest {
                 wv.load(URLRequest(url: target))
             }

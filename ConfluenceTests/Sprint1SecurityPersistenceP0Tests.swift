@@ -1918,4 +1918,267 @@ final class Sprint1SecurityPersistenceP0Tests: XCTestCase {
         XCTAssertFalse(reseedManager.isReseedingCookies)
         XCTAssertTrue(reseedManager.hasCompletedInitialCookieReseed)
     }
+
+    @MainActor
+    func testP012RemountDuringInitialCookieReseedRestartsReseedAndPreservesLogoutVaultClear() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("confluence_p012_remount_reseed_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyData = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        // Expired cookie exercises full sealed AES-GCM decrypt + keyDataProvider gate without mutating global WKHTTPCookieStore.
+        let expiredCookie = PersistedWebCookieRecord(
+            name: "sessionid",
+            value: "tv_remount_expired_seed_only",
+            domain: ".tradingview.com",
+            path: "/",
+            expiresEpochSeconds: Date().timeIntervalSince1970 - 60,
+            isSecure: true,
+            isHTTPOnly: true
+        )
+
+        // 1. Same-symbol remount during suspended initial reseed:
+        //    obtainWebView(BTC/USDT) -> detachFromHost() -> obtainWebView(BTC/USDT) must restart reseed cleanly,
+        //    clear pending/reseeding flags, set hasCompletedInitialCookieReseed == true, and preserve P0-12 logout vault wipe.
+        let sameDir = tempDir.appendingPathComponent("same_symbol_remount", isDirectory: true)
+        try FileManager.default.createDirectory(at: sameDir, withIntermediateDirectories: true)
+        let sameSeedVault = CookieVaultStorage(directoryURL: sameDir, keyDataProvider: { keyData })
+        let seededSame = await sameSeedVault.save([expiredCookie])
+        XCTAssertTrue(seededSame)
+        let rawSameSealedURL = await sameSeedVault.sealedVaultURL()
+        let sameSealedURL = try XCTUnwrap(rawSameSealedURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sameSealedURL.path))
+
+        let gate1 = DeterministicKeyGate(keyData: keyData)
+        let gate2 = DeterministicKeyGate(keyData: keyData)
+        await gate1.arm()
+        await gate2.arm()
+        let sameCounter = SequentialInvocationCounter()
+        let sameGatedVault = CookieVaultStorage(directoryURL: sameDir, keyDataProvider: {
+            let callIndex = await sameCounter.next()
+            if callIndex == 1 {
+                return await gate1.provideKey()
+            }
+            return await gate2.provideKey()
+        })
+        let sameManager = TradingViewWebSessionManager(
+            cookieVault: sameGatedVault,
+            cookieRecordsProvider: { [] },
+            idleTeardownDelay: .seconds(30),
+            cookieFlushDelay: .zero,
+            autoLoadInitialRequest: false
+        )
+
+        let wv1 = sameManager.obtainWebView(
+            initialSymbol: "BTC/USDT",
+            initialTimeframe: .h1,
+            preferDesktop: false,
+            isDark: true
+        )
+        let reseedTask1 = try XCTUnwrap(sameManager.reseedTask)
+        await gate1.waitUntilSuspended()
+        XCTAssertTrue(sameManager.isInitialLoadPending)
+        XCTAssertTrue(sameManager.isReseedingCookies)
+        XCTAssertFalse(sameManager.hasCompletedInitialCookieReseed)
+
+        sameManager.detachFromHost()
+        let wv2 = sameManager.obtainWebView(
+            initialSymbol: "BTC/USDT",
+            initialTimeframe: .h1,
+            preferDesktop: false,
+            isDark: true
+        )
+        XCTAssertTrue(wv1 === wv2, "Remount before idle teardown must reuse retained WKWebView")
+        sameManager.syncIfNeeded(symbol: "BTC/USDT", timeframe: .h1, isDark: true)
+        let reseedTask2 = try XCTUnwrap(sameManager.reseedTask)
+        await gate2.waitUntilSuspended()
+
+        await gate1.release()
+        await reseedTask1.value
+        XCTAssertTrue(
+            sameManager.isInitialLoadPending,
+            "Superseded reseed unwinding must not clear isInitialLoadPending while restarted reseed is active"
+        )
+        XCTAssertTrue(
+            sameManager.isReseedingCookies,
+            "Superseded reseed unwinding must not clear isReseedingCookies while restarted reseed is active"
+        )
+
+        await gate2.release()
+        await reseedTask2.value
+        XCTAssertTrue(
+            sameManager.hasCompletedInitialCookieReseed,
+            "Same-symbol remount during suspended initial reseed must restart and complete initial cookie reseed"
+        )
+        XCTAssertFalse(sameManager.isInitialLoadPending)
+        XCTAssertFalse(sameManager.isReseedingCookies)
+
+        await sameManager.persistCookieRecords([])
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: sameSealedURL.path),
+            "In-page sign-out persistCookieRecords([]) must delete sealed vault after same-symbol remount completes reseed"
+        )
+        await sameManager.teardownWebViewKeepingCookies(
+            expectedGeneration: sameManager.lifecycleGeneration,
+            persistCookiesFirst: false
+        )
+        XCTAssertFalse(sameManager.hasRetainedWebView)
+        XCTAssertFalse(sameManager.isInitialLoadPending)
+
+        // 2. Cross-symbol remount during suspended initial reseed:
+        //    obtainWebView(BTC/USDT) -> detachFromHost() -> obtainWebView(ETH/USDT) must restart reseed for ETH/USDT
+        //    instead of bypassing cookies or stranding hasCompletedInitialCookieReseed == false.
+        let crossDir = tempDir.appendingPathComponent("cross_symbol_remount", isDirectory: true)
+        try FileManager.default.createDirectory(at: crossDir, withIntermediateDirectories: true)
+        let crossSeedVault = CookieVaultStorage(directoryURL: crossDir, keyDataProvider: { keyData })
+        let seededCross = await crossSeedVault.save([expiredCookie])
+        XCTAssertTrue(seededCross)
+        let rawCrossSealedURL = await crossSeedVault.sealedVaultURL()
+        let crossSealedURL = try XCTUnwrap(rawCrossSealedURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: crossSealedURL.path))
+
+        let crossGate1 = DeterministicKeyGate(keyData: keyData)
+        let crossGate2 = DeterministicKeyGate(keyData: keyData)
+        await crossGate1.arm()
+        await crossGate2.arm()
+        let crossCounter = SequentialInvocationCounter()
+        let crossGatedVault = CookieVaultStorage(directoryURL: crossDir, keyDataProvider: {
+            let callIndex = await crossCounter.next()
+            if callIndex == 1 {
+                return await crossGate1.provideKey()
+            }
+            return await crossGate2.provideKey()
+        })
+        let crossManager = TradingViewWebSessionManager(
+            cookieVault: crossGatedVault,
+            cookieRecordsProvider: { [] },
+            idleTeardownDelay: .seconds(30),
+            cookieFlushDelay: .zero,
+            autoLoadInitialRequest: false
+        )
+
+        let wv3 = crossManager.obtainWebView(
+            initialSymbol: "BTC/USDT",
+            initialTimeframe: .h1,
+            preferDesktop: false,
+            isDark: true
+        )
+        let crossTask1 = try XCTUnwrap(crossManager.reseedTask)
+        await crossGate1.waitUntilSuspended()
+        XCTAssertTrue(crossManager.isInitialLoadPending)
+        XCTAssertTrue(crossManager.isReseedingCookies)
+
+        crossManager.detachFromHost()
+        let wv4 = crossManager.obtainWebView(
+            initialSymbol: "ETH/USDT",
+            initialTimeframe: .h1,
+            preferDesktop: false,
+            isDark: true
+        )
+        XCTAssertTrue(wv3 === wv4, "Cross-symbol remount before idle teardown must reuse retained WKWebView")
+        crossManager.syncIfNeeded(symbol: "ETH/USDT", timeframe: .h1, isDark: true)
+        let crossTask2 = try XCTUnwrap(crossManager.reseedTask)
+        await crossGate2.waitUntilSuspended()
+
+        await crossGate1.release()
+        await crossTask1.value
+        XCTAssertTrue(crossManager.isInitialLoadPending)
+        XCTAssertTrue(crossManager.isReseedingCookies)
+
+        await crossGate2.release()
+        await crossTask2.value
+        XCTAssertTrue(
+            crossManager.hasCompletedInitialCookieReseed,
+            "Cross-symbol remount during suspended initial reseed must complete initial cookie reseed cleanly"
+        )
+        XCTAssertFalse(crossManager.isInitialLoadPending)
+        XCTAssertFalse(crossManager.isReseedingCookies)
+
+        await crossManager.persistCookieRecords([])
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: crossSealedURL.path),
+            "In-page sign-out persistCookieRecords([]) must delete sealed vault after cross-symbol remount completes reseed"
+        )
+        await crossManager.teardownWebViewKeepingCookies(
+            expectedGeneration: crossManager.lifecycleGeneration,
+            persistCookiesFirst: false
+        )
+        XCTAssertFalse(crossManager.hasRetainedWebView)
+        XCTAssertFalse(crossManager.isInitialLoadPending)
+
+        // 3. Mid-reseed syncIfNeeded with a new symbol/timeframe/theme while mounted:
+        //    must route through seedCookiesAndLoadInitial (never raw wv.load ahead of cookies)
+        //    and finish with hasCompletedInitialCookieReseed == true and clean logout vault deletion.
+        let syncDir = tempDir.appendingPathComponent("sync_during_reseed", isDirectory: true)
+        try FileManager.default.createDirectory(at: syncDir, withIntermediateDirectories: true)
+        let syncSeedVault = CookieVaultStorage(directoryURL: syncDir, keyDataProvider: { keyData })
+        let seededSync = await syncSeedVault.save([expiredCookie])
+        XCTAssertTrue(seededSync)
+        let rawSyncSealedURL = await syncSeedVault.sealedVaultURL()
+        let syncSealedURL = try XCTUnwrap(rawSyncSealedURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: syncSealedURL.path))
+
+        let syncGate1 = DeterministicKeyGate(keyData: keyData)
+        let syncGate2 = DeterministicKeyGate(keyData: keyData)
+        await syncGate1.arm()
+        await syncGate2.arm()
+        let syncCounter = SequentialInvocationCounter()
+        let syncGatedVault = CookieVaultStorage(directoryURL: syncDir, keyDataProvider: {
+            let callIndex = await syncCounter.next()
+            if callIndex == 1 {
+                return await syncGate1.provideKey()
+            }
+            return await syncGate2.provideKey()
+        })
+        let syncManager = TradingViewWebSessionManager(
+            cookieVault: syncGatedVault,
+            cookieRecordsProvider: { [] },
+            idleTeardownDelay: .seconds(30),
+            cookieFlushDelay: .zero,
+            autoLoadInitialRequest: false
+        )
+
+        let wv5 = syncManager.obtainWebView(
+            initialSymbol: "BTC/USDT",
+            initialTimeframe: .h1,
+            preferDesktop: false,
+            isDark: true
+        )
+        XCTAssertNil(wv5.superview)
+        let syncTask1 = try XCTUnwrap(syncManager.reseedTask)
+        await syncGate1.waitUntilSuspended()
+        XCTAssertTrue(syncManager.isInitialLoadPending)
+        XCTAssertTrue(syncManager.isReseedingCookies)
+
+        syncManager.syncIfNeeded(symbol: "SOL/USDT", timeframe: .h4, isDark: false)
+        let syncTask2 = try XCTUnwrap(syncManager.reseedTask)
+        await syncGate2.waitUntilSuspended()
+
+        await syncGate1.release()
+        await syncTask1.value
+        XCTAssertTrue(syncManager.isInitialLoadPending)
+        XCTAssertTrue(syncManager.isReseedingCookies)
+
+        await syncGate2.release()
+        await syncTask2.value
+        XCTAssertTrue(
+            syncManager.hasCompletedInitialCookieReseed,
+            "syncIfNeeded during active initial reseed must route through seedCookiesAndLoadInitial and complete cleanly"
+        )
+        XCTAssertFalse(syncManager.isInitialLoadPending)
+        XCTAssertFalse(syncManager.isReseedingCookies)
+
+        await syncManager.persistCookieRecords([])
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: syncSealedURL.path),
+            "In-page sign-out persistCookieRecords([]) must delete sealed vault after mid-reseed syncIfNeeded completes"
+        )
+        await syncManager.teardownWebViewKeepingCookies(
+            expectedGeneration: syncManager.lifecycleGeneration,
+            persistCookiesFirst: false
+        )
+        XCTAssertFalse(syncManager.hasRetainedWebView)
+        XCTAssertFalse(syncManager.isInitialLoadPending)
+    }
 }
