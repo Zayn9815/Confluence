@@ -851,6 +851,581 @@ final class Sprint2Track2CTests: XCTestCase {
         )
     }
 
+    func testHeadlineClauseBoundariesChallenger17AndContractionParity() throws {
+        let now: TimeInterval = 1_760_000_000
+        let eurusd = try XCTUnwrap(WatchlistDefaults.descriptor(for: "EUR/USD"))
+        let usdjpy = try XCTUnwrap(WatchlistDefaults.descriptor(for: "USD/JPY"))
+        let xau = try XCTUnwrap(WatchlistDefaults.descriptor(for: "XAU/USD"))
+        let us500 = try XCTUnwrap(WatchlistDefaults.descriptor(for: "US500"))
+        let nas100 = try XCTUnwrap(WatchlistDefaults.descriptor(for: "NAS100"))
+
+        // 1. All 17 Challenger 1 headlines (title+summary, :, —, ;, ,, with, into, in, before, double negations)
+        let titleSummaryHack = HeadlineSentimentClassifier.classify(
+            id: "c1-1",
+            title: "Bitcoin drops",
+            summary: "Exchange hack drains $100M from platform",
+            source: "RSS",
+            publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(titleSummaryHack.sentiment, .bearish, "title->summary boundary must stop 'drops' from inverting 'exchange hack'")
+        XCTAssertEqual(titleSummaryHack.polarityScore, -2.2, accuracy: 1e-9)
+
+        let titleSummaryInflation = HeadlineSentimentClassifier.classify(
+            id: "c1-2",
+            title: "Gold drops sharply",
+            summary: "Hotter inflation pushes yields higher",
+            source: "RSS",
+            publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(titleSummaryInflation.sentiment, .bearish)
+        XCTAssertEqual(titleSummaryInflation.polarityScore, -1.6, accuracy: 1e-9)
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: titleSummaryInflation, asset: xau), 0.0)
+
+        let colonHack = HeadlineSentimentClassifier.classify(
+            id: "c1-3", title: "Bitcoin drops: exchange hack sparks selloff", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(colonHack.sentiment, .bearish)
+        XCTAssertEqual(colonHack.polarityScore, -3.2, accuracy: 1e-9)
+
+        let emDashInflation = HeadlineSentimentClassifier.classify(
+            id: "c1-4", title: "Gold drops \u{2014} hotter inflation lifts dollar", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(emDashInflation.sentiment, .bearish)
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: emDashInflation, asset: xau), 0.0)
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: emDashInflation, asset: usdjpy), 0.0)
+
+        let semicolonPowell = HeadlineSentimentClassifier.classify(
+            id: "c1-5", title: "Stocks drop; hawkish Powell rattles Wall Street", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(semicolonPowell.sentiment, .bearish)
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: semicolonPowell, asset: us500), 0.0)
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: semicolonPowell, asset: nas100), 0.0)
+
+        let commaOutflows = HeadlineSentimentClassifier.classify(
+            id: "c1-6", title: "Ethereum drops 5%, outflows accelerate", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(commaOutflows.sentiment, .bearish)
+        XCTAssertEqual(commaOutflows.polarityScore, -1.3, accuracy: 1e-9)
+
+        let emDashEarningsMiss = HeadlineSentimentClassifier.classify(
+            id: "c1-7", title: "Apple drops 4% \u{2014} earnings miss weighs on tech", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(emDashEarningsMiss.sentiment, .bearish)
+        XCTAssertEqual(emDashEarningsMiss.polarityScore, -1.5, accuracy: 1e-9)
+
+        let commaFedHike = HeadlineSentimentClassifier.classify(
+            id: "c1-8", title: "EUR/USD drops 1%, Fed rate hike looms", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(commaFedHike.sentiment, .bearish)
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: commaFedHike, asset: eurusd), 0.0)
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: commaFedHike, asset: usdjpy), 0.0)
+
+        let withInflation = HeadlineSentimentClassifier.classify(
+            id: "c1-9", title: "Gold drops with hotter inflation", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(withInflation.sentiment, .bearish)
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: withInflation, asset: xau), 0.0)
+
+        let intoLiquidation = HeadlineSentimentClassifier.classify(
+            id: "c1-10", title: "Bitcoin drops into liquidation cascade", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(intoLiquidation.sentiment, .bearish)
+        XCTAssertEqual(intoLiquidation.polarityScore, -1.5, accuracy: 1e-9)
+
+        let inCrash = HeadlineSentimentClassifier.classify(
+            id: "c1-11", title: "Bitcoin drops 6% in crash", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(inCrash.sentiment, .bearish)
+        XCTAssertEqual(inCrash.polarityScore, -1.3, accuracy: 1e-9)
+
+        let beforeEarningsMiss = HeadlineSentimentClassifier.classify(
+            id: "c1-12", title: "Apple drops before earnings miss", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(beforeEarningsMiss.sentiment, .bearish)
+        XCTAssertEqual(beforeEarningsMiss.polarityScore, -1.5, accuracy: 1e-9)
+
+        let dblRuleOut = HeadlineSentimentClassifier.classify(
+            id: "c1-13", title: "Fed does not rule out rate hike", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(dblRuleOut.sentiment, .bearish)
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: dblRuleOut, asset: eurusd), 0.0)
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: dblRuleOut, asset: usdjpy), 0.0)
+
+        let dblPause = HeadlineSentimentClassifier.classify(
+            id: "c1-14", title: "Fed will not pause rate hikes", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(dblPause.sentiment, .bearish)
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: dblPause, asset: eurusd), 0.0)
+
+        let dblDropLawsuit = HeadlineSentimentClassifier.classify(
+            id: "c1-15", title: "SEC does not drop lawsuit", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(dblDropLawsuit.sentiment, .bearish)
+        XCTAssertEqual(dblDropLawsuit.polarityScore, -1.4, accuracy: 1e-9)
+
+        let dblCannotAvoid = HeadlineSentimentClassifier.classify(
+            id: "c1-16", title: "Crypto lender cannot avoid bankruptcy", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(dblCannotAvoid.sentiment, .bearish)
+        XCTAssertEqual(dblCannotAvoid.polarityScore, -2.2, accuracy: 1e-9)
+
+        let dblFailsAvoid = HeadlineSentimentClassifier.classify(
+            id: "c1-17", title: "Exchange fails to avoid insolvency", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(dblFailsAvoid.sentiment, .bearish)
+        XCTAssertEqual(dblFailsAvoid.polarityScore, -2.2, accuracy: 1e-9)
+
+        // 2. All 19 n't contractions (straight & curly apostrophe) in single & double negation + Treasury guard
+        let contractions = [
+            "doesn't", "don't", "didn't", "won't", "wouldn't",
+            "can't", "couldn't", "isn't", "aren't", "wasn't", "weren't",
+            "hasn't", "haven't", "hadn't", "shouldn't", "mustn't", "mightn't", "needn't", "ain't"
+        ]
+        for contraction in contractions {
+            for apostrophe in ["'", "\u{2019}"] {
+                let variant = contraction.replacingOccurrences(of: "'", with: apostrophe)
+                let singleNeg = HeadlineSentimentClassifier.classify(
+                    id: "ctr-s-\(variant)",
+                    title: "Fed \(variant) expect rate cut",
+                    source: "Wire",
+                    publishedEpochSeconds: now - 300
+                )
+                XCTAssertEqual(singleNeg.sentiment, .bearish, "Single contraction '\(variant)' must negate 'rate cut'")
+
+                let doubleNeg = HeadlineSentimentClassifier.classify(
+                    id: "ctr-d-\(variant)",
+                    title: "Fed \(variant) rule out rate hike",
+                    source: "Wire",
+                    publishedEpochSeconds: now - 300
+                )
+                XCTAssertEqual(doubleNeg.sentiment, .bearish, "Double negation '\(variant) rule out rate hike' must remain bearish")
+                XCTAssertLessThan(
+                    HeadlineSentimentClassifier.currencyAwarePolarity(for: doubleNeg, asset: eurusd),
+                    0.0,
+                    "Double negation '\(variant) rule out rate hike' must stay hawkish USD (bearish EUR/USD)"
+                )
+            }
+        }
+
+        // Treasury compound guard ("Can T-bills rally?" / "Korean won T-bill rally") vs genuine "can't"
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.classify(id: "tb-1", title: "Can T-bills rally?", source: "Wire", publishedEpochSeconds: now - 300).sentiment,
+            .bullish,
+            "'Can T-bills rally?' must NOT trigger split contraction 'can'+'t'"
+        )
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.classify(id: "tb-2", title: "Korean won T-bill rally accelerates", source: "Wire", publishedEpochSeconds: now - 300).sentiment,
+            .bullish,
+            "'Korean won T-bill rally' must NOT trigger split contraction 'won'+'t'"
+        )
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.classify(id: "tb-3", title: "T-bills can\u{2019}t rally", source: "Wire", publishedEpochSeconds: now - 300).sentiment,
+            .bearish
+        )
+
+        // 3. All 5 phrasal negator families in single & double negation
+        let singlePhrasalBearish = [
+            "Fed rules out rate cut", "Fed ruled out rate cut", "Fed ruling out rate cut", "Fed to rule out rate cut",
+            "Fed holds off on rate cut", "Fed held off on rate cut", "Fed holding off on a March rate cut", "Fed holds off from rate cut",
+            "Powell walks back on rate cuts", "Powell walked back on rate cuts", "Powell walking back from rate cuts",
+            "ECB pushes back on rate cuts", "ECB pushes back against rate cuts",
+            "Fed backs off on rate cuts", "Fed backed off from rate cuts"
+        ]
+        for headline in singlePhrasalBearish {
+            let item = HeadlineSentimentClassifier.classify(
+                id: "phr-s-\(headline.count)", title: headline, source: "Wire", publishedEpochSeconds: now - 300
+            )
+            XCTAssertEqual(item.sentiment, .bearish, "Single phrasal negation failed for: \(headline)")
+        }
+
+        let doublePhrasalBearish = [
+            "Fed will not hold off on rate hike",
+            "Fed won\u{2019}t hold off on a rate hike",
+            "Fed no longer rules out rate hike",
+            "Powell won't walk back on rate hikes",
+            "ECB won't push back against rate hikes",
+            "SEC won't back off on lawsuit",
+            "SEC refuses to back off from lawsuit",
+            "Powell isn\u{2019}t ruling out rate hike",
+            "Fed hasn't ruled out rate hike"
+        ]
+        for headline in doublePhrasalBearish {
+            let item = HeadlineSentimentClassifier.classify(
+                id: "phr-d-\(headline.count)", title: headline, source: "Wire", publishedEpochSeconds: now - 300
+            )
+            XCTAssertEqual(item.sentiment, .bearish, "Double phrasal negation failed for: \(headline)")
+        }
+
+        let ecbNoPushBackCuts = HeadlineSentimentClassifier.classify(
+            id: "phr-d-ecb", title: "ECB does not push back on rate cuts", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(ecbNoPushBackCuts.sentiment, .bullish)
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: ecbNoPushBackCuts, asset: eurusd), 0.0)
+
+        // 4. Subtle barrier, idiom, terminal negator, and parity edge cases
+        let subtleExpected: [(String, NewsSentiment)] = [
+            ("Gold drops on no rate cut", .bearish),
+            ("Fed unlikely to pause rate hikes", .bearish),
+            ("Powell is not for rate cuts", .bearish),
+            ("Powell isn\u{2019}t for rate cuts", .bearish),
+            ("Fed sees no need for rate cuts", .bearish),
+            ("Powell in no rush for a rate cut", .bearish),
+            ("Fed no longer expects rate cut", .bearish),
+            ("Powell is not as hawkish as feared", .bullish),
+            ("Powell isn't as hawkish as feared", .bullish),
+            ("Powell is not that hawkish", .bullish),
+            ("Powell isn't that hawkish", .bullish),
+            ("CEO denies that exchange hack occurred", .bullish),
+            ("Fed does not deny that rate hike looms", .bearish),
+            ("Exchange halted by hack", .bearish),
+            ("ETF delayed by SEC lawsuit", .bearish),
+            ("Exchange halts trading for hack investigation", .bearish),
+            ("No bailout for bankruptcy", .bearish),
+            ("Markets not ready for crash", .bearish),
+            ("Insurer won't pay for exchange hack", .bearish),
+            ("No doubt that rate hike is coming", .bearish),
+            ("No doubt rate hike is coming", .bearish),
+            ("Bitcoin drops without ETF approval", .bearish),
+            ("Move is not without rate hike risk", .bearish),
+            ("Fed acts without pausing rate hikes", .bearish),
+            ("Neither hack nor crash hit platform", .bullish),
+            ("Fed neither pauses nor delays rate hikes", .bearish),
+            ("Bitcoin drops and crashes", .bearish),
+            ("SEC drops and dismisses lawsuit", .bullish),
+            ("Fed delays and pauses rate hikes", .bullish),
+            ("Bitcoin drops sparking selloff", .bearish),
+            ("Bitcoin drops triggering liquidation cascade", .bearish),
+            ("ETF news not sparking rally", .bearish),
+            ("Bitcoin not only rallies but breaks out", .bullish),
+            ("Not only does Fed rule out rate cut", .bearish),
+            ("Non-farm payrolls surge", .bullish),
+            ("Fed not unlikely to pause rate hikes", .bullish)
+        ]
+        for (idx, (headline, expected)) in subtleExpected.enumerated() {
+            let item = HeadlineSentimentClassifier.classify(
+                id: "sub-\(idx)", title: headline, source: "Wire", publishedEpochSeconds: now - 300
+            )
+            XCTAssertEqual(item.sentiment, expected, "Subtle negation/barrier case failed for: \(headline)")
+        }
+
+        // Higher-for-longer stance negation & double negation
+        let hflNegated = HeadlineSentimentClassifier.classify(
+            id: "hfl-1", title: "Fed won't keep rates higher for longer", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: hflNegated, asset: eurusd), 0.0)
+        let hflDouble = HeadlineSentimentClassifier.classify(
+            id: "hfl-2", title: "Fed does not rule out higher for longer", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: hflDouble, asset: eurusd), 0.0)
+    }
+
+    func testHeadlineAbbreviationsDecimalsPossessivesAndPublicNormalizedTokenString() throws {
+        let now: TimeInterval = 1_760_000_000
+        let eurusd = try XCTUnwrap(WatchlistDefaults.descriptor(for: "EUR/USD"))
+        let gbpusd = try XCTUnwrap(WatchlistDefaults.descriptor(for: "GBP/USD"))
+
+        // 1. Public normalizedTokenString backward compatibility (100% unchanged contract)
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.normalizedTokenString("BTC/USDT: S&P 500!"),
+            " btc usdt s&p 500 "
+        )
+
+        // 2. Cross-field & colon multi-word isolation
+        let crossField = HeadlineSentimentClassifier.classify(
+            id: "iso-1", title: "Rate", summary: "hike", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(crossField.sentiment, .volatileNeutral)
+        XCTAssertEqual(crossField.polarityScore, 0.0, accuracy: 1e-9)
+
+        let colonSplit = HeadlineSentimentClassifier.classify(
+            id: "iso-2", title: "Fed: cuts", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(colonSplit.sentiment, .volatileNeutral)
+        XCTAssertEqual(colonSplit.polarityScore, 0.0, accuracy: 1e-9)
+
+        // 3. Abbreviations (initialisms, honorifics, months, corporate/domain dots) vs unit/ordinal sentence-ends
+        let usCPI = HeadlineSentimentClassifier.classify(
+            id: "abb-1", title: "U.S. CPI surges", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(usCPI.sentiment, .bearish)
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: usCPI, asset: eurusd), 0.0)
+
+        let usPossCPI = HeadlineSentimentClassifier.classify(
+            id: "abb-2", title: "U.S.'s CPI surges", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(usPossCPI.sentiment, .bearish)
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: usPossCPI, asset: eurusd), 0.0)
+
+        let no1Hack = HeadlineSentimentClassifier.classify(
+            id: "abb-3", title: "No. 1 exchange hack", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(no1Hack.sentiment, .bearish, "'No. 1' must break at '.' so it never negates 'exchange hack'")
+        XCTAssertEqual(no1Hack.polarityScore, -2.2, accuracy: 1e-9)
+
+        let pctSentenceEnd = HeadlineSentimentClassifier.classify(
+            id: "abb-4", title: "Bitcoin drops 5 pct. Exchange hack drains $100M.", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(pctSentenceEnd.sentiment, .bearish, "'5 pct.' must emit a clause barrier before 'Exchange hack'")
+        XCTAssertEqual(pctSentenceEnd.polarityScore, -2.2, accuracy: 1e-9)
+
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.classify(id: "abb-5", title: "Fed rules out Mar. rate cut", source: "Wire", publishedEpochSeconds: now - 300).sentiment,
+            .bearish
+        )
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.classify(id: "abb-6", title: "SEC drops Binance.US lawsuit", source: "Wire", publishedEpochSeconds: now - 300).sentiment,
+            .bullish
+        )
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.classify(id: "abb-7", title: "Dr. Powell hawkish", source: "Wire", publishedEpochSeconds: now - 300).sentiment,
+            .bearish
+        )
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.classify(id: "abb-8", title: "Gold vs. Bitcoin rally", source: "Wire", publishedEpochSeconds: now - 300).sentiment,
+            .bullish
+        )
+
+        // 4. Decimals, comma-grouped numbers, en-dash ranges, sentence-ending percentages, and parentheticals
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.classify(id: "num-1", title: "Fed rules out 0.25% rate cut", source: "Wire", publishedEpochSeconds: now - 300).sentiment,
+            .bearish
+        )
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.classify(id: "num-2", title: "No 0.25% July rate cut", source: "Wire", publishedEpochSeconds: now - 300).sentiment,
+            .bearish,
+            "Preserving '0.25' as a single token must keep 'No' within 3-token negation reach of 'rate cut'"
+        )
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.classify(id: "num-3", title: "No $100,000 breakout yet", source: "Wire", publishedEpochSeconds: now - 300).sentiment,
+            .bearish
+        )
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.classify(id: "num-4", title: "Fed pauses 0.25\u{2013}0.50% rate hikes", source: "Wire", publishedEpochSeconds: now - 300).sentiment,
+            .bullish
+        )
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.classify(id: "num-5", title: "Bitcoin drops 5%. Exchange hack drains $100.5M.", source: "Wire", publishedEpochSeconds: now - 300).sentiment,
+            .bearish
+        )
+        let cpi30 = HeadlineSentimentClassifier.classify(
+            id: "num-6", title: "CPI hits 3.0. Fed turns hawkish.", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(cpi30.sentiment, .bearish)
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: cpi30, asset: eurusd), 0.0)
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.classify(id: "num-7", title: "Bitcoin drops (exchange hack drains $100M)", source: "Wire", publishedEpochSeconds: now - 300).sentiment,
+            .bearish
+        )
+
+        // 5. Possessives ('s stripped cleanly for straight and curly apostrophes) & compound tickers
+        let fedPoss = HeadlineSentimentClassifier.classify(
+            id: "pos-1", title: "Fed\u{2019}s rate hike hits EUR/USD", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(fedPoss.sentiment, .bearish)
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: fedPoss, asset: eurusd), 0.0)
+
+        let boeView = HeadlineSentimentClassifier.classify(
+            id: "pos-2", title: "BoE's hawkish USD view", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: boeView, asset: gbpusd), 0.0)
+        XCTAssertEqual(HeadlineSentimentClassifier.currencyAwarePolarity(for: boeView, asset: eurusd), 0.0, accuracy: 1e-9)
+
+        let powellECB = HeadlineSentimentClassifier.classify(
+            id: "pos-3", title: "Powell's hawkish ECB speech", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: powellECB, asset: eurusd), 0.0)
+
+        let secLawsuit = HeadlineSentimentClassifier.classify(
+            id: "pos-4", title: "SEC's lawsuit", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(secLawsuit.sentiment, .bearish)
+        XCTAssertEqual(secLawsuit.polarityScore, -1.8, accuracy: 1e-9, "Stripping possessive 's must match 'sec lawsuit' (-1.8)")
+
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.classify(id: "pos-5", title: "SEC drops Ripple's crypto lawsuit", source: "Wire", publishedEpochSeconds: now - 300).sentiment,
+            .bullish
+        )
+
+        let spRally = HeadlineSentimentClassifier.classify(
+            id: "pos-6", title: "S&P 500's rally accelerates", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(spRally.sentiment, .bullish)
+        XCTAssertTrue(spRally.affectedAssets.contains("US500"))
+        XCTAssertTrue(spRally.affectedAssets.contains("SPY"))
+
+        let btcDash = HeadlineSentimentClassifier.classify(
+            id: "pos-7", title: "BTC-USD surges", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(btcDash.sentiment, .bullish)
+        XCTAssertTrue(btcDash.affectedAssets.contains("BTC/USDT"))
+    }
+
+    func testHeadlineColonCBAttributionFXPairSuppressionRBNZAndNewsAnalyzerParity() throws {
+        let now: TimeInterval = 1_760_000_000
+        let eurusd = try XCTUnwrap(WatchlistDefaults.descriptor(for: "EUR/USD"))
+        let gbpusd = try XCTUnwrap(WatchlistDefaults.descriptor(for: "GBP/USD"))
+        let usdjpy = try XCTUnwrap(WatchlistDefaults.descriptor(for: "USD/JPY"))
+        let nzdusd = AssetDescriptor(
+            symbol: "NZD/USD", displayName: "NZD/USD", marketClass: .forex,
+            baseCurrency: "NZD", quoteCurrency: "USD", roundNumberStep: 0.01, priceDecimals: 4
+        )
+
+        // 1. Colon-prefixed FX pair + explicit Central Bank (Challenger 1 Challenge 2 + NewsTradeAnalyzer parity)
+        let usdJpyFed = HeadlineSentimentClassifier.classify(
+            id: "cb-col-1", title: "USD/JPY: hawkish Federal Reserve", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertGreaterThan(
+            HeadlineSentimentClassifier.currencyAwarePolarity(for: usdJpyFed, asset: usdjpy),
+            0.0,
+            "'USD/JPY: hawkish Federal Reserve' must attribute hawkishness to USD (LONG USD/JPY)"
+        )
+        let usdJpySummary = NewsTradeAnalyzer.summarize(newsItem: usdJpyFed)
+        XCTAssertEqual(usdJpySummary.assetImpacts.first { $0.symbol == "USD/JPY" }?.direction, .bullish)
+        let usdJpyCatalyst = HeadlineSentimentClassifier.analyzeNewsCatalyst(
+            for: usdjpy, breakingNews: [usdJpyFed], fearGreed: nil, nowEpochSeconds: now
+        )
+        XCTAssertEqual(usdJpyCatalyst?.direction, .long)
+
+        let eurUsdBoE = HeadlineSentimentClassifier.classify(
+            id: "cb-col-2", title: "EUR/USD: dovish Bank of England", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertTrue(eurUsdBoE.affectedAssets.contains("GBP/USD"), "Enriched assetMatchers must tag GBP/USD on 'Bank of England'")
+        XCTAssertTrue(eurUsdBoE.affectedAssets.contains("EUR/USD"))
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.currencyAwarePolarity(for: eurUsdBoE, asset: eurusd),
+            0.0,
+            accuracy: 1e-9,
+            "Dovish Bank of England must not leak false polarity onto EUR/USD"
+        )
+        XCTAssertLessThan(
+            HeadlineSentimentClassifier.currencyAwarePolarity(for: eurUsdBoE, asset: gbpusd),
+            0.0,
+            "Dovish Bank of England must yield negative polarity on GBP/USD"
+        )
+        let boeSummary = NewsTradeAnalyzer.summarize(newsItem: eurUsdBoE)
+        XCTAssertEqual(boeSummary.assetImpacts.first { $0.symbol == "EUR/USD" }?.direction, .neutral)
+        XCTAssertEqual(boeSummary.assetImpacts.first { $0.symbol == "GBP/USD" }?.direction, .bearish)
+        let gbpCatalyst = HeadlineSentimentClassifier.analyzeNewsCatalyst(
+            for: gbpusd, breakingNews: [eurUsdBoE], fearGreed: nil, nowEpochSeconds: now
+        )
+        XCTAssertEqual(gbpCatalyst?.direction, .short)
+
+        let usdEcb = HeadlineSentimentClassifier.classify(
+            id: "cb-col-3", title: "USD: hawkish European Central Bank", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertTrue(usdEcb.affectedAssets.contains("EUR/USD"))
+        XCTAssertGreaterThan(
+            HeadlineSentimentClassifier.currencyAwarePolarity(for: usdEcb, asset: eurusd),
+            0.0,
+            "'USD: hawkish European Central Bank' must attribute hawkishness to EUR (LONG EUR/USD)"
+        )
+
+        // 2. Colon-CB speaker prefix scoping + FX-pair adjacent-ISO cue suppression
+        let fedWeighsEUR = HeadlineSentimentClassifier.classify(
+            id: "cb-spk-1", title: "Fed: rate hike weighs on EUR/USD", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: fedWeighsEUR, asset: eurusd), 0.0)
+
+        let fedCutLiftsEUR = HeadlineSentimentClassifier.classify(
+            id: "cb-spk-2", title: "Fed: rate cut lifts EUR/USD", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: fedCutLiftsEUR, asset: eurusd), 0.0)
+
+        let bojHitsJPY = HeadlineSentimentClassifier.classify(
+            id: "cb-spk-3", title: "BoJ: hawkish pivot hits USD/JPY", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: bojHitsJPY, asset: usdjpy), 0.0)
+        XCTAssertEqual(HeadlineSentimentClassifier.currencyAwarePolarity(for: bojHitsJPY, asset: eurusd), 0.0, accuracy: 1e-9)
+
+        let ecbRattlesDollar = HeadlineSentimentClassifier.classify(
+            id: "cb-spk-4", title: "ECB: rate hike rattles dollar", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: ecbRattlesDollar, asset: eurusd), 0.0)
+
+        let lagardeColon = HeadlineSentimentClassifier.classify(
+            id: "cb-spk-5", title: "ECB's Lagarde: hawkish stance hits dollar", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertTrue(lagardeColon.affectedAssets.contains("EUR/USD"))
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: lagardeColon, asset: eurusd), 0.0)
+
+        let fedHawkishECB = HeadlineSentimentClassifier.classify(
+            id: "cb-spk-6", title: "Fed: hawkish ECB lifts euro", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertGreaterThan(
+            HeadlineSentimentClassifier.currencyAwarePolarity(for: fedHawkishECB, asset: eurusd),
+            0.0,
+            "Same-clause ECB (dist 1) must beat colon-prefix Fed (dist 2)"
+        )
+
+        let ecbPausesUSCPI = HeadlineSentimentClassifier.classify(
+            id: "cb-spk-7", title: "ECB pauses; U.S. CPI surges", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(ecbPausesUSCPI.sentiment, .bearish)
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: ecbPausesUSCPI, asset: eurusd), 0.0)
+
+        let bojSteadyEuroCPI = HeadlineSentimentClassifier.classify(
+            id: "cb-spk-8", title: "BoJ holds steady, eurozone CPI surges", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: bojSteadyEuroCPI, asset: eurusd), 0.0)
+
+        let ecbWarnsFed = HeadlineSentimentClassifier.classify(
+            id: "cb-spk-9", title: "ECB warns. Hawkish Fed lifts dollar", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: ecbWarnsFed, asset: eurusd), 0.0)
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: ecbWarnsFed, asset: usdjpy), 0.0)
+
+        let hotterHitsEUR = HeadlineSentimentClassifier.classify(
+            id: "cb-spk-10", title: "Hotter inflation hits EUR/USD", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(hotterHitsEUR.sentiment, .bearish)
+        XCTAssertLessThan(
+            HeadlineSentimentClassifier.currencyAwarePolarity(for: hotterHitsEUR, asset: eurusd),
+            0.0,
+            "FX-pair ISO suppression must prevent 'Hotter inflation hits EUR/USD' from inverting to bullish EUR/USD"
+        )
+
+        // 3. Cross-clause summary fallback, RBNZ cue, and enriched governor/CB assetMatchers
+        let summaryFallback = HeadlineSentimentClassifier.classify(
+            id: "cb-fb-1",
+            title: "Rate hike looms",
+            summary: "Fed signals tightening",
+            source: "RSS",
+            publishedEpochSeconds: now - 300
+        )
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: summaryFallback, asset: eurusd), 0.0)
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: summaryFallback, asset: usdjpy), 0.0)
+
+        let rbnzHike = HeadlineSentimentClassifier.classify(
+            id: "cb-rbnz-1", title: "Reserve Bank of New Zealand rate hike lifts USD", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: rbnzHike, asset: nzdusd), 0.0)
+        XCTAssertEqual(HeadlineSentimentClassifier.currencyAwarePolarity(for: rbnzHike, asset: eurusd), 0.0, accuracy: 1e-9)
+
+        let rbnzShort = HeadlineSentimentClassifier.classify(
+            id: "cb-rbnz-2", title: "RBNZ hawkish pivot lifts USD", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertGreaterThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: rbnzShort, asset: nzdusd), 0.0)
+        XCTAssertEqual(HeadlineSentimentClassifier.currencyAwarePolarity(for: rbnzShort, asset: eurusd), 0.0, accuracy: 1e-9)
+
+        let eurDropsDecimalPct = HeadlineSentimentClassifier.classify(
+            id: "cb-pct-1", title: "EUR/USD drops 1.5%. Fed rate hike looms", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(eurDropsDecimalPct.sentiment, .bearish)
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: eurDropsDecimalPct, asset: eurusd), 0.0)
+
+        let uedaItem = HeadlineSentimentClassifier.classify(
+            id: "cb-gov-1", title: "Ueda signals hawkish pivot", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertTrue(uedaItem.affectedAssets.contains("USD/JPY"))
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: uedaItem, asset: usdjpy), 0.0)
+
+        let baileyItem = HeadlineSentimentClassifier.classify(
+            id: "cb-gov-2", title: "Bailey signals dovish shift", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertTrue(baileyItem.affectedAssets.contains("GBP/USD"))
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: baileyItem, asset: gbpusd), 0.0)
+    }
+
     func testNewsTradeAnalyzerExpiredTTLForexFactoryPendingOrderFlowOriginAndNeutralVerdict() {
         let now: TimeInterval = 1_760_000_000
         let btc = WatchlistDefaults.descriptor(for: "BTC/USDT")!
