@@ -56,14 +56,14 @@ public struct CalibrationExportBundle: Codable, Sendable {
 
 @MainActor
 public final class ConfluenceDataStore {
-    public static let maxStoredNotifications = 250
-    public static let maxStoredLogs = 500
-    public static let maxStoredTraps = 300
-    public static let maxStoredCrashLogs = 100
-    public static let maxReplayCaches = 200
-    public static let diagnosticBatchMaxCount = 20
-    public static let diagnosticBatchFlushDelaySeconds: TimeInterval = 2.0
-    public static let quarantineMigrationDefaultsKey = "journal_migration_v2_quarantine_lookahead"
+    public nonisolated static let maxStoredNotifications = 250
+    public nonisolated static let maxStoredLogs = 500
+    public nonisolated static let maxStoredTraps = 300
+    public nonisolated static let maxStoredCrashLogs = 100
+    public nonisolated static let maxReplayCaches = 200
+    public nonisolated static let diagnosticBatchMaxCount = 20
+    public nonisolated static let diagnosticBatchFlushDelaySeconds: TimeInterval = 2.0
+    public nonisolated static let quarantineMigrationDefaultsKey = "journal_migration_v2_quarantine_lookahead"
 
     public let container: ModelContainer
     private let defaults: UserDefaults
