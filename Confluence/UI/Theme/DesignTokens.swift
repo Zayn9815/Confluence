@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import SignalEngine
 
 // MARK: - DesignTokens (iOS 27 Native Liquid Glass System)
 
@@ -13,7 +14,7 @@ import UIKit
 ///   sheets, menus, and `.buttonStyle(.glass)` / `.buttonStyle(.glassProminent)` adopt
 ///   Liquid Glass automatically. Use `liquidGlassControl(...)` only for bespoke floating
 ///   controls (pills, chart HUD clusters) when no system control fits.
-/// - **Single Brand Accent:** Champagne Gold (`accent`) is the sole brand accent.
+/// - **Single Brand Accent:** Preset accent (`accent`) is the sole brand accent.
 ///   Semantic status colors (`positive`, `negative`, `warning`) are reserved strictly
 ///   for directional/risk meaning and must always pair with an SF Symbol or text label.
 public enum DesignTokens {
@@ -23,7 +24,7 @@ public enum DesignTokens {
     public enum Spacing {
         /// 4 pt — tight inline icon/label gap.
         public static let xxs: CGFloat = 4
-        /// 8 pt — compact stack spacing and chip horizontal padding.
+        /// 8 pt — compact stack spacing and chip horizontal padding (strict 4/8pt grid).
         public static let xs: CGFloat = 8
         /// 8 pt — nested element spacing and compact inner padding.
         public static let sm: CGFloat = 8
@@ -93,17 +94,70 @@ public enum DesignTokens {
     }
 }
 
-// MARK: - DesignTheme (6 Distinct Theme Worlds × Light & Dark = 12 Palettes)
+// MARK: - Resolved Portable sRGB Token Snapshot (WCAG 2.1 Single Source of Truth)
 
-/// Resolved, immutable visual identity for Confluence's Content Layer and functional semantics.
-/// Each of the 6 `TerminalThemePreset`s owns a distinct Light palette, Dark palette, subtle
-/// static top-edge canvas wash, card/border personality, corner curvature, and header font design.
+/// Exact portable sRGB representations backing `DesignTheme`'s SwiftUI `Color` tokens,
+/// enabling deterministic WCAG 2.1 contrast verification without duplicating hex tables.
+public struct DesignThemeRGB: Sendable, Equatable {
+    public let canvas: ConfluenceRGB
+    public let surface: ConfluenceRGB
+    public let surfaceElevated: ConfluenceRGB
+    public let modalSurface: ConfluenceRGB
+    public let textPrimary: ConfluenceRGB
+    public let textSecondary: ConfluenceRGB
+    public let textTertiary: ConfluenceRGB
+    public let accent: ConfluenceRGB
+    public let onAccent: ConfluenceRGB
+    public let positive: ConfluenceRGB
+    public let negative: ConfluenceRGB
+    public let warning: ConfluenceRGB
+    public let neutralAccent: ConfluenceRGB
+    public let onStatusFill: ConfluenceRGB
+
+    public init(
+        canvas: ConfluenceRGB,
+        surface: ConfluenceRGB,
+        surfaceElevated: ConfluenceRGB,
+        modalSurface: ConfluenceRGB,
+        textPrimary: ConfluenceRGB,
+        textSecondary: ConfluenceRGB,
+        textTertiary: ConfluenceRGB,
+        accent: ConfluenceRGB,
+        onAccent: ConfluenceRGB,
+        positive: ConfluenceRGB,
+        negative: ConfluenceRGB,
+        warning: ConfluenceRGB,
+        neutralAccent: ConfluenceRGB,
+        onStatusFill: ConfluenceRGB
+    ) {
+        self.canvas = canvas
+        self.surface = surface
+        self.surfaceElevated = surfaceElevated
+        self.modalSurface = modalSurface
+        self.textPrimary = textPrimary
+        self.textSecondary = textSecondary
+        self.textTertiary = textTertiary
+        self.accent = accent
+        self.onAccent = onAccent
+        self.positive = positive
+        self.negative = negative
+        self.warning = warning
+        self.neutralAccent = neutralAccent
+        self.onStatusFill = onStatusFill
+    }
+}
+
+// MARK: - DesignTheme (Single Unified System — 6 Theme Worlds × Light/Dark × OLED × Okabe-Ito × High Contrast)
+
+/// Resolved, immutable visual identity for Confluence's Content Layer, Control-Layer glass intensity,
+/// chart engine palette, and functional market semantics.
 public struct DesignTheme: Sendable, Equatable {
 
     // Content-Layer Semantic Surfaces (solid, zero fake blur)
     public let canvas: Color
     public let surface: Color
     public let surfaceElevated: Color
+    public let modalSurface: Color
     public let hairline: Color
 
     // Subtle Static Top-Edge Canvas Atmosphere (zero Metal shaders, zero idle GPU cost)
@@ -122,12 +176,12 @@ public struct DesignTheme: Sendable, Equatable {
     public let controlRadius: CGFloat
     public let headerFontDesign: Font.Design
 
-    // Semantic Inks (WCAG 2.1 AA >= 4.5:1 verified across all 12 Light/Dark combinations)
+    // Semantic Inks (WCAG 2.1 AA >= 4.5:1 verified across all presets, Light/Dark, OLED & Increase Contrast)
     public let textPrimary: Color
     public let textSecondary: Color
     public let textTertiary: Color
 
-    // Balanced Brand Accent (resolved per TerminalThemePreset)
+    // Balanced Brand Accent (resolved per TerminalThemePreset, WCAG 2.1 AA verified on elevated HC surfaces)
     public let accent: Color
     public let accentSubtle: Color
     public let onAccent: Color
@@ -136,13 +190,25 @@ public struct DesignTheme: Sendable, Equatable {
     public let positive: Color
     public let negative: Color
     public let warning: Color
+    public let neutralAccent: Color
     public let onStatusFill: Color
+
+    // Control-Layer Liquid Glass & Chart Engine Palette
+    public let glassIntensity: LiquidGlassIntensity
+    public let chart: ConfluenceChartPalette
+
+    // Portable sRGB Tokens (exact backing values for WCAG 2.1 AA contrast tests)
+    public let rgb: DesignThemeRGB
 
     // Metadata
     public let themePreset: TerminalThemePreset
     public let isLight: Bool
     public let isPureBlackOLED: Bool
+    public let isColorBlindSafe: Bool
     public let increaseContrast: Bool
+
+    /// Convenience semantic hairline border alias matching Content-Layer divider styling.
+    public var border: Color { hairline }
 
     /// Theme-flavored Level 1 hero title font (Dynamic Type safe).
     public var heroTitleFont: Font {
@@ -154,156 +220,261 @@ public struct DesignTheme: Sendable, Equatable {
         .system(.subheadline, design: headerFontDesign, weight: .semibold)
     }
 
+    /// Semantic market color for directional setups (always pair with SF Symbol or explicit text).
+    public func color(for direction: TradeDirection) -> Color {
+        switch direction {
+        case .long: return positive
+        case .short: return negative
+        case .neutral: return textSecondary
+        }
+    }
+
+    /// Semantic market color for macro/volatility regimes (always pair with explicit label).
+    public func color(for regime: MarketRegime) -> Color {
+        switch regime {
+        case .trending: return positive
+        case .meanReverting: return neutralAccent
+        case .highVol: return warning
+        case .crisis: return negative
+        }
+    }
+
+    /// Semantic market color for signal conviction tiers.
+    public func color(for tier: SignalTier) -> Color {
+        switch tier {
+        case .aPlusInstitutional: return accent
+        case .highConviction: return positive
+        case .aligned: return accent
+        case .trapWarning: return warning
+        case .weakFiltered: return textSecondary
+        }
+    }
+
     public static func resolve(
         colorScheme: ColorScheme,
         pureBlackOLED: Bool = false,
         colorBlindSafe: Bool = false,
         increaseContrast: Bool = false,
-        themePreset: TerminalThemePreset = .champagneObsidian
+        themePreset: TerminalThemePreset = .champagneObsidian,
+        glassIntensity: LiquidGlassIntensity = .standard
     ) -> DesignTheme {
         let isLight = (colorScheme == .light)
         let isOLED = (!isLight && pureBlackOLED)
 
-        // 1. Distinct Color Worlds for BOTH Light & Dark Mode
-        let canvas: Color
-        let surface: Color
-        let surfaceElevated: Color
-        let textPrimary: Color
-        let textSecondary: Color
-        let textTertiary: Color
-        let accent: Color
+        // 1. Distinct Color Worlds for BOTH Light & Dark Mode (WCAG 2.1 AA >= 4.5:1 verified)
+        let canvasHex: UInt32
+        let surfaceHex: UInt32
+        let surfaceElevatedHex: UInt32
+        let modalSurfaceHex: UInt32
+        let chartCanvasHex: UInt32
+        let chartSurfaceHex: UInt32
+        let textPrimaryHex: UInt32
+        let textSecondaryHex: UInt32
+        let textTertiaryHex: UInt32
+        let accentHex: UInt32
         let canvasWashPrimary: Color
         let canvasWashSecondary: Color
 
         if isLight {
             switch themePreset {
             case .opalLiquidGlass:
-                canvas = Color(hex: 0xEBF1FD)
-                surface = Color(hex: 0xF9FBFF)
-                surfaceElevated = Color(hex: increaseContrast ? 0xCEDBF7 : 0xDCE6FB)
-                textPrimary = Color(hex: 0x0B1226)
-                textSecondary = Color(hex: increaseContrast ? 0x1F2940 : 0x3A4766)
-                textTertiary = Color(hex: increaseContrast ? 0x2F3B57 : 0x4E5C7A)
-                accent = Color(hex: 0x4652DF)
+                canvasHex = 0xEBF1FD
+                surfaceHex = 0xF9FBFF
+                surfaceElevatedHex = increaseContrast ? 0xCEDBF7 : 0xDCE6FB
+                modalSurfaceHex = 0xF9FBFF
+                chartCanvasHex = 0xF4F7FC
+                chartSurfaceHex = 0xF9FBFF
+                textPrimaryHex = 0x0B1226
+                textSecondaryHex = increaseContrast ? 0x1F2940 : 0x3A4766
+                textTertiaryHex = increaseContrast ? 0x2F3B57 : 0x4E5C7A
+                accentHex = 0x3A45CC
                 canvasWashPrimary = Color(hex: 0xC7D8FF, opacity: 0.55)
                 canvasWashSecondary = Color(hex: 0xD8E8FF, opacity: 0.28)
             case .prismAurora:
-                canvas = Color(hex: 0xEFEBF9)
-                surface = Color(hex: 0xFAF8FF)
-                surfaceElevated = Color(hex: increaseContrast ? 0xD4C8F0 : 0xE2DAF5)
-                textPrimary = Color(hex: 0x130D26)
-                textSecondary = Color(hex: increaseContrast ? 0x2B2245 : 0x433860)
-                textTertiary = Color(hex: increaseContrast ? 0x3B2F59 : 0x564A75)
-                accent = Color(hex: 0x6D28D9)
+                canvasHex = 0xEFEBF9
+                surfaceHex = 0xFAF8FF
+                surfaceElevatedHex = increaseContrast ? 0xD4C8F0 : 0xE2DAF5
+                modalSurfaceHex = 0xFAF8FF
+                chartCanvasHex = 0xEFEBF9
+                chartSurfaceHex = 0xFAF8FF
+                textPrimaryHex = 0x130D26
+                textSecondaryHex = increaseContrast ? 0x2B2245 : 0x433860
+                textTertiaryHex = increaseContrast ? 0x3B2F59 : 0x564A75
+                accentHex = 0x6523CE
                 canvasWashPrimary = Color(hex: 0xDDD6FE, opacity: 0.58)
                 canvasWashSecondary = Color(hex: 0xCFFAFE, opacity: 0.32)
             case .champagneObsidian:
-                canvas = Color(hex: 0xEFE8DC)
-                surface = Color(hex: 0xFAF6EE)
-                surfaceElevated = Color(hex: increaseContrast ? 0xD8CCB8 : 0xE4DAC9)
-                textPrimary = Color(hex: 0x1C1710)
-                textSecondary = Color(hex: increaseContrast ? 0x352D22 : 0x4E4436)
-                textTertiary = Color(hex: increaseContrast ? 0x473D2E : 0x615544)
-                accent = Color(hex: 0x85600E)
+                canvasHex = 0xEFE8DC
+                surfaceHex = 0xFAF6EE
+                surfaceElevatedHex = increaseContrast ? 0xD8CCB8 : 0xE4DAC9
+                modalSurfaceHex = 0xFAF6EE
+                chartCanvasHex = 0xEFE8DC
+                chartSurfaceHex = 0xFAF6EE
+                textPrimaryHex = 0x1C1710
+                textSecondaryHex = increaseContrast ? 0x352D22 : 0x4E4436
+                textTertiaryHex = increaseContrast ? 0x473D2E : 0x615544
+                accentHex = 0x6E4C08
                 canvasWashPrimary = Color(hex: 0xE5D2B0, opacity: 0.50)
                 canvasWashSecondary = Color(hex: 0xEFE0C6, opacity: 0.25)
             case .emeraldDesk:
-                canvas = Color(hex: 0xE5F2EC)
-                surface = Color(hex: 0xF4FAF7)
-                surfaceElevated = Color(hex: increaseContrast ? 0xC2DFD2 : 0xD4E8DF)
-                textPrimary = Color(hex: 0x091F18)
-                textSecondary = Color(hex: increaseContrast ? 0x1E3A30 : 0x2F5246)
-                textTertiary = Color(hex: increaseContrast ? 0x2B4C40 : 0x3E6658)
-                accent = Color(hex: 0x047857)
+                canvasHex = 0xE5F2EC
+                surfaceHex = 0xF4FAF7
+                surfaceElevatedHex = increaseContrast ? 0xC2DFD2 : 0xD4E8DF
+                modalSurfaceHex = 0xF4FAF7
+                chartCanvasHex = 0xE5F2EC
+                chartSurfaceHex = 0xF4FAF7
+                textPrimaryHex = 0x091F18
+                textSecondaryHex = increaseContrast ? 0x1E3A30 : 0x2F5246
+                textTertiaryHex = increaseContrast ? 0x2B4C40 : 0x3E6658
+                accentHex = 0x04684B
                 canvasWashPrimary = Color(hex: 0xBBE6D4, opacity: 0.50)
                 canvasWashSecondary = Color(hex: 0xD1F0E3, opacity: 0.25)
             case .midnightCobalt:
-                canvas = Color(hex: 0xE6EEF8)
-                surface = Color(hex: 0xF5F9FE)
-                surfaceElevated = Color(hex: increaseContrast ? 0xC3D6EE : 0xD5E3F4)
-                textPrimary = Color(hex: 0x0A162B)
-                textSecondary = Color(hex: increaseContrast ? 0x1E3250 : 0x354B6B)
-                textTertiary = Color(hex: increaseContrast ? 0x2F4668 : 0x486082)
-                accent = Color(hex: 0x1D4ED8)
+                canvasHex = 0xE6EEF8
+                surfaceHex = 0xF5F9FE
+                surfaceElevatedHex = increaseContrast ? 0xC3D6EE : 0xD5E3F4
+                modalSurfaceHex = 0xF5F9FE
+                chartCanvasHex = 0xE6EEF8
+                chartSurfaceHex = 0xF5F9FE
+                textPrimaryHex = 0x0A162B
+                textSecondaryHex = increaseContrast ? 0x1E3250 : 0x354B6B
+                textTertiaryHex = increaseContrast ? 0x2F4668 : 0x486082
+                accentHex = 0x1A47C7
                 canvasWashPrimary = Color(hex: 0xBFDBFE, opacity: 0.52)
                 canvasWashSecondary = Color(hex: 0xDBEAFE, opacity: 0.26)
             case .ivoryInstitutional:
-                canvas = Color(hex: 0xEFE9DC)
-                surface = Color(hex: 0xFBF8F1)
-                surfaceElevated = Color(hex: increaseContrast ? 0xD9CEBA : 0xE5DCCB)
-                textPrimary = Color(hex: 0x1E1912)
-                textSecondary = Color(hex: increaseContrast ? 0x362E23 : 0x4F4537)
-                textTertiary = Color(hex: increaseContrast ? 0x483E30 : 0x625645)
-                accent = Color(hex: 0x7C5410)
+                canvasHex = 0xEFE9DC
+                surfaceHex = 0xFBF8F1
+                surfaceElevatedHex = increaseContrast ? 0xD9CEBA : 0xE5DCCB
+                modalSurfaceHex = 0xFBF8F1
+                chartCanvasHex = 0xF5F2EB
+                chartSurfaceHex = 0xFBF8F1
+                textPrimaryHex = 0x1E1912
+                textSecondaryHex = increaseContrast ? 0x362E23 : 0x4F4537
+                textTertiaryHex = increaseContrast ? 0x483E30 : 0x625645
+                accentHex = 0x6F4A0B
                 canvasWashPrimary = Color(hex: 0xE6D8BC, opacity: 0.48)
                 canvasWashSecondary = Color(hex: 0xF0E6D2, opacity: 0.24)
             }
         } else {
             switch themePreset {
             case .opalLiquidGlass:
-                canvas = isOLED ? Color(hex: 0x000000) : Color(hex: 0x070B18)
-                surface = isOLED ? Color(hex: 0x0E1220) : Color(hex: 0x121A32)
-                surfaceElevated = isOLED ? Color(hex: 0x182038) : Color(hex: 0x1D284A)
-                textPrimary = Color(hex: 0xF8FAFC)
-                textSecondary = Color(hex: increaseContrast ? 0xD2DCEF : 0xBAC6DC)
-                textTertiary = Color(hex: increaseContrast ? 0xA9B8D4 : 0x8E9DB8)
-                accent = Color(hex: 0x818CF8)
+                canvasHex = isOLED ? 0x000000 : 0x070B18
+                surfaceHex = isOLED ? 0x0E1220 : 0x121A32
+                surfaceElevatedHex = isOLED ? 0x182038 : 0x1D284A
+                modalSurfaceHex = isOLED ? 0x090C16 : 0x0E1529
+                chartCanvasHex = isOLED ? 0x000000 : 0x070B18
+                chartSurfaceHex = surfaceHex
+                textPrimaryHex = 0xF8FAFC
+                textSecondaryHex = increaseContrast ? 0xD2DCEF : 0xBAC6DC
+                textTertiaryHex = increaseContrast ? 0xA9B8D4 : 0x8E9DB8
+                accentHex = 0x818CF8
                 canvasWashPrimary = Color(hex: 0x6366F1, opacity: 0.18)
                 canvasWashSecondary = Color(hex: 0x3B82F6, opacity: 0.08)
             case .prismAurora:
-                canvas = isOLED ? Color(hex: 0x000000) : Color(hex: 0x060812)
-                surface = isOLED ? Color(hex: 0x0F1020) : Color(hex: 0x121428)
-                surfaceElevated = isOLED ? Color(hex: 0x1A1D36) : Color(hex: 0x1E2140)
-                textPrimary = Color(hex: 0xF8FAFC)
-                textSecondary = Color(hex: increaseContrast ? 0xD2DAEF : 0xBAC4DC)
-                textTertiary = Color(hex: increaseContrast ? 0xA8B4D4 : 0x8E9AB8)
-                accent = Color(hex: 0x38BDF8)
+                canvasHex = isOLED ? 0x000000 : 0x060812
+                surfaceHex = isOLED ? 0x0F1020 : 0x121428
+                surfaceElevatedHex = isOLED ? 0x1A1D36 : 0x1E2140
+                modalSurfaceHex = isOLED ? 0x090A16 : 0x0D0F20
+                chartCanvasHex = isOLED ? 0x000000 : 0x060812
+                chartSurfaceHex = surfaceHex
+                textPrimaryHex = 0xF8FAFC
+                textSecondaryHex = increaseContrast ? 0xD2DAEF : 0xBAC4DC
+                textTertiaryHex = increaseContrast ? 0xA8B4D4 : 0x8E9AB8
+                accentHex = 0x38BDF8
                 canvasWashPrimary = Color(hex: 0x7C3AED, opacity: 0.20)
                 canvasWashSecondary = Color(hex: 0x06B6D4, opacity: 0.10)
             case .champagneObsidian:
-                canvas = isOLED ? Color(hex: 0x000000) : Color(hex: 0x070605)
-                surface = isOLED ? Color(hex: 0x110F0C) : Color(hex: 0x14120F)
-                surfaceElevated = isOLED ? Color(hex: 0x1D1914) : Color(hex: 0x211D17)
-                textPrimary = Color(hex: 0xFAF7F0)
-                textSecondary = Color(hex: increaseContrast ? 0xDDD6C9 : 0xC6BEB0)
-                textTertiary = Color(hex: increaseContrast ? 0xB8B0A0 : 0x9E9587)
-                accent = Color(hex: 0xE6BE68)
+                canvasHex = isOLED ? 0x000000 : 0x070605
+                surfaceHex = isOLED ? 0x110F0C : 0x14120F
+                surfaceElevatedHex = isOLED ? 0x1D1914 : 0x211D17
+                modalSurfaceHex = isOLED ? 0x0B0907 : 0x0F0D0B
+                chartCanvasHex = isOLED ? 0x000000 : 0x040507
+                chartSurfaceHex = isOLED ? 0x110F0C : 0x0B0E14
+                textPrimaryHex = 0xFAF7F0
+                textSecondaryHex = increaseContrast ? 0xDDD6C9 : 0xC6BEB0
+                textTertiaryHex = increaseContrast ? 0xB8B0A0 : 0x9E9587
+                accentHex = 0xE6BE68
                 canvasWashPrimary = Color(hex: 0xB88A2E, opacity: 0.16)
                 canvasWashSecondary = Color(hex: 0xE6BE68, opacity: 0.06)
             case .emeraldDesk:
-                canvas = isOLED ? Color(hex: 0x000000) : Color(hex: 0x04100C)
-                surface = isOLED ? Color(hex: 0x0A1913) : Color(hex: 0x0C1F18)
-                surfaceElevated = isOLED ? Color(hex: 0x112920) : Color(hex: 0x143026)
-                textPrimary = Color(hex: 0xF0FDF8)
-                textSecondary = Color(hex: increaseContrast ? 0xC4DFD5 : 0xA8C8BC)
-                textTertiary = Color(hex: increaseContrast ? 0x98BDCE : 0x7FA697)
-                accent = Color(hex: 0x34D399)
+                canvasHex = isOLED ? 0x000000 : 0x04100C
+                surfaceHex = isOLED ? 0x0A1913 : 0x0C1F18
+                surfaceElevatedHex = isOLED ? 0x112920 : 0x143026
+                modalSurfaceHex = isOLED ? 0x06120E : 0x081813
+                chartCanvasHex = isOLED ? 0x000000 : 0x04100C
+                chartSurfaceHex = surfaceHex
+                textPrimaryHex = 0xF0FDF8
+                textSecondaryHex = increaseContrast ? 0xC4DFD5 : 0xA8C8BC
+                textTertiaryHex = increaseContrast ? 0x98C2B2 : 0x7FA697
+                accentHex = 0x34D399
                 canvasWashPrimary = Color(hex: 0x059669, opacity: 0.18)
                 canvasWashSecondary = Color(hex: 0x10B981, opacity: 0.07)
             case .midnightCobalt:
-                canvas = isOLED ? Color(hex: 0x000000) : Color(hex: 0x050C1B)
-                surface = isOLED ? Color(hex: 0x0B162C) : Color(hex: 0x0E1C36)
-                surfaceElevated = isOLED ? Color(hex: 0x132444) : Color(hex: 0x182C50)
-                textPrimary = Color(hex: 0xF4F8FF)
-                textSecondary = Color(hex: increaseContrast ? 0xCAD9F0 : 0xB3C5E0)
-                textTertiary = Color(hex: increaseContrast ? 0xA2B6D6 : 0x889FC0)
-                accent = Color(hex: 0x60A5FA)
+                canvasHex = isOLED ? 0x000000 : 0x050C1B
+                surfaceHex = isOLED ? 0x0B162C : 0x0E1C36
+                surfaceElevatedHex = isOLED ? 0x132444 : 0x182C50
+                modalSurfaceHex = isOLED ? 0x071022 : 0x0A152A
+                chartCanvasHex = isOLED ? 0x000000 : 0x050C1B
+                chartSurfaceHex = surfaceHex
+                textPrimaryHex = 0xF4F8FF
+                textSecondaryHex = increaseContrast ? 0xCAD9F0 : 0xB3C5E0
+                textTertiaryHex = increaseContrast ? 0xA2B6D6 : 0x889FC0
+                accentHex = 0x60A5FA
                 canvasWashPrimary = Color(hex: 0x2563EB, opacity: 0.18)
                 canvasWashSecondary = Color(hex: 0x3B82F6, opacity: 0.08)
             case .ivoryInstitutional:
-                canvas = isOLED ? Color(hex: 0x000000) : Color(hex: 0x12100C)
-                surface = isOLED ? Color(hex: 0x181510) : Color(hex: 0x1E1A14)
-                surfaceElevated = isOLED ? Color(hex: 0x241F18) : Color(hex: 0x2C261D)
-                textPrimary = Color(hex: 0xFAF6EE)
-                textSecondary = Color(hex: increaseContrast ? 0xE0D8C9 : 0xC9C0B0)
-                textTertiary = Color(hex: increaseContrast ? 0xBDB3A0 : 0xA39886)
-                accent = Color(hex: 0xE2B86B)
+                canvasHex = isOLED ? 0x000000 : 0x12100C
+                surfaceHex = isOLED ? 0x181510 : 0x1E1A14
+                surfaceElevatedHex = isOLED ? 0x241F18 : 0x2C261D
+                modalSurfaceHex = isOLED ? 0x100E0A : 0x181510
+                chartCanvasHex = isOLED ? 0x000000 : 0x12100C
+                chartSurfaceHex = surfaceHex
+                textPrimaryHex = 0xFAF6EE
+                textSecondaryHex = increaseContrast ? 0xE0D8C9 : 0xC9C0B0
+                textTertiaryHex = increaseContrast ? 0xBDB3A0 : 0xA39886
+                accentHex = 0xE2B86B
                 canvasWashPrimary = Color(hex: 0x926829, opacity: 0.16)
                 canvasWashSecondary = Color(hex: 0xD4A857, opacity: 0.06)
             }
         }
 
-        // 2. Geometry, Header Font Design & Card/Border Personality per Theme
+        // 2. Functional Market Status & Neutral Accents (increaseContrast-verified >= 4.89:1 WCAG 2.1 AA)
+        let positiveHex: UInt32 = colorBlindSafe
+            ? (isLight ? 0x005585 : 0x56B4E9)
+            : (isLight ? 0x0B5D2A : 0x10B981)
+        let negativeHex: UInt32 = colorBlindSafe
+            ? (isLight ? 0x8C3600 : 0xFB923C)
+            : (isLight ? 0xA4161A : 0xFB6B82)
+        let warningHex: UInt32 = colorBlindSafe
+            ? (isLight ? 0x704800 : 0xE69F00)
+            : (isLight ? 0x813A05 : 0xF5B942)
+        let neutralAccentHex: UInt32 = isLight ? 0x025686 : 0x38BDF8
+        let onFillHex: UInt32 = isLight ? 0xFFFFFF : 0x06080D
+        let tp2Hex: UInt32 = colorBlindSafe
+            ? (isLight ? 0x025686 : 0x38BDF8)
+            : (isLight ? 0x04684B : 0x34D399)
+
+        let rgb = DesignThemeRGB(
+            canvas: ConfluenceRGB(hex: canvasHex),
+            surface: ConfluenceRGB(hex: surfaceHex),
+            surfaceElevated: ConfluenceRGB(hex: surfaceElevatedHex),
+            modalSurface: ConfluenceRGB(hex: modalSurfaceHex),
+            textPrimary: ConfluenceRGB(hex: textPrimaryHex),
+            textSecondary: ConfluenceRGB(hex: textSecondaryHex),
+            textTertiary: ConfluenceRGB(hex: textTertiaryHex),
+            accent: ConfluenceRGB(hex: accentHex),
+            onAccent: ConfluenceRGB(hex: onFillHex),
+            positive: ConfluenceRGB(hex: positiveHex),
+            negative: ConfluenceRGB(hex: negativeHex),
+            warning: ConfluenceRGB(hex: warningHex),
+            neutralAccent: ConfluenceRGB(hex: neutralAccentHex),
+            onStatusFill: ConfluenceRGB(hex: onFillHex)
+        )
+
+        let accent = rgb.accent.color
+
+        // 3. Geometry, Header Font Design & Card/Border Personality per Theme
         let cardRadius: CGFloat
         let innerRadius: CGFloat
         let controlRadius: CGFloat
@@ -378,24 +549,32 @@ public struct DesignTheme: Sendable, Equatable {
             : Color.white.opacity(increaseContrast ? 0.24 : 0.10)
 
         let accentSubtle = accent.opacity(isLight ? 0.12 : 0.16)
-        let onAccent: Color = isLight ? .white : Color(hex: 0x06080D)
 
-        // 3. Functional Status Colors (Okabe-Ito color-blind safe option)
-        let positive: Color = colorBlindSafe
-            ? (isLight ? Color(hex: 0x00669E) : Color(hex: 0x56B4E9))
-            : (isLight ? Color(hex: 0x15803D) : Color(hex: 0x10B981))
-        let negative: Color = colorBlindSafe
-            ? (isLight ? Color(hex: 0xB84B00) : Color(hex: 0xFB923C))
-            : (isLight ? Color(hex: 0xB91C1C) : Color(hex: 0xF43F5E))
-        let warning: Color = colorBlindSafe
-            ? (isLight ? Color(hex: 0x9A6700) : Color(hex: 0xE69F00))
-            : (isLight ? Color(hex: 0xA14B08) : Color(hex: 0xF5B942))
-        let onStatusFill: Color = isLight ? .white : Color(hex: 0x06080D)
+        // 4. Unified Chart Engine Palette (WCAG 2.1 AA aligned with Light/Dark/OLED/Okabe-Ito)
+        let chart = ConfluenceChartPalette(
+            background: ConfluenceRGB(hex: chartCanvasHex),
+            surface: ConfluenceRGB(hex: chartSurfaceHex),
+            grid: ConfluenceRGB(hex: isLight ? 0xCBD5E1 : 0x2A3244, alpha: isLight ? 0.55 : 0.35),
+            axisText: rgb.textSecondary,
+            border: ConfluenceRGB(hex: isLight ? 0x94A3B8 : 0x334155, alpha: isLight ? 0.45 : 0.35),
+            bullCandle: rgb.positive,
+            bearCandle: rgb.negative,
+            entry: rgb.accent,
+            stopLoss: rgb.negative,
+            tp1: rgb.positive,
+            tp2: ConfluenceRGB(hex: tp2Hex),
+            trap: rgb.warning,
+            ema20: ConfluenceRGB(hex: isLight ? 0x2563EB : 0x94A3B8, alpha: 0.75),
+            ema50: ConfluenceRGB(hex: isLight ? 0x7C3AED : 0xE6BE68, alpha: 0.65),
+            ema200: rgb.neutralAccent.withAlpha(0.55),
+            equilibrium: rgb.textTertiary.withAlpha(0.75)
+        )
 
         return DesignTheme(
-            canvas: canvas,
-            surface: surface,
-            surfaceElevated: surfaceElevated,
+            canvas: rgb.canvas.color,
+            surface: rgb.surface.color,
+            surfaceElevated: rgb.surfaceElevated.color,
+            modalSurface: rgb.modalSurface.color,
             hairline: hairline,
             canvasWashPrimary: canvasWashPrimary,
             canvasWashSecondary: canvasWashSecondary,
@@ -407,19 +586,24 @@ public struct DesignTheme: Sendable, Equatable {
             innerRadius: innerRadius,
             controlRadius: controlRadius,
             headerFontDesign: headerFontDesign,
-            textPrimary: textPrimary,
-            textSecondary: textSecondary,
-            textTertiary: textTertiary,
+            textPrimary: rgb.textPrimary.color,
+            textSecondary: rgb.textSecondary.color,
+            textTertiary: rgb.textTertiary.color,
             accent: accent,
             accentSubtle: accentSubtle,
-            onAccent: onAccent,
-            positive: positive,
-            negative: negative,
-            warning: warning,
-            onStatusFill: onStatusFill,
+            onAccent: rgb.onAccent.color,
+            positive: rgb.positive.color,
+            negative: rgb.negative.color,
+            warning: rgb.warning.color,
+            neutralAccent: rgb.neutralAccent.color,
+            onStatusFill: rgb.onStatusFill.color,
+            glassIntensity: glassIntensity,
+            chart: chart,
+            rgb: rgb,
             themePreset: themePreset,
             isLight: isLight,
             isPureBlackOLED: isOLED,
+            isColorBlindSafe: colorBlindSafe,
             increaseContrast: increaseContrast
         )
     }
@@ -514,10 +698,12 @@ public enum LiquidGlassControlVariant: Sendable {
 }
 
 /// Applies native iOS 26/27 `.glassEffect(_:in:)` strictly to Control-Layer elements,
-/// honoring Reduce Transparency and falling back cleanly to `.thinMaterial` on iOS 17–25.
+/// honoring both `accessibilityReduceTransparency` and `theme.glassIntensity` (`.off` renders
+/// opaque `theme.surfaceElevated` with `theme.border` and zero blur), while falling back cleanly
+/// to system materials on iOS 17–25.
 ///
 /// Modifier order rule: apply typography, padding, and frame modifiers BEFORE calling
-/// `.liquidGlassControl(...)`.
+/// `.liquidGlassControl(...)`. Never apply an opaque fill before `.glassEffect(...)`.
 public struct LiquidGlassControlModifier<S: InsettableShape>: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.designTheme) private var theme
@@ -540,10 +726,15 @@ public struct LiquidGlassControlModifier<S: InsettableShape>: ViewModifier {
     }
 
     public func body(content: Content) -> some View {
-        if reduceTransparency {
+        if reduceTransparency || theme.glassIntensity == .off {
             content
                 .background(theme.surfaceElevated, in: shape)
-                .overlay(shape.strokeBorder(theme.hairline, lineWidth: 0.75))
+                .overlay(
+                    shape.strokeBorder(
+                        theme.border,
+                        lineWidth: theme.increaseContrast ? 1.0 : 0.75
+                    )
+                )
         } else {
             #if compiler(>=6.2)
             if #available(iOS 26.0, *) {
@@ -559,9 +750,39 @@ public struct LiquidGlassControlModifier<S: InsettableShape>: ViewModifier {
 
     #if compiler(>=6.2)
     @available(iOS 26.0, *)
+    private var resolvedNativeGlassVariant: LiquidGlassControlVariant {
+        switch theme.glassIntensity {
+        case .off, .subtle:
+            return .regular
+        case .standard, .immersive:
+            return variant
+        }
+    }
+
+    @available(iOS 26.0, *)
+    private var resolvedNativeGlassTint: Color? {
+        switch theme.glassIntensity {
+        case .off:
+            return nil
+        case .subtle:
+            if let tint {
+                return tint.opacity(0.24)
+            }
+            return theme.surface.opacity(theme.isLight ? 0.34 : 0.30)
+        case .standard:
+            return tint?.opacity(0.18)
+        case .immersive:
+            if let tint {
+                return tint.opacity(0.10)
+            }
+            return theme.accent.opacity(theme.isLight ? 0.06 : 0.08)
+        }
+    }
+
+    @available(iOS 26.0, *)
     @ViewBuilder
     private func nativeGlassBody(_ content: Content) -> some View {
-        switch (variant, interactive, tint) {
+        switch (resolvedNativeGlassVariant, interactive, resolvedNativeGlassTint) {
         case (.regular, false, .none):
             content.glassEffect(.regular, in: shape)
         case (.regular, true, .none):
@@ -582,16 +803,42 @@ public struct LiquidGlassControlModifier<S: InsettableShape>: ViewModifier {
     }
     #endif
 
+    @ViewBuilder
     private func legacyMaterialBody(_ content: Content) -> some View {
-        content
-            .background(.thinMaterial, in: shape)
-            .overlay {
-                if let tint {
-                    shape.fill(tint.opacity(0.12))
+        switch theme.glassIntensity {
+        case .off:
+            content
+                .background(theme.surfaceElevated, in: shape)
+                .overlay(shape.strokeBorder(theme.border, lineWidth: 0.75))
+        case .subtle:
+            content
+                .background(.regularMaterial, in: shape)
+                .overlay {
+                    if let tint {
+                        shape.fill(tint.opacity(0.14))
+                            .allowsHitTesting(false)
+                    }
+                }
+                .overlay(shape.strokeBorder(theme.border, lineWidth: 0.6))
+        case .standard:
+            content
+                .background(.thinMaterial, in: shape)
+                .overlay {
+                    if let tint {
+                        shape.fill(tint.opacity(0.12))
+                            .allowsHitTesting(false)
+                    }
+                }
+                .overlay(shape.strokeBorder(theme.border, lineWidth: 0.5))
+        case .immersive:
+            content
+                .background(.ultraThinMaterial, in: shape)
+                .overlay {
+                    shape.fill((tint ?? theme.accent).opacity(0.09))
                         .allowsHitTesting(false)
                 }
-            }
-            .overlay(shape.strokeBorder(theme.hairline, lineWidth: 0.5))
+                .overlay(shape.strokeBorder(theme.cardBorder, lineWidth: 0.5))
+        }
     }
 }
 
@@ -653,7 +900,7 @@ public extension View {
             .contentShape(Rectangle())
     }
 
-    /// Renders a slim 32pt visible capsule pill while preserving an invisible 44pt HIG tap target.
+    /// Renders a slim 30pt visible capsule pill while preserving an invisible 44pt HIG tap target.
     func compactPillChrome(
         fill: Color,
         horizontalPadding: CGFloat = DesignTokens.Spacing.md
@@ -666,7 +913,7 @@ public extension View {
             .contentShape(Rectangle())
     }
 
-    /// Renders a slim 32pt visible rounded button while preserving an invisible 44pt HIG tap target.
+    /// Renders a slim 30pt visible rounded button while preserving an invisible 44pt HIG tap target.
     func compactButtonChrome(
         fill: Color,
         cornerRadius: CGFloat = DesignTokens.Radius.control,

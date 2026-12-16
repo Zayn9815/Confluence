@@ -58,6 +58,7 @@ public final class ChartSessionController {
     public private(set) var isLoadingOlder: Bool = false
     public private(set) var hasReachedHistoryEnd: Bool = false
     public private(set) var fitRequestToken: Int = 1
+    public private(set) var candlesRevision: Int = 0
 
     private var aggregator: LiveCandleAggregator
 
@@ -70,15 +71,29 @@ public final class ChartSessionController {
         self.symbol = symbol
         self.marketClass = marketClass
         self.timeframe = timeframe
-        let sorted = initialCandles
-            .filter(\.isClosed)
-            .sorted { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }
+        let sorted = Self.canonicalSortedClosed(initialCandles)
         self.closedCandles = sorted
         self.aggregator = LiveCandleAggregator(
             timeframe: timeframe,
             seed: sorted.last,
             marketClass: marketClass
         )
+    }
+
+    private static func canonicalSortedClosed(_ candles: [Candle]) -> [Candle] {
+        let sorted = candles
+            .filter(\.isClosed)
+            .sorted { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }
+        var deduped: [Candle] = []
+        deduped.reserveCapacity(sorted.count)
+        for bar in sorted {
+            if let last = deduped.last, abs(last.openTimeEpochSeconds - bar.openTimeEpochSeconds) < 1.0 {
+                deduped[deduped.count - 1] = bar
+            } else {
+                deduped.append(bar)
+            }
+        }
+        return deduped
     }
 
     public var oldestOpenTimeEpochSeconds: TimeInterval? {
@@ -88,14 +103,18 @@ public final class ChartSessionController {
     public func beginInitialLoad(for newTimeframe: Timeframe) {
         timeframe = newTimeframe
         isLoadingInitial = true
+        isLoadingOlder = false
         hasReachedHistoryEnd = false
         formingCandle = nil
+        aggregator = LiveCandleAggregator(
+            timeframe: newTimeframe,
+            seed: nil,
+            marketClass: marketClass
+        )
     }
 
     public func finishInitialLoad(candles: [Candle]) {
-        let sorted = candles
-            .filter(\.isClosed)
-            .sorted { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }
+        let sorted = Self.canonicalSortedClosed(candles)
         closedCandles = sorted
         formingCandle = nil
         aggregator = LiveCandleAggregator(
@@ -104,7 +123,9 @@ public final class ChartSessionController {
             marketClass: marketClass
         )
         isLoadingInitial = false
+        isLoadingOlder = false
         hasReachedHistoryEnd = sorted.count < 20
+        candlesRevision &+= 1
         fitRequestToken += 1
     }
 
@@ -118,6 +139,7 @@ public final class ChartSessionController {
 
     public func finishOlderPageLoad(olderCandles: [Candle], serverNowEpochSeconds: TimeInterval) {
         let beforeCount = closedCandles.count
+        let beforeFirst = closedCandles.first?.openTimeEpochSeconds
         let merged = HistoryMerge.merge(
             existing: closedCandles,
             older: olderCandles,
@@ -126,6 +148,9 @@ public final class ChartSessionController {
         )
         closedCandles = merged
         isLoadingOlder = false
+        if merged.count != beforeCount || merged.first?.openTimeEpochSeconds != beforeFirst {
+            candlesRevision &+= 1
+        }
         if merged.count <= beforeCount || merged.count >= ChartPagingPolicy.maxLoadedBars {
             hasReachedHistoryEnd = true
         }
@@ -144,7 +169,7 @@ public final class ChartSessionController {
     /// without bumping `fitRequestToken`.
     @discardableResult
     public func ingestLiveQuote(_ quote: LivePriceQuote) -> Candle? {
-        guard quote.symbol == symbol else { return nil }
+        guard !isLoadingInitial, quote.symbol == symbol else { return nil }
         let tick = LiveTick(price: quote.price, epochSeconds: quote.asOfEpochSeconds, volume: nil)
         let update = aggregator.ingest(tick)
         switch update {
@@ -152,11 +177,12 @@ public final class ChartSessionController {
             formingCandle = forming
             return forming
         case .rolledOver(let closed, let nextForming):
-            if let last = closedCandles.last, closed.openTimeEpochSeconds > last.openTimeEpochSeconds {
+            if closedCandles.isEmpty || closed.openTimeEpochSeconds > (closedCandles.last?.openTimeEpochSeconds ?? -.infinity) {
                 closedCandles.append(closed)
                 if closedCandles.count > ChartPagingPolicy.maxLoadedBars {
                     closedCandles.removeFirst(closedCandles.count - ChartPagingPolicy.maxLoadedBars)
                 }
+                candlesRevision &+= 1
             }
             formingCandle = nextForming
             return nextForming

@@ -3,12 +3,14 @@ import UIKit
 
 /// Unified, zero-clipping, scrollable, opaque `(i)` info popover button used across the entire app.
 ///
-/// Uses deterministic `NSAttributedString.boundingRect` height measurement so iPhone compact popovers
-/// never clip text or bleed underlying List/Form rows through translucent glass.
+/// Uses deterministic `NSAttributedString.boundingRect` height measurement computed lazily ONLY
+/// when the popover is opened, so iPhone compact popovers never clip text or waste main-thread
+/// CoreText cycles during scrolling.
 public struct ConfluenceInfoButton: View {
     public let title: String?
     public let message: String
 
+    @Environment(\.designTheme) private var theme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var isPresented = false
 
@@ -28,7 +30,7 @@ public struct ConfluenceInfoButton: View {
         self.message = copy.helpText
     }
 
-    private var measuredLayout: (height: CGFloat, needsScroll: Bool) {
+    private func computeMeasuredLayout() -> (height: CGFloat, needsScroll: Bool) {
         let _ = dynamicTypeSize
         let innerWidth = Self.popoverWidth - (Self.innerPadding * 2) // 258pt
         let constraint = CGSize(width: innerWidth, height: .greatestFiniteMagnitude)
@@ -59,27 +61,24 @@ public struct ConfluenceInfoButton: View {
     }
 
     public var body: some View {
-        let layout = measuredLayout
-
         Button {
             isPresented.toggle()
         } label: {
             Image(systemName: "info.circle")
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .frame(minWidth: 36, minHeight: 36)
-                .contentShape(Rectangle())
+                .foregroundStyle(theme.textSecondary)
+                .minimumHitTarget()
         }
         .buttonStyle(.plain)
-        .contentShape(Rectangle())
         .accessibilityLabel(title.map { "About \($0)" } ?? "More information")
         .popover(isPresented: $isPresented, arrowEdge: .top) {
+            let layout = computeMeasuredLayout()
             ScrollView(.vertical, showsIndicators: layout.needsScroll) {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
                     if let title, !title.isEmpty {
                         Text(title)
                             .font(.headline)
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(theme.textPrimary)
                             .multilineTextAlignment(.leading)
                             .lineLimit(nil)
                             .fixedSize(horizontal: false, vertical: true)
@@ -87,7 +86,7 @@ public struct ConfluenceInfoButton: View {
                     }
                     Text(message)
                         .font(.subheadline)
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(theme.textSecondary)
                         .multilineTextAlignment(.leading)
                         .lineLimit(nil)
                         .fixedSize(horizontal: false, vertical: true)
@@ -97,7 +96,7 @@ public struct ConfluenceInfoButton: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(width: Self.popoverWidth, height: layout.height)
-            .presentationBackground(Color(.secondarySystemGroupedBackground))
+            .presentationBackground(theme.modalSurface)
             .presentationCompactAdaptation(.popover)
         }
     }

@@ -7,55 +7,128 @@ public struct GlossaryTerm: Identifiable, Sendable {
     public let definition: String
 }
 
-/// Searchable 40-term quantitative, ICT/SMC, candlestick, behavioral psychology, macro & calibration glossary.
+/// Searchable 43-term quantitative, ICT/SMC, candlestick, behavioral psychology, macro & calibration glossary.
 public struct GlossaryView: View {
-    public let palette: ConfluencePalette
+    @Environment(\.designTheme) private var theme
     @State private var searchText: String
+    @State private var selectedCategory: String? = nil
 
-    public init(palette: ConfluencePalette, initialQuery: String = "") {
-        self.palette = palette
+    public init(initialQuery: String = "") {
         _searchText = State(initialValue: initialQuery)
     }
 
+    private static let allCategories: [String] = {
+        var seen = Set<String>()
+        var ordered: [String] = []
+        for item in allTerms where !seen.contains(item.category) {
+            seen.insert(item.category)
+            ordered.append(item.category)
+        }
+        return ordered
+    }()
+
     private var filteredTerms: [GlossaryTerm] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return Self.allTerms }
-        return Self.allTerms.filter {
-            $0.term.lowercased().contains(q) ||
-            $0.category.lowercased().contains(q) ||
-            $0.definition.lowercased().contains(q)
+        return Self.allTerms.filter { item in
+            if let cat = selectedCategory, item.category != cat {
+                return false
+            }
+            guard !q.isEmpty else { return true }
+            return item.term.lowercased().contains(q) ||
+                item.category.lowercased().contains(q) ||
+                item.definition.lowercased().contains(q)
         }
     }
 
     public var body: some View {
-        List {
-            ForEach(filteredTerms) { item in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(item.term)
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(palette.primaryInk)
-                        Spacer()
-                        Text(item.category.uppercased())
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(palette.macroIceBlue)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(palette.macroIceBlue.opacity(0.14), in: Capsule())
+        VStack(spacing: 0) {
+            categoryFilterBar
+            Divider().overlay(theme.hairline)
+
+            if filteredTerms.isEmpty {
+                if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    ContentUnavailableView.search(text: searchText)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ContentUnavailableView {
+                        Label("No Matching Terms", systemImage: "book.closed")
+                    } description: {
+                        Text("Reset the category filter to browse all \(Self.allTerms.count) glossary terms.")
+                    } actions: {
+                        Button("Show All Terms") {
+                            selectedCategory = nil
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(theme.accent)
                     }
-                    Text(item.definition)
-                        .font(.caption)
-                        .foregroundStyle(palette.secondaryInk)
-                        .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .padding(.vertical, 3)
+            } else {
+                List {
+                    ForEach(filteredTerms) { item in
+                        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                            HStack(alignment: .firstTextBaseline, spacing: DesignTokens.Spacing.xs) {
+                                Text(item.term)
+                                    .font(theme.sectionTitleFont)
+                                    .foregroundStyle(theme.textPrimary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: DesignTokens.Spacing.xxs)
+                                Text(item.category)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(theme.neutralAccent)
+                                    .padding(.horizontal, DesignTokens.Spacing.xs)
+                                    .padding(.vertical, 2)
+                                    .background(theme.neutralAccent.opacity(0.14), in: Capsule())
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            Text(item.definition)
+                                .font(DesignTokens.Typography.body)
+                                .foregroundStyle(theme.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.vertical, DesignTokens.Spacing.xxs)
+                        .listRowBackground(theme.surface)
+                        .accessibilityElement(children: .combine)
+                    }
+                }
+                .scrollContentBackground(.hidden)
             }
         }
-        .scrollContentBackground(.hidden)
-        .background(palette.canvas)
+        .themedCanvasBackground()
         .searchable(text: $searchText, prompt: "Search terms (FVG, Wilson CI, OFI, Journal...)")
         .navigationTitle("Quant & Trading Glossary")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var categoryFilterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                categoryChip(title: "All (\(Self.allTerms.count))", isSelected: selectedCategory == nil) {
+                    selectedCategory = nil
+                }
+                ForEach(Self.allCategories, id: \.self) { category in
+                    categoryChip(title: category, isSelected: selectedCategory == category) {
+                        selectedCategory = (selectedCategory == category) ? nil : category
+                    }
+                }
+            }
+            .padding(.horizontal, DesignTokens.Spacing.md)
+        }
+        .background(theme.surface)
+    }
+
+    private func categoryChip(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(isSelected ? theme.onAccent : theme.textSecondary)
+                .compactPillChrome(
+                    fill: isSelected ? theme.accent : theme.surfaceElevated,
+                    horizontalPadding: DesignTokens.Spacing.sm
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     public static let allTerms: [GlossaryTerm] = [

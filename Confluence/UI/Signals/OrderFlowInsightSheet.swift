@@ -3,6 +3,7 @@ import SignalEngine
 
 /// Identifiable sheet payload used by both `SignalsTabView` and `TradeJournalView`
 /// to present the plain-English `OrderFlowInsightSheet`.
+/// Always carries raw unadjusted exchange levels so wall-vs-level distances are exact.
 public struct OrderFlowSheetPayload: Identifiable, Sendable {
     public let id: String
     public let symbol: String
@@ -14,6 +15,7 @@ public struct OrderFlowSheetPayload: Identifiable, Sendable {
     public let target1: Double?
     public let target2: Double?
     public let isHistoricalSnapshot: Bool
+    public let isBrokerOffsetActive: Bool
 
     public init(
         id: String = UUID().uuidString,
@@ -25,7 +27,8 @@ public struct OrderFlowSheetPayload: Identifiable, Sendable {
         stopLoss: Double?,
         target1: Double?,
         target2: Double?,
-        isHistoricalSnapshot: Bool = false
+        isHistoricalSnapshot: Bool = false,
+        isBrokerOffsetActive: Bool = false
     ) {
         self.id = id
         self.symbol = symbol
@@ -37,57 +40,62 @@ public struct OrderFlowSheetPayload: Identifiable, Sendable {
         self.target1 = target1
         self.target2 = target2
         self.isHistoricalSnapshot = isHistoricalSnapshot
+        self.isBrokerOffsetActive = isBrokerOffsetActive
     }
 }
 
 /// Compact tappable Order Flow sign capsule shared by Signal cards and Journal cards.
-/// Displays `OF · Aligned` / `OF · Mixed` / `OF · Conflict` + chevron and opens `OrderFlowInsightSheet`.
+/// Displays `OF · Aligned` / `OF · Mixed` / `OF · Conflict` with semantic SF Symbol + 44pt hit target.
 public struct OrderFlowSignPill: View {
     public let summary: ChartOrderFlowSummary
-    public let palette: ConfluencePalette
     public let onTap: () -> Void
+
+    @Environment(\.designTheme) private var theme
 
     public init(
         summary: ChartOrderFlowSummary,
-        palette: ConfluencePalette,
         onTap: @escaping () -> Void
     ) {
         self.summary = summary
-        self.palette = palette
         self.onTap = onTap
     }
 
-    private var descriptor: (label: String, color: Color) {
+    private var descriptor: (label: String, icon: String, color: Color) {
         switch summary.alignment {
         case OrderFlowAlignment.aligned.rawValue:
-            return ("OF · Aligned", palette.longEmerald)
+            return ("OF · Aligned", "checkmark.circle.fill", theme.positive)
         case OrderFlowAlignment.conflicting.rawValue:
-            return ("OF · Conflict", palette.shortCrimson)
+            return ("OF · Conflict", "exclamationmark.triangle.fill", theme.negative)
         case OrderFlowAlignment.unavailable.rawValue:
-            return ("OF · Thin", palette.secondaryInk)
+            return ("OF · Thin", "minus.circle.fill", theme.textSecondary)
         default:
-            return ("OF · Mixed", palette.champagneGold)
+            return ("OF · Mixed", "waveform.path.ecg", theme.accent)
         }
     }
 
     public var body: some View {
         let desc = descriptor
         Button(action: onTap) {
-            HStack(spacing: 4) {
-                Circle()
-                    .fill(desc.color)
-                    .frame(width: 6, height: 6)
-                Text(desc.label)
-                    .font(.system(size: 10, weight: .bold))
+            HStack(spacing: DesignTokens.Spacing.xxs) {
+                Image(systemName: desc.icon)
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
                     .foregroundStyle(desc.color)
+                    .accessibilityHidden(true)
+                Text(desc.label)
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                    .foregroundStyle(desc.color)
+                    .lineLimit(1)
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 8, weight: .bold))
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
                     .foregroundStyle(desc.color.opacity(0.85))
+                    .accessibilityHidden(true)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+            .padding(.horizontal, DesignTokens.Spacing.sm)
+            .frame(minHeight: DesignTokens.Spacing.controlVisualHeight)
             .background(desc.color.opacity(0.14), in: Capsule())
             .overlay(Capsule().strokeBorder(desc.color.opacity(0.35), lineWidth: 0.75))
+            .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(desc.label). Tap for plain-English order flow details.")
@@ -98,20 +106,18 @@ public struct OrderFlowSignPill: View {
 /// Works identically for live `TradeSignal` cards and captured `TrackedJournalTrade` records.
 public struct OrderFlowInsightSheet: View {
     public let payload: OrderFlowSheetPayload
-    public let palette: ConfluencePalette
     public let use24HourTime: Bool
     public let useUTCTimeZone: Bool
 
+    @Environment(\.designTheme) private var theme
     @Environment(\.dismiss) private var dismiss
 
     public init(
         payload: OrderFlowSheetPayload,
-        palette: ConfluencePalette,
         use24HourTime: Bool = true,
         useUTCTimeZone: Bool = true
     ) {
         self.payload = payload
-        self.palette = palette
         self.use24HourTime = use24HourTime
         self.useUTCTimeZone = useUTCTimeZone
     }
@@ -124,7 +130,7 @@ public struct OrderFlowInsightSheet: View {
         )
     }
 
-    private var narrative: OrderFlowNarrative {
+    private func buildNarrative() -> OrderFlowNarrative {
         OrderFlowNarrativeBuilder.build(
             summary: payload.summary,
             direction: payload.direction,
@@ -136,26 +142,21 @@ public struct OrderFlowInsightSheet: View {
         )
     }
 
-    private var alignmentAccent: Color {
-        switch narrative.alignment {
-        case OrderFlowAlignment.aligned.rawValue: return palette.longEmerald
-        case OrderFlowAlignment.conflicting.rawValue: return palette.shortCrimson
-        case OrderFlowAlignment.unavailable.rawValue: return palette.secondaryInk
-        default: return palette.champagneGold
+    private func alignmentVisual(for info: OrderFlowNarrative) -> (title: String, icon: String, color: Color) {
+        switch info.alignment {
+        case OrderFlowAlignment.aligned.rawValue:
+            return ("ALIGNED", "checkmark.circle.fill", theme.positive)
+        case OrderFlowAlignment.conflicting.rawValue:
+            return ("CONFLICT", "exclamationmark.triangle.fill", theme.negative)
+        case OrderFlowAlignment.unavailable.rawValue:
+            return ("THIN BOOK", "minus.circle.fill", theme.textSecondary)
+        default:
+            return ("MIXED", "waveform.path.ecg", theme.accent)
         }
     }
 
-    private var alignmentTitle: String {
-        switch narrative.alignment {
-        case OrderFlowAlignment.aligned.rawValue: return "ALIGNED"
-        case OrderFlowAlignment.conflicting.rawValue: return "CONFLICT"
-        case OrderFlowAlignment.unavailable.rawValue: return "THIN BOOK"
-        default: return "MIXED"
-        }
-    }
-
-    private var capturedStampLabel: String {
-        if let ts = narrative.capturedAtEpochSeconds {
+    private func capturedStampLabel(for info: OrderFlowNarrative) -> String {
+        if let ts = info.capturedAtEpochSeconds {
             let formatted = TimeDisplayFormatter.formatDateTime(
                 epochSeconds: ts,
                 use24Hour: use24HourTime,
@@ -178,21 +179,30 @@ public struct OrderFlowInsightSheet: View {
         return payload.isHistoricalSnapshot ? "Captured at Signal Time" : "Live Scan Snapshot"
     }
 
+    private func isCVDEvaluated(for info: OrderFlowNarrative) -> Bool {
+        guard info.isLiveStream else { return false }
+        if let sampleCount = payload.summary.tradeSampleCount {
+            return sampleCount > 0
+        }
+        return abs(info.cvdRatio) >= 0.001
+    }
+
     public var body: some View {
-        let info = narrative
+        // Build narrative exactly ONCE per render pass (never 6x via computed properties)
+        let info = buildNarrative()
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
                     heroVerdictCard(info)
                     bookAndFlowCard(info)
                     eventsSection(info)
                     wallsSection(info)
                     takeawayCallout(info)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 14)
+                .padding(.horizontal, DesignTokens.Spacing.md)
+                .padding(.vertical, DesignTokens.Spacing.md)
             }
-            .background(palette.canvas)
+            .themedCanvasBackground()
             .navigationTitle("Order Flow · \(payload.symbol)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -209,46 +219,51 @@ public struct OrderFlowInsightSheet: View {
     // MARK: - Section 1: Hero Directional Verdict
 
     private func heroVerdictCard(_ info: OrderFlowNarrative) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ConfluenceFlowLayout(horizontalSpacing: 8, verticalSpacing: 6) {
-                Text(alignmentTitle)
-                    .font(.caption2.weight(.heavy))
-                    .foregroundStyle(alignmentAccent)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(alignmentAccent.opacity(0.16), in: Capsule())
+        let visual = alignmentVisual(for: info)
+        let stampLabel = capturedStampLabel(for: info)
+
+        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+            ConfluenceFlowLayout(horizontalSpacing: DesignTokens.Spacing.xs, verticalSpacing: DesignTokens.Spacing.xs) {
+                Label(visual.title, systemImage: visual.icon)
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                    .foregroundStyle(visual.color)
+                    .padding(.horizontal, DesignTokens.Spacing.xs)
+                    .padding(.vertical, DesignTokens.Spacing.xxs)
+                    .background(visual.color.opacity(0.14), in: Capsule())
 
                 Text("\(info.venue) · \(info.isLiveStream ? "Live Stream" : "REST Snapshot")")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(palette.primaryInk)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(palette.elevatedSurface, in: Capsule())
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                    .foregroundStyle(theme.textPrimary)
+                    .padding(.horizontal, DesignTokens.Spacing.xs)
+                    .padding(.vertical, DesignTokens.Spacing.xxs)
+                    .background(theme.surfaceElevated, in: Capsule())
 
                 if let spread = info.spreadBps, spread.isFinite {
                     Text(String(format: "%.1f bps spread", spread))
-                        .font(.caption2.weight(.medium).monospacedDigit())
-                        .foregroundStyle(palette.secondaryInk)
+                        .font(DesignTokens.Typography.compactValue)
+                        .foregroundStyle(theme.textSecondary)
+                        .padding(.vertical, DesignTokens.Spacing.xxs)
                 }
             }
 
             Text(info.heroVerdict)
-                .font(.headline.weight(.bold))
-                .foregroundStyle(palette.primaryInk)
+                .font(DesignTokens.Typography.heroTitle)
+                .foregroundStyle(theme.textPrimary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            HStack(spacing: 5) {
+            HStack(spacing: DesignTokens.Spacing.xxs) {
                 Image(systemName: payload.isHistoricalSnapshot ? "camera.aperture" : "clock")
-                    .font(.system(size: 10))
-                    .foregroundStyle(palette.tertiaryInk)
-                Text(capturedStampLabel)
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(palette.secondaryInk)
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(theme.textTertiary)
+                    .accessibilityHidden(true)
+                Text(stampLabel)
+                    .font(DesignTokens.Typography.compactValue)
+                    .foregroundStyle(theme.textSecondary)
             }
         }
-        .padding(14)
+        .padding(DesignTokens.Spacing.md)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .institutionalCard(palette: palette, accentBorder: alignmentAccent.opacity(0.45))
+        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
     }
 
     // MARK: - Section 2: Resting Book Pressure & Aggressive Flow (CVD)
@@ -256,79 +271,109 @@ public struct OrderFlowInsightSheet: View {
     private func bookAndFlowCard(_ info: OrderFlowNarrative) -> some View {
         let bidPct = Int((info.bidPressureFraction * 100.0).rounded())
         let askPct = 100 - bidPct
+        let cvdEvaluated = isCVDEvaluated(for: info)
         let buyPct = Int((info.aggressiveBuyFraction * 100.0).rounded())
         let sellPct = 100 - buyPct
 
-        return VStack(alignment: .leading, spacing: 14) {
+        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
             Text("BOOK PRESSURE & AGGRESSIVE TAPE")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(palette.tertiaryInk)
+                .font(DesignTokens.Typography.caption.weight(.semibold))
+                .foregroundStyle(theme.textTertiary)
 
             // Resting Order Book Bar
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
                 HStack {
                     Text("Resting Book Pressure")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(palette.primaryInk)
+                        .font(DesignTokens.Typography.sectionTitle)
+                        .foregroundStyle(theme.textPrimary)
                     Spacer()
                     Text(String(format: "OBI %+.0f%%", info.obiWeighted * 100.0))
-                        .font(.caption.weight(.bold).monospacedDigit())
-                        .foregroundStyle(info.obiWeighted >= 0 ? palette.longEmerald : palette.shortCrimson)
+                        .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                        .foregroundStyle(info.obiWeighted >= 0 ? theme.positive : theme.negative)
                 }
 
                 pressureSplitBar(leftFraction: info.bidPressureFraction)
 
                 HStack {
                     Text("Bids \(bidPct)%")
-                        .font(.caption2.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(palette.longEmerald)
+                        .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                        .foregroundStyle(theme.positive)
                     Spacer()
                     Text("Asks \(askPct)%")
-                        .font(.caption2.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(palette.shortCrimson)
+                        .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                        .foregroundStyle(theme.negative)
                 }
 
                 Text(info.restingBookSummary)
-                    .font(.caption)
-                    .foregroundStyle(palette.secondaryInk)
+                    .font(DesignTokens.Typography.secondary)
+                    .foregroundStyle(theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Divider().overlay(palette.border)
+            Divider().overlay(theme.hairline)
 
-            // Aggressive Flow (CVD) Bar
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
+            // Aggressive Flow (CVD) — strictly honest on REST-only or zero-trade snapshots
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                HStack(spacing: DesignTokens.Spacing.xs) {
                     Text("Aggressive Flow (CVD)")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(palette.primaryInk)
+                        .font(DesignTokens.Typography.sectionTitle)
+                        .foregroundStyle(theme.textPrimary)
                     Spacer()
-                    Text(String(format: "CVD %+.0f%%", info.cvdRatio * 100.0))
-                        .font(.caption.weight(.bold).monospacedDigit())
-                        .foregroundStyle(info.cvdRatio >= 0 ? palette.longEmerald : palette.shortCrimson)
+                    if cvdEvaluated {
+                        Text(String(format: "CVD %+.0f%%", info.cvdRatio * 100.0))
+                            .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                            .foregroundStyle(info.cvdRatio >= 0 ? theme.positive : theme.negative)
+                    } else {
+                        Label(
+                            info.isLiveStream ? "Not Evaluated (0 Trades)" : "Not Evaluated (REST)",
+                            systemImage: "minus.circle"
+                        )
+                        .font(DesignTokens.Typography.caption.weight(.semibold))
+                        .foregroundStyle(theme.textSecondary)
+                        .padding(.horizontal, DesignTokens.Spacing.xs)
+                        .padding(.vertical, DesignTokens.Spacing.xxs)
+                        .background(theme.surfaceElevated, in: Capsule())
+                    }
                 }
 
-                pressureSplitBar(leftFraction: info.aggressiveBuyFraction)
+                if cvdEvaluated {
+                    pressureSplitBar(leftFraction: info.aggressiveBuyFraction)
 
-                HStack {
-                    Text("Market Buys \(buyPct)%")
-                        .font(.caption2.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(palette.longEmerald)
-                    Spacer()
-                    Text("Market Sells \(sellPct)%")
-                        .font(.caption2.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(palette.shortCrimson)
+                    HStack {
+                        Text("Market Buys \(buyPct)%")
+                            .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                            .foregroundStyle(theme.positive)
+                        Spacer()
+                        Text("Market Sells \(sellPct)%")
+                            .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                            .foregroundStyle(theme.negative)
+                    }
+                } else {
+                    HStack(spacing: DesignTokens.Spacing.xs) {
+                        Capsule()
+                            .fill(theme.hairline)
+                            .frame(height: 8)
+                            .accessibilityHidden(true)
+                    }
+                    Text(
+                        info.isLiveStream
+                            ? "Live trade tape is warming up — aggressive buy/sell split stays hidden until real executions arrive."
+                            : "Not Evaluated (REST): Batch REST snapshots observe resting book depth only, with zero live trade tape."
+                    )
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(theme.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Text(info.aggressiveFlowSummary)
-                    .font(.caption)
-                    .foregroundStyle(palette.secondaryInk)
+                    .font(DesignTokens.Typography.secondary)
+                    .foregroundStyle(cvdEvaluated ? theme.textSecondary : theme.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(14)
+        .padding(DesignTokens.Spacing.md)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .institutionalCard(palette: palette)
+        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
     }
 
     private func pressureSplitBar(leftFraction: Double) -> some View {
@@ -338,164 +383,182 @@ public struct OrderFlowInsightSheet: View {
             let leftW = totalW * CGFloat(clamped)
             HStack(spacing: 2) {
                 Rectangle()
-                    .fill(palette.longEmerald)
+                    .fill(theme.positive)
                     .frame(width: max(4, leftW - 1))
                 Rectangle()
-                    .fill(palette.shortCrimson)
+                    .fill(theme.negative)
                     .frame(maxWidth: .infinity)
             }
             .clipShape(Capsule())
         }
         .frame(height: 8)
+        .accessibilityHidden(true)
     }
 
     // MARK: - Section 3: What Happened & How
 
     private func eventsSection(_ info: OrderFlowNarrative) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
             Text("WHAT HAPPENED & HOW")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(palette.tertiaryInk)
+                .font(DesignTokens.Typography.caption.weight(.semibold))
+                .foregroundStyle(theme.textTertiary)
 
             ForEach(info.eventCards) { card in
                 let toneColor = color(for: card.tone)
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                    HStack(spacing: DesignTokens.Spacing.xs) {
                         Text(card.title)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(palette.primaryInk)
+                            .font(DesignTokens.Typography.sectionTitle)
+                            .foregroundStyle(theme.textPrimary)
                         Spacer()
                         Text(card.statusLabel)
-                            .font(.system(size: 10, weight: .bold))
+                            .font(DesignTokens.Typography.caption.weight(.semibold))
                             .foregroundStyle(toneColor)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
+                            .padding(.horizontal, DesignTokens.Spacing.xs)
+                            .padding(.vertical, DesignTokens.Spacing.xxs)
                             .background(toneColor.opacity(0.14), in: Capsule())
                     }
                     Text(card.detail)
-                        .font(.caption)
-                        .foregroundStyle(card.isEvaluated ? palette.secondaryInk : palette.tertiaryInk)
+                        .font(DesignTokens.Typography.secondary)
+                        .foregroundStyle(card.isEvaluated ? theme.textSecondary : theme.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(12)
+                .padding(DesignTokens.Spacing.md)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(palette.elevatedSurface.opacity(0.75), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(
+                    theme.surfaceElevated,
+                    in: RoundedRectangle(cornerRadius: DesignTokens.Radius.inner, style: .continuous)
+                )
             }
         }
-        .padding(14)
+        .padding(DesignTokens.Spacing.md)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .institutionalCard(palette: palette)
+        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
     }
 
     // MARK: - Section 4: Liquidity Walls vs. Your Levels
 
     private func wallsSection(_ info: OrderFlowNarrative) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
             Text("LIQUIDITY WALLS VS. YOUR LEVELS")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(palette.tertiaryInk)
+                .font(DesignTokens.Typography.caption.weight(.semibold))
+                .foregroundStyle(theme.textTertiary)
+
+            if payload.isBrokerOffsetActive {
+                Label("Exchange Prices (Broker Offset Excluded)", systemImage: "info.circle")
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                    .foregroundStyle(theme.textSecondary)
+                    .padding(.horizontal, DesignTokens.Spacing.xs)
+                    .padding(.vertical, DesignTokens.Spacing.xxs)
+                    .background(theme.surfaceElevated, in: Capsule())
+                    .accessibilityLabel("Wall comparisons use raw exchange prices with your display broker offset excluded.")
+            }
 
             if info.wallLevelComparisons.isEmpty {
                 Text("No oversized resting bid or ask walls detected near your planned levels.")
-                    .font(.caption)
-                    .foregroundStyle(palette.secondaryInk)
+                    .font(DesignTokens.Typography.secondary)
+                    .foregroundStyle(theme.textSecondary)
             } else {
                 ForEach(info.wallLevelComparisons) { wall in
                     let isBid = wall.side.lowercased().contains("bid")
                     let sideColor = wall.isBlockingTarget
-                        ? palette.trapAmber
-                        : (isBid ? palette.longEmerald : palette.shortCrimson)
+                        ? theme.warning
+                        : (isBid ? theme.positive : theme.negative)
+                    let sideIcon = wall.isBlockingTarget
+                        ? "exclamationmark.triangle.fill"
+                        : (isBid ? "arrow.up.right" : "arrow.down.right")
 
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 6) {
-                            Text(wall.side.uppercased())
-                                .font(.caption2.weight(.heavy))
+                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                        HStack(spacing: DesignTokens.Spacing.xs) {
+                            Label(wall.side.uppercased(), systemImage: sideIcon)
+                                .font(DesignTokens.Typography.caption.weight(.semibold))
                                 .foregroundStyle(sideColor)
                             Text(wall.formattedPrice)
-                                .font(.subheadline.weight(.bold).monospacedDigit())
-                                .foregroundStyle(palette.primaryInk)
+                                .font(DesignTokens.Typography.primaryValue)
+                                .foregroundStyle(theme.textPrimary)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.85)
-                            Spacer(minLength: 4)
+                            Spacer(minLength: DesignTokens.Spacing.xxs)
                             Text(wall.statusBadge)
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(wall.isConfirmed ? sideColor : palette.secondaryInk)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background((wall.isConfirmed ? sideColor : palette.secondaryInk).opacity(0.14), in: Capsule())
+                                .font(DesignTokens.Typography.caption.weight(.semibold))
+                                .foregroundStyle(wall.isConfirmed ? sideColor : theme.textSecondary)
+                                .padding(.horizontal, DesignTokens.Spacing.xs)
+                                .padding(.vertical, DesignTokens.Spacing.xxs)
+                                .background((wall.isConfirmed ? sideColor : theme.textSecondary).opacity(0.14), in: Capsule())
                                 .lineLimit(1)
                         }
 
                         if (wall.distanceBps?.isFinite == true) || ((wall.sizeMultiple ?? 0).isFinite && (wall.sizeMultiple ?? 0) > 0) {
-                            HStack(spacing: 8) {
+                            HStack(spacing: DesignTokens.Spacing.xs) {
                                 if let bps = wall.distanceBps, bps.isFinite {
                                     Text(String(format: "%.0f bps away", bps))
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(palette.tertiaryInk)
+                                        .font(DesignTokens.Typography.compactValue)
+                                        .foregroundStyle(theme.textTertiary)
                                 }
                                 if let mult = wall.sizeMultiple, mult.isFinite, mult > 0 {
                                     Text(String(format: "%.1fx depth", mult))
-                                        .font(.caption2.weight(.semibold).monospacedDigit())
-                                        .foregroundStyle(palette.secondaryInk)
+                                        .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                                        .foregroundStyle(theme.textSecondary)
                                 }
                             }
                         }
 
                         Text(wall.levelRelation)
-                            .font(.caption)
-                            .foregroundStyle(wall.isBlockingTarget ? palette.primaryInk : palette.secondaryInk)
+                            .font(DesignTokens.Typography.secondary)
+                            .foregroundStyle(wall.isBlockingTarget ? theme.textPrimary : theme.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    .padding(12)
+                    .padding(DesignTokens.Spacing.md)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(wall.isBlockingTarget ? palette.trapAmber.opacity(0.10) : palette.elevatedSurface.opacity(0.75))
+                        RoundedRectangle(cornerRadius: DesignTokens.Radius.inner, style: .continuous)
+                            .fill(wall.isBlockingTarget ? theme.warning.opacity(0.12) : theme.surfaceElevated)
                     )
                 }
             }
         }
-        .padding(14)
+        .padding(DesignTokens.Spacing.md)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .institutionalCard(palette: palette)
+        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
     }
 
     // MARK: - Section 5: 2-Line Actionable Takeaway
 
     private func takeawayCallout(_ info: OrderFlowNarrative) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+            HStack(spacing: DesignTokens.Spacing.xs) {
                 Image(systemName: "lightbulb.max.fill")
-                    .font(.caption)
-                    .foregroundStyle(palette.champagneGold)
+                    .font(DesignTokens.Typography.secondary)
+                    .foregroundStyle(theme.accent)
+                    .accessibilityHidden(true)
                 Text("DIRECTIONAL TAKEAWAY")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(palette.champagneGold)
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                    .foregroundStyle(theme.accent)
             }
             Text(info.actionableTakeaway)
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(palette.primaryInk)
+                .font(DesignTokens.Typography.body.weight(.medium))
+                .foregroundStyle(theme.textPrimary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(14)
+        .padding(DesignTokens.Spacing.md)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(palette.champagneGold.opacity(0.10))
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .fill(theme.accentSubtle)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(palette.champagneGold.opacity(0.35), lineWidth: 1.0)
+                    RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                        .strokeBorder(theme.accent.opacity(0.35), lineWidth: 1.0)
                 )
         )
     }
 
     private func color(for tone: OrderFlowEventTone) -> Color {
         switch tone {
-        case .bullish: return palette.longEmerald
-        case .bearish: return palette.shortCrimson
-        case .warning: return palette.trapAmber
-        case .neutral: return palette.secondaryInk
-        case .unavailable: return palette.tertiaryInk
+        case .bullish: return theme.positive
+        case .bearish: return theme.negative
+        case .warning: return theme.warning
+        case .neutral: return theme.textSecondary
+        case .unavailable: return theme.textTertiary
         }
     }
 }

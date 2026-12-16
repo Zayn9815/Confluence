@@ -3,7 +3,8 @@ import UIKit
 import SignalEngine
 
 /// Pure deterministic helper that snaps Trade Replay Entry & Exit timestamps onto the exact
-/// sorted closed candles present on the chart, producing engine-agnostic `ChartReplayMarker` pins.
+/// sorted closed candles present on the chart, producing engine-agnostic `ChartReplayMarker` pins
+/// with semantic `ChartReplayMarkerKind` tokens resolved dynamically from `DesignTheme`.
 public enum TradeReplayMarkerBuilder {
     public struct BuildResult: Sendable {
         public let markers: [ChartReplayMarker]
@@ -49,7 +50,7 @@ public enum TradeReplayMarkerBuilder {
                 timeEpochSeconds: entryBar.openTimeEpochSeconds,
                 position: isLong ? .belowBar : .aboveBar,
                 shape: isLong ? .arrowUp : .arrowDown,
-                colorHex: 0xDEB853,
+                kind: .entry,
                 text: isLong ? "ENTRY LONG" : "ENTRY SHORT",
                 size: 1.5
             )
@@ -70,7 +71,7 @@ public enum TradeReplayMarkerBuilder {
                     timeEpochSeconds: exitBar.openTimeEpochSeconds,
                     position: isLong ? .aboveBar : .belowBar,
                     shape: .circle,
-                    colorHex: 0x10B981,
+                    kind: .win,
                     text: "T2 WIN \(rText)",
                     size: 1.6
                 )
@@ -80,7 +81,7 @@ public enum TradeReplayMarkerBuilder {
                     timeEpochSeconds: exitBar.openTimeEpochSeconds,
                     position: isLong ? .aboveBar : .belowBar,
                     shape: .circle,
-                    colorHex: 0x10B981,
+                    kind: .win,
                     text: "T1 WIN \(rText)",
                     size: 1.6
                 )
@@ -90,7 +91,7 @@ public enum TradeReplayMarkerBuilder {
                     timeEpochSeconds: exitBar.openTimeEpochSeconds,
                     position: isLong ? .belowBar : .aboveBar,
                     shape: .square,
-                    colorHex: 0xEF4444,
+                    kind: .loss,
                     text: "SL HIT \(rText)",
                     size: 1.6
                 )
@@ -100,7 +101,7 @@ public enum TradeReplayMarkerBuilder {
                     timeEpochSeconds: exitBar.openTimeEpochSeconds,
                     position: .aboveBar,
                     shape: .square,
-                    colorHex: 0x9CA7BA,
+                    kind: .neutral,
                     text: "EXPIRED",
                     size: 1.2
                 )
@@ -110,7 +111,7 @@ public enum TradeReplayMarkerBuilder {
                     timeEpochSeconds: exitBar.openTimeEpochSeconds,
                     position: .aboveBar,
                     shape: .square,
-                    colorHex: 0x9CA7BA,
+                    kind: .neutral,
                     text: "NOT FILLED",
                     size: 1.2
                 )
@@ -120,7 +121,7 @@ public enum TradeReplayMarkerBuilder {
                     timeEpochSeconds: exitBar.openTimeEpochSeconds,
                     position: .aboveBar,
                     shape: .square,
-                    colorHex: 0xF59E0B,
+                    kind: .invalidated,
                     text: "INVALIDATED",
                     size: 1.2
                 )
@@ -130,7 +131,7 @@ public enum TradeReplayMarkerBuilder {
                     timeEpochSeconds: exitBar.openTimeEpochSeconds,
                     position: .aboveBar,
                     shape: .circle,
-                    colorHex: 0xDEB853,
+                    kind: .entry,
                     text: trade.status.rawValue,
                     size: 1.2
                 )
@@ -146,24 +147,36 @@ public enum TradeReplayMarkerBuilder {
 /// Tap-to-open Full-Screen Interactive Chart powered by `ConfluenceChartContainerView`
 /// (persistent `TradingView Full Web` by default, plus zero-dependency native `Levels` / `Replay` canvas).
 /// - Short-circuits candle fetches while TradingView Full Web is active (zero redundant network calls).
-/// - Auto-opens native `Levels` canvas for Trade Replay with Entry/Exit pins and `ChartOverlayLayerSet` toggles.
+/// - Wires pan-left historical paging up to 5,000 bars via `ChartPagingPolicy`.
+/// - Applies user display-only Broker Price Offset consistently across Native Levels candles, levels, overlays & quotes.
+/// - Auto-opens native `Levels` canvas for Trade Replay with WCAG-safe stacked Entry/Exit pins.
 public struct FullScreenChartSheet: View {
     private enum SurfaceMode: String, Hashable {
         case tradingView
         case levels
     }
 
+    private struct DerivedCacheKey: Equatable {
+        let candlesRevision: Int
+        let timeframe: Timeframe
+        let engine: ChartEngineOption
+        let brokerOffset: Double
+        let selectedChipID: String?
+        let proxySymbol: String?
+    }
+
     let symbol: String
     let marketClass: MarketClass
     let levels: TradeLevels?
     let overlays: ChartOverlayData
-    let palette: ConfluencePalette
     let coordinator: MarketScannerCoordinator?
     let replayContext: TradeReplayContext?
     let sourceSignal: TradeSignal?
 
+    @Environment(\.designTheme) private var theme
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(ChartOverlayLayerSet.appStorageKey) private var overlayLayersRaw: Int = ChartOverlayLayerSet.all.rawValue
 
     @State private var sheetInstanceId: String = UUID().uuidString
@@ -176,8 +189,17 @@ public struct FullScreenChartSheet: View {
     @State private var lastLoadedNativeTimeframe: Timeframe? = nil
     @State private var loadTask: Task<Void, Never>? = nil
     @State private var loadGeneration: Int = 0
+    @State private var olderPageTask: Task<Void, Never>? = nil
+    @State private var olderPageGeneration: Int = 0
     @State private var selectedStrategyChipID: String? = nil
     @State private var inspectedStrategyEvidence: StrategyChartEvidence? = nil
+
+    // Memoized derived structures — recomputed ONLY on candle/timeframe/offset/chip changes, NEVER at 2Hz live ticks
+    @State private var memoizedShiftedClosedCandles: [Candle] = []
+    @State private var memoizedScaleResult: ChartScaleResult? = nil
+    @State private var memoizedStrategyEvidence: StrategyChartEvidence? = nil
+    @State private var memoizedReplayBuild: TradeReplayMarkerBuilder.BuildResult? = nil
+    @State private var lastDerivedCacheKey: DerivedCacheKey? = nil
 
     private var activeLayers: ChartOverlayLayerSet {
         ChartOverlayLayerSet(rawValue: overlayLayersRaw)
@@ -196,20 +218,6 @@ public struct FullScreenChartSheet: View {
         return StrategyChartEvidenceBuilder.availableChips(for: sig)
     }
 
-    private var focusedStrategyEvidence: StrategyChartEvidence? {
-        guard activeChartEngine == .nativeLevels,
-              let chipID = selectedStrategyChipID,
-              let sig = sourceSignal,
-              let chip = availableStrategyChips.first(where: { $0.id == chipID })
-        else { return nil }
-        return StrategyChartEvidenceBuilder.build(
-            chip: chip,
-            signal: sig,
-            chartCandles: session.closedCandles,
-            chartTimeframe: session.timeframe
-        )
-    }
-
     private func toggleOverlayLayer(_ layer: ChartOverlayLayerSet) {
         var next = activeLayers
         if next.contains(layer) {
@@ -220,24 +228,14 @@ public struct FullScreenChartSheet: View {
         overlayLayersRaw = next.rawValue
     }
 
-    private static let dailyUTCFormat = Date.VerbatimFormatStyle(
-        format: "\(month: .abbreviated) \(day: .defaultDigits) UTC",
-        locale: Locale(identifier: "en_US_POSIX"),
-        timeZone: TimeZone(secondsFromGMT: 0) ?? .gmt,
-        calendar: Calendar(identifier: .gregorian)
-    )
-    private static let dailyLocalFormat: Date.FormatString = "\(month: .abbreviated) \(day: .defaultDigits)"
-
     public init(
         signal: TradeSignal,
-        palette: ConfluencePalette,
         coordinator: MarketScannerCoordinator? = nil
     ) {
         self.symbol = signal.symbol
         self.marketClass = signal.marketClass
         self.levels = signal.levels
         self.overlays = signal.overlays
-        self.palette = palette
         self.coordinator = coordinator
         self.replayContext = nil
         self.sourceSignal = signal
@@ -248,13 +246,13 @@ public struct FullScreenChartSheet: View {
             initialCandles: signal.recentCandles
         ))
         _activeProviderName = State(initialValue: signal.dataProvider)
+        let allowTV = coordinator?.settings.payload.showTradingViewOption ?? true
         let preferredEngine = coordinator?.settings.payload.chartEngine ?? .tradingViewWeb
-        _surfaceMode = State(initialValue: preferredEngine == .nativeLevels ? .levels : .tradingView)
+        _surfaceMode = State(initialValue: (!allowTV || preferredEngine == .nativeLevels) ? .levels : .tradingView)
     }
 
     public init(
         replayContext: TradeReplayContext,
-        palette: ConfluencePalette,
         coordinator: MarketScannerCoordinator? = nil
     ) {
         let trade = replayContext.trade
@@ -262,7 +260,6 @@ public struct FullScreenChartSheet: View {
         self.marketClass = trade.marketClass
         self.levels = trade.levels
         self.overlays = trade.sourceSignal?.overlays ?? ChartOverlayData()
-        self.palette = palette
         self.coordinator = coordinator
         self.replayContext = replayContext
         self.sourceSignal = trade.sourceSignal
@@ -280,14 +277,12 @@ public struct FullScreenChartSheet: View {
         asset: AssetDescriptor,
         timeframe: Timeframe,
         initialCandles: [Candle] = [],
-        palette: ConfluencePalette,
         coordinator: MarketScannerCoordinator? = nil
     ) {
         self.symbol = asset.symbol
         self.marketClass = asset.marketClass
         self.levels = nil
         self.overlays = ChartOverlayData()
-        self.palette = palette
         self.coordinator = coordinator
         self.replayContext = nil
         self.sourceSignal = nil
@@ -298,8 +293,9 @@ public struct FullScreenChartSheet: View {
             initialCandles: initialCandles
         ))
         _activeProviderName = State(initialValue: "TradingView")
+        let allowTV = coordinator?.settings.payload.showTradingViewOption ?? true
         let preferredEngine = coordinator?.settings.payload.chartEngine ?? .tradingViewWeb
-        _surfaceMode = State(initialValue: preferredEngine == .nativeLevels ? .levels : .tradingView)
+        _surfaceMode = State(initialValue: (!allowTV || preferredEngine == .nativeLevels) ? .levels : .tradingView)
     }
 
     private var isReplayMode: Bool { replayContext != nil }
@@ -309,10 +305,70 @@ public struct FullScreenChartSheet: View {
     }
 
     private var activeChartEngine: ChartEngineOption {
-        if isReplayMode || surfaceMode == .levels {
+        if isReplayMode || surfaceMode == .levels || (coordinator?.settings.payload.showTradingViewOption == false) {
             return .nativeLevels
         }
         return .tradingViewWeb
+    }
+
+    /// Configured display-only Broker Price Offset (active in non-replay mode when `showBrokerAdjustedLevels == true`).
+    private var configuredBrokerOffset: Double {
+        guard !isReplayMode,
+              coordinator?.settings.payload.showBrokerAdjustedLevels == true,
+              let delta = coordinator?.settings.brokerOffset(for: symbol)?.offset,
+              delta.isFinite, abs(delta) > 1e-12
+        else { return 0.0 }
+        return delta
+    }
+
+    private var hasConfiguredBrokerOffset: Bool {
+        abs(configuredBrokerOffset) > 1e-12
+    }
+
+    /// Display-only offset applied uniformly in Native Levels mode (strictly 0 in TradingView Web & Replay modes).
+    private var appliedNativeBrokerOffset: Double {
+        activeChartEngine == .nativeLevels ? configuredBrokerOffset : 0.0
+    }
+
+    private var effectiveLevels: TradeLevels? {
+        guard shouldShowSignalLevels, let lv = levels else { return nil }
+        let delta = appliedNativeBrokerOffset
+        guard abs(delta) > 1e-12 else { return lv }
+        return Self.shiftLevels(lv, by: delta)
+    }
+
+    private var displayClosedCandles: [Candle] {
+        let delta = appliedNativeBrokerOffset
+        guard abs(delta) > 1e-12 else { return session.closedCandles }
+        if lastDerivedCacheKey?.brokerOffset == delta,
+           lastDerivedCacheKey?.candlesRevision == session.candlesRevision,
+           memoizedShiftedClosedCandles.count == session.closedCandles.count {
+            return memoizedShiftedClosedCandles
+        }
+        return session.closedCandles.map { Self.shiftCandle($0, by: delta) }
+    }
+
+    private var displayFormingCandle: Candle? {
+        guard let forming = session.formingCandle else { return nil }
+        let delta = appliedNativeBrokerOffset
+        guard abs(delta) > 1e-12 else { return forming }
+        return Self.shiftCandle(forming, by: delta)
+    }
+
+    private var displayOverlays: ChartOverlayData {
+        guard shouldShowSignalLevels else { return ChartOverlayData() }
+        let delta = appliedNativeBrokerOffset
+        let raw = ChartOverlayData(
+            zones: activeLayers.contains(.zones) ? overlays.zones : [],
+            traps: activeLayers.contains(.traps) ? overlays.traps : [],
+            structureEvents: overlays.structureEvents,
+            equilibriumPrice: overlays.equilibriumPrice,
+            ema20: activeLayers.contains(.movingAverages) ? overlays.ema20 : nil,
+            ema50: activeLayers.contains(.movingAverages) ? overlays.ema50 : nil,
+            ema200: activeLayers.contains(.movingAverages) ? overlays.ema200 : nil
+        )
+        guard abs(delta) > 1e-12 else { return raw }
+        return Self.shiftOverlays(raw, by: delta)
     }
 
     private var activeOrderFlowSummary: ChartOrderFlowSummary? {
@@ -321,13 +377,19 @@ public struct FullScreenChartSheet: View {
               marketClass == .crypto,
               coordinator?.settings.payload.isOrderFlowEnabled == true
         else { return nil }
+        let raw: ChartOrderFlowSummary?
         if let live = coordinator?.liveOrderFlowService,
            live.activeSymbol == symbol,
            let assessment = live.latestAssessment,
            let summary = assessment.chartSummary {
-            return summary
+            raw = summary
+        } else {
+            raw = sourceSignal?.orderFlowSummary
         }
-        return sourceSignal?.orderFlowSummary
+        guard let raw else { return nil }
+        let delta = appliedNativeBrokerOffset
+        guard abs(delta) > 1e-12 else { return raw }
+        return Self.shiftOrderFlowSummary(raw, by: delta)
     }
 
     private var activeOverlayModel: ChartSignalOverlayModel {
@@ -353,28 +415,299 @@ public struct FullScreenChartSheet: View {
             ?? sourceSignal?.recentCandles.last?.openTimeEpochSeconds
             ?? sourceSignal?.barCloseEpochSeconds
             ?? session.closedCandles.last?.openTimeEpochSeconds
-        let filteredOverlays: ChartOverlayData = shouldShowSignalLevels
-            ? ChartOverlayData(
-                zones: activeLayers.contains(.zones) ? overlays.zones : [],
-                traps: activeLayers.contains(.traps) ? overlays.traps : [],
-                structureEvents: overlays.structureEvents,
-                equilibriumPrice: overlays.equilibriumPrice,
-                ema20: activeLayers.contains(.movingAverages) ? overlays.ema20 : nil,
-                ema50: activeLayers.contains(.movingAverages) ? overlays.ema50 : nil,
-                ema200: activeLayers.contains(.movingAverages) ? overlays.ema200 : nil
-            )
-            : ChartOverlayData()
         return ChartSignalOverlayModel.build(
             symbol: symbol,
             marketClass: marketClass,
             timeframe: session.timeframe,
             direction: dir,
             levels: activeLayers.contains(.tradeLevels) ? effectiveLevels : nil,
-            overlays: filteredOverlays,
+            overlays: displayOverlays,
             entryTimestamp: entryTS,
             breakevenPrice: nil,
-            livePrice: nativeActiveQuote?.price,
+            livePrice: displayFormingCandle?.close,
             orderFlowSummary: activeLayers.contains(.walls) ? activeOrderFlowSummary : nil
+        )
+    }
+
+    private var currentDerivedCacheKey: DerivedCacheKey {
+        DerivedCacheKey(
+            candlesRevision: session.candlesRevision,
+            timeframe: session.timeframe,
+            engine: activeChartEngine,
+            brokerOffset: appliedNativeBrokerOffset,
+            selectedChipID: selectedStrategyChipID,
+            proxySymbol: proxySymbolUsed
+        )
+    }
+
+    private func refreshMemoizedDerivedState() {
+        let key = currentDerivedCacheKey
+        lastDerivedCacheKey = key
+
+        let delta = key.brokerOffset
+        let shiftedClosed: [Candle] = abs(delta) > 1e-12
+            ? session.closedCandles.map { Self.shiftCandle($0, by: delta) }
+            : []
+        memoizedShiftedClosedCandles = shiftedClosed
+
+        if key.engine == .nativeLevels {
+            let sampleSource = abs(delta) > 1e-12 ? shiftedClosed : session.closedCandles
+            let sample = Array(sampleSource.suffix(120))
+            let shiftedTraps: [BehavioralTrap]
+            if shouldShowSignalLevels {
+                shiftedTraps = abs(delta) > 1e-12
+                    ? overlays.traps.map { Self.shiftTrap($0, by: delta) }
+                    : overlays.traps
+            } else {
+                shiftedTraps = []
+            }
+            memoizedScaleResult = ChartScaleRange.compute(
+                candles: sample,
+                levels: effectiveLevels,
+                traps: shiftedTraps
+            )
+
+            if let chipID = selectedStrategyChipID,
+               let sig = sourceSignal,
+               let chip = availableStrategyChips.first(where: { $0.id == chipID }) {
+                let rawEvidence = StrategyChartEvidenceBuilder.build(
+                    chip: chip,
+                    signal: sig,
+                    chartCandles: session.closedCandles,
+                    chartTimeframe: session.timeframe
+                )
+                memoizedStrategyEvidence = (abs(delta) > 1e-12)
+                    ? Self.shiftStrategyEvidence(rawEvidence, by: delta)
+                    : rawEvidence
+            } else {
+                memoizedStrategyEvidence = nil
+            }
+        } else {
+            memoizedScaleResult = nil
+            memoizedStrategyEvidence = nil
+        }
+
+        if let trade = replayContext?.trade {
+            memoizedReplayBuild = TradeReplayMarkerBuilder.buildMarkers(
+                for: trade,
+                candles: session.closedCandles
+            )
+        } else {
+            memoizedReplayBuild = nil
+        }
+    }
+
+    // MARK: - Display-Only Broker Offset Shift Helpers (Never Mutates Stored Signals/Outcomes)
+
+    private static func shiftLevels(_ lv: TradeLevels, by delta: Double) -> TradeLevels {
+        let eLo = lv.entryLow + delta
+        let eHi = lv.entryHigh + delta
+        let eMid = lv.entryMid + delta
+        let sl = lv.stopLoss + delta
+        let t1 = lv.tp1 + delta
+        let t2 = lv.tp2 + delta
+        guard [eLo, eHi, eMid, sl, t1, t2].allSatisfy({ $0.isFinite && $0 > 0 }) else {
+            return lv
+        }
+        return TradeLevels(
+            entryLow: eLo,
+            entryHigh: eHi,
+            entryMid: eMid,
+            stopLoss: sl,
+            tp1: t1,
+            tp2: t2,
+            riskPercent: lv.riskPercent,
+            reward1Percent: lv.reward1Percent,
+            reward2Percent: lv.reward2Percent,
+            riskRewardRatio: lv.riskRewardRatio,
+            tp2RiskRewardRatio: lv.tp2RiskRewardRatio,
+            isTP2Enabled: lv.isTP2Enabled
+        )
+    }
+
+    private static func shiftCandle(_ bar: Candle, by delta: Double) -> Candle {
+        let o = bar.open + delta
+        let h = bar.high + delta
+        let l = bar.low + delta
+        let c = bar.close + delta
+        guard o.isFinite, h.isFinite, l.isFinite, c.isFinite, l > 0 else { return bar }
+        return Candle(
+            openTimeEpochSeconds: bar.openTimeEpochSeconds,
+            closeTimeEpochSeconds: bar.closeTimeEpochSeconds,
+            open: o,
+            high: h,
+            low: l,
+            close: c,
+            volume: bar.volume,
+            isClosed: bar.isClosed
+        )
+    }
+
+    private static func shiftTrap(_ trap: BehavioralTrap, by delta: Double) -> BehavioralTrap {
+        let shiftedLevel = trap.level + delta
+        let shiftedExtreme = trap.extremePrice + delta
+        guard shiftedLevel.isFinite, shiftedLevel > 0, shiftedExtreme.isFinite, shiftedExtreme > 0 else { return trap }
+        return BehavioralTrap(
+            id: trap.id,
+            symbol: trap.symbol,
+            direction: trap.direction,
+            triggerKind: trap.triggerKind,
+            level: shiftedLevel,
+            extremePrice: shiftedExtreme,
+            triggerBarIndex: trap.triggerBarIndex,
+            triggerEpochSeconds: trap.triggerEpochSeconds,
+            state: trap.state,
+            returnedAtBarIndex: trap.returnedAtBarIndex,
+            invalidatedAtBarIndex: trap.invalidatedAtBarIndex,
+            expiresAtEpochSeconds: trap.expiresAtEpochSeconds,
+            pierceATRMultiple: trap.pierceATRMultiple,
+            rvolMultiple: trap.rvolMultiple,
+            detail: trap.detail,
+            computedScore: trap.computedScore,
+            alignedPillarCount: trap.alignedPillarCount,
+            returnedAtEpochSeconds: trap.returnedAtEpochSeconds
+        )
+    }
+
+    private static func shiftOverlays(_ raw: ChartOverlayData, by delta: Double) -> ChartOverlayData {
+        let shiftedZones = raw.zones.map { z in
+            let t = z.top + delta
+            let b = z.bottom + delta
+            guard t.isFinite, b.isFinite, b > 0 else { return z }
+            return PriceZoneOverlay(
+                id: z.id,
+                label: z.label,
+                kind: z.kind,
+                direction: z.direction,
+                top: t,
+                bottom: b,
+                startBarIndex: z.startBarIndex
+            )
+        }
+        let shiftedTraps = raw.traps.map { shiftTrap($0, by: delta) }
+        let shiftedEvents = raw.structureEvents.map { ev in
+            let p = ev.price + delta
+            guard p.isFinite, p > 0 else { return ev }
+            return StructureOverlayEvent(
+                id: ev.id,
+                kind: ev.kind,
+                direction: ev.direction,
+                price: p,
+                timestampEpochSeconds: ev.timestampEpochSeconds,
+                label: ev.label
+            )
+        }
+        func shiftOpt(_ v: Double?) -> Double? {
+            guard let v, (v + delta).isFinite, (v + delta) > 0 else { return v }
+            return v + delta
+        }
+        return ChartOverlayData(
+            zones: shiftedZones,
+            traps: shiftedTraps,
+            structureEvents: shiftedEvents,
+            equilibriumPrice: shiftOpt(raw.equilibriumPrice),
+            ema20: shiftOpt(raw.ema20),
+            ema50: shiftOpt(raw.ema50),
+            ema200: shiftOpt(raw.ema200)
+        )
+    }
+
+    private static func shiftOrderFlowSummary(_ s: ChartOrderFlowSummary, by delta: Double) -> ChartOrderFlowSummary {
+        func shiftOpt(_ v: Double?) -> Double? {
+            guard let v, (v + delta).isFinite, (v + delta) > 0 else { return v }
+            return v + delta
+        }
+        return ChartOrderFlowSummary(
+            obiWeighted: s.obiWeighted,
+            cvdRatio: s.cvdRatio,
+            divergenceTag: s.divergenceTag,
+            absorptionTag: s.absorptionTag,
+            alignment: s.alignment,
+            venue: s.venue,
+            isLiveStream: s.isLiveStream,
+            bidWallPrice: shiftOpt(s.bidWallPrice),
+            bidWallConfirmed: s.bidWallConfirmed,
+            askWallPrice: shiftOpt(s.askWallPrice),
+            askWallConfirmed: s.askWallConfirmed,
+            spreadBps: s.spreadBps,
+            bidWallDistanceBps: s.bidWallDistanceBps,
+            askWallDistanceBps: s.askWallDistanceBps,
+            bidWallSizeMultiple: s.bidWallSizeMultiple,
+            askWallSizeMultiple: s.askWallSizeMultiple,
+            longLiquidationRatio: s.longLiquidationRatio,
+            shortLiquidationRatio: s.shortLiquidationRatio,
+            liquidationExhaustionDirectionRaw: s.liquidationExhaustionDirectionRaw,
+            compositeScore: s.compositeScore,
+            confirmedWallBlocksTP1: s.confirmedWallBlocksTP1,
+            tradeSampleCount: s.tradeSampleCount,
+            capturedAtEpochSeconds: s.capturedAtEpochSeconds,
+            divergenceRaw: s.divergenceRaw,
+            absorptionRaw: s.absorptionRaw,
+            isLowLiquidity: s.isLowLiquidity,
+            blockingWallPrice: shiftOpt(s.blockingWallPrice)
+        )
+    }
+
+    private static func shiftStrategyEvidence(_ ev: StrategyChartEvidence, by delta: Double) -> StrategyChartEvidence {
+        let shiftedCandles = ev.causalCandles.map { c in
+            StrategyCandleEvidence(
+                id: c.id,
+                barEpochSeconds: c.barEpochSeconds,
+                open: c.open + delta,
+                high: c.high + delta,
+                low: c.low + delta,
+                close: c.close + delta,
+                highlightPrice: c.highlightPrice + delta,
+                badgeNumber: c.badgeNumber,
+                role: c.role
+            )
+        }
+        let shiftedZones = ev.zones.map { z in
+            StrategyZoneGeometry(
+                id: z.id,
+                label: z.label,
+                top: z.top + delta,
+                bottom: z.bottom + delta,
+                startEpochSeconds: z.startEpochSeconds,
+                endEpochSeconds: z.endEpochSeconds,
+                midpoint: z.midpoint.map { $0 + delta },
+                direction: z.direction
+            )
+        }
+        let shiftedLines = ev.lines.map { l in
+            StrategyLineGeometry(
+                id: l.id,
+                label: l.label,
+                startEpochSeconds: l.startEpochSeconds,
+                startPrice: l.startPrice + delta,
+                endEpochSeconds: l.endEpochSeconds,
+                endPrice: l.endPrice + delta,
+                isDashed: l.isDashed,
+                direction: l.direction
+            )
+        }
+        let shiftedAnchor = StrategyIndicatorAnchor(
+            label: ev.indicatorAnchor.label,
+            epochSeconds: ev.indicatorAnchor.epochSeconds,
+            price: ev.indicatorAnchor.price + delta,
+            direction: ev.indicatorAnchor.direction,
+            placeAboveBar: ev.indicatorAnchor.placeAboveBar
+        )
+        return StrategyChartEvidence(
+            chip: ev.chip,
+            symbol: ev.symbol,
+            signalTimeframe: ev.signalTimeframe,
+            chartTimeframe: ev.chartTimeframe,
+            formationExplanation: ev.formationExplanation,
+            causalCandles: shiftedCandles,
+            invalidationPrice: ev.invalidationPrice.map { $0 + delta },
+            invalidationHeadline: ev.invalidationHeadline,
+            invalidationExplanation: ev.invalidationExplanation,
+            zones: shiftedZones,
+            lines: shiftedLines,
+            indicatorAnchor: shiftedAnchor,
+            emphasizeEMA: ev.emphasizeEMA,
+            emphasizeVolumeBarEpoch: ev.emphasizeVolumeBarEpoch
         )
     }
 
@@ -393,14 +726,8 @@ public struct FullScreenChartSheet: View {
         }
     }
 
-    /// Only read inside `.nativeLevels` mode so TradingView Full Web never re-renders on live price ticks.
-    private var nativeActiveQuote: LivePriceQuote? {
-        guard !isReplayMode, activeChartEngine == .nativeLevels else { return nil }
-        return coordinator?.livePriceService.latest(for: symbol)
-    }
-
     private var currentReferencePrice: Double? {
-        nativeActiveQuote?.price ?? session.formingCandle?.close ?? session.closedCandles.last?.close ?? levels?.entryMid
+        displayFormingCandle?.close ?? displayClosedCandles.last?.close ?? effectiveLevels?.entryMid ?? levels?.entryMid
     }
 
     private var activePricePrecision: ChartPricePrecision {
@@ -411,85 +738,68 @@ public struct FullScreenChartSheet: View {
         )
     }
 
-    private var effectiveLevels: TradeLevels? {
-        guard shouldShowSignalLevels else { return nil }
-        return levels
-    }
-
-    private var replayMarkerBuild: TradeReplayMarkerBuilder.BuildResult? {
-        guard let trade = replayContext?.trade else { return nil }
-        return TradeReplayMarkerBuilder.buildMarkers(for: trade, candles: session.closedCandles)
-    }
-
     private var lastClosedUTCLabel: String {
         guard let last = session.closedCandles.last else { return "No closed bars" }
-        let use24 = coordinator?.settings.payload.use24HourTime ?? true
-        let useUTC = coordinator?.settings.payload.useUTCTimeZone ?? true
+        let use24 = use24HourTime
+        let useUTC = useUTCTimeZone
         if session.timeframe == .d1 {
-            let date = Date(timeIntervalSince1970: last.closeTimeEpochSeconds)
-            if useUTC {
-                return "Closed \(Self.dailyUTCFormat.format(date))"
-            }
-            let localStyle = Date.VerbatimFormatStyle(
-                format: Self.dailyLocalFormat,
-                locale: Locale(identifier: "en_US_POSIX"),
-                timeZone: TimeZone.current,
-                calendar: Calendar(identifier: .gregorian)
-            )
-            return "Closed \(localStyle.format(date))"
+            return "Closed \(TimeDisplayFormatter.formatDate(last.closeTimeEpochSeconds, useUTCTimeZone: useUTC))"
         }
         return "Closed \(TimeDisplayFormatter.formatShortTime(epochSeconds: last.closeTimeEpochSeconds, use24Hour: use24, useUTC: useUTC))"
     }
 
     public var body: some View {
         let prec = activePricePrecision
-        let scaleResult: ChartScaleResult? = (activeChartEngine == .nativeLevels)
-            ? session.computeScaleResult(levels: effectiveLevels, traps: shouldShowSignalLevels ? overlays.traps : [])
-            : nil
+        let activeReplayBuild: TradeReplayMarkerBuilder.BuildResult? = {
+            if let cached = memoizedReplayBuild { return cached }
+            guard let trade = replayContext?.trade else { return nil }
+            return TradeReplayMarkerBuilder.buildMarkers(for: trade, candles: session.closedCandles)
+        }()
 
         NavigationStack {
             VStack(spacing: 0) {
                 // Trade Replay Outcome Banner
                 if let trade = replayContext?.trade {
-                    replayOutcomeBanner(trade: trade, build: replayMarkerBuild)
-                    Divider().overlay(palette.border)
+                    replayOutcomeBanner(trade: trade, build: activeReplayBuild)
+                    Divider().overlay(theme.hairline)
                 }
 
                 // Signal Summary + Live Quote + Collapsible Entry/SL/TP1/TP2 Strip
                 if let lv = effectiveLevels {
-                    collapsibleRiskStrip(levels: lv, precision: prec, scaleResult: scaleResult)
-                    Divider().overlay(palette.border)
+                    collapsibleRiskStrip(levels: lv, precision: prec, scaleResult: memoizedScaleResult)
+                    Divider().overlay(theme.hairline)
                 } else {
                     if !isReplayMode, let liveService = coordinator?.livePriceService {
                         ChartSheetLiveQuoteOnlyBar(
                             symbol: symbol,
                             precision: prec,
-                            livePriceService: liveService,
-                            palette: palette
+                            priceOffset: appliedNativeBrokerOffset,
+                            showNativeOnlyBadge: hasConfiguredBrokerOffset && activeChartEngine == .tradingViewWeb,
+                            livePriceService: liveService
                         )
-                        Divider().overlay(palette.border)
+                        Divider().overlay(theme.hairline)
                     }
                     if !availableStrategyChips.isEmpty {
                         strategyChipsRow(chips: availableStrategyChips)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 6)
-                            .background(palette.surface)
-                        Divider().overlay(palette.border)
+                            .padding(.horizontal, DesignTokens.Spacing.md)
+                            .padding(.vertical, DesignTokens.Spacing.xxs)
+                            .background(theme.surface)
+                        Divider().overlay(theme.hairline)
                     }
                 }
 
                 // Live Timeframe & Native Overlay Controls Bar
                 if coordinator != nil && !isReplayMode {
                     chartControlsBar
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(palette.surface)
-                    Divider().overlay(palette.border)
+                        .padding(.horizontal, DesignTokens.Spacing.md)
+                        .padding(.vertical, DesignTokens.Spacing.xxs)
+                        .background(theme.surface)
+                    Divider().overlay(theme.hairline)
                 }
 
                 // TradingView | Levels Switcher & Deep-Link Bar
                 if showSurfaceSwitcherBar {
-                    HStack(spacing: 8) {
+                    HStack(spacing: DesignTokens.Spacing.xs) {
                         Picker("Chart Mode", selection: $surfaceMode) {
                             Text("TradingView").tag(SurfaceMode.tradingView)
                             Text("Levels").tag(SurfaceMode.levels)
@@ -497,60 +807,60 @@ public struct FullScreenChartSheet: View {
                         .pickerStyle(.segmented)
                         .frame(maxWidth: 210)
 
-                        Spacer()
+                        Spacer(minLength: DesignTokens.Spacing.xxs)
 
                         Button {
                             openInTradingView()
                         } label: {
-                            HStack(spacing: 4) {
+                            HStack(spacing: DesignTokens.Spacing.xxs) {
                                 Text("Open in TradingView")
                                     .font(.caption2.weight(.semibold))
                                 Image(systemName: "arrow.up.right.square")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.caption2.weight(.semibold))
                             }
-                            .foregroundStyle(palette.primaryInk)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(palette.elevatedSurface, in: Capsule())
-                            .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.75))
+                            .foregroundStyle(theme.textPrimary)
+                            .compactPillChrome(fill: theme.surfaceElevated, horizontalPadding: DesignTokens.Spacing.sm)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Open \(symbol) in TradingView app or browser")
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(palette.surface)
-                    Divider().overlay(palette.border)
+                    .padding(.horizontal, DesignTokens.Spacing.md)
+                    .padding(.vertical, DesignTokens.Spacing.xxs)
+                    .background(theme.surface)
+                    Divider().overlay(theme.hairline)
                 }
 
                 // ETF Proxy Notice Banner (Levels mode)
                 if activeChartEngine == .nativeLevels, let proxy = proxySymbolUsed {
-                    HStack(spacing: 8) {
+                    HStack(spacing: DesignTokens.Spacing.xs) {
                         Image(systemName: "info.circle.fill")
-                            .foregroundStyle(palette.trapAmber)
+                            .foregroundStyle(theme.warning)
+                            .accessibilityHidden(true)
                         Text("ETF Proxy: \(proxy) — index levels hidden to avoid scale mismatch.")
                             .font(.caption2.weight(.medium))
-                            .foregroundStyle(palette.primaryInk)
-                        Spacer()
+                            .foregroundStyle(theme.textPrimary)
+                        Spacer(minLength: 0)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(palette.trapAmber.opacity(0.14))
+                    .padding(.horizontal, DesignTokens.Spacing.md)
+                    .padding(.vertical, DesignTokens.Spacing.xs)
+                    .background(theme.warning.opacity(0.14))
                 }
 
                 // Inline Load Error (Levels mode only)
                 if let err = loadError, activeChartEngine == .nativeLevels {
-                    HStack(spacing: 6) {
+                    HStack(spacing: DesignTokens.Spacing.xs) {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(palette.shortCrimson)
+                            .foregroundStyle(theme.negative)
+                            .accessibilityHidden(true)
                         Text(err)
                             .font(.caption2)
-                            .foregroundStyle(palette.primaryInk)
+                            .foregroundStyle(theme.textPrimary)
                             .lineLimit(2)
-                        Spacer()
+                        Spacer(minLength: 0)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(palette.shortCrimson.opacity(0.14))
+                    .padding(.horizontal, DesignTokens.Spacing.md)
+                    .padding(.vertical, DesignTokens.Spacing.xs)
+                    .background(theme.negative.opacity(0.14))
                 }
 
                 // Main Interactive Chart Surface
@@ -558,21 +868,23 @@ public struct FullScreenChartSheet: View {
                     ConfluenceChartContainerView(
                         selectedEngine: activeChartEngine,
                         symbol: symbol,
-                        closedCandles: session.closedCandles,
-                        formingCandle: session.formingCandle,
+                        closedCandles: displayClosedCandles,
+                        formingCandle: displayFormingCandle,
                         fitRequestToken: session.fitRequestToken,
                         overlayModel: activeOverlayModel,
-                        replayMarkers: replayMarkerBuild?.markers ?? [],
+                        replayMarkers: activeReplayBuild?.markers ?? [],
                         pricePrecision: prec,
                         timeframe: session.timeframe,
-                        palette: palette,
                         isDark: colorScheme == .dark,
                         showMovingAverages: activeLayers.contains(.movingAverages),
-                        focusedStrategyEvidence: focusedStrategyEvidence,
+                        focusedStrategyEvidence: memoizedStrategyEvidence,
                         use24HourTime: use24HourTime,
                         useUTCTimeZone: useUTCTimeZone,
                         onInspectStrategy: { evidence in
                             inspectedStrategyEvidence = evidence
+                        },
+                        onVisibleLeftEdgeChanged: { visibleFromLogical in
+                            loadOlderPageIfNeeded(visibleFromLogical: visibleFromLogical)
                         },
                         tradingViewPreferDesktop: Binding(
                             get: { coordinator?.settings.payload.tradingViewPreferDesktop ?? false },
@@ -586,52 +898,66 @@ public struct FullScreenChartSheet: View {
                     if activeChartEngine == .nativeLevels && session.isLoadingInitial && session.closedCandles.isEmpty {
                         ChartLoadingSkeletonView(
                             symbol: symbol,
-                            timeframeLabel: session.timeframe.displayLabel,
-                            palette: palette
+                            timeframeLabel: session.timeframe.displayLabel
                         )
                         .allowsHitTesting(false)
                     } else if activeChartEngine == .nativeLevels && (session.isLoadingInitial || session.isLoadingOlder) {
                         VStack {
-                            HStack(spacing: 8) {
+                            HStack(spacing: DesignTokens.Spacing.xs) {
                                 ProgressView()
-                                    .tint(palette.champagneGold)
+                                    .tint(theme.accent)
                                 Text(session.isLoadingOlder ? "Loading older bars..." : "Loading \(session.timeframe.displayLabel)...")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(palette.primaryInk)
+                                    .font(DesignTokens.Typography.secondary.weight(.semibold))
+                                    .foregroundStyle(theme.textPrimary)
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .padding(.top, 10)
+                            .padding(.horizontal, DesignTokens.Spacing.md)
+                            .padding(.vertical, DesignTokens.Spacing.xs)
+                            .liquidGlassControl(.regular, interactive: false)
+                            .padding(.top, DesignTokens.Spacing.xs)
                             Spacer()
                         }
+                        .allowsHitTesting(false)
                     }
                 }
 
                 // Footer: Attribution + Symbol or Loaded Bars
-                HStack(spacing: 8) {
+                HStack(spacing: DesignTokens.Spacing.xs) {
                     Text(activeChartEngine.attributionLabel)
                         .font(.caption2)
-                        .foregroundStyle(palette.tertiaryInk)
+                        .foregroundStyle(theme.textTertiary)
                         .lineLimit(1)
-                    Spacer()
+                    Spacer(minLength: DesignTokens.Spacing.xxs)
                     if activeChartEngine == .tradingViewWeb {
                         Text(TradingViewSymbolMapper.tradingViewSymbol(for: symbol))
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(palette.secondaryInk)
+                            .font(DesignTokens.Typography.compactValue)
+                            .foregroundStyle(theme.textSecondary)
                             .lineLimit(1)
                     } else {
                         Text("\(session.closedCandles.count) bars · \(activeProviderName) · \(lastClosedUTCLabel)")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(palette.secondaryInk)
+                            .font(DesignTokens.Typography.compactValue)
+                            .foregroundStyle(theme.textSecondary)
                             .lineLimit(1)
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(palette.surface)
+                .padding(.horizontal, DesignTokens.Spacing.md)
+                .padding(.vertical, DesignTokens.Spacing.xs)
+                .background(theme.surface)
             }
-            .background(palette.canvas)
+            .background {
+                ZStack {
+                    theme.canvas.ignoresSafeArea()
+                    if !isReplayMode, let liveService = coordinator?.livePriceService {
+                        NativeChartLiveQuoteBridgeLeaf(
+                            symbol: symbol,
+                            isActive: activeChartEngine == .nativeLevels,
+                            livePriceService: liveService,
+                            onQuote: { quote in
+                                session.ingestLiveQuote(quote)
+                            }
+                        )
+                    }
+                }
+            }
             .navigationTitle(isReplayMode ? "Replay · \(symbol) \(session.timeframe.displayLabel)" : "\(symbol) · \(session.timeframe.displayLabel)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -647,6 +973,7 @@ public struct FullScreenChartSheet: View {
                             Image(systemName: "arrow.clockwise")
                                 .font(.subheadline.weight(.semibold))
                         }
+                        .accessibilityLabel("Refresh chart")
                         .disabled(activeChartEngine == .nativeLevels && session.isLoadingInitial)
                     }
                 }
@@ -656,6 +983,7 @@ public struct FullScreenChartSheet: View {
                 }
             }
             .task {
+                refreshMemoizedDerivedState()
                 if !isReplayMode {
                     coordinator?.livePriceService.acquire(owner: "chart_\(symbol)_\(sheetInstanceId)", symbols: [symbol])
                     if activeChartEngine == .nativeLevels {
@@ -666,6 +994,9 @@ public struct FullScreenChartSheet: View {
                     }
                 }
             }
+            .task(id: currentDerivedCacheKey) {
+                refreshMemoizedDerivedState()
+            }
             .onChange(of: surfaceMode) { _, newMode in
                 if newMode == .levels && !isReplayMode {
                     focusOrderFlowIfEligible()
@@ -674,20 +1005,25 @@ public struct FullScreenChartSheet: View {
                     }
                 } else if newMode == .tradingView && !isReplayMode {
                     inspectedStrategyEvidence = nil
+                    olderPageTask?.cancel()
+                    olderPageTask = nil
                     coordinator?.liveOrderFlowService.unfocus(symbol: symbol)
+                }
+            }
+            .onChange(of: coordinator?.settings.payload.showTradingViewOption) { _, allowTV in
+                if allowTV == false && surfaceMode != .levels {
+                    surfaceMode = .levels
                 }
             }
             .onDisappear {
                 loadTask?.cancel()
                 loadTask = nil
+                olderPageTask?.cancel()
+                olderPageTask = nil
                 if !isReplayMode {
                     coordinator?.livePriceService.release(owner: "chart_\(symbol)_\(sheetInstanceId)")
                     coordinator?.liveOrderFlowService.unfocus(symbol: symbol)
                 }
-            }
-            .onChange(of: nativeActiveQuote) { _, newQuote in
-                guard let q = newQuote, !isReplayMode, activeChartEngine == .nativeLevels else { return }
-                session.ingestLiveQuote(q)
             }
         }
         .interactiveDismissDisabled(true)
@@ -695,15 +1031,15 @@ public struct FullScreenChartSheet: View {
             StrategyEvidenceSheetView(
                 evidence: evidence,
                 precision: prec,
-                palette: palette,
                 use24HourTime: use24HourTime,
                 useUTCTimeZone: useUTCTimeZone,
                 onDismiss: { inspectedStrategyEvidence = nil }
             )
+            .environment(\.designTheme, theme)
             .presentationDetents([.fraction(0.42), .medium, .large])
             .presentationBackgroundInteraction(.enabled(upThrough: .fraction(0.42)))
             .presentationDragIndicator(.visible)
-            .presentationCornerRadius(20)
+            .presentationCornerRadius(DesignTokens.Radius.sheet)
         }
     }
 
@@ -712,15 +1048,16 @@ public struct FullScreenChartSheet: View {
               marketClass == .crypto,
               coordinator?.settings.payload.isOrderFlowEnabled == true
         else { return }
+        // Pass raw un-offset exchange levels to LiveOrderFlowService so wall distances match exchange order books.
         let focusDir: TradeDirection = sourceSignal?.direction
-            ?? effectiveLevels.map { $0.tp1 >= $0.entryMid ? .long : .short }
+            ?? levels.map { $0.tp1 >= $0.entryMid ? .long : .short }
             ?? .neutral
         coordinator?.liveOrderFlowService.focus(
             symbol: symbol,
             assetClass: marketClass,
             direction: focusDir,
-            entryPrice: effectiveLevels?.entryMid,
-            takeProfit1: effectiveLevels?.tp1
+            entryPrice: levels?.entryMid,
+            takeProfit1: levels?.tp1
         )
     }
 
@@ -736,23 +1073,23 @@ public struct FullScreenChartSheet: View {
             !["entry", "sl", "t1", "t2"].contains(notice.id)
         }
 
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
+        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+            HStack(spacing: DesignTokens.Spacing.xs) {
                 if let sig = sourceSignal {
                     let isLong = sig.direction == .long
-                    let dirColor = isLong ? palette.longEmerald : palette.shortCrimson
+                    let dirColor = isLong ? theme.positive : theme.negative
                     HStack(spacing: 3) {
                         Image(systemName: isLong ? "arrow.up.right" : "arrow.down.right")
-                            .font(.system(size: 9, weight: .bold))
+                            .font(.caption2.weight(.bold))
                         Text(isLong ? "BUY" : "SELL")
-                            .font(.system(size: 10, weight: .bold))
-                        Text("· \(Int(sig.confidencePercent.rounded()))%")
-                            .font(.system(size: 10, weight: .bold).monospacedDigit())
+                            .font(.caption2.weight(.bold))
+                        Text("· \(WinRateBadgeView.rawScoreLabel(sig.confidencePercent))")
+                            .font(DesignTokens.Typography.compactValue.weight(.bold))
                     }
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
                     .foregroundStyle(dirColor)
-                    .padding(.horizontal, 7)
+                    .padding(.horizontal, DesignTokens.Spacing.xs)
                     .padding(.vertical, 3)
                     .background(dirColor.opacity(0.14), in: Capsule())
                 }
@@ -760,13 +1097,13 @@ public struct FullScreenChartSheet: View {
                     ChartSheetLiveQuoteInlineLeaf(
                         symbol: symbol,
                         precision: prec,
-                        livePriceService: liveService,
-                        palette: palette
+                        priceOffset: appliedNativeBrokerOffset,
+                        livePriceService: liveService
                     )
                 }
-                Spacer(minLength: 4)
+                Spacer(minLength: DesignTokens.Spacing.xxs)
                 Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
+                    withAnimation(reduceMotion ? nil : DesignTokens.Motion.quick) {
                         showRiskStrip.toggle()
                     }
                 } label: {
@@ -775,35 +1112,42 @@ public struct FullScreenChartSheet: View {
                             .font(.caption2.weight(.semibold))
                             .lineLimit(1)
                         Image(systemName: showRiskStrip ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 9, weight: .bold))
+                            .font(.caption2.weight(.bold))
                     }
                     .fixedSize(horizontal: true, vertical: false)
-                    .foregroundStyle(palette.secondaryInk)
+                    .foregroundStyle(theme.textSecondary)
+                    .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(showRiskStrip ? "Collapse signal and levels strip" : "Expand signal and levels strip")
             }
 
             if showRiskStrip {
-                HStack(spacing: 10) {
-                    levelPill("Entry", prec.format(lv.entryMid), sub: "R:R 1:\(String(format: "%.1f", lv.riskRewardRatio))", palette.champagneGold)
+                if hasConfiguredBrokerOffset {
+                    brokerOffsetNoticeBadge(precision: prec)
+                }
+
+                HStack(spacing: DesignTokens.Spacing.xs) {
+                    levelPill("Entry", prec.format(lv.entryMid), sub: "R:R 1:\(String(format: "%.1f", lv.riskRewardRatio))", theme.accent)
                     levelPill(
                         "Stop loss",
                         prec.format(lv.stopLoss),
                         sub: "-\(String(format: "%.2f", lv.riskPercent))%",
-                        palette.shortCrimson
+                        theme.negative
                     )
                     levelPill(
                         "Target 1",
                         prec.format(lv.tp1),
                         sub: "+\(String(format: "%.2f", lv.reward1Percent))%",
-                        palette.longEmerald
+                        theme.positive
                     )
                     if lv.isTP2Enabled {
                         levelPill(
                             "Target 2",
                             prec.format(lv.tp2),
                             sub: "+\(String(format: "%.2f", lv.reward2Percent))% · 1:\(String(format: "%.1f", lv.tp2RiskRewardRatio))",
-                            palette.longEmerald
+                            theme.positive
                         )
                     }
                 }
@@ -814,28 +1158,59 @@ public struct FullScreenChartSheet: View {
 
                 if !nonCoreOffScale.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
+                        HStack(spacing: DesignTokens.Spacing.xs) {
                             ForEach(nonCoreOffScale) { notice in
                                 Text("\(notice.label) off-scale (\(prec.format(notice.price)))")
-                                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                                    .foregroundStyle(palette.trapAmber)
-                                    .padding(.horizontal, 8)
+                                    .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                                    .foregroundStyle(theme.warning)
+                                    .padding(.horizontal, DesignTokens.Spacing.xs)
                                     .padding(.vertical, 3)
-                                    .background(palette.trapAmber.opacity(0.14), in: Capsule())
+                                    .background(theme.warning.opacity(0.14), in: Capsule())
                             }
                         }
                     }
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(palette.surface)
+        .padding(.horizontal, DesignTokens.Spacing.md)
+        .padding(.vertical, DesignTokens.Spacing.xxs)
+        .background(theme.surface)
+    }
+
+    @ViewBuilder
+    private func brokerOffsetNoticeBadge(precision prec: ChartPricePrecision) -> some View {
+        let sign = configuredBrokerOffset >= 0 ? "+" : "-"
+        let mag = prec.format(abs(configuredBrokerOffset))
+        if activeChartEngine == .nativeLevels {
+            HStack(spacing: DesignTokens.Spacing.xxs) {
+                Image(systemName: "arrow.up.and.down.circle.fill")
+                    .font(.caption2.weight(.semibold))
+                Text("Broker Offset \(sign)\(mag)")
+                    .font(DesignTokens.Typography.compactValue.weight(.semibold))
+            }
+            .foregroundStyle(theme.accent)
+            .padding(.horizontal, DesignTokens.Spacing.xs)
+            .padding(.vertical, 3)
+            .background(theme.accentSubtle, in: Capsule())
+            .accessibilityLabel("Broker price offset active: \(sign)\(mag)")
+        } else {
+            HStack(spacing: DesignTokens.Spacing.xxs) {
+                Image(systemName: "info.circle.fill")
+                    .font(.caption2.weight(.semibold))
+                Text("Broker Offset (Native Levels only)")
+                    .font(.caption2.weight(.semibold))
+            }
+            .foregroundStyle(theme.warning)
+            .padding(.horizontal, DesignTokens.Spacing.xs)
+            .padding(.vertical, 3)
+            .background(theme.warning.opacity(0.14), in: Capsule())
+            .accessibilityLabel("Broker price offset applies to Native Levels mode only; TradingView shows native exchange feed")
+        }
     }
 
     private func strategyChipsRow(chips: [StrategyChipItem]) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
+            HStack(spacing: DesignTokens.Spacing.xs) {
                 let isAllSelected = (selectedStrategyChipID == nil)
                 Button {
                     selectedStrategyChipID = nil
@@ -843,30 +1218,21 @@ public struct FullScreenChartSheet: View {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 } label: {
                     Text("All")
-                        .font(.system(size: 10.5, weight: .bold))
+                        .font(.caption2.weight(.bold))
                         .lineLimit(1)
-                        .foregroundStyle(isAllSelected ? palette.onAccentInk : palette.secondaryInk)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4.5)
-                        .background(isAllSelected ? palette.champagneGold : palette.elevatedSurface, in: Capsule())
-                        .overlay(
-                            Capsule().strokeBorder(
-                                isAllSelected ? palette.champagneGold : palette.border,
-                                lineWidth: 0.75
-                            )
+                        .foregroundStyle(isAllSelected ? theme.onAccent : theme.textSecondary)
+                        .compactPillChrome(
+                            fill: isAllSelected ? theme.accent : theme.surfaceElevated,
+                            horizontalPadding: DesignTokens.Spacing.sm
                         )
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(isAllSelected ? .isSelected : [])
 
                 ForEach(chips) { chip in
                     let isSelected = (selectedStrategyChipID == chip.id)
-                    let chipAccent: Color = {
-                        switch chip.direction {
-                        case .long: return palette.longEmerald
-                        case .short: return palette.shortCrimson
-                        case .neutral: return palette.champagneGold
-                        }
-                    }()
+                    let chipAccent = theme.color(for: chip.direction)
+                    let selectedInk = (chip.direction == .neutral) ? theme.onAccent : theme.onStatusFill
                     Button {
                         if isSelected {
                             selectedStrategyChipID = nil
@@ -880,30 +1246,26 @@ public struct FullScreenChartSheet: View {
                         }
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: DesignTokens.Spacing.xxs) {
                             Circle()
-                                .fill(isSelected ? palette.onAccentInk : chipAccent)
+                                .fill(isSelected ? selectedInk : chipAccent)
                                 .frame(width: 5, height: 5)
                             Text(chip.shortTitle)
-                                .font(.system(size: 10.5, weight: .semibold))
+                                .font(.caption2.weight(.semibold))
                                 .lineLimit(1)
                         }
                         .fixedSize(horizontal: true, vertical: false)
-                        .foregroundStyle(isSelected ? palette.onAccentInk : palette.primaryInk)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4.5)
-                        .background(isSelected ? chipAccent : palette.elevatedSurface, in: Capsule())
-                        .overlay(
-                            Capsule().strokeBorder(
-                                isSelected ? chipAccent : palette.border,
-                                lineWidth: 0.75
-                            )
+                        .foregroundStyle(isSelected ? selectedInk : theme.textPrimary)
+                        .compactPillChrome(
+                            fill: isSelected ? chipAccent : theme.surfaceElevated,
+                            horizontalPadding: DesignTokens.Spacing.sm
                         )
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Highlight \(chip.fullTitle) on chart")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
-            .padding(.vertical, 1)
         }
     }
 
@@ -918,87 +1280,93 @@ public struct FullScreenChartSheet: View {
 
         let exitTimeStr: String = {
             guard let ts = trade.exitEpochSeconds else { return "" }
-            let use24 = coordinator?.settings.payload.use24HourTime ?? true
-            let useUTC = coordinator?.settings.payload.useUTCTimeZone ?? true
-            return " at \(TimeDisplayFormatter.formatDateTime(epochSeconds: ts, use24Hour: use24, useUTC: useUTC))"
+            return " at \(TimeDisplayFormatter.formatDateTime(epochSeconds: ts, use24Hour: use24HourTime, useUTC: useUTCTimeZone))"
         }()
 
         switch trade.status {
         case .tp2Win:
-            accent = palette.longEmerald; icon = "checkmark.seal.fill"
+            accent = theme.positive; icon = "checkmark.seal.fill"
             headline = "Target 2 WIN \(rStr)\(exitTimeStr)"
         case .tp1Win:
-            accent = palette.longEmerald; icon = "checkmark.circle.fill"
+            accent = theme.positive; icon = "checkmark.circle.fill"
             headline = "Target 1 WIN \(rStr)\(exitTimeStr)"
         case .slLoss:
-            accent = palette.shortCrimson; icon = "xmark.octagon.fill"
+            accent = theme.negative; icon = "xmark.octagon.fill"
             headline = "Stop loss HIT \(rStr)\(exitTimeStr)"
         case .expired:
-            accent = palette.secondaryInk; icon = "clock.badge.xmark"
+            accent = theme.textSecondary; icon = "clock.badge.xmark"
             headline = "EXPIRED (No level hit within window)"
         case .notFilled:
-            accent = palette.secondaryInk; icon = "tray.and.arrow.down"
+            accent = theme.textSecondary; icon = "tray.and.arrow.down"
             headline = "NOT FILLED (Entry zone untouched)"
         case .invalidated:
-            accent = palette.trapAmber; icon = "exclamationmark.triangle"
+            accent = theme.warning; icon = "exclamationmark.triangle"
             headline = "INVALIDATED BEFORE FILL"
         case .pending:
-            accent = palette.secondaryInk; icon = "clock"
+            accent = theme.textSecondary; icon = "clock"
             headline = "PENDING FILL · \(trade.direction.rawValue.uppercased())"
         case .open:
-            accent = palette.champagneGold; icon = "hourglass"
+            accent = theme.accent; icon = "hourglass"
             headline = "OPEN (FILLED) · \(trade.direction.rawValue.uppercased())"
         }
 
         let missingExitNote = (trade.exitEpochSeconds != nil && !trade.status.isActive && build?.hasExitBar == false)
 
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                Image(systemName: icon).foregroundStyle(accent)
+        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                Image(systemName: icon)
+                    .foregroundStyle(accent)
+                    .accessibilityHidden(true)
                 Text(headline)
-                    .font(.caption.weight(.bold).monospacedDigit())
-                    .foregroundStyle(palette.primaryInk)
-                Spacer()
-                Text("\(Int(trade.confidencePercent.rounded())) Score")
-                    .font(.caption2.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(palette.secondaryInk)
+                    .font(DesignTokens.Typography.secondary.weight(.bold).monospacedDigit())
+                    .foregroundStyle(theme.textPrimary)
+                Spacer(minLength: DesignTokens.Spacing.xxs)
+                Text(WinRateBadgeView.rawScoreLabel(trade.confidencePercent))
+                    .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                    .foregroundStyle(theme.textSecondary)
             }
             if missingExitNote {
                 Text("Historical exit bar predates the loaded bar window; showing cached entry snapshot.")
                     .font(.caption2)
-                    .foregroundStyle(palette.trapAmber)
+                    .foregroundStyle(theme.warning)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
+        .padding(.horizontal, DesignTokens.Spacing.md)
+        .padding(.vertical, DesignTokens.Spacing.xs)
         .background(accent.opacity(0.14))
     }
 
     private var chartControlsBar: some View {
-        HStack(spacing: 6) {
-            // Timeframe pills (15m | 30m | 1H | 4H | 1D)
-            HStack(spacing: 4) {
-                ForEach(Timeframe.allCases, id: \.self) { tf in
-                    let isSelected = (session.timeframe == tf)
-                    Button {
-                        guard session.timeframe != tf else { return }
-                        session.timeframe = tf
-                        if activeChartEngine == .nativeLevels {
-                            scheduleReloadChartData()
+        HStack(spacing: DesignTokens.Spacing.xxs) {
+            // Timeframe pills (15m | 30m | 1H | 4H | 1D) with 44pt invisible hit height
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: DesignTokens.Spacing.xxs) {
+                    ForEach(Timeframe.allCases, id: \.self) { tf in
+                        let isSelected = (session.timeframe == tf)
+                        Button {
+                            guard session.timeframe != tf else { return }
+                            olderPageTask?.cancel()
+                            olderPageTask = nil
+                            olderPageGeneration &+= 1
+                            session.timeframe = tf
+                            if activeChartEngine == .nativeLevels {
+                                scheduleReloadChartData()
+                            }
+                        } label: {
+                            Text(tf.displayLabel)
+                                .font(DesignTokens.Typography.compactValue.weight(.bold))
+                                .foregroundStyle(isSelected ? theme.onAccent : theme.textSecondary)
+                                .compactPillChrome(
+                                    fill: isSelected ? theme.accent : theme.surfaceElevated,
+                                    horizontalPadding: DesignTokens.Spacing.xs
+                                )
                         }
-                    } label: {
-                        Text(tf.displayLabel)
-                            .font(.caption2.weight(.bold).monospacedDigit())
-                            .foregroundStyle(isSelected ? palette.onAccentInk : palette.secondaryInk)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 5)
-                            .background(isSelected ? palette.champagneGold : palette.elevatedSurface, in: Capsule())
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(tf.displayLabel) timeframe")
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
-                    .buttonStyle(.plain)
                 }
             }
-
-            Spacer(minLength: 2)
 
             // Overlay Layers Toggle & Reset (Native Levels Canvas only)
             if activeChartEngine == .nativeLevels {
@@ -1011,11 +1379,8 @@ public struct FullScreenChartSheet: View {
                 } label: {
                     Image(systemName: "square.3.layers.3d")
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(activeLayers == .all ? palette.primaryInk : palette.champagneGold)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(palette.elevatedSurface, in: Capsule())
-                        .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.75))
+                        .foregroundStyle(activeLayers == .all ? theme.textPrimary : theme.accent)
+                        .compactPillChrome(fill: theme.surfaceElevated, horizontalPadding: DesignTokens.Spacing.xs)
                 }
                 .accessibilityLabel("Chart Overlay Layers")
 
@@ -1024,13 +1389,11 @@ public struct FullScreenChartSheet: View {
                 } label: {
                     Text("Reset")
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(palette.primaryInk)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(palette.elevatedSurface, in: Capsule())
-                        .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.75))
+                        .foregroundStyle(theme.textPrimary)
+                        .compactPillChrome(fill: theme.surfaceElevated, horizontalPadding: DesignTokens.Spacing.xs)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Reset chart zoom and pan")
             }
         }
     }
@@ -1050,7 +1413,10 @@ public struct FullScreenChartSheet: View {
 
     private func scheduleReloadChartData() {
         loadTask?.cancel()
+        olderPageTask?.cancel()
+        olderPageTask = nil
         loadGeneration &+= 1
+        olderPageGeneration &+= 1
         guard activeChartEngine == .nativeLevels else { return }
         let generation = loadGeneration
         loadTask = Task { @MainActor in
@@ -1095,46 +1461,122 @@ public struct FullScreenChartSheet: View {
         }
     }
 
+    /// Pan-left historical paging up to 5,000 bars (`ChartPagingPolicy.maxLoadedBars`) without shifting visible bars.
+    private func loadOlderPageIfNeeded(visibleFromLogical: Double) {
+        guard activeChartEngine == .nativeLevels,
+              !isReplayMode,
+              let coordinator,
+              let oldestOpen = session.oldestOpenTimeEpochSeconds
+        else { return }
+
+        guard ChartPagingPolicy.shouldRequestOlderPage(
+            visibleFromLogical: visibleFromLogical,
+            currentBarCount: session.closedCandles.count,
+            isLoadingInitial: session.isLoadingInitial,
+            isLoadingOlder: session.isLoadingOlder,
+            hasReachedHistoryEnd: session.hasReachedHistoryEnd
+        ) else { return }
+
+        let targetTF = session.timeframe
+        let reqLoadGen = loadGeneration
+        olderPageGeneration &+= 1
+        let reqOlderGen = olderPageGeneration
+        session.beginOlderPageLoad()
+
+        olderPageTask?.cancel()
+        olderPageTask = Task { @MainActor in
+            do {
+                let res = try await coordinator.fetchChartCandles(
+                    symbol: symbol,
+                    timeframe: targetTF,
+                    limit: 500,
+                    endTimeEpochSeconds: oldestOpen - 1.0
+                )
+                guard !Task.isCancelled,
+                      reqLoadGen == loadGeneration,
+                      reqOlderGen == olderPageGeneration,
+                      session.timeframe == targetTF
+                else {
+                    if reqLoadGen == loadGeneration && reqOlderGen == olderPageGeneration {
+                        session.failOlderPageLoad()
+                    }
+                    return
+                }
+                let serverNow = res.serverDateEpochSeconds ?? Date().timeIntervalSince1970
+                session.finishOlderPageLoad(olderCandles: res.candles, serverNowEpochSeconds: serverNow)
+            } catch {
+                if reqLoadGen == loadGeneration && reqOlderGen == olderPageGeneration {
+                    session.failOlderPageLoad()
+                }
+            }
+        }
+    }
+
     private func levelPill(_ title: String, _ value: String, sub: String?, _ color: Color) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title)
-                .font(.system(size: 10, weight: .semibold))
+                .font(.caption2.weight(.semibold))
                 .foregroundStyle(color)
             Text(value)
-                .font(.caption.weight(.semibold).monospacedDigit())
-                .foregroundStyle(palette.primaryInk)
+                .font(DesignTokens.Typography.secondary.weight(.semibold).monospacedDigit())
+                .foregroundStyle(theme.textPrimary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
             if let sub {
                 Text(sub)
-                    .font(.system(size: 9, weight: .medium).monospacedDigit())
-                    .foregroundStyle(palette.tertiaryInk)
+                    .font(DesignTokens.Typography.compactValue)
+                    .foregroundStyle(theme.textTertiary)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 }
 
-// MARK: - Isolated Live-Quote Leaf Views (Prevents WebSocket Ticks From Churning TradingView WKWebView)
+// MARK: - Isolated Live-Quote Leaves (Prevents 2Hz WebSocket Ticks From Churning Chart Parent or TradingView WebView)
+
+private struct NativeChartLiveQuoteBridgeLeaf: View {
+    let symbol: String
+    let isActive: Bool
+    let livePriceService: LivePriceService
+    let onQuote: (LivePriceQuote) -> Void
+
+    var body: some View {
+        let quote = isActive ? livePriceService.slot(for: symbol).quote : nil
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .onChange(of: quote, initial: true) { _, nextQuote in
+                guard isActive, let q = nextQuote else { return }
+                onQuote(q)
+            }
+    }
+}
 
 private struct ChartSheetLiveQuoteInlineLeaf: View {
     let symbol: String
     let precision: ChartPricePrecision
+    let priceOffset: Double
     let livePriceService: LivePriceService
-    let palette: ConfluencePalette
+
+    @Environment(\.designTheme) private var theme
 
     var body: some View {
-        let quote = livePriceService.latest(for: symbol)
-        HStack(spacing: 5) {
+        let quote = livePriceService.slot(for: symbol).quote
+        HStack(spacing: DesignTokens.Spacing.xxs) {
             if let q = quote {
-                Text(precision.format(q.price))
+                let shifted = q.price + priceOffset
+                let displayPrice = (shifted.isFinite && shifted > 0) ? shifted : q.price
+                Text(precision.format(displayPrice))
                     .font(.subheadline.weight(.bold).monospacedDigit())
-                    .foregroundStyle(palette.primaryInk)
+                    .foregroundStyle(theme.textPrimary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
-            ChartSheetFreshnessBadge(quote: quote, palette: palette)
+            ChartSheetFreshnessBadge(quote: quote)
         }
     }
 }
@@ -1142,38 +1584,65 @@ private struct ChartSheetLiveQuoteInlineLeaf: View {
 private struct ChartSheetLiveQuoteOnlyBar: View {
     let symbol: String
     let precision: ChartPricePrecision
+    let priceOffset: Double
+    let showNativeOnlyBadge: Bool
     let livePriceService: LivePriceService
-    let palette: ConfluencePalette
+
+    @Environment(\.designTheme) private var theme
 
     var body: some View {
-        if let quote = livePriceService.latest(for: symbol) {
-            HStack(spacing: 8) {
-                Text("Live \(precision.format(quote.price))")
-                    .font(.caption.weight(.bold).monospacedDigit())
-                    .foregroundStyle(palette.primaryInk)
+        if let quote = livePriceService.slot(for: symbol).quote {
+            let shifted = quote.price + priceOffset
+            let displayPrice = (shifted.isFinite && shifted > 0) ? shifted : quote.price
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                Text("Live \(precision.format(displayPrice))")
+                    .font(DesignTokens.Typography.secondary.weight(.bold).monospacedDigit())
+                    .foregroundStyle(theme.textPrimary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
-                ChartSheetFreshnessBadge(quote: quote, palette: palette)
-                Spacer(minLength: 4)
+                ChartSheetFreshnessBadge(quote: quote)
+                if abs(priceOffset) > 1e-12 {
+                    let sign = priceOffset >= 0 ? "+" : "-"
+                    Text("Offset \(sign)\(precision.format(abs(priceOffset)))")
+                        .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                        .foregroundStyle(theme.accent)
+                        .lineLimit(1)
+                } else if showNativeOnlyBadge {
+                    Text("Broker Offset (Native Levels only)")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(theme.warning)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: DesignTokens.Spacing.xxs)
                 Text(quote.sourceLabel)
                     .font(.caption2)
-                    .foregroundStyle(palette.tertiaryInk)
+                    .foregroundStyle(theme.textTertiary)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(palette.surface)
+            .padding(.horizontal, DesignTokens.Spacing.md)
+            .padding(.vertical, DesignTokens.Spacing.xs)
+            .background(theme.surface)
         }
     }
 }
 
 private struct ChartSheetFreshnessBadge: View {
     let quote: LivePriceQuote?
-    let palette: ConfluencePalette
+
+    @Environment(\.designTheme) private var theme
 
     var body: some View {
-        let now = Date().timeIntervalSince1970
-        let freshness = quote?.freshness(nowEpochSeconds: now) ?? .offline
+        if let q = quote {
+            TimelineView(.periodic(from: .now, by: 15)) { context in
+                badgeContent(quote: q, nowEpoch: context.date.timeIntervalSince1970)
+            }
+        } else {
+            badgeContent(quote: nil, nowEpoch: Date().timeIntervalSince1970)
+        }
+    }
+
+    private func badgeContent(quote: LivePriceQuote?, nowEpoch: TimeInterval) -> some View {
+        let freshness = quote?.freshness(nowEpochSeconds: nowEpoch) ?? .offline
         let text: String = {
             switch freshness {
             case .live:
@@ -1186,22 +1655,24 @@ private struct ChartSheetFreshnessBadge: View {
         }()
         let color: Color = {
             switch freshness {
-            case .live: return quote?.isStreaming == true ? palette.longEmerald : palette.secondaryInk
-            case .delayed: return palette.trapAmber
-            case .offline: return palette.shortCrimson
+            case .live: return quote?.isStreaming == true ? theme.positive : theme.textSecondary
+            case .delayed: return theme.warning
+            case .offline: return theme.negative
             }
         }()
-        HStack(spacing: 4) {
+        return HStack(spacing: DesignTokens.Spacing.xxs) {
             Circle().fill(color).frame(width: 5.5, height: 5.5)
             Text(text)
-                .font(.system(size: 9.5, weight: .bold))
+                .font(.caption2.weight(.bold))
                 .foregroundStyle(color)
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
         }
         .fixedSize(horizontal: true, vertical: false)
-        .padding(.horizontal, 7)
+        .padding(.horizontal, DesignTokens.Spacing.xs)
         .padding(.vertical, 3)
         .background(color.opacity(0.14), in: Capsule())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Feed status \(text)")
     }
 }

@@ -34,7 +34,6 @@ public enum SettingHelpKey: String, CaseIterable, Sendable, Identifiable {
     case miniCharts
     case signalAudio
     case haptics
-    case arrivalAnimations
 
     // Category 2 — Alerts
     case alertCategories
@@ -50,7 +49,7 @@ public enum SettingHelpKey: String, CaseIterable, Sendable, Identifiable {
     case tradFiLiveFeed
     case cryptoLiveFeed
     case chartEngine
-    case defaultChartView
+    case tradingViewPreferDesktop
     case showTradingViewOption
     case scanOnOpen
     case autoScanSchedule
@@ -66,6 +65,7 @@ public enum SettingHelpKey: String, CaseIterable, Sendable, Identifiable {
     case levelCalculationMode
     case maxStopLossCap
     case strategySelection
+    case isOrderFlowEnabled
     case customCalibrationView
     case aiSecondOpinion
     case aiProviderAndModel
@@ -83,7 +83,7 @@ public enum SettingHelpKey: String, CaseIterable, Sendable, Identifiable {
             return SettingCopy(
                 label: "Show extra controls",
                 subtitle: "Unlock fixed-percentage levels, custom rule filters, optional news keys, and custom stats views.",
-                helpText: "Keep this off for a clean everyday setup. Turn it on to tune advanced options like fixed-percent Stop loss / Target rules, per-concept filters, optional Finnhub key, and custom Calibration filters. The AI provider & model picker is always visible even when this is off."
+                helpText: "Keep this off for a clean everyday setup. Turn it on to tune advanced options like fixed-percent Stop loss / Target rules, individual strategy toggles, optional Finnhub key, and custom Calibration filters. The AI provider & model picker is always visible even when this is off."
             )
 
         // Category 1 — Appearance & Feedback
@@ -91,13 +91,13 @@ public enum SettingHelpKey: String, CaseIterable, Sendable, Identifiable {
             return SettingCopy(
                 label: "Color theme",
                 subtitle: "Match your iPhone or lock Dark or Light look.",
-                helpText: "Switches Confluence between System, Dark Mode, and Light Mode. You can also toggle Dark and Light quickly from the top-left button on the Signals tab."
+                helpText: "Switches Confluence between System, Dark Mode, and Light Mode. You can also toggle Dark and Light quickly from the top-right menu on the Signals tab."
             )
         case .terminalThemePreset:
             return SettingCopy(
                 label: "Color style",
                 subtitle: "Pick an accent and surface palette for cards and charts.",
-                helpText: "Selects your institutional terminal palette across cards, badges, and all chart engines (Champagne Obsidian, Emerald Desk, Midnight Cobalt, or Ivory Institutional)."
+                helpText: "Selects your institutional terminal palette across cards, badges, and all chart engines (Opal Liquid Glass, Prism Aurora, Champagne Obsidian, Emerald Desk, Midnight Cobalt, or Ivory Institutional)."
             )
         case .liquidGlassIntensity:
             return SettingCopy(
@@ -121,13 +121,13 @@ public enum SettingHelpKey: String, CaseIterable, Sendable, Identifiable {
             return SettingCopy(
                 label: "24-hour clock",
                 subtitle: "Show times like 14:30 instead of 2:30 PM.",
-                helpText: "Applies consistently across signal timestamps, calendar events, journal entries, and chart closed-bar labels."
+                helpText: "Applies consistently across signal timestamps, calendar events, journal entries, diagnostic logs, and chart closed-bar labels."
             )
         case .universalTimeDisplay:
             return SettingCopy(
                 label: "Show world market time",
                 subtitle: "Display timestamps in universal market time instead of local phone time.",
-                helpText: "Shows all candle close times and news schedules in Coordinated Universal Time (UTC) so they match exchange servers directly."
+                helpText: "Shows all candle close times, news schedules, inbox grouping, and diagnostic timestamps in Coordinated Universal Time (UTC) so they match exchange servers directly."
             )
         case .cardDensity:
             return SettingCopy(
@@ -152,12 +152,6 @@ public enum SettingHelpKey: String, CaseIterable, Sendable, Identifiable {
                 label: "Touch feedback",
                 subtitle: "Gentle taps when scanning, switching themes, or receiving alerts.",
                 helpText: "Uses iPhone haptic feedback (CoreHaptics) for tactile confirmation on key actions."
-            )
-        case .arrivalAnimations:
-            return SettingCopy(
-                label: "Subtle arrival highlights",
-                subtitle: "Briefly highlight brand-new strong setups when a scan finishes.",
-                helpText: "Plays a restrained one-time shimmer on newly discovered strong setups. Automatically disabled if Reduce Motion is enabled in iOS."
             )
 
         // Category 2 — Alerts
@@ -229,17 +223,17 @@ public enum SettingHelpKey: String, CaseIterable, Sendable, Identifiable {
                 subtitle: "Choose the interactive candlestick engine used for full-screen charts.",
                 helpText: "Uses persistent TradingView Full Web by default (preserving layouts, drawings, and automatic pair sync), plus a zero-dependency Confluence Native Levels Canvas for Trade Replay pins and live Entry/Stop loss/Target overlays."
             )
-        case .defaultChartView:
+        case .tradingViewPreferDesktop:
             return SettingCopy(
-                label: "Default full-screen chart",
-                subtitle: "Pick whether tapping a signal opens the Confluence chart or TradingView.",
-                helpText: "The Confluence chart plots all Entry, Stop loss, Target 1, Target 2, and Trap lines directly on live candles. TradingView opens TradingView's embedded interactive chart."
+                label: "TradingView desktop web layout",
+                subtitle: "Request the full desktop chart toolbar instead of the compact mobile layout.",
+                helpText: "Loads TradingView Full Web with a desktop browser layout so desktop-only drawing tools and multi-pane controls remain accessible. Turn off for the lighter mobile web layout."
             )
         case .showTradingViewOption:
             return SettingCopy(
                 label: "Show TradingView switch on chart",
                 subtitle: "Add a quick switch and Open in TradingView button on the full-screen chart.",
-                helpText: "When enabled, you can toggle between the Confluence chart and TradingView's widget, or jump straight into the TradingView app (with web fallback)."
+                helpText: "When enabled, you can switch between Confluence Native Levels and TradingView Full Web directly on the full-screen chart, or jump into the TradingView app (with web fallback). Turning this off while TradingView Full Web is selected automatically switches to Native Levels."
             )
         case .scanOnOpen:
             return SettingCopy(
@@ -313,7 +307,13 @@ public enum SettingHelpKey: String, CaseIterable, Sendable, Identifiable {
             return SettingCopy(
                 label: "Active trading rule sets",
                 subtitle: "Use all built-in confirmations or pick your own custom mix.",
-                helpText: "Default combines market structure, candlestick action, trend momentum, behavioral traps, and macro catalysts. Custom lets you choose specific concepts and match rules."
+                helpText: "Default combines market structure, candlestick action, trend momentum, behavioral traps, and macro catalysts. Turn on Show extra controls to customize individual strategy toggles."
+            )
+        case .isOrderFlowEnabled:
+            return SettingCopy(
+                label: "Order flow confirmation (Crypto only)",
+                subtitle: "Add live crypto order-book depth, buy/sell flow, and liquidation checks.",
+                helpText: "Evaluates live order-book imbalance, CVD divergence, passive absorption, resting walls, and liquidations from free public crypto feeds. Automatically skipped on Forex, Gold, Indices, and Stocks with zero score penalty."
             )
         case .customCalibrationView:
             return SettingCopy(
@@ -345,7 +345,7 @@ public enum SettingHelpKey: String, CaseIterable, Sendable, Identifiable {
             return SettingCopy(
                 label: "Backup and restore",
                 subtitle: "Save or restore your settings, history, and automatic signal journal.",
-                helpText: "Exports a versioned schema v2 JSON backup (previous v1 backups remain importable). Keychain keys are never included, and all exports pass through SecretRedactor."
+                helpText: "Exports a versioned schema v3 JSON backup (previous v1 and v2 backups remain importable), plus Trade Ledger and Automatic Journal CSV files. Keychain keys are never included, and all exports pass through SecretRedactor."
             )
         case .diagnosticsAndLogs:
             return SettingCopy(
@@ -402,7 +402,7 @@ public enum SettingHelpKey: String, CaseIterable, Sendable, Identifiable {
         var labels: [String] = []
         labels.append(contentsOf: TradFiLiveFeedMode.allCases.map(\.displayLabel))
         labels.append(contentsOf: CryptoLiveFeedMode.allCases.map(\.displayLabel))
-        labels.append(contentsOf: DefaultChartViewMode.allCases.map(\.displayLabel))
+        labels.append(contentsOf: ChartEngineOption.allCases.map(\.displayLabel))
         labels.append(contentsOf: ScanIntervalOption.allCases.map(\.displayLabel))
         labels.append(contentsOf: TradeLevelMode.allCases.map { displayLabel(for: $0) })
         labels.append(contentsOf: CalibrationWinDefinition.allCases.map { displayLabel(for: $0) })
@@ -423,7 +423,7 @@ public struct SettingsSectionHeader: View {
     }
 
     public var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: DesignTokens.Spacing.xxs) {
             Text(title)
             ConfluenceInfoButton(helpKey)
         }

@@ -90,7 +90,6 @@ public struct PersistedSettingsPayload: Codable, Sendable {
     public var preNewsCountdownSoundEnabled: Bool = true
     public var newsReleaseImpactSoundEnabled: Bool = true
     public var hapticsEnabled: Bool = true
-    public var arrivalAnimationsEnabled: Bool = true
     public var alertRules: AlertRulesConfig = AlertRulesConfig()
 
     // Section 3 — Markets, News, Broker Offsets & Data Feeds
@@ -113,7 +112,14 @@ public struct PersistedSettingsPayload: Codable, Sendable {
     // Section 4 — Signal Rules, Risk/TP, Sizing, Correlation & Strategy Selection
     public var htfTimeframe: Timeframe = .h4
     public var entryTimeframe: Timeframe = .h1
-    public var minimumConfidencePercent: Double = 70.0
+    public var minimumConfidencePercent: Double = 70.0 {
+        didSet {
+            let clamped = Self.clampMinimumConfidence(minimumConfidencePercent)
+            if minimumConfidencePercent != clamped {
+                minimumConfidencePercent = clamped
+            }
+        }
+    }
     public var minimumRiskReward: Double = 2.0
     public var maxStopLossPercentCryptoStocks: Double = 3.0
     public var maxStopLossPercentFXMetalsIndices: Double = 1.5
@@ -154,12 +160,16 @@ public struct PersistedSettingsPayload: Codable, Sendable {
     // Section 6 — Live Feeds, Chart Options & Auto-Scan
     public var tradFiLiveFeedMode: TradFiLiveFeedMode = .autoStreamWithBackup
     public var cryptoLiveFeedMode: CryptoLiveFeedMode = .liveStream
-    public var defaultChartViewMode: DefaultChartViewMode = .tradingView
     public var chartEngine: ChartEngineOption = .tradingViewWeb
     public var tradingViewPreferDesktop: Bool = false
     public var showTradingViewOption: Bool = true
     public var scanOnOpenEnabled: Bool = true
     public var autoScanIntervalMinutes: Int = ScanSchedulePolicy.defaultIntervalMinutes
+
+    public static func clampMinimumConfidence(_ value: Double) -> Double {
+        guard value.isFinite else { return 70.0 }
+        return min(100.0, max(70.0, value))
+    }
 
     public init() {}
 
@@ -168,7 +178,7 @@ public struct PersistedSettingsPayload: Codable, Sendable {
         case cardDensity, showMiniCharts, showAdvancedSettings, hasCompletedOnboarding
         case inAppSignalSoundEnabled, pushNotificationSoundEnabled, soundPreset
         case trapAlertSoundEnabled, preNewsCountdownSoundEnabled, newsReleaseImpactSoundEnabled
-        case hapticsEnabled, arrivalAnimationsEnabled, alertRules
+        case hapticsEnabled, alertRules
         case enabledMarkets, watchlistSymbols, tradFiProviderPreference, cryptoPrimaryExchange
         case economicCalendarEnabled, breakingNewsRadarEnabled, calendarPushImpactFilter
         case preNewsLead15m, preNewsLead5m, pauseSignalsDuringPreNewsWindow
@@ -184,7 +194,7 @@ public struct PersistedSettingsPayload: Codable, Sendable {
         case calibrationWinDefinition, calibrationCategoryScope
         case calibrationMinConfidencePercent, calibrationMinRiskReward
         case geminiEnabled, aiProvider, aiModelID, geminiDailyCallLimit, geminiConfirmationThreshold
-        case tradFiLiveFeedMode, cryptoLiveFeedMode, defaultChartViewMode, chartEngine, tradingViewPreferDesktop, showTradingViewOption
+        case tradFiLiveFeedMode, cryptoLiveFeedMode, chartEngine, tradingViewPreferDesktop, showTradingViewOption
         case scanOnOpenEnabled, autoScanIntervalMinutes
     }
 
@@ -251,7 +261,6 @@ public struct PersistedSettingsPayload: Codable, Sendable {
         preNewsCountdownSoundEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .preNewsCountdownSoundEnabled)) ?? d.preNewsCountdownSoundEnabled
         newsReleaseImpactSoundEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .newsReleaseImpactSoundEnabled)) ?? d.newsReleaseImpactSoundEnabled
         hapticsEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .hapticsEnabled)) ?? d.hapticsEnabled
-        arrivalAnimationsEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .arrivalAnimationsEnabled)) ?? d.arrivalAnimationsEnabled
         alertRules = (try? c.decodeIfPresent(AlertRulesConfig.self, forKey: .alertRules)) ?? d.alertRules
 
         enabledMarkets = (try? c.decodeIfPresent(Set<MarketClass>.self, forKey: .enabledMarkets)) ?? d.enabledMarkets
@@ -272,7 +281,8 @@ public struct PersistedSettingsPayload: Codable, Sendable {
 
         htfTimeframe = (try? c.decodeIfPresent(Timeframe.self, forKey: .htfTimeframe)) ?? d.htfTimeframe
         entryTimeframe = (try? c.decodeIfPresent(Timeframe.self, forKey: .entryTimeframe)) ?? d.entryTimeframe
-        minimumConfidencePercent = (try? c.decodeIfPresent(Double.self, forKey: .minimumConfidencePercent)) ?? d.minimumConfidencePercent
+        let decodedMinConfidence = (try? c.decodeIfPresent(Double.self, forKey: .minimumConfidencePercent)) ?? d.minimumConfidencePercent
+        minimumConfidencePercent = Self.clampMinimumConfidence(decodedMinConfidence)
         minimumRiskReward = (try? c.decodeIfPresent(Double.self, forKey: .minimumRiskReward)) ?? d.minimumRiskReward
         maxStopLossPercentCryptoStocks = (try? c.decodeIfPresent(Double.self, forKey: .maxStopLossPercentCryptoStocks)) ?? d.maxStopLossPercentCryptoStocks
         maxStopLossPercentFXMetalsIndices = (try? c.decodeIfPresent(Double.self, forKey: .maxStopLossPercentFXMetalsIndices)) ?? d.maxStopLossPercentFXMetalsIndices
@@ -324,7 +334,6 @@ public struct PersistedSettingsPayload: Codable, Sendable {
 
         tradFiLiveFeedMode = (try? c.decodeIfPresent(TradFiLiveFeedMode.self, forKey: .tradFiLiveFeedMode)) ?? d.tradFiLiveFeedMode
         cryptoLiveFeedMode = (try? c.decodeIfPresent(CryptoLiveFeedMode.self, forKey: .cryptoLiveFeedMode)) ?? d.cryptoLiveFeedMode
-        defaultChartViewMode = (try? c.decodeIfPresent(DefaultChartViewMode.self, forKey: .defaultChartViewMode)) ?? d.defaultChartViewMode
         chartEngine = (try? c.decodeIfPresent(ChartEngineOption.self, forKey: .chartEngine)) ?? d.chartEngine
         tradingViewPreferDesktop = (try? c.decodeIfPresent(Bool.self, forKey: .tradingViewPreferDesktop)) ?? d.tradingViewPreferDesktop
         showTradingViewOption = (try? c.decodeIfPresent(Bool.self, forKey: .showTradingViewOption)) ?? d.showTradingViewOption
@@ -341,6 +350,11 @@ public final class AppSettingsStore {
 
     public var payload: PersistedSettingsPayload {
         didSet {
+            let clamped = PersistedSettingsPayload.clampMinimumConfidence(payload.minimumConfidencePercent)
+            if payload.minimumConfidencePercent != clamped {
+                payload.minimumConfidencePercent = clamped
+                return
+            }
             save()
         }
     }
@@ -352,6 +366,7 @@ public final class AppSettingsStore {
             if let storedEngineRaw = defaults.string(forKey: ChartEngineOption.appStorageKey) {
                 decoded.chartEngine = ChartEngineOption.fromStoredRawValue(storedEngineRaw)
             }
+            decoded.minimumConfidencePercent = PersistedSettingsPayload.clampMinimumConfidence(decoded.minimumConfidencePercent)
             self.payload = decoded
         } else {
             var initial = PersistedSettingsPayload()

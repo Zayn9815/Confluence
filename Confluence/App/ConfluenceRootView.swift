@@ -8,6 +8,7 @@ public struct ConfluenceRootView: View {
     @Environment(\.colorScheme) private var systemScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @State private var selectedTab: Int = 0
 
     public init(coordinator: MarketScannerCoordinator) {
@@ -22,24 +23,14 @@ public struct ConfluenceRootView: View {
         }
     }
 
-    private var palette: ConfluencePalette {
-        ConfluencePalette.resolve(
-            colorScheme: effectiveColorScheme,
-            usePureBlackAMOLED: coordinator.settings.payload.usePureBlackAMOLED,
-            useColorBlindSafe: coordinator.settings.payload.useColorBlindSafePalette,
-            increaseContrast: colorSchemeContrast == .increased,
-            themePreset: coordinator.settings.payload.terminalThemePreset,
-            glassIntensity: coordinator.settings.payload.liquidGlassIntensity
-        )
-    }
-
     private var designTheme: DesignTheme {
         DesignTheme.resolve(
             colorScheme: effectiveColorScheme,
             pureBlackOLED: coordinator.settings.payload.usePureBlackAMOLED,
             colorBlindSafe: coordinator.settings.payload.useColorBlindSafePalette,
             increaseContrast: colorSchemeContrast == .increased,
-            themePreset: coordinator.settings.payload.terminalThemePreset
+            themePreset: coordinator.settings.payload.terminalThemePreset,
+            glassIntensity: coordinator.settings.payload.liquidGlassIntensity
         )
     }
 
@@ -56,8 +47,7 @@ public struct ConfluenceRootView: View {
         TabView(selection: $selectedTab) {
             SignalsTabView(
                 coordinator: coordinator,
-                palette: palette,
-                isTabActive: selectedTab == 0,
+                isTabActive: selectedTab == 0 && scenePhase == .active,
                 onSelectTab: { target in
                     selectTab(target)
                 }
@@ -67,25 +57,25 @@ public struct ConfluenceRootView: View {
             }
             .tag(0)
 
-            StatsCalibrationTabView(coordinator: coordinator, palette: palette)
+            StatsCalibrationTabView(coordinator: coordinator)
                 .tabItem {
                     Label("Journal", systemImage: "book.closed.fill")
                 }
                 .tag(3)
 
-            NewsCalendarTabView(coordinator: coordinator, palette: palette)
+            NewsCalendarTabView(coordinator: coordinator)
                 .tabItem {
                     Label("News", systemImage: "newspaper.fill")
                 }
                 .tag(1)
 
-            MarketsScannerTabView(coordinator: coordinator, palette: palette)
+            MarketsScannerTabView(coordinator: coordinator)
                 .tabItem {
                     Label("Markets", systemImage: "chart.bar.fill")
                 }
                 .tag(2)
 
-            SettingsTabView(coordinator: coordinator, palette: palette)
+            SettingsTabView(coordinator: coordinator)
                 .tabItem {
                     Label("Settings", systemImage: "gearshape.fill")
                 }
@@ -93,15 +83,13 @@ public struct ConfluenceRootView: View {
         }
         .nativeTabBarMinimizeOnScroll()
         .environment(\.designTheme, designTheme)
-        .environment(\.confluencePalette, palette)
         .tint(designTheme.accent)
         .preferredColorScheme(coordinator.settings.payload.appearanceMode.colorScheme)
         .fullScreenCover(isPresented: isOnboardingPresented) {
-            OnboardingFlowView(palette: palette) {
+            OnboardingFlowView {
                 coordinator.settings.payload.hasCompletedOnboarding = true
             }
             .environment(\.designTheme, designTheme)
-            .environment(\.confluencePalette, palette)
         }
         .alert(
             "Scan not started",
@@ -110,14 +98,13 @@ public struct ConfluenceRootView: View {
                 set: { if !$0 { coordinator.scanBlockedMessage = nil } }
             )
         ) {
-            Button("OK", role: .cancel) { coordinator.scanBlockedMessage = nil }
+            Button("Dismiss", role: .cancel) { coordinator.scanBlockedMessage = nil }
         } message: {
             Text(coordinator.scanBlockedMessage ?? "")
         }
         .sheet(isPresented: $coordinator.isNotificationInboxPresented) {
-            NotificationInboxSheet(coordinator: coordinator, palette: palette)
+            NotificationInboxSheet(coordinator: coordinator)
                 .environment(\.designTheme, designTheme)
-                .environment(\.confluencePalette, palette)
         }
         .onChange(of: coordinator.pendingDeepLink, initial: true) { _, link in
             guard let link else { return }
@@ -141,7 +128,6 @@ public struct ConfluenceRootView: View {
             if let banner = coordinator.activeBanner {
                 floatingBannerView(banner)
                     .environment(\.designTheme, designTheme)
-                    .environment(\.confluencePalette, palette)
             }
         } customize: { params in
             params
@@ -169,11 +155,9 @@ public struct ConfluenceRootView: View {
         let accent: Color = {
             switch banner.kind {
             case .strongSignal(let dir):
-                return dir == .long ? designTheme.positive : (dir == .short ? designTheme.negative : designTheme.accent)
+                return designTheme.color(for: dir)
             case .trapAlert:
                 return designTheme.warning
-            case .macroRelease:
-                return designTheme.accent
             }
         }()
 
@@ -183,7 +167,7 @@ public struct ConfluenceRootView: View {
                 coordinator.pendingDeepLink = .signal(fingerprint: fp, category: category, market: nil, symbol: nil)
                 selectedTab = 0
             } else {
-                selectedTab = (banner.kind == .macroRelease) ? 1 : 0
+                selectedTab = 0
             }
             coordinator.activeBanner = nil
         } label: {
@@ -205,6 +189,7 @@ public struct ConfluenceRootView: View {
                 Image(systemName: "chevron.right")
                     .font(DesignTokens.Typography.caption.weight(.semibold))
                     .foregroundStyle(designTheme.textTertiary)
+                    .accessibilityHidden(true)
             }
             .padding(DesignTokens.Spacing.sm)
             .frame(minHeight: DesignTokens.Spacing.minHitTarget)
@@ -216,6 +201,7 @@ public struct ConfluenceRootView: View {
             )
         }
         .buttonStyle(.plain)
+        .accessibilityHint("Opens signal details")
         .safeAreaPadding(.top, DesignTokens.Spacing.xxs)
     }
 }

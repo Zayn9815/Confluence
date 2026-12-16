@@ -1,10 +1,11 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import SignalEngine
 
 private enum LogsAnalysisSection: String, CaseIterable, Identifiable {
-    case systemLogs = "System Logs"
     case tradeForensics = "Trade Forensics"
+    case systemLogs = "System Logs"
 
     var id: String { rawValue }
 }
@@ -13,18 +14,53 @@ private enum SystemLogFilter: String, CaseIterable, Identifiable {
     case all = "All"
     case crashes = "Crashes"
     case errors = "Errors"
+    case warnings = "Warnings"
     case normal = "Normal"
 
     var id: String { rawValue }
 }
 
-/// Streamlined 2-Section Liquid Glass Logs & Trade Forensics Hub:
-/// - Section 1 (`System Logs`): Unified Crash Logs, Error Logs, Normal Logs, Feed Health, and 1-tap System Export.
-/// - Section 2 (`Trade Forensics`): 5-Day / 7-Day / 30-Day / All detailed per-trade analysis (Why Given, Strategies,
-///   Concepts, Psychology, Macro/News, Win/Loss Diagnosis) + 1-tap Antigravity AI Review Bundle JSON export.
+private enum DiagnosticsExportError: Error, LocalizedError, Sendable {
+    case generationFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .generationFailed(let label):
+            return "Could not generate \(label) JSON export."
+        }
+    }
+}
+
+@MainActor
+@Observable
+private final class DiagnosticsExportFeedbackState {
+    var errorMessage: String?
+}
+
+private struct DiagnosticsJSONExportFile: Transferable, Sendable {
+    let label: String
+    let generateURL: @MainActor @Sendable () -> URL?
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(exportedContentType: .json) { item in
+            guard let url = await item.generateURL() else {
+                throw DiagnosticsExportError.generationFailed(item.label)
+            }
+            return SentTransferredFile(url)
+        }
+    }
+}
+
+/// Streamlined 2-Section iOS 27 Logs & Trade Forensics Hub:
+/// - Section 1 (`Trade Forensics`): 5-Day / 7-Day / 30-Day / All detailed per-trade analysis (Why Given, Strategies,
+///   Concepts, Psychology, Macro/News, Win/Loss Diagnosis) + 1-tap AI Review Bundle JSON export.
+/// - Section 2 (`System Logs`): Unified Crash Logs, Errors, Warnings, Normal Logs, Feed Health, and 1-tap System Export.
 public struct DiagnosticsHubView: View {
     @Bindable var coordinator: MarketScannerCoordinator
-    let palette: ConfluencePalette
+
+    @Environment(\.designTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var activeSection: LogsAnalysisSection = .tradeForensics
     @State private var systemFilter: SystemLogFilter = .all
@@ -32,11 +68,12 @@ public struct DiagnosticsHubView: View {
     @State private var expandedTradeIDs: Set<String> = []
     @State private var expandedCrashIDs: Set<String> = []
     @State private var showFeedHealth: Bool = false
+    @State private var showClearLogsConfirmation: Bool = false
     @State private var showResetConfirmation: Bool = false
 
-    @State private var systemExportURL: URL?
-    @State private var forensicsExportURL: URL?
     @State private var copiedFeedback: String?
+    @State private var copiedToastTask: Task<Void, Never>?
+    @State private var exportFeedback = DiagnosticsExportFeedbackState()
     @State private var cachedForensicsRecords: [TradeForensicsDetailRecord] = []
     @State private var cachedForensicsSummary: ForensicsWindowSummary?
 
@@ -48,9 +85,16 @@ public struct DiagnosticsHubView: View {
         Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "7"
     }
 
-    public init(coordinator: MarketScannerCoordinator, palette: ConfluencePalette) {
+    public init(coordinator: MarketScannerCoordinator) {
         self.coordinator = coordinator
-        self.palette = palette
+    }
+
+    private func performAnimated(_ changes: () -> Void) {
+        if reduceMotion {
+            changes()
+        } else {
+            withAnimation(DesignTokens.Motion.standard, changes)
+        }
     }
 
     private func refreshForensicsCache() {
@@ -63,44 +107,137 @@ public struct DiagnosticsHubView: View {
         )
     }
 
+    private func makeForensicsJSONExport() -> DiagnosticsJSONExportFile {
+        let coord = coordinator
+        let window = dateWindow
+        let version = appVersion
+        let build = appBuild
+        let feedback = exportFeedback
+        return DiagnosticsJSONExportFile(label: "Trade Forensics (\(window.rawValue))") { [coord, feedback, window, version, build] in
+            if let url = TradeForensicsExporter.exportTradeForensicsJSONFile(
+                window: window,
+                coordinator: coord,
+                appVersion: version,
+                appBuild: build
+            ) {
+                feedback.errorMessage = nil
+                return url
+            }
+            feedback.errorMessage = "Could not build Trade Forensics JSON file. Check available storage and try again."
+            return nil
+        }
+    }
+
+    private func makeSystemLogsJSONExport() -> DiagnosticsJSONExportFile {
+        let coord = coordinator
+        let version = appVersion
+        let build = appBuild
+        let feedback = exportFeedback
+        return DiagnosticsJSONExportFile(label: "System Logs") { [coord, feedback, version, build] in
+            if let url = TradeForensicsExporter.exportSystemLogsJSONFile(
+                coordinator: coord,
+                appVersion: version,
+                appBuild: build
+            ) {
+                feedback.errorMessage = nil
+                return url
+            }
+            feedback.errorMessage = "Could not build System Logs JSON file. Check available storage and try again."
+            return nil
+        }
+    }
+
+    private func formatPrice(_ price: Double, symbol: String) -> String {
+        ChartPricePrecision.resolve(symbol: symbol, referencePrice: price).format(price)
+    }
+
+    private func formatTimestamp(_ date: Date) -> String {
+        TimeDisplayFormatter.formatDateTime(
+            epochSeconds: date.timeIntervalSince1970,
+            use24Hour: coordinator.settings.payload.use24HourTime,
+            useUTC: coordinator.settings.payload.useUTCTimeZone
+        )
+    }
+
+    private var kpiGridColumns: [GridItem] {
+        if dynamicTypeSize.isAccessibilitySize {
+            return [GridItem(.flexible(), spacing: DesignTokens.Spacing.xs)]
+        }
+        return [
+            GridItem(.flexible(), spacing: DesignTokens.Spacing.xs),
+            GridItem(.flexible(), spacing: DesignTokens.Spacing.xs),
+            GridItem(.flexible(), spacing: DesignTokens.Spacing.xs)
+        ]
+    }
+
     public var body: some View {
-        ZStack {
-            ObsidianSovereignBackdropView(palette: palette)
-
-            ScrollView {
-                VStack(spacing: 14) {
-                    // 2-Section Primary Liquid Glass Switcher
-                    twoSectionSwitcher
-
-                    if activeSection == .tradeForensics {
-                        tradeForensicsSection
-                    } else {
-                        systemLogsSection
+        ScrollView {
+            VStack(spacing: DesignTokens.Spacing.md) {
+                Picker("Diagnostics Section", selection: $activeSection) {
+                    ForEach(LogsAnalysisSection.allCases) { sec in
+                        Text(sec.rawValue).tag(sec)
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.top, 10)
-                .padding(.bottom, 16)
+                .pickerStyle(.segmented)
+
+                if let exportError = exportFeedback.errorMessage {
+                    Label(exportError, systemImage: "exclamationmark.triangle.fill")
+                        .font(DesignTokens.Typography.secondary)
+                        .foregroundStyle(theme.negative)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(DesignTokens.Spacing.md)
+                        .contentCardSurface()
+                }
+
+                if activeSection == .tradeForensics {
+                    tradeForensicsSection
+                } else {
+                    systemLogsSection
+                }
             }
+            .padding(.horizontal, DesignTokens.Spacing.md)
+            .padding(.top, DesignTokens.Spacing.sm)
+            .padding(.bottom, DesignTokens.Spacing.lg)
         }
+        .themedCanvasBackground()
         .navigationTitle("Logs & Analysis")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             refreshForensicsCache()
         }
+        .onDisappear {
+            copiedToastTask?.cancel()
+            copiedToastTask = nil
+        }
         .onChange(of: dateWindow) { _, _ in
-            forensicsExportURL = nil
+            refreshForensicsCache()
+        }
+        .onChange(of: coordinator.journalCoordinator.journalMutationVersion) { _, _ in
             refreshForensicsCache()
         }
         .onChange(of: coordinator.journalCoordinator.allEntries.count) { _, _ in
-            forensicsExportURL = nil
             refreshForensicsCache()
         }
         .onChange(of: coordinator.crashLogStore.entries.count) { _, _ in
             refreshForensicsCache()
         }
-        .onChange(of: coordinator.diagnosticLog.errorOnlyCount) { _, _ in
+        .onChange(of: coordinator.diagnosticLog.entries.count) { _, _ in
             refreshForensicsCache()
+        }
+        .confirmationDialog(
+            "Clear Runtime & Crash Logs?",
+            isPresented: $showClearLogsConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Clear All Logs", role: .destructive) {
+                coordinator.diagnosticLog.clear()
+                coordinator.crashLogStore.clear()
+                exportFeedback.errorMessage = nil
+                refreshForensicsCache()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Removes all stored runtime diagnostic logs and crash reports. Signal history, calibration outcomes, automatic journal entries, and Keychain API keys remain untouched.")
         }
         .alert("Reset Logs, History & Caches?", isPresented: $showResetConfirmation) {
             Button("Cancel", role: .cancel) {}
@@ -109,8 +246,7 @@ public struct DiagnosticsHubView: View {
                 coordinator.diagnosticLog.reload()
                 coordinator.crashLogStore.reload()
                 coordinator.loadPersistedState()
-                systemExportURL = nil
-                forensicsExportURL = nil
+                exportFeedback.errorMessage = nil
                 refreshForensicsCache()
             }
         } message: {
@@ -118,38 +254,7 @@ public struct DiagnosticsHubView: View {
         }
     }
 
-    // MARK: - Top 2-Section Switcher
-
-    private var twoSectionSwitcher: some View {
-        HStack(spacing: 4) {
-            ForEach(LogsAnalysisSection.allCases) { sec in
-                let isSelected = (activeSection == sec)
-                Button {
-                    withAnimation(.snappy(duration: 0.2)) {
-                        activeSection = sec
-                    }
-                } label: {
-                    Text(sec.rawValue)
-                        .font(.subheadline.weight(isSelected ? .bold : .medium))
-                        .foregroundStyle(isSelected ? palette.onAccentInk : palette.primaryInk.opacity(0.82))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .background {
-                            if isSelected {
-                                Capsule()
-                                    .fill(palette.champagneGold)
-                                    .shadow(color: palette.champagneGold.opacity(0.32), radius: 8, y: 3)
-                            }
-                        }
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(4)
-        .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 24, glowIntensity: 0.10)
-    }
-
-    // MARK: - SECTION 2: Trade Forensics (5-Day / 7-Day / 30-Day / All + Antigravity AI Bundle)
+    // MARK: - SECTION 1: Trade Forensics (5-Day / 7-Day / 30-Day / All + AI Bundle)
 
     private var tradeForensicsSection: some View {
         let records = cachedForensicsRecords
@@ -159,62 +264,47 @@ public struct DiagnosticsHubView: View {
             errorCount: coordinator.diagnosticLog.errorOnlyCount
         )
 
-        return VStack(spacing: 13) {
-            // Date Range Filter Bar (5 Days | 7 Days | 30 Days | All)
-            HStack(spacing: 4) {
+        return VStack(spacing: DesignTokens.Spacing.md) {
+            Picker("Date Window", selection: $dateWindow) {
                 ForEach(ForensicsDateWindow.allCases) { win in
-                    let isSelected = (dateWindow == win)
-                    Button {
-                        withAnimation(.snappy(duration: 0.2)) {
-                            dateWindow = win
-                        }
-                    } label: {
-                        Text(win.rawValue)
-                            .font(.caption.weight(isSelected ? .bold : .medium))
-                            .foregroundStyle(isSelected ? palette.primaryInk : palette.secondaryInk)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                            .background {
-                                if isSelected {
-                                    Capsule()
-                                        .fill(palette.isLight ? Color.white.opacity(0.95) : palette.elevatedSurface)
-                                        .shadow(color: Color.black.opacity(palette.isLight ? 0.06 : 0.2), radius: 6, y: 2)
-                                }
-                            }
-                    }
-                    .buttonStyle(.plain)
+                    Text(win.rawValue).tag(win)
                 }
             }
-            .padding(4)
-            .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 20, glowIntensity: 0.08)
+            .pickerStyle(.segmented)
 
-            // Single Prominent Export CTA for Antigravity Review + Quick Copy
-            VStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    if let url = forensicsExportURL {
-                        ShareLink(item: url) {
-                            exportCTAContent(
-                                title: "Share AI Review Bundle (\(dateWindow.rawValue))",
-                                subtitle: "Ready · Tap to send JSON to Antigravity",
-                                icon: "square.and.arrow.up"
-                            )
+            // Single-Tap Export CTA + Quick Copy
+            VStack(spacing: DesignTokens.Spacing.xs) {
+                HStack(spacing: DesignTokens.Spacing.xs) {
+                    ShareLink(
+                        item: makeForensicsJSONExport(),
+                        preview: SharePreview(
+                            "Confluence_Trade_Forensics_\(dateWindow.fileSlug).json",
+                            image: Image(systemName: "doc.text.magnifyingglass")
+                        )
+                    ) {
+                        HStack(spacing: DesignTokens.Spacing.sm) {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(DesignTokens.Typography.heroTitle)
+                                .foregroundStyle(theme.onAccent)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Export AI Review Bundle (\(dateWindow.rawValue))")
+                                    .font(DesignTokens.Typography.sectionTitle)
+                                    .foregroundStyle(theme.onAccent)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                Text("Complete \(dateWindow.rawValue.lowercased()) trade, strategy, concept & news JSON")
+                                    .font(DesignTokens.Typography.caption)
+                                    .foregroundStyle(theme.onAccent.opacity(0.86))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                            }
+                            Spacer(minLength: 0)
                         }
-                    } else {
-                        Button {
-                            forensicsExportURL = TradeForensicsExporter.exportTradeForensicsJSONFile(
-                                window: dateWindow,
-                                coordinator: coordinator,
-                                appVersion: appVersion,
-                                appBuild: appBuild
-                            )
-                        } label: {
-                            exportCTAContent(
-                                title: "Export AI Review Bundle (JSON)",
-                                subtitle: "Complete \(dateWindow.rawValue.lowercased()) trade, strategy, concept & news forensics",
-                                icon: "sparkles.rectangle.stack"
-                            )
-                        }
-                        .buttonStyle(.plain)
+                        .padding(.horizontal, DesignTokens.Spacing.md)
+                        .padding(.vertical, DesignTokens.Spacing.sm)
+                        .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.minHitTarget, alignment: .leading)
+                        .background(theme.accent, in: RoundedRectangle(cornerRadius: theme.innerRadius, style: .continuous))
                     }
 
                     Button {
@@ -227,68 +317,84 @@ public struct DiagnosticsHubView: View {
                         UIPasteboard.general.string = md
                         showCopiedToast("Copied \(dateWindow.rawValue) summary")
                     } label: {
-                        VStack(spacing: 3) {
+                        VStack(spacing: DesignTokens.Spacing.xxs) {
                             Image(systemName: copiedFeedback != nil ? "checkmark.circle.fill" : "doc.on.clipboard")
-                                .font(.system(size: 16, weight: .semibold))
+                                .font(DesignTokens.Typography.sectionTitle)
                             Text("Copy")
-                                .font(.caption2.weight(.semibold))
+                                .font(DesignTokens.Typography.caption.weight(.semibold))
                         }
-                        .foregroundStyle(copiedFeedback != nil ? palette.longEmerald : palette.primaryInk)
-                        .frame(width: 60)
-                        .frame(maxHeight: .infinity)
-                        .padding(.vertical, 10)
-                        .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 16, glowIntensity: 0.08)
+                        .foregroundStyle(copiedFeedback != nil ? theme.positive : theme.textPrimary)
+                        .frame(minWidth: 56, minHeight: DesignTokens.Spacing.minHitTarget)
+                        .padding(.vertical, DesignTokens.Spacing.xs)
+                        .contentCardSurface(cornerRadius: DesignTokens.Radius.inner)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Copy trade forensics summary")
                 }
 
                 if let msg = copiedFeedback {
-                    Text(msg)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(palette.longEmerald)
+                    Label(msg, systemImage: "checkmark.circle.fill")
+                        .font(DesignTokens.Typography.caption.weight(.semibold))
+                        .foregroundStyle(theme.positive)
                 }
             }
 
-            // 4 Minimalist Liquid Glass KPI Tiles
-            HStack(spacing: 8) {
-                kpiTile(value: "\(summary.totalTrades)", label: "Trades", tint: palette.champagneGold)
+            // Win Rate Honesty Card (Sample Size n + Exact Wilson 95% CI)
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                HStack {
+                    Text("Window Win Rate (\(dateWindow.rawValue))")
+                        .font(DesignTokens.Typography.secondary.weight(.semibold))
+                        .foregroundStyle(theme.textSecondary)
+                    Spacer()
+                    Text("\(summary.wins)W / \(summary.losses)L · \(summary.resolvedTrades) resolved")
+                        .font(DesignTokens.Typography.compactValue)
+                        .foregroundStyle(theme.textSecondary)
+                }
+                WinRateBadgeView(wins: summary.wins, totalResolved: summary.resolvedTrades)
+            }
+            .padding(DesignTokens.Spacing.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentCardSurface()
+
+            // Secondary KPI Strip (Trades, Net R, Crashes)
+            LazyVGrid(columns: kpiGridColumns, spacing: DesignTokens.Spacing.xs) {
                 kpiTile(
-                    value: summary.resolvedTrades > 0 ? String(format: "%.1f%%", summary.winRatePercent) : "—",
-                    label: "Win Rate",
-                    tint: palette.longEmerald
+                    value: "\(summary.totalTrades)",
+                    label: "Total Logged",
+                    tint: theme.accent
                 )
                 kpiTile(
                     value: summary.resolvedTrades > 0 ? String(format: "%+.1fR", summary.totalNetR) : "—",
                     label: "Net R",
-                    tint: summary.totalNetR >= 0 ? palette.macroIceBlue : palette.shortCrimson
+                    tint: summary.resolvedTrades == 0 ? theme.textSecondary : (summary.totalNetR >= 0 ? theme.positive : theme.negative)
                 )
                 kpiTile(
                     value: "\(summary.crashCount)",
                     label: "Crashes",
-                    tint: summary.crashCount == 0 ? Color(hex: 0x8B5CF6) : palette.shortCrimson
+                    tint: summary.crashCount == 0 ? theme.neutralAccent : theme.negative
                 )
             }
 
             // Per-Trade Detailed Analysis Cards
             if records.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "chart.line.text.clipboard")
-                        .font(.system(size: 30, weight: .light))
-                        .foregroundStyle(palette.secondaryInk)
+                VStack(spacing: DesignTokens.Spacing.sm) {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.title)
+                        .foregroundStyle(theme.textSecondary)
+                        .accessibilityHidden(true)
                     Text("No Trades in \(dateWindow.rawValue)")
-                        .font(.headline.weight(.bold))
-                        .foregroundStyle(palette.primaryInk)
+                        .font(theme.heroTitleFont)
+                        .foregroundStyle(theme.textPrimary)
                     Text("Run live market scans and let setups play out. Every signal's strategy confirmations, ICT concepts, news context, and win/loss cause will appear here automatically.")
-                        .font(.caption)
-                        .foregroundStyle(palette.secondaryInk)
+                        .font(DesignTokens.Typography.secondary)
+                        .foregroundStyle(theme.textSecondary)
                         .multilineTextAlignment(.center)
                 }
-                .padding(24)
+                .padding(DesignTokens.Spacing.xxl)
                 .frame(maxWidth: .infinity)
-                .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 20, glowIntensity: 0.08)
+                .contentCardSurface()
             } else {
-                LazyVStack(spacing: 11) {
+                LazyVStack(spacing: DesignTokens.Spacing.sm) {
                     ForEach(records) { rec in
                         tradeForensicsCard(rec)
                     }
@@ -297,73 +403,43 @@ public struct DiagnosticsHubView: View {
         }
     }
 
-    private func exportCTAContent(title: String, subtitle: String, icon: String) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: icon)
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(.white)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                Text(subtitle)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.88))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-            }
-            Spacer(minLength: 2)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            LinearGradient(
-                colors: [Color(hex: 0x0369A1), Color(hex: 0x4652DF), Color(hex: 0x7C3AED)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            ),
-            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-        )
-        .shadow(color: Color(hex: 0x4652DF, opacity: 0.28), radius: 12, y: 5)
-    }
-
     private func kpiTile(value: String, label: String, tint: Color) -> some View {
-        VStack(spacing: 3) {
+        VStack(spacing: DesignTokens.Spacing.xxs) {
             Text(value)
-                .font(.system(size: 16, weight: .bold).monospacedDigit())
+                .font(DesignTokens.Typography.heroTitle.monospacedDigit())
                 .foregroundStyle(tint)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
             Text(label)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(palette.secondaryInk)
+                .font(DesignTokens.Typography.caption.weight(.medium))
+                .foregroundStyle(theme.textSecondary)
                 .lineLimit(1)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 10)
-        .padding(.horizontal, 6)
-        .sovereignGlassCard(palette: palette, accent: tint, cornerRadius: 14, glowIntensity: 0.10)
+        .padding(.vertical, DesignTokens.Spacing.sm)
+        .padding(.horizontal, DesignTokens.Spacing.xs)
+        .contentCardSurface(cornerRadius: DesignTokens.Radius.inner)
+        .accessibilityElement(children: .combine)
     }
 
     private func tradeForensicsCard(_ rec: TradeForensicsDetailRecord) -> some View {
         let isExpanded = expandedTradeIDs.contains(rec.id)
         let outcomeColor: Color = {
-            if rec.isWin { return palette.longEmerald }
-            if rec.isLoss { return palette.shortCrimson }
-            if rec.status == JournalTradeStatus.live.rawValue { return palette.macroIceBlue }
-            return palette.secondaryInk
+            if rec.isWin { return theme.positive }
+            if rec.isLoss { return theme.negative }
+            if rec.status == JournalTradeStatus.live.rawValue { return theme.neutralAccent }
+            return theme.textSecondary
         }()
         let netRTag = rec.isResolved || rec.status == JournalTradeStatus.live.rawValue
             ? " (\(String(format: "%+.2fR", rec.netR)))"
             : ""
+        let isLong = rec.direction.uppercased() == "LONG"
+        let directionColor = isLong ? theme.positive : theme.negative
 
-        return VStack(alignment: .leading, spacing: 8) {
-            // Top Row: Symbol · TF · Direction + Score + Expand Chevron
+        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+            // Top Row: Symbol · TF · Direction + Raw Score + Expand Chevron
             Button {
-                withAnimation(.snappy(duration: 0.2)) {
+                performAnimated {
                     if isExpanded {
                         expandedTradeIDs.remove(rec.id)
                     } else {
@@ -371,46 +447,50 @@ public struct DiagnosticsHubView: View {
                     }
                 }
             } label: {
-                HStack(alignment: .center, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
+                HStack(alignment: .center, spacing: DesignTokens.Spacing.xs) {
+                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                        HStack(spacing: DesignTokens.Spacing.xs) {
                             Text("\(rec.symbol) · \(rec.timeframe)")
-                                .font(.subheadline.weight(.bold))
-                                .foregroundStyle(palette.primaryInk)
-                            Text(rec.direction)
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(rec.direction == "LONG" ? palette.longEmerald : palette.shortCrimson)
+                                .font(DesignTokens.Typography.sectionTitle)
+                                .foregroundStyle(theme.textPrimary)
+                            Label(rec.direction, systemImage: isLong ? "arrow.up.right" : "arrow.down.right")
+                                .font(DesignTokens.Typography.caption.weight(.bold))
+                                .foregroundStyle(directionColor)
                         }
-                        HStack(spacing: 6) {
+                        HStack(spacing: DesignTokens.Spacing.xs) {
                             Text("\(rec.outcomeLabel)\(netRTag)")
-                                .font(.caption2.weight(.bold).monospacedDigit())
+                                .font(DesignTokens.Typography.compactValue.weight(.bold))
                                 .foregroundStyle(outcomeColor)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(outcomeColor.opacity(0.16), in: Capsule())
-                                .overlay(Capsule().strokeBorder(outcomeColor.opacity(0.45), lineWidth: 0.75))
+                                .padding(.horizontal, DesignTokens.Spacing.xs)
+                                .padding(.vertical, 2)
+                                .background(outcomeColor.opacity(0.14), in: Capsule())
+                                .overlay(Capsule().strokeBorder(outcomeColor.opacity(0.35), lineWidth: 0.75))
 
                             Text(rec.section)
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(palette.secondaryInk)
+                                .font(DesignTokens.Typography.caption.weight(.medium))
+                                .foregroundStyle(theme.textSecondary)
                         }
                     }
 
                     Spacer()
 
                     VStack(alignment: .trailing, spacing: 2) {
-                        Text("\(Int(rec.scorePercent.rounded()))%")
-                            .font(.subheadline.weight(.bold).monospacedDigit())
-                            .foregroundStyle(palette.champagneGold)
+                        Text(WinRateBadgeView.rawScoreLabel(rec.scorePercent))
+                            .font(DesignTokens.Typography.primaryValue)
+                            .foregroundStyle(theme.accent)
                         Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(palette.tertiaryInk)
+                            .font(DesignTokens.Typography.caption.weight(.bold))
+                            .foregroundStyle(theme.textTertiary)
+                            .accessibilityHidden(true)
                     }
                 }
+                .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityHint(isExpanded ? "Collapses trade forensics details" : "Expands trade forensics details")
 
-            Divider().overlay(palette.hairlineDivider)
+            Divider().overlay(theme.hairline)
 
             // Concise Always-Visible Core Forensics Rows
             forensicsRow(label: "Why Given", value: rec.whyGiven)
@@ -421,8 +501,8 @@ public struct DiagnosticsHubView: View {
 
             // Expanded Complete Forensics (Concepts, News/Macro, Psychology, Execution Levels)
             if isExpanded {
-                VStack(alignment: .leading, spacing: 6) {
-                    Divider().overlay(palette.hairlineDivider)
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                    Divider().overlay(theme.hairline)
 
                     forensicsRow(
                         label: "Structure",
@@ -454,242 +534,235 @@ public struct DiagnosticsHubView: View {
 
                     let mfeText = rec.mfeR.map { String(format: "%+.2fR", $0) } ?? "—"
                     let maeText = rec.maeR.map { String(format: "%+.2fR", $0) } ?? "—"
+                    let entryFormatted = formatPrice(rec.entryPrice, symbol: rec.symbol)
+                    let slFormatted = formatPrice(rec.stopLoss, symbol: rec.symbol)
+                    let tp1Formatted = formatPrice(rec.target1, symbol: rec.symbol)
                     forensicsRow(
                         label: "Execution",
-                        value: "Entry \(formatCompact(rec.entryPrice)) · SL \(formatCompact(rec.stopLoss)) · TP1 \(formatCompact(rec.target1)) · R:R 1:\(String(format: "%.1f", rec.plannedRR)) · MFE \(mfeText) / MAE \(maeText) · \(rec.barsHeld) bars"
+                        value: "Entry \(entryFormatted) · SL \(slFormatted) · TP1 \(tp1Formatted) · R:R 1:\(String(format: "%.1f", rec.plannedRR)) · MFE \(mfeText) / MAE \(maeText) · \(rec.barsHeld) bars"
                     )
 
                     if !rec.rejectionReasons.isEmpty {
                         forensicsRow(label: "Filter Notes", value: rec.rejectionReasons.joined(separator: "; "))
                     }
                 }
-                .padding(.top, 2)
+                .padding(.top, DesignTokens.Spacing.xxs)
             }
         }
-        .padding(14)
-        .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 18, glowIntensity: 0.08)
+        .padding(DesignTokens.Spacing.md)
+        .contentCardSurface()
     }
 
     private func forensicsRow(label: String, value: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
+        HStack(alignment: .top, spacing: DesignTokens.Spacing.xs) {
             Text(label)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(palette.secondaryInk)
-                .frame(width: 78, alignment: .leading)
+                .font(DesignTokens.Typography.caption.weight(.semibold))
+                .foregroundStyle(theme.textSecondary)
+                .frame(width: 80, alignment: .leading)
             Text(value)
-                .font(.caption)
-                .foregroundStyle(palette.primaryInk)
+                .font(DesignTokens.Typography.secondary)
+                .foregroundStyle(theme.textPrimary)
+                .monospacedDigit()
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .accessibilityElement(children: .combine)
     }
 
-    private func formatCompact(_ price: Double) -> String {
-        if abs(price) >= 1_000 { return String(format: "%.1f", price) }
-        if abs(price) >= 10 { return String(format: "%.2f", price) }
-        return String(format: "%.4f", price)
-    }
-
-    // MARK: - SECTION 1: System Logs (Crashes, Errors & Normal Runtime Logs)
+    // MARK: - SECTION 2: System Logs (Crashes, Errors, Warnings & Normal Runtime Logs)
 
     private var systemLogsSection: some View {
         let crashes = coordinator.crashLogStore.entries
         let allLogs = coordinator.diagnosticLog.entries
-        let errorLogs = coordinator.diagnosticLog.errorAndCriticalEntries
+        let errorLogs = coordinator.diagnosticLog.errorOnlyEntries
+        let warningLogs = allLogs.filter { $0.severity == .warn }
         let normalLogs = allLogs.filter { $0.severity == .info }
 
-        return VStack(spacing: 13) {
-            // Filter Pills: All | Crashes | Errors | Normal
-            HStack(spacing: 4) {
-                ForEach(SystemLogFilter.allCases) { f in
-                    let isSelected = (systemFilter == f)
-                    let badgeCount: Int = {
-                        switch f {
-                        case .all: return crashes.count + allLogs.count
-                        case .crashes: return crashes.count
-                        case .errors: return errorLogs.count
-                        case .normal: return normalLogs.count
-                        }
-                    }()
-                    Button {
-                        withAnimation(.snappy(duration: 0.2)) {
-                            systemFilter = f
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Text(f.rawValue)
-                                .font(.caption.weight(isSelected ? .bold : .medium))
-                            if badgeCount > 0 {
-                                Text("\(badgeCount)")
-                                    .font(.system(size: 9, weight: .bold).monospacedDigit())
-                                    .foregroundStyle(f == .crashes || f == .errors ? palette.shortCrimson : palette.secondaryInk)
+        return VStack(spacing: DesignTokens.Spacing.md) {
+            // Filter Pills: All | Crashes | Errors | Warnings | Normal (all >= 44pt hit targets)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: DesignTokens.Spacing.xs) {
+                    ForEach(SystemLogFilter.allCases) { f in
+                        let isSelected = (systemFilter == f)
+                        let badgeCount: Int = {
+                            switch f {
+                            case .all: return crashes.count + allLogs.count
+                            case .crashes: return crashes.count
+                            case .errors: return errorLogs.count
+                            case .warnings: return warningLogs.count
+                            case .normal: return normalLogs.count
                             }
-                        }
-                        .foregroundStyle(isSelected ? palette.primaryInk : palette.secondaryInk)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .background {
-                            if isSelected {
-                                Capsule()
-                                    .fill(palette.isLight ? Color.white.opacity(0.95) : palette.elevatedSurface)
-                                    .shadow(color: Color.black.opacity(palette.isLight ? 0.06 : 0.2), radius: 6, y: 2)
+                        }()
+                        Button {
+                            performAnimated {
+                                systemFilter = f
                             }
+                        } label: {
+                            HStack(spacing: DesignTokens.Spacing.xxs) {
+                                Text(f.rawValue)
+                                    .font(DesignTokens.Typography.secondary.weight(isSelected ? .bold : .medium))
+                                if badgeCount > 0 {
+                                    Text("\(badgeCount)")
+                                        .font(DesignTokens.Typography.compactValue.weight(.bold))
+                                        .foregroundStyle(
+                                            isSelected
+                                                ? theme.onAccent
+                                                : (f == .crashes || f == .errors ? theme.negative : (f == .warnings ? theme.warning : theme.textSecondary))
+                                        )
+                                }
+                            }
+                            .foregroundStyle(isSelected ? theme.onAccent : theme.textPrimary)
+                            .compactPillChrome(
+                                fill: isSelected ? theme.accent : theme.surface,
+                                horizontalPadding: DesignTokens.Spacing.md
+                            )
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(f.rawValue), \(badgeCount) items")
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
-                    .buttonStyle(.plain)
                 }
             }
-            .padding(4)
-            .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 20, glowIntensity: 0.08)
 
-            // Single Clean Export System Logs Action + Copy + Clear
-            HStack(spacing: 8) {
-                if let url = systemExportURL {
-                    ShareLink(item: url) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "square.and.arrow.up")
-                            Text("Share System Logs (JSON)")
-                                .font(.subheadline.weight(.bold))
-                        }
-                        .foregroundStyle(palette.onAccentInk)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .background(palette.champagneGold, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+            // Single-Tap Export System Logs Action + Copy
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                ShareLink(
+                    item: makeSystemLogsJSONExport(),
+                    preview: SharePreview("Confluence_System_Logs.json", image: Image(systemName: "doc.badge.arrow.up"))
+                ) {
+                    HStack(spacing: DesignTokens.Spacing.xs) {
+                        Image(systemName: "square.and.arrow.up")
+                            .accessibilityHidden(true)
+                        Text("Export System Logs (JSON)")
+                            .font(DesignTokens.Typography.sectionTitle)
                     }
-                } else {
-                    Button {
-                        systemExportURL = TradeForensicsExporter.exportSystemLogsJSONFile(
-                            coordinator: coordinator,
-                            appVersion: appVersion,
-                            appBuild: appBuild
-                        )
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "doc.badge.arrow.up")
-                            Text("Export System Logs (JSON)")
-                                .font(.subheadline.weight(.bold))
-                        }
-                        .foregroundStyle(palette.onAccentInk)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .background(palette.champagneGold, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
+                    .foregroundStyle(theme.onAccent)
+                    .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.minHitTarget)
+                    .padding(.horizontal, DesignTokens.Spacing.md)
+                    .background(theme.accent, in: RoundedRectangle(cornerRadius: theme.innerRadius, style: .continuous))
                 }
 
                 Button {
-                    let iso = ISO8601DateFormatter()
                     var parts: [String] = []
                     for c in crashes {
-                        parts.append("[CRASH][\(c.source.rawValue)] \(iso.string(from: c.timestamp)) \(c.crashType): \(c.summary)")
+                        parts.append("[CRASH][\(c.source.rawValue)] \(c.timestamp.ISO8601Format()) \(c.crashType): \(c.summary)")
                     }
                     for e in allLogs.prefix(80) {
-                        parts.append("[\(e.severity.rawValue)][\(e.category.rawValue)] \(iso.string(from: e.timestamp)): \(e.message)")
+                        parts.append("[\(e.severity.rawValue)][\(e.category.rawValue)] \(e.timestamp.ISO8601Format()): \(e.message)")
                     }
                     UIPasteboard.general.string = SecretRedactor.redact(parts.joined(separator: "\n"))
                     showCopiedToast("Copied system logs")
                 } label: {
                     Image(systemName: "doc.on.clipboard")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(palette.primaryInk)
-                        .frame(width: 44, height: 44)
-                        .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 15, glowIntensity: 0.08)
+                        .font(DesignTokens.Typography.sectionTitle)
+                        .foregroundStyle(theme.textPrimary)
+                        .minimumHitTarget()
+                        .contentCardSurface(cornerRadius: DesignTokens.Radius.inner)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Copy system logs")
             }
 
             if let msg = copiedFeedback {
-                Text(msg)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(palette.longEmerald)
+                Label(msg, systemImage: "checkmark.circle.fill")
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                    .foregroundStyle(theme.positive)
             }
 
             // Crash Logs Block (shown in All & Crashes)
             if (systemFilter == .all || systemFilter == .crashes) && !crashes.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
                     Text("Crash & Hang Reports (\(crashes.count))")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(palette.shortCrimson)
-                        .padding(.horizontal, 4)
+                        .font(DesignTokens.Typography.secondary.weight(.bold).monospacedDigit())
+                        .foregroundStyle(theme.negative)
+                        .padding(.horizontal, DesignTokens.Spacing.xxs)
 
-                    ForEach(crashes) { crash in
-                        crashLogCard(crash)
+                    LazyVStack(spacing: DesignTokens.Spacing.xs) {
+                        ForEach(crashes) { crash in
+                            crashLogCard(crash)
+                        }
                     }
                 }
             }
 
-            // Runtime / Error Logs List
+            // Runtime / Error / Warning Logs List
             if systemFilter != .crashes {
                 let displayedLogs: [DiagnosticLogSnapshot] = {
                     switch systemFilter {
                     case .all: return allLogs
                     case .errors: return errorLogs
+                    case .warnings: return warningLogs
                     case .normal: return normalLogs
                     case .crashes: return []
                     }
                 }()
 
                 if displayedLogs.isEmpty && (systemFilter != .all || crashes.isEmpty) {
-                    VStack(spacing: 8) {
+                    VStack(spacing: DesignTokens.Spacing.xs) {
                         Image(systemName: "checkmark.shield")
-                            .font(.system(size: 28, weight: .light))
-                            .foregroundStyle(palette.longEmerald)
-                        Text(systemFilter == .errors ? "Zero Errors Recorded" : "No Logs Yet")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(palette.primaryInk)
+                            .font(.title)
+                            .foregroundStyle(theme.positive)
+                            .accessibilityHidden(true)
+                        Text(emptyLogTitle(for: systemFilter))
+                            .font(DesignTokens.Typography.sectionTitle)
+                            .foregroundStyle(theme.textPrimary)
                         Text("All runtime logs, warnings, feed errors, and crash breadcrumbs are automatically scrubbed of API keys.")
-                            .font(.caption)
-                            .foregroundStyle(palette.secondaryInk)
+                            .font(DesignTokens.Typography.secondary)
+                            .foregroundStyle(theme.textSecondary)
                             .multilineTextAlignment(.center)
                     }
-                    .padding(22)
+                    .padding(DesignTokens.Spacing.xl)
                     .frame(maxWidth: .infinity)
-                    .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 18, glowIntensity: 0.08)
+                    .contentCardSurface()
                 } else if !displayedLogs.isEmpty {
-                    LazyVStack(spacing: 8) {
+                    LazyVStack(spacing: DesignTokens.Spacing.xs) {
                         ForEach(displayedLogs.prefix(120)) { entry in
                             runtimeLogRow(entry)
                         }
                     }
                 }
             } else if crashes.isEmpty {
-                VStack(spacing: 8) {
+                VStack(spacing: DesignTokens.Spacing.xs) {
                     Image(systemName: "checkmark.seal.fill")
-                        .font(.system(size: 28, weight: .light))
-                        .foregroundStyle(palette.longEmerald)
+                        .font(.title)
+                        .foregroundStyle(theme.positive)
+                        .accessibilityHidden(true)
                     Text("Zero Crashes Recorded")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(palette.primaryInk)
+                        .font(DesignTokens.Typography.sectionTitle)
+                        .foregroundStyle(theme.textPrimary)
                     Text("MetricKit hangs, uncaught exceptions, and POSIX crash breadcrumbs appear here automatically.")
-                        .font(.caption)
-                        .foregroundStyle(palette.secondaryInk)
+                        .font(DesignTokens.Typography.secondary)
+                        .foregroundStyle(theme.textSecondary)
                         .multilineTextAlignment(.center)
                 }
-                .padding(22)
+                .padding(DesignTokens.Spacing.xl)
                 .frame(maxWidth: .infinity)
-                .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 18, glowIntensity: 0.08)
+                .contentCardSurface()
             }
 
             // Collapsible Live Feed Health Check
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+                HStack(spacing: DesignTokens.Spacing.xs) {
                     Button {
-                        withAnimation(.snappy(duration: 0.2)) {
+                        performAnimated {
                             showFeedHealth.toggle()
                         }
                     } label: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: DesignTokens.Spacing.xs) {
                             Image(systemName: "stethoscope")
-                                .foregroundStyle(palette.champagneGold)
+                                .foregroundStyle(theme.accent)
+                                .accessibilityHidden(true)
                             Text("Feed Health & Latency")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(palette.primaryInk)
+                                .font(DesignTokens.Typography.sectionTitle)
+                                .foregroundStyle(theme.textPrimary)
                             Spacer()
                             Image(systemName: showFeedHealth ? "chevron.up" : "chevron.down")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(palette.tertiaryInk)
+                                .font(DesignTokens.Typography.caption.weight(.bold))
+                                .foregroundStyle(theme.textTertiary)
+                                .accessibilityHidden(true)
                         }
+                        .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
 
@@ -697,113 +770,127 @@ public struct DiagnosticsHubView: View {
                         showFeedHealth = true
                         Task { await coordinator.runFeedHealthCheck() }
                     } label: {
-                        if coordinator.isCheckingHealth {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Text("Check")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(palette.champagneGold)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(palette.champagneGold.opacity(0.12), in: Capsule())
+                        Group {
+                            if coordinator.isCheckingHealth {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Text("Check")
+                                    .font(DesignTokens.Typography.secondary.weight(.bold))
+                                    .foregroundStyle(theme.accent)
+                            }
                         }
+                        .compactPillChrome(fill: theme.accentSubtle, horizontalPadding: DesignTokens.Spacing.md)
                     }
                     .buttonStyle(.plain)
                     .disabled(coordinator.isCheckingHealth)
+                    .accessibilityLabel("Run live feed health check")
                 }
 
                 if showFeedHealth {
                     if coordinator.feedHealthResults.isEmpty {
                         Text("Tap Check to test all OHLCV, positioning, calendar, and news feeds.")
-                            .font(.caption)
-                            .foregroundStyle(palette.secondaryInk)
+                            .font(DesignTokens.Typography.secondary)
+                            .foregroundStyle(theme.textSecondary)
                     } else {
                         ForEach(coordinator.feedHealthResults) { entry in
-                            HStack(spacing: 8) {
+                            HStack(spacing: DesignTokens.Spacing.xs) {
                                 Image(systemName: entry.healthy ? "checkmark.circle.fill" : "xmark.octagon.fill")
-                                    .foregroundStyle(entry.healthy ? palette.longEmerald : palette.shortCrimson)
-                                VStack(alignment: .leading, spacing: 1) {
+                                    .foregroundStyle(entry.healthy ? theme.positive : theme.negative)
+                                    .accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 2) {
                                     Text(entry.name)
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(palette.primaryInk)
+                                        .font(DesignTokens.Typography.primaryLabel)
+                                        .foregroundStyle(theme.textPrimary)
                                     Text(entry.detail)
-                                        .font(.caption2)
-                                        .foregroundStyle(palette.secondaryInk)
+                                        .font(DesignTokens.Typography.caption)
+                                        .foregroundStyle(theme.textSecondary)
                                 }
                                 Spacer()
                                 if entry.latencyMs > 0 {
                                     Text("\(Int(entry.latencyMs.rounded()))ms")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(palette.tertiaryInk)
+                                        .font(DesignTokens.Typography.compactValue)
+                                        .foregroundStyle(theme.textTertiary)
                                 }
                             }
+                            .accessibilityElement(children: .combine)
                         }
                     }
                 }
             }
-            .padding(14)
-            .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 18, glowIntensity: 0.08)
+            .padding(DesignTokens.Spacing.md)
+            .contentCardSurface()
 
-            // Maintenance Controls
-            HStack(spacing: 10) {
+            // Maintenance Controls (Both Confirmed via Dialog/Alert)
+            HStack(spacing: DesignTokens.Spacing.sm) {
                 Button(role: .destructive) {
-                    coordinator.diagnosticLog.clear()
-                    coordinator.crashLogStore.clear()
-                    systemExportURL = nil
+                    showClearLogsConfirmation = true
                 } label: {
                     Label("Clear Logs", systemImage: "eraser")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .sovereignGlassCard(palette: palette, accent: nil, cornerRadius: 14, glowIntensity: 0.06)
+                        .font(DesignTokens.Typography.primaryLabel)
+                        .foregroundStyle(theme.textPrimary)
+                        .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.minHitTarget)
+                        .contentCardSurface(cornerRadius: DesignTokens.Radius.inner)
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(palette.secondaryInk)
 
                 Button(role: .destructive) {
                     showResetConfirmation = true
                 } label: {
                     Label("Reset All Data", systemImage: "trash")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .sovereignGlassCard(palette: palette, accent: palette.shortCrimson, cornerRadius: 14, glowIntensity: 0.06)
+                        .font(DesignTokens.Typography.primaryLabel)
+                        .foregroundStyle(theme.negative)
+                        .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.minHitTarget)
+                        .background(theme.negative.opacity(0.12), in: RoundedRectangle(cornerRadius: theme.innerRadius, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: theme.innerRadius, style: .continuous)
+                                .strokeBorder(theme.negative.opacity(0.35), lineWidth: 0.75)
+                        )
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(palette.shortCrimson)
             }
+        }
+    }
+
+    private func emptyLogTitle(for filter: SystemLogFilter) -> String {
+        switch filter {
+        case .errors: return "Zero Errors Recorded"
+        case .warnings: return "Zero Warnings Recorded"
+        case .normal: return "No Normal Logs Yet"
+        case .crashes: return "Zero Crashes Recorded"
+        case .all: return "No Logs Yet"
         }
     }
 
     private func crashLogCard(_ crash: CrashLogSnapshot) -> some View {
         let isExpanded = expandedCrashIDs.contains(crash.id)
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack {
+        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+            HStack(spacing: DesignTokens.Spacing.xs) {
                 Text(crash.source.rawValue.uppercased())
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(palette.onDestructiveInk)
-                    .padding(.horizontal, 7)
+                    .font(DesignTokens.Typography.caption.weight(.bold))
+                    .foregroundStyle(theme.onStatusFill)
+                    .padding(.horizontal, DesignTokens.Spacing.xs)
                     .padding(.vertical, 2)
-                    .background(palette.shortCrimson, in: Capsule())
+                    .background(theme.negative, in: Capsule())
                 Text("v\(crash.appVersion) (\(crash.appBuild))")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(palette.secondaryInk)
+                    .font(DesignTokens.Typography.compactValue)
+                    .foregroundStyle(theme.textSecondary)
                 Spacer()
-                Text(crash.timestamp.formatted(date: .abbreviated, time: .shortened))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(palette.tertiaryInk)
+                Text(formatTimestamp(crash.timestamp))
+                    .font(DesignTokens.Typography.compactValue)
+                    .foregroundStyle(theme.textTertiary)
             }
 
             Text(crash.crashType)
-                .font(.subheadline.weight(.bold))
-                .foregroundStyle(palette.primaryInk)
+                .font(DesignTokens.Typography.sectionTitle)
+                .foregroundStyle(theme.textPrimary)
 
             Text(crash.summary)
-                .font(.caption)
-                .foregroundStyle(palette.secondaryInk)
+                .font(DesignTokens.Typography.secondary)
+                .foregroundStyle(theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
+                performAnimated {
                     if isExpanded {
                         expandedCrashIDs.remove(crash.id)
                     } else {
@@ -812,66 +899,73 @@ public struct DiagnosticsHubView: View {
                 }
             } label: {
                 Label(isExpanded ? "Hide Stack Trace" : "Inspect Stack Trace", systemImage: isExpanded ? "chevron.up" : "chevron.down")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(palette.champagneGold)
+                    .font(DesignTokens.Typography.secondary.weight(.semibold))
+                    .foregroundStyle(theme.accent)
+                    .frame(minHeight: DesignTokens.Spacing.minHitTarget, alignment: .leading)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
             if isExpanded {
                 ScrollView(.horizontal, showsIndicators: true) {
                     Text(crash.stackTrace)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(palette.secondaryInk)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(theme.textSecondary)
                         .textSelection(.enabled)
                 }
-                .padding(8)
-                .background(palette.elevatedSurface.opacity(0.8), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .padding(DesignTokens.Spacing.xs)
+                .background(theme.surfaceElevated, in: RoundedRectangle(cornerRadius: theme.controlRadius, style: .continuous))
             }
         }
-        .padding(12)
-        .sovereignGlassCard(palette: palette, accent: palette.shortCrimson, cornerRadius: 16, glowIntensity: 0.10)
+        .padding(DesignTokens.Spacing.md)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentCardSurface()
     }
 
     private func runtimeLogRow(_ entry: DiagnosticLogSnapshot) -> some View {
         let sevColor: Color = {
             switch entry.severity {
-            case .info: return palette.secondaryInk
-            case .warn: return palette.trapAmber
-            case .error: return palette.shortCrimson
+            case .info: return theme.textSecondary
+            case .warn: return theme.warning
+            case .error: return theme.negative
             }
         }()
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
+        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+            HStack(spacing: DesignTokens.Spacing.xs) {
                 Text(entry.severity.rawValue)
-                    .font(.system(size: 10, weight: .bold))
+                    .font(DesignTokens.Typography.caption.weight(.bold))
                     .foregroundStyle(sevColor)
                 Text(entry.category.rawValue)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(palette.macroIceBlue)
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                    .foregroundStyle(theme.neutralAccent)
                 Spacer()
-                Text(entry.timestamp.formatted(date: .abbreviated, time: .standard))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(palette.tertiaryInk)
+                Text(formatTimestamp(entry.timestamp))
+                    .font(DesignTokens.Typography.compactValue)
+                    .foregroundStyle(theme.textTertiary)
             }
             Text(entry.message)
-                .font(.caption)
-                .foregroundStyle(palette.primaryInk)
+                .font(DesignTokens.Typography.secondary)
+                .foregroundStyle(theme.textPrimary)
                 .fixedSize(horizontal: false, vertical: true)
             if let detail = entry.detail, !detail.isEmpty {
                 Text(detail)
-                    .font(.caption2)
-                    .foregroundStyle(palette.secondaryInk)
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(12)
+        .padding(DesignTokens.Spacing.md)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .sovereignGlassCard(palette: palette, accent: entry.severity == .error ? palette.shortCrimson : nil, cornerRadius: 14, glowIntensity: 0.06)
+        .contentCardSurface(cornerRadius: DesignTokens.Radius.inner)
+        .accessibilityElement(children: .combine)
     }
 
     private func showCopiedToast(_ message: String) {
+        copiedToastTask?.cancel()
         copiedFeedback = message
-        Task { @MainActor in
+        copiedToastTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(2.2))
+            guard !Task.isCancelled else { return }
             if copiedFeedback == message {
                 copiedFeedback = nil
             }

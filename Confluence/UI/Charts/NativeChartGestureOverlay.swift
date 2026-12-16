@@ -214,6 +214,19 @@ struct NativeChartGestureOverlay: UIViewRepresentable {
             }
         }
 
+        private func cancelActivePanIfNeeded() {
+            switch activePanTarget {
+            case .plot:
+                activePanTarget = .none
+                parent.onPlotPanEnded(.zero)
+            case .axis:
+                activePanTarget = .none
+                parent.onAxisPanEnded()
+            case .none:
+                break
+            }
+        }
+
         @objc func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
             guard let view = recognizer.view else { return }
             let plotWidth = max(1.0, view.bounds.width - parent.axisWidth)
@@ -221,9 +234,9 @@ struct NativeChartGestureOverlay: UIViewRepresentable {
 
             switch recognizer.state {
             case .began:
+                cancelActivePanIfNeeded()
                 isPinching = true
                 suppressCurrentPanAfterPinch = true
-                activePanTarget = .none
                 parent.onPinchBegan(anchorX)
 
             case .changed:
@@ -247,8 +260,8 @@ struct NativeChartGestureOverlay: UIViewRepresentable {
 
             switch recognizer.state {
             case .began:
+                cancelActivePanIfNeeded()
                 isCrosshairLongPress = true
-                activePanTarget = .none
                 parent.onCrosshairBegan(x)
             case .changed:
                 parent.onCrosshairChanged(x)

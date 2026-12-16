@@ -56,12 +56,52 @@ public enum ChartReplayMarkerShape: String, Sendable, Equatable, Codable {
     case square
 }
 
+/// Semantic classification for Trade Replay chart markers, resolved dynamically from `DesignTheme`
+/// so Light Mode, Dark Mode, OLED, Increase Contrast, and Okabe-Ito Color-Blind Safe palettes
+/// all maintain WCAG 2.1 AA contrast (>= 4.5:1).
+public enum ChartReplayMarkerKind: String, Sendable, Equatable, Codable {
+    case entry
+    case win
+    case loss
+    case invalidated
+    case neutral
+
+    public func color(in theme: DesignTheme) -> Color {
+        switch self {
+        case .entry: return theme.accent
+        case .win: return theme.positive
+        case .loss: return theme.negative
+        case .invalidated: return theme.warning
+        case .neutral: return theme.surfaceElevated
+        }
+    }
+
+    public func inkColor(in theme: DesignTheme) -> Color {
+        switch self {
+        case .entry: return theme.onAccent
+        case .win, .loss, .invalidated: return theme.onStatusFill
+        case .neutral: return theme.textPrimary
+        }
+    }
+
+    public func pointerColor(in theme: DesignTheme) -> Color {
+        switch self {
+        case .neutral: return theme.textSecondary
+        default: return color(in: theme)
+        }
+    }
+
+    public var needsSubtleBorder: Bool {
+        self == .neutral
+    }
+}
+
 public struct ChartReplayMarker: Sendable, Equatable, Identifiable, Codable {
     public let id: String
     public let timeEpochSeconds: TimeInterval
     public let position: ChartReplayMarkerPosition
     public let shape: ChartReplayMarkerShape
-    public let colorHex: UInt32
+    public let kind: ChartReplayMarkerKind
     public let text: String
     public let size: Double
 
@@ -70,7 +110,7 @@ public struct ChartReplayMarker: Sendable, Equatable, Identifiable, Codable {
         timeEpochSeconds: TimeInterval,
         position: ChartReplayMarkerPosition,
         shape: ChartReplayMarkerShape,
-        colorHex: UInt32,
+        kind: ChartReplayMarkerKind,
         text: String,
         size: Double = 1.4
     ) {
@@ -78,9 +118,40 @@ public struct ChartReplayMarker: Sendable, Equatable, Identifiable, Codable {
         self.timeEpochSeconds = timeEpochSeconds
         self.position = position
         self.shape = shape
-        self.colorHex = colorHex
+        self.kind = kind
         self.text = text
         self.size = size
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, timeEpochSeconds, position, shape, kind, text, size
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case colorHex
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        timeEpochSeconds = try c.decode(TimeInterval.self, forKey: .timeEpochSeconds)
+        position = try c.decode(ChartReplayMarkerPosition.self, forKey: .position)
+        shape = try c.decode(ChartReplayMarkerShape.self, forKey: .shape)
+        text = try c.decode(String.self, forKey: .text)
+        size = (try? c.decodeIfPresent(Double.self, forKey: .size)) ?? 1.4
+        if let decodedKind = try? c.decodeIfPresent(ChartReplayMarkerKind.self, forKey: .kind) {
+            kind = decodedKind
+        } else {
+            let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
+            let hex = (try? legacy.decodeIfPresent(UInt32.self, forKey: .colorHex)) ?? 0
+            switch hex {
+            case 0x10B981: kind = .win
+            case 0xEF4444: kind = .loss
+            case 0xF59E0B: kind = .invalidated
+            case 0x9CA7BA: kind = .neutral
+            default: kind = .entry
+            }
+        }
     }
 }
 
@@ -149,7 +220,7 @@ public protocol ConfluenceChartAdapter: View {
     var overlayModel: ChartSignalOverlayModel { get }
     var timeframe: Timeframe { get }
     var pricePrecision: ChartPricePrecision { get }
-    var palette: ConfluencePalette { get }
+    var theme: DesignTheme { get }
     var isDark: Bool { get }
     var resetTrigger: Int { get }
     var onCrosshairChange: (ChartCrosshairReadout?) -> Void { get }

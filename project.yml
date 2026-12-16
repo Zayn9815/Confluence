@@ -10,9 +10,6 @@ options:
 packages:
   SignalEngine:
     path: Packages/SignalEngine
-  Pow:
-    url: https://github.com/EmergeTools/Pow
-    revision: 1b4b1dda28c50b95f0872927ee2226fe8b58950e
   PopupView:
     url: https://github.com/exyte/PopupView
     from: 5.0.9
@@ -38,10 +35,6 @@ targets:
         buildPhase: resources
       - path: Confluence/Resources/Sounds/news_release_ping.caf
         buildPhase: resources
-      - path: Confluence/Resources/Textures/globe_continents_dots.png
-        buildPhase: resources
-      - path: Confluence/Resources/Textures/globe_emissive_glow.png
-        buildPhase: resources
     info:
       path: Confluence/Resources/Info.plist
     settings:
@@ -64,8 +57,6 @@ targets:
     dependencies:
       - package: SignalEngine
         product: SignalEngine
-      - package: Pow
-        product: Pow
       - package: PopupView
         product: PopupView
 

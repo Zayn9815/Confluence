@@ -117,7 +117,6 @@ final class Step2MasterUpgradeTests: XCTestCase {
         XCTAssertFalse(decoded.isOrderFlowEnabled)
         XCTAssertFalse(decoded.tradingViewPreferDesktop)
         XCTAssertEqual(decoded.chartEngine, .tradingViewWeb)
-        XCTAssertEqual(decoded.defaultChartViewMode, .tradingView)
     }
 
     @MainActor

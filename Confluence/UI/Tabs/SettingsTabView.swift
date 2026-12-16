@@ -4,13 +4,11 @@ import SignalEngine
 /// Clean 5-category Drill-Down Settings Hub with a top-level `Show Advanced Settings` toggle (default OFF).
 public struct SettingsTabView: View {
     @Bindable var coordinator: MarketScannerCoordinator
-    let palette: ConfluencePalette
 
     @Environment(\.designTheme) private var theme
 
-    public init(coordinator: MarketScannerCoordinator, palette: ConfluencePalette) {
+    public init(coordinator: MarketScannerCoordinator) {
         self.coordinator = coordinator
-        self.palette = palette
     }
 
     private var appVersion: String {
@@ -18,11 +16,38 @@ public struct SettingsTabView: View {
     }
 
     private var themeSummary: String {
-        let mode = coordinator.settings.payload.appearanceMode.rawValue
-        if coordinator.settings.payload.appearanceMode != .light && coordinator.settings.payload.usePureBlackAMOLED {
-            return "\(mode) (Pure Black) · \(coordinator.settings.payload.cardDensity.rawValue)"
+        let p = coordinator.settings.payload
+        let preset = p.terminalThemePreset.displayName
+        let mode = p.appearanceMode.rawValue
+        if p.appearanceMode != .light && p.usePureBlackAMOLED {
+            return "\(preset) · \(mode) (Pure Black)"
         }
-        return "\(mode) · \(coordinator.settings.payload.cardDensity.rawValue)"
+        return "\(preset) · \(mode) · \(p.cardDensity.rawValue)"
+    }
+
+    private var marketsDataSummary: String {
+        let p = coordinator.settings.payload
+        let marketCount = p.enabledMarkets.count
+        var activeFeeds: [String] = []
+        if p.economicCalendarEnabled { activeFeeds.append("Calendar") }
+        if p.breakingNewsRadarEnabled { activeFeeds.append("News") }
+        if p.positioningFeedsEnabled { activeFeeds.append("Positioning") }
+
+        let customProvider = (p.tradFiProviderPreference != .auto || p.cryptoPrimaryExchange != .auto)
+        let feedsSummary: String
+        if activeFeeds.count == 3 {
+            feedsSummary = customProvider ? "Custom providers · All feeds" : "All feeds active"
+        } else if activeFeeds.isEmpty {
+            feedsSummary = customProvider ? "Custom providers · Price only" : "Price feeds only"
+        } else {
+            let joined = activeFeeds.joined(separator: " + ")
+            feedsSummary = customProvider ? "Custom · \(joined)" : joined
+        }
+        return "\(marketCount) markets · \(feedsSummary)"
+    }
+
+    private var clampedMinimumScore: Int {
+        Int(max(70.0, coordinator.settings.payload.minimumConfidencePercent).rounded())
     }
 
     public var body: some View {
@@ -30,7 +55,7 @@ public struct SettingsTabView: View {
             List {
                 Section {
                     NavigationLink {
-                        AppearanceFeedbackSettingsView(coordinator: coordinator, palette: palette)
+                        AppearanceFeedbackSettingsView(coordinator: coordinator)
                     } label: {
                         settingsRow(
                             icon: "paintbrush.fill",
@@ -42,7 +67,7 @@ public struct SettingsTabView: View {
                     .listRowBackground(theme.surface)
 
                     NavigationLink {
-                        AlertsSettingsView(coordinator: coordinator, palette: palette)
+                        AlertsSettingsView(coordinator: coordinator)
                     } label: {
                         settingsRow(
                             icon: "bell.badge.fill",
@@ -54,32 +79,32 @@ public struct SettingsTabView: View {
                     .listRowBackground(theme.surface)
 
                     NavigationLink {
-                        MarketsFeedsSettingsView(coordinator: coordinator, palette: palette)
+                        MarketsFeedsSettingsView(coordinator: coordinator)
                     } label: {
                         settingsRow(
                             icon: "antenna.radiowaves.left.and.right",
-                            color: theme.textSecondary,
+                            color: theme.neutralAccent,
                             title: "Markets & Data",
-                            subtitle: "\(coordinator.settings.payload.enabledMarkets.count) markets · Automatic feeds"
+                            subtitle: marketsDataSummary
                         )
                     }
                     .listRowBackground(theme.surface)
 
                     NavigationLink {
-                        SignalRulesSettingsView(coordinator: coordinator, palette: palette)
+                        SignalRulesSettingsView(coordinator: coordinator)
                     } label: {
                         let aiBadge = coordinator.settings.payload.geminiEnabled ? coordinator.settings.payload.aiProvider.shortLabel : "Native"
                         settingsRow(
                             icon: "waveform.path.ecg",
                             color: theme.positive,
                             title: "Signal Rules & AI",
-                            subtitle: "Strength ≥\(Int(coordinator.settings.payload.minimumConfidencePercent.rounded())) · 1:\(String(format: "%.1f", coordinator.settings.payload.minimumRiskReward)) · \(aiBadge)"
+                            subtitle: "Score ≥\(clampedMinimumScore) · 1:\(String(format: "%.1f", coordinator.settings.payload.minimumRiskReward)) · \(aiBadge)"
                         )
                     }
                     .listRowBackground(theme.surface)
 
                     NavigationLink {
-                        DataDiagnosticsAboutSettingsView(coordinator: coordinator, palette: palette)
+                        DataDiagnosticsAboutSettingsView(coordinator: coordinator)
                     } label: {
                         settingsRow(
                             icon: "stethoscope",
@@ -98,7 +123,7 @@ public struct SettingsTabView: View {
                         HStack(alignment: .center, spacing: DesignTokens.Spacing.xs) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(SettingHelpKey.showAdvancedSettings.copy.label)
-                                    .font(DesignTokens.Typography.secondary.weight(.semibold))
+                                    .font(DesignTokens.Typography.primaryLabel)
                                     .foregroundStyle(theme.textPrimary)
                                 Text(SettingHelpKey.showAdvancedSettings.copy.subtitle)
                                     .font(DesignTokens.Typography.caption)
@@ -121,8 +146,7 @@ public struct SettingsTabView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     NotificationBellButton(
-                        unreadCount: coordinator.unreadNotificationCount,
-                        palette: palette
+                        unreadCount: coordinator.unreadNotificationCount
                     ) {
                         coordinator.isNotificationInboxPresented = true
                     }
@@ -145,13 +169,13 @@ public struct SettingsTabView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(DesignTokens.Typography.secondary.weight(.semibold))
+                    .font(DesignTokens.Typography.primaryLabel)
                     .foregroundStyle(theme.textPrimary)
                     .lineLimit(1)
                 Text(subtitle)
                     .font(DesignTokens.Typography.compactValue)
                     .foregroundStyle(theme.textSecondary)
-                    .lineLimit(1)
+                    .lineLimit(2)
             }
         }
         .frame(minHeight: DesignTokens.Spacing.minHitTarget)

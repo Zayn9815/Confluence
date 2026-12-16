@@ -49,12 +49,12 @@ public enum TerminalThemePreset: String, Codable, Sendable, CaseIterable, Identi
 
     public var swatchAccentHex: UInt32 {
         switch self {
-        case .opalLiquidGlass: return 0x4652DF
+        case .opalLiquidGlass: return 0x3A45CC
         case .prismAurora: return 0x38BDF8
         case .champagneObsidian: return 0xE6BE68
         case .emeraldDesk: return 0x34D399
         case .midnightCobalt: return 0x60A5FA
-        case .ivoryInstitutional: return 0x7C5410
+        case .ivoryInstitutional: return 0x6F4A0B
         }
     }
 
@@ -93,7 +93,7 @@ public enum LiquidGlassIntensity: String, Codable, Sendable, CaseIterable, Ident
     }
 }
 
-// MARK: - Portable Color Tokens
+// MARK: - Portable Color Tokens & WCAG 2.1 Contrast Math
 
 public struct ConfluenceRGB: Sendable, Equatable, Hashable {
     public let r: Double
@@ -115,6 +115,20 @@ public struct ConfluenceRGB: Sendable, Equatable, Hashable {
         self.a = alpha
     }
 
+    public init?(uiColor: UIColor) {
+        var red: CGFloat = 0
+        var green: CGFloat = 0
+        var blue: CGFloat = 0
+        var alpha: CGFloat = 0
+        guard uiColor.getRed(&red, green: &green, blue: &blue, alpha: &alpha) else {
+            return nil
+        }
+        self.r = max(0.0, min(1.0, Double(red)))
+        self.g = max(0.0, min(1.0, Double(green)))
+        self.b = max(0.0, min(1.0, Double(blue)))
+        self.a = max(0.0, min(1.0, Double(alpha)))
+    }
+
     public var color: Color {
         Color(.sRGB, red: r, green: g, blue: b, opacity: a)
     }
@@ -129,9 +143,46 @@ public struct ConfluenceRGB: Sendable, Equatable, Hashable {
         let bi = Int((max(0, min(1, b)) * 255.0).rounded())
         return String(format: "#%02X%02X%02X", ri, gi, bi)
     }
+
+    /// Returns a copy with an adjusted alpha channel clamped to `[0, 1]`.
+    public func withAlpha(_ alpha: Double) -> ConfluenceRGB {
+        ConfluenceRGB(r: r, g: g, b: b, a: max(0.0, min(1.0, alpha)))
+    }
+
+    /// Alpha-composites this color (`self`) over an opaque `background` color in sRGB.
+    public func composited(over background: ConfluenceRGB) -> ConfluenceRGB {
+        let alpha = max(0.0, min(1.0, a))
+        let inv = 1.0 - alpha
+        return ConfluenceRGB(
+            r: r * alpha + background.r * inv,
+            g: g * alpha + background.g * inv,
+            b: b * alpha + background.b * inv,
+            a: 1.0
+        )
+    }
+
+    /// W3C WCAG 2.1 relative luminance `L` in `[0, 1]` using exact sRGB linearization.
+    public var relativeLuminance: Double {
+        @inline(__always)
+        func linearize(_ channel: Double) -> Double {
+            let c = max(0.0, min(1.0, channel))
+            return c <= 0.04045 ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
+    }
+
+    /// W3C WCAG 2.1 contrast ratio `(L1 + 0.05) / (L2 + 0.05)` in `[1.0, 21.0]`.
+    public func contrastRatio(against background: ConfluenceRGB) -> Double {
+        let fg = (a < 1.0) ? composited(over: background) : self
+        let l1 = fg.relativeLuminance
+        let l2 = background.relativeLuminance
+        let lighter = max(l1, l2)
+        let darker = min(l1, l2)
+        return (lighter + 0.05) / (darker + 0.05)
+    }
 }
 
-public struct ConfluenceBadgeToken: Sendable {
+public struct ConfluenceBadgeToken: Sendable, Equatable {
     public let foreground: Color
     public let background: Color
     public let border: Color
@@ -198,469 +249,6 @@ public struct ConfluenceChartPalette: Sendable, Equatable {
     }
 }
 
-// MARK: - ConfluencePalette
-
-public struct ConfluencePalette: Sendable {
-    public let canvas: Color
-    public let surface: Color
-    public let elevatedSurface: Color
-    public let modalSurface: Color
-    public let border: Color
-    public let hairlineDivider: Color
-    public let cardShadow: Color
-    public let primaryInk: Color
-    public let secondaryInk: Color
-    public let tertiaryInk: Color
-    public let onAccentInk: Color
-    public let onDestructiveInk: Color
-
-    // Institutional signal accents (switches to Okabe-Ito Blue/Vermilion when Color-Blind Safe is ON)
-    public let longEmerald: Color
-    public let shortCrimson: Color
-    public let champagneGold: Color
-    public let trapAmber: Color
-    /// Neutral muted slate (remapped from legacy electric cyan for calm dark/light hierarchy).
-    public let macroIceBlue: Color
-
-    // Liquid Glass tokens
-    public let glassTint: Color
-    public let glassBorder: Color
-    public let glassOpaqueFallback: Color
-    public let glassIntensity: LiquidGlassIntensity
-
-    // Semantic Badge tokens
-    public let bullBadge: ConfluenceBadgeToken
-    public let bearBadge: ConfluenceBadgeToken
-    public let neutralBadge: ConfluenceBadgeToken
-    public let accentBadge: ConfluenceBadgeToken
-    public let trapBadge: ConfluenceBadgeToken
-
-    // Unified Chart Engine Palette
-    public let chart: ConfluenceChartPalette
-
-    // Metadata
-    public let themePreset: TerminalThemePreset
-    public let isLight: Bool
-    public let isPureBlackAMOLED: Bool
-
-    public init(
-        canvas: Color,
-        surface: Color,
-        elevatedSurface: Color,
-        modalSurface: Color? = nil,
-        border: Color,
-        hairlineDivider: Color? = nil,
-        cardShadow: Color = .clear,
-        primaryInk: Color,
-        secondaryInk: Color,
-        tertiaryInk: Color,
-        onAccentInk: Color = Color(hex: 0x090D16),
-        onDestructiveInk: Color = .white,
-        longEmerald: Color = Color(hex: 0x10B981),
-        shortCrimson: Color = Color(hex: 0xEF4444),
-        champagneGold: Color = Color(hex: 0xDEB853),
-        trapAmber: Color = Color(hex: 0xF59E0B),
-        macroIceBlue: Color = Color(hex: 0x94A3B8),
-        glassTint: Color = Color.white.opacity(0.06),
-        glassBorder: Color = Color.white.opacity(0.14),
-        glassOpaqueFallback: Color? = nil,
-        glassIntensity: LiquidGlassIntensity = .standard,
-        bullBadge: ConfluenceBadgeToken? = nil,
-        bearBadge: ConfluenceBadgeToken? = nil,
-        neutralBadge: ConfluenceBadgeToken? = nil,
-        accentBadge: ConfluenceBadgeToken? = nil,
-        trapBadge: ConfluenceBadgeToken? = nil,
-        chart: ConfluenceChartPalette? = nil,
-        themePreset: TerminalThemePreset = .champagneObsidian,
-        isLight: Bool = false,
-        isPureBlackAMOLED: Bool = false
-    ) {
-        self.canvas = canvas
-        self.surface = surface
-        self.elevatedSurface = elevatedSurface
-        self.modalSurface = modalSurface ?? surface
-        self.border = border
-        self.hairlineDivider = hairlineDivider ?? border
-        self.cardShadow = cardShadow
-        self.primaryInk = primaryInk
-        self.secondaryInk = secondaryInk
-        self.tertiaryInk = tertiaryInk
-        self.onAccentInk = onAccentInk
-        self.onDestructiveInk = onDestructiveInk
-        self.longEmerald = longEmerald
-        self.shortCrimson = shortCrimson
-        self.champagneGold = champagneGold
-        self.trapAmber = trapAmber
-        self.macroIceBlue = macroIceBlue
-        self.glassTint = glassTint
-        self.glassBorder = glassBorder
-        self.glassOpaqueFallback = glassOpaqueFallback ?? elevatedSurface
-        self.glassIntensity = glassIntensity
-        self.bullBadge = bullBadge ?? ConfluenceBadgeToken(
-            foreground: longEmerald,
-            background: longEmerald.opacity(0.14),
-            border: longEmerald.opacity(0.28)
-        )
-        self.bearBadge = bearBadge ?? ConfluenceBadgeToken(
-            foreground: shortCrimson,
-            background: shortCrimson.opacity(0.14),
-            border: shortCrimson.opacity(0.28)
-        )
-        self.neutralBadge = neutralBadge ?? ConfluenceBadgeToken(
-            foreground: secondaryInk,
-            background: elevatedSurface,
-            border: border
-        )
-        self.accentBadge = accentBadge ?? ConfluenceBadgeToken(
-            foreground: champagneGold,
-            background: champagneGold.opacity(0.15),
-            border: champagneGold.opacity(0.32)
-        )
-        self.trapBadge = trapBadge ?? ConfluenceBadgeToken(
-            foreground: trapAmber,
-            background: trapAmber.opacity(0.15),
-            border: trapAmber.opacity(0.32)
-        )
-        self.chart = chart ?? ConfluenceChartPalette(
-            background: ConfluenceRGB(hex: isLight ? 0xFFFFFF : (isPureBlackAMOLED ? 0x000000 : 0x0B0D11)),
-            surface: ConfluenceRGB(hex: isLight ? 0xF4F5F7 : (isPureBlackAMOLED ? 0x0E1116 : 0x13161C)),
-            grid: ConfluenceRGB(hex: isLight ? 0xCBD5E1 : 0x334155, alpha: isLight ? 0.55 : 0.35),
-            axisText: ConfluenceRGB(hex: isLight ? 0x475569 : 0x94A3B8),
-            border: ConfluenceRGB(hex: isLight ? 0xCBD5E1 : 0x334155, alpha: 0.5),
-            bullCandle: ConfluenceRGB(hex: isLight ? 0x15803D : 0x10B981),
-            bearCandle: ConfluenceRGB(hex: isLight ? 0xB91C1C : 0xEF4444),
-            entry: ConfluenceRGB(hex: isLight ? 0x85600E : 0xDEB853),
-            stopLoss: ConfluenceRGB(hex: isLight ? 0xB91C1C : 0xEF4444),
-            tp1: ConfluenceRGB(hex: isLight ? 0x15803D : 0x10B981),
-            tp2: ConfluenceRGB(hex: isLight ? 0x047857 : 0x34D399),
-            trap: ConfluenceRGB(hex: isLight ? 0xB45309 : 0xF59E0B),
-            ema20: ConfluenceRGB(hex: isLight ? 0x2563EB : 0x60A5FA),
-            ema50: ConfluenceRGB(hex: isLight ? 0x7C3AED : 0xA78BFA),
-            ema200: ConfluenceRGB(hex: isLight ? 0x475569 : 0x94A3B8),
-            equilibrium: ConfluenceRGB(hex: isLight ? 0x64748B : 0x94A3B8, alpha: 0.7)
-        )
-        self.themePreset = themePreset
-        self.isLight = isLight
-        self.isPureBlackAMOLED = isPureBlackAMOLED
-    }
-
-    public static func resolve(
-        colorScheme: ColorScheme,
-        usePureBlackAMOLED: Bool,
-        useColorBlindSafe: Bool = false,
-        increaseContrast: Bool = false,
-        themePreset: TerminalThemePreset = .champagneObsidian,
-        glassIntensity: LiquidGlassIntensity = .standard
-    ) -> ConfluencePalette {
-        let isLight = (colorScheme == .light)
-        let isOLED = (!isLight && usePureBlackAMOLED)
-
-        // Semantic directional colors (Obsidian Sovereign dark + WCAG 2.1 AA >= 4.5:1 verified)
-        let longHex: UInt32 = useColorBlindSafe
-            ? (isLight ? 0x00669E : 0x56B4E9)
-            : (isLight ? 0x15803D : 0x10E59B)
-        let shortHex: UInt32 = useColorBlindSafe
-            ? (isLight ? 0xB84B00 : 0xFB923C)
-            : (isLight ? 0xB91C1C : 0xF43F5E)
-        // WCAG AA Light Color-Blind trapAmber (#9A6700 >= 4.7:1 on white)
-        let amberHex: UInt32 = useColorBlindSafe
-            ? (isLight ? 0x9A6700 : 0xE69F00)
-            : (isLight ? 0xA14B08 : 0xF5B942)
-
-        // Preset accent color (distinct per theme across Light & Dark, WCAG AA >= 5.1:1 verified)
-        let accentHex: UInt32
-        switch themePreset {
-        case .opalLiquidGlass:
-            accentHex = isLight ? 0x4652DF : 0x818CF8
-        case .prismAurora:
-            accentHex = isLight ? 0x6D28D9 : 0x38BDF8
-        case .champagneObsidian:
-            accentHex = isLight ? 0x85600E : 0xE6BE68
-        case .emeraldDesk:
-            accentHex = isLight ? 0x047857 : 0x34D399
-        case .midnightCobalt:
-            accentHex = isLight ? 0x1D4ED8 : 0x60A5FA
-        case .ivoryInstitutional:
-            accentHex = isLight ? 0x7C5410 : 0xE2B86B
-        }
-
-        let mutedSlateHex: UInt32 = themePreset.isLiquidGlassModern
-            ? (isLight ? 0x0284C7 : 0x38BDF8)
-            : (isLight ? 0x475569 : 0x94A3B8)
-        let longColor = Color(hex: longHex)
-        let shortColor = Color(hex: shortHex)
-        let accentColor = Color(hex: accentHex)
-        let amberColor = Color(hex: amberHex)
-        let mutedSlate = Color(hex: mutedSlateHex)
-
-        // Adaptive ink on filled accent / destructive pills (WCAG 2.1 AA >= 4.5:1 across dark/light & Okabe-Ito)
-        let onAccentInk: Color = isLight ? .white : Color(hex: 0x06080D)
-        let onDestructiveInk: Color = isLight ? .white : Color(hex: 0x06080D)
-
-        // Surface hierarchy by light / OLED / preset (12 unmistakably distinct color worlds)
-        let canvasHex: UInt32
-        let chartCanvasHex: UInt32
-        let surfaceHex: UInt32
-        let chartSurfaceHex: UInt32
-        let elevatedHex: UInt32
-        let modalHex: UInt32
-        let primaryInkHex: UInt32
-        let secondaryInkHex: UInt32
-        let tertiaryInkHex: UInt32
-
-        if isLight {
-            switch themePreset {
-            case .opalLiquidGlass:
-                canvasHex = 0xEBF1FD
-                chartCanvasHex = 0xF4F7FC
-                surfaceHex = 0xF9FBFF
-                elevatedHex = increaseContrast ? 0xCEDBF7 : 0xDCE6FB
-                modalHex = 0xF9FBFF
-                primaryInkHex = 0x0B1226
-                secondaryInkHex = increaseContrast ? 0x1F2940 : 0x3A4766
-                tertiaryInkHex = increaseContrast ? 0x2F3B57 : 0x4E5C7A
-            case .prismAurora:
-                canvasHex = 0xEFEBF9
-                chartCanvasHex = 0xEFEBF9
-                surfaceHex = 0xFAF8FF
-                elevatedHex = increaseContrast ? 0xD4C8F0 : 0xE2DAF5
-                modalHex = 0xFAF8FF
-                primaryInkHex = 0x130D26
-                secondaryInkHex = increaseContrast ? 0x2B2245 : 0x433860
-                tertiaryInkHex = increaseContrast ? 0x3B2F59 : 0x564A75
-            case .champagneObsidian:
-                canvasHex = 0xEFE8DC
-                chartCanvasHex = 0xEFE8DC
-                surfaceHex = 0xFAF6EE
-                elevatedHex = increaseContrast ? 0xD8CCB8 : 0xE4DAC9
-                modalHex = 0xFAF6EE
-                primaryInkHex = 0x1C1710
-                secondaryInkHex = increaseContrast ? 0x352D22 : 0x4E4436
-                tertiaryInkHex = increaseContrast ? 0x473D2E : 0x615544
-            case .emeraldDesk:
-                canvasHex = 0xE5F2EC
-                chartCanvasHex = 0xE5F2EC
-                surfaceHex = 0xF4FAF7
-                elevatedHex = increaseContrast ? 0xC2DFD2 : 0xD4E8DF
-                modalHex = 0xF4FAF7
-                primaryInkHex = 0x091F18
-                secondaryInkHex = increaseContrast ? 0x1E3A30 : 0x2F5246
-                tertiaryInkHex = increaseContrast ? 0x2B4C40 : 0x3E6658
-            case .midnightCobalt:
-                canvasHex = 0xE6EEF8
-                chartCanvasHex = 0xE6EEF8
-                surfaceHex = 0xF5F9FE
-                elevatedHex = increaseContrast ? 0xC3D6EE : 0xD5E3F4
-                modalHex = 0xF5F9FE
-                primaryInkHex = 0x0A162B
-                secondaryInkHex = increaseContrast ? 0x1E3250 : 0x354B6B
-                tertiaryInkHex = increaseContrast ? 0x2F4668 : 0x486082
-            case .ivoryInstitutional:
-                canvasHex = 0xEFE9DC
-                chartCanvasHex = 0xF5F2EB
-                surfaceHex = 0xFBF8F1
-                elevatedHex = increaseContrast ? 0xD9CEBA : 0xE5DCCB
-                modalHex = 0xFBF8F1
-                primaryInkHex = 0x1E1912
-                secondaryInkHex = increaseContrast ? 0x362E23 : 0x4F4537
-                tertiaryInkHex = increaseContrast ? 0x483E30 : 0x625645
-            }
-            chartSurfaceHex = surfaceHex
-        } else if isOLED {
-            canvasHex = 0x000000
-            chartCanvasHex = 0x000000
-            surfaceHex = 0x0E1117
-            chartSurfaceHex = 0x0E1117
-            elevatedHex = 0x181E28
-            modalHex = 0x090C11
-            primaryInkHex = 0xF8FAFC
-            secondaryInkHex = increaseContrast ? 0xCBD5E1 : 0xB4C0D2
-            tertiaryInkHex = increaseContrast ? 0xA8B5C9 : 0x8B98AE
-        } else {
-            switch themePreset {
-            case .opalLiquidGlass:
-                canvasHex = 0x070B18
-                chartCanvasHex = 0x070B18
-                surfaceHex = 0x121A32
-                chartSurfaceHex = 0x121A32
-                elevatedHex = 0x1D284A
-                modalHex = 0x0E1529
-                primaryInkHex = 0xF8FAFC
-                secondaryInkHex = increaseContrast ? 0xD2DCEF : 0xBAC6DC
-                tertiaryInkHex = increaseContrast ? 0xA9B8D4 : 0x8E9DB8
-            case .prismAurora:
-                canvasHex = 0x060812
-                chartCanvasHex = 0x060812
-                surfaceHex = 0x121428
-                chartSurfaceHex = 0x121428
-                elevatedHex = 0x1E2140
-                modalHex = 0x0D0F20
-                primaryInkHex = 0xF8FAFC
-                secondaryInkHex = increaseContrast ? 0xD2DAEF : 0xBAC4DC
-                tertiaryInkHex = increaseContrast ? 0xA8B4D4 : 0x8E9AB8
-            case .champagneObsidian:
-                canvasHex = 0x070605
-                chartCanvasHex = 0x040507
-                surfaceHex = 0x14120F
-                chartSurfaceHex = 0x0B0E14
-                elevatedHex = 0x211D17
-                modalHex = 0x0F0D0B
-                primaryInkHex = 0xFAF7F0
-                secondaryInkHex = increaseContrast ? 0xDDD6C9 : 0xC6BEB0
-                tertiaryInkHex = increaseContrast ? 0xB8B0A0 : 0x9E9587
-            case .emeraldDesk:
-                canvasHex = 0x04100C
-                chartCanvasHex = 0x04100C
-                surfaceHex = 0x0C1F18
-                chartSurfaceHex = 0x0C1F18
-                elevatedHex = 0x143026
-                modalHex = 0x081813
-                primaryInkHex = 0xF0FDF8
-                secondaryInkHex = increaseContrast ? 0xC4DFD5 : 0xA8C8BC
-                tertiaryInkHex = increaseContrast ? 0x98BDCE : 0x7FA697
-            case .midnightCobalt:
-                canvasHex = 0x050C1B
-                chartCanvasHex = 0x050C1B
-                surfaceHex = 0x0E1C36
-                chartSurfaceHex = 0x0E1C36
-                elevatedHex = 0x182C50
-                modalHex = 0x0A152A
-                primaryInkHex = 0xF4F8FF
-                secondaryInkHex = increaseContrast ? 0xCAD9F0 : 0xB3C5E0
-                tertiaryInkHex = increaseContrast ? 0xA2B6D6 : 0x889FC0
-            case .ivoryInstitutional:
-                canvasHex = 0x12100C
-                chartCanvasHex = 0x12100C
-                surfaceHex = 0x1E1A14
-                chartSurfaceHex = 0x1E1A14
-                elevatedHex = 0x2C261D
-                modalHex = 0x181510
-                primaryInkHex = 0xFAF6EE
-                secondaryInkHex = increaseContrast ? 0xE0D8C9 : 0xC9C0B0
-                tertiaryInkHex = increaseContrast ? 0xBDB3A0 : 0xA39886
-            }
-        }
-
-        // Subtle theme-tinted hairlines (never harsh neon borders)
-        let borderColor: Color = isLight
-            ? Color.black.opacity(increaseContrast ? 0.22 : 0.08)
-            : Color.white.opacity(increaseContrast ? 0.24 : 0.10)
-        let hairlineColor: Color = isLight
-            ? Color.black.opacity(increaseContrast ? 0.18 : 0.07)
-            : Color.white.opacity(increaseContrast ? 0.22 : 0.08)
-
-        let glassTintAlpha: Double
-        let glassBorderAlpha: Double
-        switch glassIntensity {
-        case .off:
-            glassTintAlpha = 1.0
-            glassBorderAlpha = isLight ? 0.12 : 0.16
-        case .subtle:
-            glassTintAlpha = isLight ? 0.80 : 0.78
-            glassBorderAlpha = isLight ? 0.12 : 0.16
-        case .standard:
-            glassTintAlpha = isLight ? 0.68 : 0.66
-            glassBorderAlpha = isLight ? 0.14 : 0.18
-        case .immersive:
-            glassTintAlpha = isLight ? 0.52 : 0.56
-            glassBorderAlpha = isLight ? 0.16 : 0.20
-        }
-
-        let glassTint = Color(hex: surfaceHex, opacity: glassTintAlpha)
-        let glassBorder: Color = isLight
-            ? Color.black.opacity(increaseContrast ? 0.24 : glassBorderAlpha)
-            : Color.white.opacity(increaseContrast ? 0.28 : glassBorderAlpha)
-        let glassOpaqueFallback = Color(hex: elevatedHex)
-
-        let chartPalette = ConfluenceChartPalette(
-            background: ConfluenceRGB(hex: chartCanvasHex),
-            surface: ConfluenceRGB(hex: chartSurfaceHex),
-            grid: ConfluenceRGB(hex: isLight ? 0xCBD5E1 : 0x2A3244, alpha: isLight ? 0.55 : 0.35),
-            axisText: ConfluenceRGB(hex: secondaryInkHex),
-            border: ConfluenceRGB(hex: isLight ? 0x94A3B8 : 0x334155, alpha: isLight ? 0.45 : 0.35),
-            bullCandle: ConfluenceRGB(hex: longHex),
-            bearCandle: ConfluenceRGB(hex: shortHex),
-            entry: ConfluenceRGB(hex: accentHex),
-            stopLoss: ConfluenceRGB(hex: shortHex),
-            tp1: ConfluenceRGB(hex: longHex),
-            tp2: ConfluenceRGB(hex: useColorBlindSafe ? (isLight ? 0x0369A1 : 0x38BDF8) : (isLight ? 0x047857 : 0x34F5B2)),
-            trap: ConfluenceRGB(hex: amberHex),
-            ema20: ConfluenceRGB(hex: isLight ? 0x2563EB : 0x94A3B8, alpha: 0.75),
-            ema50: ConfluenceRGB(hex: isLight ? 0x7C3AED : 0xE6BE68, alpha: 0.65),
-            ema200: ConfluenceRGB(hex: mutedSlateHex, alpha: 0.55),
-            equilibrium: ConfluenceRGB(hex: tertiaryInkHex, alpha: 0.75)
-        )
-
-        return ConfluencePalette(
-            canvas: Color(hex: canvasHex),
-            surface: Color(hex: surfaceHex),
-            elevatedSurface: Color(hex: elevatedHex),
-            modalSurface: Color(hex: modalHex),
-            border: borderColor,
-            hairlineDivider: hairlineColor,
-            cardShadow: isLight ? Color.black.opacity(0.05) : Color.clear,
-            primaryInk: Color(hex: primaryInkHex),
-            secondaryInk: Color(hex: secondaryInkHex),
-            tertiaryInk: Color(hex: tertiaryInkHex),
-            onAccentInk: onAccentInk,
-            onDestructiveInk: onDestructiveInk,
-            longEmerald: longColor,
-            shortCrimson: shortColor,
-            champagneGold: accentColor,
-            trapAmber: amberColor,
-            macroIceBlue: mutedSlate,
-            glassTint: glassTint,
-            glassBorder: glassBorder,
-            glassOpaqueFallback: glassOpaqueFallback,
-            glassIntensity: glassIntensity,
-            chart: chartPalette,
-            themePreset: themePreset,
-            isLight: isLight,
-            isPureBlackAMOLED: isOLED
-        )
-    }
-
-    public func color(for direction: TradeDirection) -> Color {
-        switch direction {
-        case .long: return longEmerald
-        case .short: return shortCrimson
-        case .neutral: return secondaryInk
-        }
-    }
-
-    public func color(for regime: MarketRegime) -> Color {
-        switch regime {
-        case .trending: return longEmerald
-        case .meanReverting: return macroIceBlue
-        case .highVol: return trapAmber
-        case .crisis: return shortCrimson
-        }
-    }
-
-    public func color(for tier: SignalTier) -> Color {
-        switch tier {
-        case .aPlusInstitutional: return champagneGold
-        case .highConviction: return longEmerald
-        case .aligned: return champagneGold
-        case .trapWarning: return trapAmber
-        case .weakFiltered: return secondaryInk
-        }
-    }
-}
-
-// MARK: - SwiftUI Environment Key
-
-private struct ConfluencePaletteEnvironmentKey: EnvironmentKey {
-    static let defaultValue: ConfluencePalette = .resolve(colorScheme: .dark, usePureBlackAMOLED: false)
-}
-
-public extension EnvironmentValues {
-    var confluencePalette: ConfluencePalette {
-        get { self[ConfluencePaletteEnvironmentKey.self] }
-        set { self[ConfluencePaletteEnvironmentKey.self] = newValue }
-    }
-}
-
 // MARK: - Helpers & Modifiers
 
 public extension Color {
@@ -672,27 +260,14 @@ public extension Color {
     }
 }
 
-public struct InstitutionalCardModifier: ViewModifier {
-    let palette: ConfluencePalette
-    let accentBorder: Color?
-
-    public func body(content: Content) -> some View {
-        content
-            .sovereignGlassCard(
-                palette: palette,
-                accent: accentBorder,
-                cornerRadius: 18,
-                glowIntensity: accentBorder != nil ? 0.24 : 0.12
-            )
-    }
-}
-
-/// Zero-dependency SwiftUI skeleton shimmer that respects `@Environment(\.accessibilityReduceMotion)`
-/// and adapts highlight contrast cleanly across Light and Dark modes.
+/// Zero-dependency SwiftUI skeleton shimmer that respects `@Environment(\.accessibilityReduceMotion)`,
+/// adapts highlight contrast cleanly across Light and Dark modes, and resets animation phase on disappear.
 public struct NativeShimmerModifier: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @State private var phase: CGFloat = -0.6
+
+    public init() {}
 
     public func body(content: Content) -> some View {
         if reduceMotion {
@@ -722,8 +297,20 @@ public struct NativeShimmerModifier: ViewModifier {
                 }
                 .mask(content)
                 .onAppear {
+                    var resetTransaction = Transaction()
+                    resetTransaction.disablesAnimations = true
+                    withTransaction(resetTransaction) {
+                        phase = -0.6
+                    }
                     withAnimation(.linear(duration: 1.35).repeatForever(autoreverses: false)) {
                         phase = 1.4
+                    }
+                }
+                .onDisappear {
+                    var resetTransaction = Transaction()
+                    resetTransaction.disablesAnimations = true
+                    withTransaction(resetTransaction) {
+                        phase = -0.6
                     }
                 }
         }
@@ -731,10 +318,6 @@ public struct NativeShimmerModifier: ViewModifier {
 }
 
 public extension View {
-    func institutionalCard(palette: ConfluencePalette, accentBorder: Color? = nil) -> some View {
-        modifier(InstitutionalCardModifier(palette: palette, accentBorder: accentBorder))
-    }
-
     func nativeShimmer() -> some View {
         modifier(NativeShimmerModifier())
     }

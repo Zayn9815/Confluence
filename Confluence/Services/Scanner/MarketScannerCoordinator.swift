@@ -7,7 +7,6 @@ import SignalEngine
 public enum AlertBannerKind: Sendable, Equatable {
     case strongSignal(TradeDirection)
     case trapAlert
-    case macroRelease
 }
 
 public struct FloatingAlertBanner: Identifiable, Sendable, Equatable {

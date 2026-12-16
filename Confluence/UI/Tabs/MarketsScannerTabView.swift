@@ -21,7 +21,10 @@ private struct MarketsWatchlistRowLeaf: View {
             if let qPct = liveQuote?.changePercent, qPct.isFinite {
                 return qPct
             }
-            guard let p = price, p > 0, let anchor = cachedCandles.suffix(24).first?.open, anchor > 0 else { return nil }
+            guard let p = price, p.isFinite, p > 0, let lastBar = cachedCandles.last else { return nil }
+            let targetEpoch = lastBar.closeTimeEpochSeconds - 86_400.0
+            let anchorBar = cachedCandles.first(where: { $0.closeTimeEpochSeconds >= targetEpoch }) ?? cachedCandles.first
+            guard let anchor = anchorBar?.open, anchor.isFinite, anchor > 0 else { return nil }
             let pct = ((p - anchor) / anchor) * 100.0
             return pct.isFinite ? pct : nil
         }()
@@ -98,7 +101,6 @@ private struct MarketsWatchlistRowLeaf: View {
 
 public struct MarketsScannerTabView: View {
     @Bindable var coordinator: MarketScannerCoordinator
-    let palette: ConfluencePalette
 
     @Environment(\.designTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -106,11 +108,11 @@ public struct MarketsScannerTabView: View {
     @State private var selectedMarketFilter: MarketClass? = nil // nil == All
     @State private var searchQuery: String = ""
     @State private var selectedTrap: BehavioralTrap?
+    @State private var pendingChartAsset: AssetDescriptor?
     @State private var chartAsset: AssetDescriptor?
 
-    public init(coordinator: MarketScannerCoordinator, palette: ConfluencePalette) {
+    public init(coordinator: MarketScannerCoordinator) {
         self.coordinator = coordinator
-        self.palette = palette
     }
 
     private var trimmedQuery: String {
@@ -124,21 +126,51 @@ public struct MarketsScannerTabView: View {
         return MarketClass.allCases
     }
 
-    private func filteredAssets(for market: MarketClass) -> [AssetDescriptor] {
-        let base = WatchlistDefaults.assets.filter { $0.marketClass == market }
+    private struct MarketWatchlistGroup: Identifiable {
+        var id: MarketClass { market }
+        let market: MarketClass
+        let assets: [AssetDescriptor]
+    }
+
+    private func computeGroupedWatchlist() -> [MarketWatchlistGroup] {
         let q = trimmedQuery.lowercased()
-        guard !q.isEmpty else { return base }
         let qCompact = q.replacingOccurrences(of: "/", with: "").replacingOccurrences(of: "-", with: "")
-        return base.filter { asset in
-            asset.symbol.lowercased().contains(q)
-                || asset.displayName.lowercased().contains(q)
-                || asset.symbol.lowercased().replacingOccurrences(of: "/", with: "").contains(qCompact)
-                || asset.marketClass.displayName.lowercased().contains(q)
+        return visibleMarkets.compactMap { market in
+            let matching = WatchlistDefaults.assets.filter { asset in
+                guard asset.marketClass == market else { return false }
+                guard !q.isEmpty else { return true }
+                return asset.symbol.lowercased().contains(q)
+                    || asset.displayName.lowercased().contains(q)
+                    || asset.symbol.lowercased().replacingOccurrences(of: "/", with: "").contains(qCompact)
+                    || asset.marketClass.displayName.lowercased().contains(q)
+            }
+            return matching.isEmpty ? nil : MarketWatchlistGroup(market: market, assets: matching)
         }
     }
 
-    private var hasAnyFilteredAssets: Bool {
-        visibleMarkets.contains { !filteredAssets(for: $0).isEmpty }
+    private func handleHTFTimeframeChanged(to newHTF: Timeframe) {
+        let entryTF = coordinator.settings.payload.entryTimeframe
+        let safeHTF = AppSettingsStore.effectiveHTFTimeframe(for: entryTF, configured: newHTF)
+        guard coordinator.settings.payload.htfTimeframe != safeHTF else { return }
+        coordinator.settings.payload.htfTimeframe = safeHTF
+        if !coordinator.isScanning {
+            coordinator.handleEntryTimeframeChanged(to: entryTF)
+        }
+    }
+
+    private func scanProgressColor(for status: String) -> Color {
+        let lower = status.lowercased()
+        if lower.contains("error") || lower.contains("fail") {
+            return theme.negative
+        }
+        if lower.contains("skip") || lower.contains("empty") || lower.contains("stale")
+            || lower.contains("offline") || lower.contains("warn") || lower.contains("paused") {
+            return theme.warning
+        }
+        if lower.contains("scanning") || lower.contains("...") {
+            return theme.accent
+        }
+        return theme.positive
     }
 
     public var body: some View {
@@ -192,25 +224,28 @@ public struct MarketsScannerTabView: View {
 
                 ToolbarItem(placement: .topBarTrailing) {
                     NotificationBellButton(
-                        unreadCount: coordinator.unreadNotificationCount,
-                        palette: palette
+                        unreadCount: coordinator.unreadNotificationCount
                     ) {
                         coordinator.isNotificationInboxPresented = true
                     }
                 }
             }
-            .sheet(item: $selectedTrap) { trap in
+            .sheet(
+                item: $selectedTrap,
+                onDismiss: {
+                    if let asset = pendingChartAsset {
+                        pendingChartAsset = nil
+                        chartAsset = asset
+                    }
+                }
+            ) { trap in
                 TrapDetailSheet(
                     trap: trap,
                     onOpenChart: {
-                        let sym = trap.symbol
-                        selectedTrap = nil
-                        if let desc = WatchlistDefaults.descriptor(for: sym) {
-                            Task { @MainActor in
-                                try? await Task.sleep(for: .milliseconds(220))
-                                chartAsset = desc
-                            }
+                        if let desc = WatchlistDefaults.descriptor(for: trap.symbol) {
+                            pendingChartAsset = desc
                         }
+                        selectedTrap = nil
                     }
                 )
                 .environment(\.designTheme, theme)
@@ -222,11 +257,9 @@ public struct MarketsScannerTabView: View {
                     asset: asset,
                     timeframe: coordinator.settings.payload.entryTimeframe,
                     initialCandles: coordinator.cachedCandles(for: asset.symbol),
-                    palette: palette,
                     coordinator: coordinator
                 )
                 .environment(\.designTheme, theme)
-                .environment(\.confluencePalette, palette)
             }
         }
     }
@@ -235,6 +268,12 @@ public struct MarketsScannerTabView: View {
 
     private var scannerControlCard: some View {
         let activeCount = coordinator.settings.activeWatchlistAssets.count
+        let entryTF = coordinator.settings.payload.entryTimeframe
+        let effectiveHTF = AppSettingsStore.effectiveHTFTimeframe(
+            for: entryTF,
+            configured: coordinator.settings.payload.htfTimeframe
+        )
+        let isH4Disabled = entryTF.seconds >= Timeframe.h4.seconds
 
         return VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
             HStack(alignment: .center, spacing: DesignTokens.Spacing.sm) {
@@ -242,7 +281,7 @@ public struct MarketsScannerTabView: View {
                     Text("Multi-Market Scanner")
                         .font(DesignTokens.Typography.primaryLabel)
                         .foregroundStyle(theme.textPrimary)
-                    Text("\(activeCount) active · HTF \(coordinator.settings.payload.htfTimeframe.displayLabel) / Entry \(coordinator.settings.payload.entryTimeframe.displayLabel)")
+                    Text("\(activeCount) active · HTF \(effectiveHTF.displayLabel) / Entry \(entryTF.displayLabel)")
                         .font(DesignTokens.Typography.compactValue)
                         .foregroundStyle(theme.textSecondary)
                 }
@@ -258,7 +297,7 @@ public struct MarketsScannerTabView: View {
                                 .controlSize(.small)
                                 .tint(theme.onAccent)
                         } else {
-                            Image(systemName: "radar")
+                            Image(systemName: "dot.radiowaves.left.and.right")
                                 .font(DesignTokens.Typography.secondary.weight(.semibold))
                         }
                         Text(coordinator.isScanning ? "Scanning" : "Scan Now")
@@ -273,16 +312,62 @@ public struct MarketsScannerTabView: View {
                 .disabled(coordinator.isScanning || activeCount == 0)
             }
 
-            // HTF Bias Selector
+            // HTF Bias Selector (strictly enforces HTF > Entry; disables 4H when Entry >= 4H)
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                Text("Higher-Timeframe Bias")
-                    .font(DesignTokens.Typography.caption.weight(.semibold))
-                    .foregroundStyle(theme.textSecondary)
-                Picker("HTF Bias", selection: $coordinator.settings.payload.htfTimeframe) {
-                    Text("4H").tag(Timeframe.h4)
-                    Text("1D").tag(Timeframe.d1)
+                HStack {
+                    Text("Higher-Timeframe Bias")
+                        .font(DesignTokens.Typography.caption.weight(.semibold))
+                        .foregroundStyle(theme.textSecondary)
+                    Spacer()
+                    if isH4Disabled {
+                        Text("Effective HTF: 1D")
+                            .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                            .foregroundStyle(theme.accent)
+                    }
                 }
-                .pickerStyle(.segmented)
+
+                HStack(spacing: DesignTokens.Spacing.xxs) {
+                    ForEach([Timeframe.h4, Timeframe.d1], id: \.self) { htfOption in
+                        let isDisabledOption = (htfOption == .h4 && isH4Disabled)
+                        let isSelected = (effectiveHTF == htfOption)
+                        Button {
+                            handleHTFTimeframeChanged(to: htfOption)
+                        } label: {
+                            Text(htfOption.displayLabel)
+                                .font(DesignTokens.Typography.compactValue.weight(isSelected ? .semibold : .medium))
+                                .foregroundStyle(
+                                    isSelected
+                                        ? theme.onAccent
+                                        : (isDisabledOption ? theme.textTertiary : theme.textSecondary)
+                                )
+                                .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.controlVisualHeight)
+                                .background {
+                                    if isSelected {
+                                        RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
+                                            .fill(theme.accent)
+                                    }
+                                }
+                                .frame(minHeight: DesignTokens.Spacing.minHitTarget)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isDisabledOption)
+                        .opacity(isDisabledOption ? 0.45 : 1.0)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        .accessibilityHint(isDisabledOption ? "Unavailable when entry timeframe is 4H or 1D" : "Sets higher-timeframe bias to \(htfOption.displayLabel)")
+                    }
+                }
+                .padding(DesignTokens.Spacing.xxs)
+                .background(
+                    theme.surfaceElevated,
+                    in: RoundedRectangle(cornerRadius: DesignTokens.Radius.inner, style: .continuous)
+                )
+
+                if isH4Disabled {
+                    Text("4H bias is unavailable on \(entryTF.displayLabel) entries — Confluence locks HTF bias to 1D.")
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(theme.textTertiary)
+                }
             }
 
             // Entry Timeframe Selector (32pt visible · 44pt invisible hit target)
@@ -293,9 +378,9 @@ public struct MarketsScannerTabView: View {
 
                 HStack(spacing: DesignTokens.Spacing.xxs) {
                     ForEach(Timeframe.allCases, id: \.self) { tf in
-                        let isSelected = (coordinator.settings.payload.entryTimeframe == tf)
+                        let isSelected = (entryTF == tf)
                         Button {
-                            guard coordinator.settings.payload.entryTimeframe != tf else { return }
+                            guard entryTF != tf else { return }
                             coordinator.handleEntryTimeframeChanged(to: tf)
                         } label: {
                             Text(tf.displayLabel)
@@ -343,7 +428,7 @@ public struct MarketsScannerTabView: View {
                                     Spacer()
                                     Text(status)
                                         .font(DesignTokens.Typography.compactValue)
-                                        .foregroundStyle(theme.positive)
+                                        .foregroundStyle(scanProgressColor(for: status))
                                 }
                             }
                         }
@@ -419,7 +504,7 @@ public struct MarketsScannerTabView: View {
         .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.inner)
     }
 
-    // MARK: - 3. Behavioral Traps Summary Card (≤ 3 Data Points per Row + Sheet Detail)
+    // MARK: - 3. Behavioral Traps Summary Card (<= 3 Data Points per Row + Sheet Detail)
 
     private var behavioralTrapsCard: some View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
@@ -493,16 +578,20 @@ public struct MarketsScannerTabView: View {
         .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
     }
 
-    // MARK: - 4. Watchlist Instruments Section
+    // MARK: - 4. Watchlist Instruments Section (Single-Pass Grouping + Flattened LazyVStack)
 
     private var watchlistSection: some View {
-        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+        let grouped = computeGroupedWatchlist()
+        let selectedSymbols = coordinator.settings.payload.watchlistSymbols
+        let enabledMarkets = coordinator.settings.payload.enabledMarkets
+
+        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
             HStack {
                 Text("Watchlist Instruments")
                     .font(DesignTokens.Typography.primaryLabel)
                     .foregroundStyle(theme.textPrimary)
                 Spacer()
-                Text("\(coordinator.settings.payload.watchlistSymbols.count) selected")
+                Text("\(selectedSymbols.count) selected")
                     .font(DesignTokens.Typography.compactValue)
                     .foregroundStyle(theme.textSecondary)
             }
@@ -524,7 +613,7 @@ public struct MarketsScannerTabView: View {
                 }
             }
 
-            if !hasAnyFilteredAssets {
+            if grouped.isEmpty {
                 VStack(spacing: DesignTokens.Spacing.sm) {
                     Image(systemName: "magnifyingglass")
                         .font(.title2)
@@ -557,41 +646,39 @@ public struct MarketsScannerTabView: View {
                     in: RoundedRectangle(cornerRadius: DesignTokens.Radius.inner, style: .continuous)
                 )
             } else {
-                LazyVStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
-                    ForEach(visibleMarkets, id: \.self) { market in
-                        let items = filteredAssets(for: market)
-                        if !items.isEmpty {
-                            let marketEnabled = coordinator.settings.payload.enabledMarkets.contains(market)
-                            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                                HStack {
-                                    Text(market.displayName)
-                                        .font(DesignTokens.Typography.caption.weight(.semibold))
-                                        .foregroundStyle(theme.accent)
-                                    Spacer()
-                                    if !marketEnabled {
-                                        Text("Market Disabled")
-                                            .font(DesignTokens.Typography.caption)
-                                            .foregroundStyle(theme.textTertiary)
+                LazyVStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                    ForEach(grouped) { group in
+                        let marketEnabled = enabledMarkets.contains(group.market)
+                        Section {
+                            ForEach(group.assets) { asset in
+                                let isSelected = selectedSymbols.contains(asset.symbol)
+                                MarketsWatchlistRowLeaf(
+                                    asset: asset,
+                                    cachedCandles: coordinator.cachedCandles(for: asset.symbol),
+                                    livePriceService: coordinator.livePriceService,
+                                    isSelected: isSelected,
+                                    isMarketEnabled: marketEnabled,
+                                    onOpenChart: {
+                                        chartAsset = asset
+                                    },
+                                    onToggleWatchlist: {
+                                        coordinator.settings.toggleWatchlistSymbol(asset.symbol)
                                     }
-                                }
-
-                                ForEach(items) { asset in
-                                    let isSelected = coordinator.settings.payload.watchlistSymbols.contains(asset.symbol)
-                                    MarketsWatchlistRowLeaf(
-                                        asset: asset,
-                                        cachedCandles: coordinator.cachedCandles(for: asset.symbol),
-                                        livePriceService: coordinator.livePriceService,
-                                        isSelected: isSelected,
-                                        isMarketEnabled: marketEnabled,
-                                        onOpenChart: {
-                                            chartAsset = asset
-                                        },
-                                        onToggleWatchlist: {
-                                            coordinator.settings.toggleWatchlistSymbol(asset.symbol)
-                                        }
-                                    )
+                                )
+                            }
+                        } header: {
+                            HStack {
+                                Text(group.market.displayName)
+                                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                                    .foregroundStyle(theme.accent)
+                                Spacer()
+                                if !marketEnabled {
+                                    Text("Market Disabled")
+                                        .font(DesignTokens.Typography.caption)
+                                        .foregroundStyle(theme.textTertiary)
                                 }
                             }
+                            .padding(.top, DesignTokens.Spacing.xs)
                         }
                     }
                 }
@@ -634,7 +721,8 @@ private struct TrapDetailSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        let dec = PriceFormatHelper.decimals(for: trap.symbol, marketClass: nil, referencePrice: trap.level)
+        let resolvedMarketClass = WatchlistDefaults.descriptor(for: trap.symbol)?.marketClass
+        let dec = PriceFormatHelper.decimals(for: trap.symbol, marketClass: resolvedMarketClass, referencePrice: trap.level)
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
@@ -691,7 +779,7 @@ private struct TrapDetailSheet: View {
                 }
                 .padding(DesignTokens.Spacing.md)
             }
-            .background(theme.canvas.ignoresSafeArea())
+            .themedCanvasBackground()
             .navigationTitle(trap.symbol)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
