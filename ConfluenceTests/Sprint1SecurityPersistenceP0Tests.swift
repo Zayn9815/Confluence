@@ -341,7 +341,8 @@ final class Sprint1SecurityPersistenceP0Tests: XCTestCase {
         // 2. Save -> sealed AES-GCM ciphertext on disk (NOT plaintext), excluded from backup, evil domains stripped
         await vault.save([validDotCookie, validWwwCookie, evilCookie, spoofCookie])
 
-        let sealedURL = try XCTUnwrap(await vault.sealedVaultURL())
+        let rawSealedURL = await vault.sealedVaultURL()
+        let sealedURL = try XCTUnwrap(rawSealedURL)
         XCTAssertTrue(FileManager.default.fileExists(atPath: sealedURL.path))
 
         let rawDiskData = try Data(contentsOf: sealedURL)
@@ -383,7 +384,8 @@ final class Sprint1SecurityPersistenceP0Tests: XCTestCase {
             directoryURL: migrationDir,
             keyDataProvider: { keyData }
         )
-        let legacyURL = try XCTUnwrap(await migrationVault.legacyPlaintextURL())
+        let rawLegacyURL = await migrationVault.legacyPlaintextURL()
+        let legacyURL = try XCTUnwrap(rawLegacyURL)
         let legacyPlaintext = try JSONEncoder().encode([validDotCookie, evilCookie])
         try legacyPlaintext.write(to: legacyURL, options: .atomic)
         XCTAssertTrue(FileManager.default.fileExists(atPath: legacyURL.path))
@@ -393,7 +395,8 @@ final class Sprint1SecurityPersistenceP0Tests: XCTestCase {
         XCTAssertEqual(migrated.first?.name, "sessionid")
         XCTAssertFalse(FileManager.default.fileExists(atPath: legacyURL.path), "Legacy plaintext tv_session_cookies.json MUST be deleted after migration")
 
-        let migratedSealedURL = try XCTUnwrap(await migrationVault.sealedVaultURL())
+        let rawMigratedSealedURL = await migrationVault.sealedVaultURL()
+        let migratedSealedURL = try XCTUnwrap(rawMigratedSealedURL)
         XCTAssertTrue(FileManager.default.fileExists(atPath: migratedSealedURL.path))
         let migratedResourceValues = try migratedSealedURL.resourceValues(forKeys: [.isExcludedFromBackupKey])
         XCTAssertEqual(migratedResourceValues.isExcludedFromBackup, true)

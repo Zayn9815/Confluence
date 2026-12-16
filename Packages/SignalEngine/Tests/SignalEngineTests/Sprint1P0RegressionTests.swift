@@ -189,7 +189,7 @@ final class Sprint1P0RegressionTests: XCTestCase {
         XCTAssertEqual(pureClosedStrong.status, .winTP2)
         XCTAssertFalse(pureClosedStrong.isLiveTickDrivenResolution)
 
-        let weakSig = makeSignal(id: "p0-01-weak", category: .weakSignal, timeframe: .h1, barOpen: base, orderFlowStatus: "aligned")
+        let weakSig = makeSignal(id: "p0-01-weak", timeframe: .h1, category: .weakSignal, barOpen: base, orderFlowStatus: "aligned")
         let pendingWeak = try XCTUnwrap(SignalJournalEngine.createEntry(from: weakSig, section: .weakAndFiltered, currentPrice: 100.8, now: created))
         let pureClosedWeak = SignalJournalEngine.reconcile(
             entry: pendingWeak,
