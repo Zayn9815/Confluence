@@ -709,7 +709,8 @@ final class ZeroCoverageDataAndThemeTests: XCTestCase {
         XCTAssertTrue(fetchedLogs.contains { $0.id == "diag-async-1" })
 
         let dashboardSnap = await recoveredStore.loadDashboardSnapshotAsync()
-        XCTAssertTrue(dashboardSnap.signals.isEmpty)
+        XCTAssertTrue(dashboardSnap.feedSignals.isEmpty)
+        XCTAssertTrue(dashboardSnap.allSignalsByFingerprint.isEmpty)
 
         // 8e. Strict TradingView URL validator in BackupArchiveService
         XCTAssertTrue(BackupArchiveService.isStrictTradingViewChartURL("https://www.tradingview.com/chart/AbCd1234/?symbol=BINANCE:BTCUSDT"))
