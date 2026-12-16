@@ -25,7 +25,8 @@ public struct HTTPResponseData: Sendable {
     }
 
     /// Returns the best available UTC epoch timestamp for intra-adapter closed-bar checks,
-    /// rejecting stale/malformed CDN `Age` headers and falling back to `localNow + fallbackSkewSeconds`.
+    /// rejecting stale/malformed CDN `Age` headers and slow responses, and falling back to
+    /// `localNow + fallbackSkewSeconds`.
     public func effectiveServerNowEpochSeconds(
         localNowEpochSeconds: TimeInterval = Date().timeIntervalSince1970,
         fallbackSkewSeconds: TimeInterval = 0.0
@@ -34,7 +35,10 @@ public struct HTTPResponseData: Sendable {
             return localNowEpochSeconds + verified
         }
         let rawAge = headers["age"] ?? headers.first(where: { $0.key.lowercased() == "age" })?.value
-        if let ageSeconds = URLSessionHTTPClient.parseAgeHeaderSeconds(rawAge),
+        if latencyMs.isFinite,
+           latencyMs >= 0,
+           latencyMs < URLSessionHTTPClient.maxClockSkewLatencyMs,
+           let ageSeconds = URLSessionHTTPClient.parseAgeHeaderSeconds(rawAge),
            ageSeconds <= URLSessionHTTPClient.maxClockSkewAgeSeconds,
            let sd = serverDate {
             return sd.timeIntervalSince1970

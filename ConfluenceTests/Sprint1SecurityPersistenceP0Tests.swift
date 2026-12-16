@@ -1394,4 +1394,132 @@ final class Sprint1SecurityPersistenceP0Tests: XCTestCase {
             "Legacy trapKey backfill must select the latest actionable same-direction trap so TrapLogEntry deduplicates cleanly instead of double-counting"
         )
     }
+
+    // MARK: - Iteration 3 Challenger Regression Tests (P0-13 Cross-Table Merge Upgrade)
+
+    @MainActor
+    func testP013MergeUpgradesLocalTP1ToTP2AndExpiredToTP1WithoutCrossTableSplitBrain() throws {
+        let base: TimeInterval = 1_760_000_000
+        let sourceSettings = AppSettingsStore()
+        let savedOriginalSettings = sourceSettings.payload
+        let prevQuarantineFlag = UserDefaults.standard.object(forKey: ConfluenceDataStore.quarantineMigrationDefaultsKey)
+        defer {
+            sourceSettings.payload = savedOriginalSettings
+            if let prev = prevQuarantineFlag {
+                UserDefaults.standard.set(prev, forKey: ConfluenceDataStore.quarantineMigrationDefaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: ConfluenceDataStore.quarantineMigrationDefaultsKey)
+            }
+        }
+
+        func makeOutcome(id: String, status: SignalOutcomeStatus, r: Double) -> SignalOutcomeRecord {
+            SignalOutcomeRecord(
+                signalId: id,
+                symbol: "BTC/USDT",
+                marketClass: .crypto,
+                category: .strongSignal,
+                direction: .long,
+                predictedProbability: 0.84,
+                status: status,
+                netReturnPercent: r * 2.0,
+                rMultiple: r,
+                strategyIds: [StrategyID.ictBos.rawValue],
+                hadMacroCatalyst: false,
+                resolvedAtEpochSeconds: base + 10_800,
+                timeframe: .h1,
+                lifecycleStatus: .resolved,
+                filledAtEpochSeconds: status == .expired ? nil : base + 3_600,
+                fillWindowBars: 12,
+                isLegacyImmediateFill: false
+            )
+        }
+
+        func makeLedger(id: String, status: TradeLedgerStatus, r: Double) -> TradeLedgerSnapshot {
+            TradeLedgerSnapshot(
+                fingerprint: id,
+                symbol: "BTC/USDT",
+                marketClass: .crypto,
+                timeframe: .h1,
+                direction: .long,
+                entryLow: 99.8,
+                entryHigh: 100.2,
+                entryMid: 100.0,
+                stopLoss: 98.0,
+                tp1: 104.0,
+                tp2: 106.0,
+                confidencePercent: 84.0,
+                regime: .trending,
+                killzone: .newYork,
+                dataProvider: "Binance Vision",
+                alignedStrategyIDs: [StrategyID.ictBos.rawValue],
+                status: status,
+                netRMultiple: r,
+                createdAt: Date(timeIntervalSince1970: base),
+                exitedAt: Date(timeIntervalSince1970: base + 10_800)
+            )
+        }
+
+        // Seed local store with older states:
+        // 1. fp-upgrade-tp1-to-tp2: local TP1 (rank 3, 1.5R) in both tables
+        // 2. fp-upgrade-exp-to-tp1: local expired (rank 2, 0.0R) in both tables
+        // 3. fp-local-tp2-no-outcome: local TP2 (rank 4, 3.2R) in TradeLedger ONLY (no local outcome row)
+        let localStore = ConfluenceDataStore(inMemory: true)
+        localStore.upsertTradeLedgerSnapshot(makeLedger(id: "fp-upgrade-tp1-to-tp2", status: .tp1Win, r: 1.5))
+        localStore.updateOutcome(makeOutcome(id: "fp-upgrade-tp1-to-tp2", status: .hitTP1, r: 1.5))
+        localStore.upsertTradeLedgerSnapshot(makeLedger(id: "fp-upgrade-exp-to-tp1", status: .expired, r: 0.0))
+        localStore.updateOutcome(makeOutcome(id: "fp-upgrade-exp-to-tp1", status: .expired, r: 0.0))
+        localStore.upsertTradeLedgerSnapshot(makeLedger(id: "fp-local-tp2-no-outcome", status: .tp2Win, r: 3.2))
+
+        // Build a genuine v3 archive via buildArchive(...) containing upgraded TP2 / TP1 states
+        // plus an equal-rank lower-R TP2 entry for fp-local-tp2-no-outcome that must remain blocked.
+        let sourceStore = ConfluenceDataStore(inMemory: true)
+        sourceStore.upsertTradeLedgerSnapshot(makeLedger(id: "fp-upgrade-tp1-to-tp2", status: .tp2Win, r: 3.0))
+        sourceStore.updateOutcome(makeOutcome(id: "fp-upgrade-tp1-to-tp2", status: .hitTP2, r: 3.0))
+        sourceStore.upsertTradeLedgerSnapshot(makeLedger(id: "fp-upgrade-exp-to-tp1", status: .tp1Win, r: 1.5))
+        sourceStore.updateOutcome(makeOutcome(id: "fp-upgrade-exp-to-tp1", status: .hitTP1, r: 1.5))
+        sourceStore.upsertTradeLedgerSnapshot(makeLedger(id: "fp-local-tp2-no-outcome", status: .tp2Win, r: 1.8))
+        sourceStore.updateOutcome(makeOutcome(id: "fp-local-tp2-no-outcome", status: .hitTP2, r: 1.8))
+
+        let archive = BackupArchiveService.buildArchive(
+            settings: sourceSettings.payload,
+            store: sourceStore,
+            appVersion: "3.0.0"
+        )
+        let encoded = try BackupArchiveService.encodeRedactedArchiveData(archive)
+
+        let localSettings = AppSettingsStore()
+        let summary = try BackupArchiveService.restoreArchive(
+            from: encoded,
+            mode: .merge,
+            settingsStore: localSettings,
+            dataStore: localStore
+        )
+
+        XCTAssertEqual(summary.outcomesImported, 2, "Only the 2 strictly-upgraded outcomes must be accepted in .merge")
+
+        let ledgerById = Dictionary(localStore.fetchTradeLedger(limit: 0).map { ($0.fingerprint, $0) }, uniquingKeysWith: { first, _ in first })
+        let outcomesById = Dictionary(localStore.fetchOutcomeRecords().map { ($0.signalId, $0) }, uniquingKeysWith: { _, latest in latest })
+
+        // 1. TP1 -> TP2 upgrade succeeds across BOTH TradeLedgerEntry and PersistedOutcomeRecord (zero split-brain)
+        let upgradedTP2Ledger = try XCTUnwrap(ledgerById["fp-upgrade-tp1-to-tp2"])
+        let upgradedTP2Outcome = try XCTUnwrap(outcomesById["fp-upgrade-tp1-to-tp2"])
+        XCTAssertEqual(upgradedTP2Ledger.status, .tp2Win)
+        XCTAssertEqual(upgradedTP2Ledger.netRMultiple, 3.0, accuracy: 1e-6)
+        XCTAssertEqual(upgradedTP2Outcome.status, .hitTP2)
+        XCTAssertEqual(upgradedTP2Outcome.rMultiple, 3.0, accuracy: 1e-6)
+
+        // 2. Expired (rank 2) -> TP1 (rank 3) upgrade succeeds across BOTH tables (zero split-brain)
+        let upgradedTP1Ledger = try XCTUnwrap(ledgerById["fp-upgrade-exp-to-tp1"])
+        let upgradedTP1Outcome = try XCTUnwrap(outcomesById["fp-upgrade-exp-to-tp1"])
+        XCTAssertEqual(upgradedTP1Ledger.status, .tp1Win)
+        XCTAssertEqual(upgradedTP1Ledger.netRMultiple, 1.5, accuracy: 1e-6)
+        XCTAssertEqual(upgradedTP1Outcome.status, .hitTP1)
+        XCTAssertEqual(upgradedTP1Outcome.rMultiple, 1.5, accuracy: 1e-6)
+
+        // 3. Pre-existing local TP2 (3.2R, no local outcome) MUST still block equal-rank archive .hitTP2 (1.8R)
+        let guardedTP2Ledger = try XCTUnwrap(ledgerById["fp-local-tp2-no-outcome"])
+        XCTAssertEqual(guardedTP2Ledger.status, .tp2Win)
+        XCTAssertEqual(guardedTP2Ledger.netRMultiple, 3.2, accuracy: 1e-6)
+        XCTAssertNil(outcomesById["fp-local-tp2-no-outcome"], "Equal-rank archive outcome must remain blocked when local ledger already holds rank 4 (.tp2Win)")
+    }
 }

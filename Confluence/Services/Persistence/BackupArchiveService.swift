@@ -371,10 +371,14 @@ public enum BackupArchiveService {
             UserDefaults.standard.set(tvURLString, forKey: tvLastChartURLDefaultsKey)
         }
 
-        // Snapshot pre-existing local terminal ledger rows BEFORE signal upserts seed fresh `.pending` rows.
-        let preExistingLocalTerminalLedgerIds: Set<String> = (mode == .merge)
-            ? Set(dataStore.fetchTradeLedger(limit: 0).filter { ledgerPrecedence($0.status) >= 2 }.map(\.fingerprint))
-            : []
+        // Snapshot pre-existing local ledger ranks BEFORE signal upserts seed fresh `.pending` rows
+        // and BEFORE Loop 1 upgrades local ledger entries from the archive.
+        let preExistingLocalLedgerRankById: [String: Int] = (mode == .merge)
+            ? Dictionary(
+                dataStore.fetchTradeLedger(limit: 0).map { ($0.fingerprint, ledgerPrecedence($0.status)) },
+                uniquingKeysWith: { max($0, $1) }
+            )
+            : [:]
 
         for sig in archive.signals {
             dataStore.upsertSignal(sig)
@@ -423,9 +427,11 @@ public enum BackupArchiveService {
                     if candRank < localLedgerRank { continue }
                     if candRank <= localLedgerRank && localLedgerRank >= 2 {
                         // Allow pairing an archive outcome with an archive ledger row of the exact same status
-                        // when no pre-existing local terminal ledger row existed; block all other equal-rank overwrites.
-                        let isSameArchiveMatchingStatus = !preExistingLocalTerminalLedgerIds.contains(outcome.signalId)
-                            && localLedger.status == mirroredStatus
+                        // when this archive strictly upgraded the pre-existing local ledger rank (including fresh rows);
+                        // block all equal-rank overwrites, downgrades, and rank-2 mismatches.
+                        let preExistingRank = preExistingLocalLedgerRankById[outcome.signalId] ?? -1
+                        let isSameArchiveMatchingStatus = (candRank > preExistingRank)
+                            && (localLedger.status == mirroredStatus)
                         if !isSameArchiveMatchingStatus {
                             continue
                         }

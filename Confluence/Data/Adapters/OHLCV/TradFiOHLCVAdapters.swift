@@ -233,8 +233,6 @@ public struct TradFiOHLCVRouter: Sendable {
             let resampleNow: TimeInterval
             if let verifiedSkew = m15Res.verifiedClockSkewSeconds, verifiedSkew.isFinite {
                 resampleNow = localNow + verifiedSkew
-            } else if let m15ServerDate = m15Res.serverDateEpochSeconds, m15ServerDate.isFinite {
-                resampleNow = m15ServerDate
             } else {
                 resampleNow = localNow + (await http.estimatedClockSkewSeconds())
             }

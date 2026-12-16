@@ -1236,4 +1236,172 @@ final class Sprint1DataP0Tests: XCTestCase {
             "Missing Date header must fall back to +240s global skew and trigger .excessiveClockSkew"
         )
     }
+
+    // MARK: - Iteration 3 Challenger Regression Tests (P0-10 Yahoo 30m Resample & Slow-Latency Fallback)
+
+    func testP010Yahoo30mTo15mResampleFallbackIgnoresStaleCDNAge600DateAndRetainsLatestClosedBucket() async throws {
+        let spy = try XCTUnwrap(WatchlistDefaults.descriptor(for: "SPY"))
+        XCTAssertNil(spy.biquoteSymbol, "SPY must route directly to Yahoo Finance")
+
+        let now = Date().timeIntervalSince1970
+        let latestClosed30mClose = floor(now / 1_800.0) * 1_800.0
+        // Guarantee Age >= 600s AND staleServerDate <= latestClosed30mClose - 300s regardless of
+        // wall-clock minute at test execution time.
+        let staleOffset = max(600.0, (now - latestClosed30mClose) + 300.0)
+        let staleAgeHeader = "\(Int(ceil(staleOffset)))"
+        let staleServerDate = Date(timeIntervalSince1970: now - staleOffset)
+
+        // 4 closed 15m bars forming 2 complete UTC 30m buckets ending at:
+        //   Bucket 1: [latestClosed30mClose - 3600, latestClosed30mClose - 1800]
+        //   Bucket 2: [latestClosed30mClose - 1800, latestClosed30mClose]
+        let t0 = Int64(latestClosed30mClose - 3_600.0)
+        let t1 = Int64(latestClosed30mClose - 2_700.0)
+        let t2 = Int64(latestClosed30mClose - 1_800.0)
+        let t3 = Int64(latestClosed30mClose - 900.0)
+        let yahoo15mBody = """
+        {
+          "chart": {
+            "result": [
+              {
+                "timestamp": [\(t0), \(t1), \(t2), \(t3)],
+                "indicators": {
+                  "quote": [
+                    {
+                      "open": [550.0, 550.8, 551.2, 552.0],
+                      "high": [551.2, 551.6, 552.4, 553.0],
+                      "low": [549.6, 550.4, 551.0, 551.8],
+                      "close": [550.8, 551.2, 552.0, 552.6],
+                      "volume": [100000, 120000, 110000, 130000]
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+        """.data(using: .utf8)!
+
+        struct Yahoo30mFallbackCDNTransport: HTTPTransport {
+            let m15Body: Data
+            let staleServerDate: Date
+            let staleAgeHeader: String
+
+            func send(_ request: URLRequest, maxRetries: Int) async throws -> HTTPResponseData {
+                let urlStr = request.url?.absoluteString ?? ""
+                if urlStr.contains("interval=30m") {
+                    throw NetworkAdapterError.httpStatus(500, "30m unavailable")
+                }
+                if urlStr.contains("interval=15m") {
+                    let headers = ["Age": staleAgeHeader]
+                    let verified = URLSessionHTTPClient.computeClockSkewSample(
+                        host: request.url?.host,
+                        statusCode: 200,
+                        headers: headers,
+                        serverDate: staleServerDate,
+                        receiveDate: Date(),
+                        latencyMs: 35.0
+                    )
+                    return HTTPResponseData(
+                        data: m15Body,
+                        statusCode: 200,
+                        headers: headers,
+                        serverDate: staleServerDate,
+                        latencyMs: 35.0,
+                        verifiedClockSkewSeconds: verified
+                    )
+                }
+                throw NetworkAdapterError.httpStatus(404, "Unexpected URL \(urlStr)")
+            }
+
+            func estimatedClockSkewSeconds() async -> TimeInterval { 0.0 }
+        }
+
+        let transport = Yahoo30mFallbackCDNTransport(
+            m15Body: yahoo15mBody,
+            staleServerDate: staleServerDate,
+            staleAgeHeader: staleAgeHeader
+        )
+        let router = TradFiOHLCVRouter(http: transport)
+        let res = try await router.fetchCandles(asset: spy, timeframe: .m30, preference: .yahooFinance)
+
+        XCTAssertEqual(res.providerName, "Yahoo Finance (15m→30m)")
+        XCTAssertNil(res.verifiedClockSkewSeconds, "Stale CDN Age >= 600 response must emit nil verifiedClockSkewSeconds")
+        XCTAssertLessThan(
+            res.serverDateEpochSeconds ?? .infinity,
+            latestClosed30mClose,
+            "Test fixture must verify stale CDN Date precedes the latest closed 30m boundary"
+        )
+        XCTAssertEqual(res.candles.count, 2, "Resampled 30m series must retain BOTH closed 30m buckets instead of dropping the latest under stale CDN Date")
+        XCTAssertEqual(res.candles.last?.closeTimeEpochSeconds ?? 0, latestClosed30mClose, accuracy: 1e-6)
+        XCTAssertEqual(res.candles.last?.open ?? 0, 551.2, accuracy: 1e-6)
+        XCTAssertEqual(res.candles.last?.high ?? 0, 553.0, accuracy: 1e-6)
+        XCTAssertEqual(res.candles.last?.low ?? 0, 551.0, accuracy: 1e-6)
+        XCTAssertEqual(res.candles.last?.close ?? 0, 552.6, accuracy: 1e-6)
+    }
+
+    func testP010EffectiveServerNowRejectsSlowLatencyFallbackAndPreservesFastFallback() {
+        let localNow: TimeInterval = 1_760_000_100.0
+        let staleServerDate = Date(timeIntervalSince1970: localNow - 4.0)
+
+        // 1. Slow 8s response (>= 5000ms) with no Age header and nil verified skew must reject raw serverDate
+        //    and fall back to localNow + fallbackSkewSeconds instead of drifting -4.0s.
+        let slow8s = HTTPResponseData(
+            data: Data(),
+            statusCode: 200,
+            headers: [:],
+            serverDate: staleServerDate,
+            latencyMs: 8_000.0,
+            verifiedClockSkewSeconds: nil
+        )
+        XCTAssertEqual(
+            slow8s.effectiveServerNowEpochSeconds(localNowEpochSeconds: localNow, fallbackSkewSeconds: 0.0),
+            localNow,
+            accuracy: 1e-6
+        )
+        XCTAssertEqual(
+            slow8s.effectiveServerNowEpochSeconds(localNowEpochSeconds: localNow, fallbackSkewSeconds: 1.5),
+            localNow + 1.5,
+            accuracy: 1e-6
+        )
+
+        // 2. Boundary / invalid latencies (5000ms, -1ms, NaN, +Inf) must also reject raw serverDate fallback
+        for invalidLatency in [URLSessionHTTPClient.maxClockSkewLatencyMs, -1.0, Double.nan, Double.infinity] {
+            let resp = HTTPResponseData(
+                data: Data(),
+                statusCode: 200,
+                headers: [:],
+                serverDate: staleServerDate,
+                latencyMs: invalidLatency,
+                verifiedClockSkewSeconds: nil
+            )
+            XCTAssertEqual(
+                resp.effectiveServerNowEpochSeconds(localNowEpochSeconds: localNow, fallbackSkewSeconds: 0.0),
+                localNow,
+                accuracy: 1e-6,
+                "Latency \(invalidLatency) must reject raw serverDate fallback"
+            )
+            XCTAssertEqual(
+                resp.effectiveServerNowEpochSeconds(localNowEpochSeconds: localNow, fallbackSkewSeconds: 1.5),
+                localNow + 1.5,
+                accuracy: 1e-6,
+                "Latency \(invalidLatency) must fall back to localNow + fallbackSkewSeconds"
+            )
+        }
+
+        // 3. Fast response (15ms, matching Phase1PersistenceAndFeedsTests.swift:434) with valid/absent Age
+        //    preserves raw serverDate fallback cleanly.
+        let fast15ms = HTTPResponseData(
+            data: Data(),
+            statusCode: 200,
+            headers: [:],
+            serverDate: staleServerDate,
+            latencyMs: 15.0,
+            verifiedClockSkewSeconds: nil
+        )
+        XCTAssertEqual(
+            fast15ms.effectiveServerNowEpochSeconds(localNowEpochSeconds: localNow, fallbackSkewSeconds: 1.5),
+            staleServerDate.timeIntervalSince1970,
+            accuracy: 1e-6
+        )
+    }
 }
