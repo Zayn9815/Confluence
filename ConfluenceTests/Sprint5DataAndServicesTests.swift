@@ -284,7 +284,7 @@ final class Sprint5DataAndServicesTests: XCTestCase {
             symbol: "ETH/USDT",
             timeframe: .h1,
             direction: .bearTrap,
-            triggerKind: .oslerRoundNumber,
+            triggerKind: .oslerRoundNumberSweep,
             priceLevel: 3_000.0,
             positioningContext: "Bybit Funding -0.01%",
             triggeredAt: Date(timeIntervalSince1970: 1_760_183_600),
