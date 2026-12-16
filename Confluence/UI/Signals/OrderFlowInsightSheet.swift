@@ -185,10 +185,8 @@ public struct OrderFlowInsightSheet: View {
 
     private func isCVDEvaluated(for info: OrderFlowNarrative) -> Bool {
         guard !isUnavailableOrThin(for: info), info.isLiveStream else { return false }
-        if let sampleCount = payload.summary.tradeSampleCount {
-            return sampleCount >= OrderFlowAnalyzer.minTradesForCVDAndAbsorption
-        }
-        return abs(info.cvdRatio) >= 0.001
+        let sampleCount = payload.summary.tradeSampleCount ?? OrderFlowAnalyzer.minTradesForCVDAndAbsorption
+        return sampleCount >= OrderFlowAnalyzer.minTradesForCVDAndAbsorption
     }
 
     private func cvdUnavailableLabel(for info: OrderFlowNarrative) -> String {

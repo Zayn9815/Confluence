@@ -580,20 +580,36 @@ public final class TradingViewWebSessionManager {
     private var hasLoadedInitialPage: Bool = false
     internal private(set) var hasCompletedInitialCookieReseed: Bool = false
     private var lastSyncedKey: String? = nil
-    private var lifecycleGeneration: UInt64 = 0
-    private var isReseedingCookies: Bool = false
-    private var reseedTask: Task<Void, Never>?
-    private var cookieFlushTask: Task<Void, Never>?
-    private var backgroundFlushTask: Task<Void, Never>?
-    private var idleTeardownTask: Task<Void, Never>?
-    private var backgroundFlushTaskID: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored internal private(set) var lifecycleGeneration: UInt64 = 0
+    @ObservationIgnored internal private(set) var cookieWriteGeneration: UInt64 = 0
+    @ObservationIgnored private var reseedToken: UInt64 = 0
+    @ObservationIgnored internal private(set) var isReseedingCookies: Bool = false
+    @ObservationIgnored internal private(set) var reseedTask: Task<Void, Never>?
+    @ObservationIgnored internal private(set) var cookieFlushTask: Task<Void, Never>?
+    @ObservationIgnored internal private(set) var backgroundFlushTask: Task<Void, Never>?
+    @ObservationIgnored internal private(set) var idleTeardownTask: Task<Void, Never>?
+    @ObservationIgnored private var backgroundFlushTaskID: UIBackgroundTaskIdentifier = .invalid
     private let cookieVault: CookieVaultStorage
+    private let cookieRecordsProvider: (@MainActor () async -> [PersistedWebCookieRecord])?
+    private let idleTeardownDelay: Duration
+    private let cookieFlushDelay: Duration
+    private let autoLoadInitialRequest: Bool
 
     private static let scriptBridgeName = "confluenceBridge"
     private static let defaultChartURLString = "https://www.tradingview.com/chart/"
 
-    internal init(cookieVault: CookieVaultStorage = CookieVaultStorage()) {
+    internal init(
+        cookieVault: CookieVaultStorage = CookieVaultStorage(),
+        cookieRecordsProvider: (@MainActor () async -> [PersistedWebCookieRecord])? = nil,
+        idleTeardownDelay: Duration = .seconds(30),
+        cookieFlushDelay: Duration = .milliseconds(500),
+        autoLoadInitialRequest: Bool = true
+    ) {
         self.cookieVault = cookieVault
+        self.cookieRecordsProvider = cookieRecordsProvider
+        self.idleTeardownDelay = idleTeardownDelay
+        self.cookieFlushDelay = cookieFlushDelay
+        self.autoLoadInitialRequest = autoLoadInitialRequest
     }
 
     // MARK: - Lazy WebView Lifecycle
@@ -680,10 +696,11 @@ public final class TradingViewWebSessionManager {
     /// promptly when charts aren't being used (login & layouts remain preserved in WebKit + Cookie Vault).
     public func detachFromHost() {
         let gen = lifecycleGeneration
+        let delay = idleTeardownDelay
         scheduleCookieVaultFlush()
         idleTeardownTask?.cancel()
         idleTeardownTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(30))
+            try? await Task.sleep(for: delay)
             guard !Task.isCancelled, let self, self.lifecycleGeneration == gen else { return }
             if self.webView?.superview == nil {
                 await self.teardownWebViewKeepingCookies(expectedGeneration: gen)
@@ -697,19 +714,30 @@ public final class TradingViewWebSessionManager {
         guard webView != nil, webView?.superview == nil else { return }
         let gen = lifecycleGeneration
         idleTeardownTask?.cancel()
-        idleTeardownTask = nil
-        Task { @MainActor [weak self] in
+        idleTeardownTask = Task { @MainActor [weak self] in
             await self?.teardownWebViewKeepingCookies(expectedGeneration: gen)
         }
     }
 
-    private func teardownWebViewKeepingCookies(expectedGeneration: UInt64) async {
-        await persistCookiesNow(expectedGeneration: expectedGeneration)
-        guard lifecycleGeneration == expectedGeneration, webView?.superview == nil else { return }
+    internal func teardownWebViewKeepingCookies(
+        expectedGeneration: UInt64,
+        persistCookiesFirst: Bool = true
+    ) async {
+        guard lifecycleGeneration == expectedGeneration, webView != nil, webView?.superview == nil else { return }
+        if persistCookiesFirst {
+            await persistCookiesNow(expectedGeneration: expectedGeneration)
+        }
+        guard lifecycleGeneration == expectedGeneration, let wv = webView, wv.superview == nil else { return }
 
+        lifecycleGeneration &+= 1
+        reseedToken &+= 1
         reseedTask?.cancel()
         reseedTask = nil
         isReseedingCookies = false
+        cookieFlushTask?.cancel()
+        cookieFlushTask = nil
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
         urlObservation?.invalidate()
         urlObservation = nil
         progressObservation?.invalidate()
@@ -722,13 +750,12 @@ public final class TradingViewWebSessionManager {
         if let proxy = delegateProxy {
             WKWebsiteDataStore.default().httpCookieStore.remove(proxy)
         }
-        if let wv = webView {
-            wv.stopLoading()
-            wv.navigationDelegate = nil
-            wv.uiDelegate = nil
-            wv.configuration.userContentController.removeScriptMessageHandler(forName: Self.scriptBridgeName)
-            wv.removeFromSuperview()
-        }
+        wv.stopLoading()
+        wv.navigationDelegate = nil
+        wv.uiDelegate = nil
+        wv.configuration.userContentController.removeScriptMessageHandler(forName: Self.scriptBridgeName)
+        wv.removeFromSuperview()
+
         webView = nil
         delegateProxy = nil
         scriptHandler = nil
@@ -882,7 +909,7 @@ public final class TradingViewWebSessionManager {
             guard let self else { return }
             await self.persistCookiesNow(expectedGeneration: gen)
             if !Task.isCancelled, self.lifecycleGeneration == gen, self.webView?.superview == nil {
-                await self.teardownWebViewKeepingCookies(expectedGeneration: gen)
+                await self.teardownWebViewKeepingCookies(expectedGeneration: gen, persistCookiesFirst: false)
             }
             if self.backgroundFlushTaskID == taskID, taskID != .invalid {
                 UIApplication.shared.endBackgroundTask(taskID)
@@ -894,9 +921,10 @@ public final class TradingViewWebSessionManager {
     fileprivate func scheduleCookieVaultFlush() {
         guard !isReseedingCookies else { return }
         let gen = lifecycleGeneration
+        let delay = cookieFlushDelay
         cookieFlushTask?.cancel()
         cookieFlushTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            try? await Task.sleep(for: delay)
             guard !Task.isCancelled else { return }
             await self?.persistCookiesNow(expectedGeneration: gen)
         }
@@ -909,51 +937,70 @@ public final class TradingViewWebSessionManager {
     }
 
     internal func persistCookieRecords(_ records: [PersistedWebCookieRecord], generation: UInt64? = nil) async {
-        let effectiveGeneration = generation ?? lifecycleGeneration
-        guard !isReseedingCookies, effectiveGeneration == lifecycleGeneration else { return }
+        let effectiveWriteGeneration = generation ?? cookieWriteGeneration
+        guard !isReseedingCookies, effectiveWriteGeneration == cookieWriteGeneration else { return }
         let tvRecords = records.filter {
             Self.isStrictTradingViewCookieDomain($0.domain)
         }
         if tvRecords.isEmpty {
             // Once initial reseed + page load completed cleanly (no timeout, no transient Keychain error),
-            // empty TradingView cookies indicate sign-out: advance lifecycleGeneration before wiping so no
-            // in-flight same-generation save can overwrite the cleared vault and resurrect a signed-out session.
+            // empty TradingView cookies indicate sign-out: advance cookieWriteGeneration (never lifecycleGeneration)
+            // before wiping so no in-flight same-generation save can overwrite the cleared vault and resurrect a
+            // signed-out session, while off-screen WebView teardown hooks remain valid for the active lifecycle.
             if hasLoadedInitialPage && hasCompletedInitialCookieReseed {
-                let clearedGeneration = lifecycleGeneration
-                lifecycleGeneration &+= 1
+                let clearedWriteGeneration = cookieWriteGeneration
+                cookieWriteGeneration &+= 1
                 cookieFlushTask?.cancel()
                 cookieFlushTask = nil
-                await cookieVault.clear(upToGeneration: clearedGeneration)
+                await cookieVault.clear(upToGeneration: clearedWriteGeneration)
             }
             return
         }
 
-        await cookieVault.save(tvRecords, generation: effectiveGeneration)
+        await cookieVault.save(tvRecords, generation: effectiveWriteGeneration)
     }
 
-    private func persistCookiesNow(expectedGeneration: UInt64? = nil) async {
+    internal func persistCookiesNow(expectedGeneration: UInt64? = nil) async {
         guard !isReseedingCookies else { return }
         let gen = expectedGeneration ?? lifecycleGeneration
         guard lifecycleGeneration == gen else { return }
-        let cookieStore = WKWebsiteDataStore.default().httpCookieStore
-        let allCookies = await cookieStore.allCookies()
-        guard lifecycleGeneration == gen else { return }
-        let records = allCookies.map(PersistedWebCookieRecord.init(cookie:))
-        await persistCookieRecords(records, generation: gen)
+        let writeGen = cookieWriteGeneration
+        let records: [PersistedWebCookieRecord]
+        if let cookieRecordsProvider {
+            records = await cookieRecordsProvider()
+        } else {
+            let cookieStore = WKWebsiteDataStore.default().httpCookieStore
+            let allCookies = await cookieStore.allCookies()
+            records = allCookies.map(PersistedWebCookieRecord.init(cookie:))
+        }
+        guard !isReseedingCookies,
+              lifecycleGeneration == gen,
+              cookieWriteGeneration == writeGen
+        else { return }
+        await persistCookieRecords(records, generation: writeGen)
     }
 
     @discardableResult
-    private func reseedCookiesFromVault(expectedGeneration: UInt64) async -> CookieReseedOutcome {
-        guard !Task.isCancelled, lifecycleGeneration == expectedGeneration else { return .timedOut }
-        isReseedingCookies = true
+    private func reseedCookiesFromVault(
+        expectedGeneration: UInt64,
+        expectedReseedToken: UInt64
+    ) async -> CookieReseedOutcome {
         defer {
-            if lifecycleGeneration == expectedGeneration {
+            if reseedToken == expectedReseedToken {
                 isReseedingCookies = false
             }
         }
+        guard !Task.isCancelled,
+              lifecycleGeneration == expectedGeneration,
+              reseedToken == expectedReseedToken
+        else { return .timedOut }
+        isReseedingCookies = true
 
         let loadResult = await cookieVault.load()
-        guard !Task.isCancelled, lifecycleGeneration == expectedGeneration else { return .timedOut }
+        guard !Task.isCancelled,
+              lifecycleGeneration == expectedGeneration,
+              reseedToken == expectedReseedToken
+        else { return .timedOut }
         switch loadResult {
         case .transientFailure:
             return .transientFailure
@@ -969,10 +1016,16 @@ public final class TradingViewWebSessionManager {
 
             let cookieStore = WKWebsiteDataStore.default().httpCookieStore
             for cookie in validCookies {
-                guard !Task.isCancelled, lifecycleGeneration == expectedGeneration else { return .timedOut }
+                guard !Task.isCancelled,
+                      lifecycleGeneration == expectedGeneration,
+                      reseedToken == expectedReseedToken
+                else { return .timedOut }
                 await cookieStore.setCookie(cookie)
             }
-            guard !Task.isCancelled, lifecycleGeneration == expectedGeneration else { return .timedOut }
+            guard !Task.isCancelled,
+                  lifecycleGeneration == expectedGeneration,
+                  reseedToken == expectedReseedToken
+            else { return .timedOut }
             return .completedCleanly
         }
     }
@@ -982,8 +1035,10 @@ public final class TradingViewWebSessionManager {
     /// Fully clears TradingView login session, cookies (both WebKit store and encrypted Cookie Vault),
     /// saved last chart URL, and tears down the retained `WKWebView` so in-memory JS auth resets completely.
     public func clearSessionAndCache() async {
-        let clearedUpToGeneration = lifecycleGeneration
+        let clearedWriteGeneration = cookieWriteGeneration
+        cookieWriteGeneration &+= 1
         lifecycleGeneration &+= 1
+        reseedToken &+= 1
         reseedTask?.cancel()
         reseedTask = nil
         isReseedingCookies = false
@@ -1035,7 +1090,7 @@ public final class TradingViewWebSessionManager {
         consecutiveCrashReloadCount = 0
 
         // Delete persisted Cookie Vault files off-main-actor & reject any stale in-flight writes from older generations
-        await cookieVault.clear(upToGeneration: clearedUpToGeneration)
+        await cookieVault.clear(upToGeneration: clearedWriteGeneration)
 
         // Delete saved last chart URL
         UserDefaults.standard.removeObject(forKey: BackupArchiveService.tvLastChartURLDefaultsKey)
@@ -1100,7 +1155,9 @@ public final class TradingViewWebSessionManager {
                   let wv,
                   wv === self.webView
             else { return }
-            wv.load(URLRequest(url: initialURL))
+            if self.autoLoadInitialRequest {
+                wv.load(URLRequest(url: initialURL))
+            }
         }
     }
 
@@ -1125,15 +1182,23 @@ public final class TradingViewWebSessionManager {
         expectedGeneration: UInt64
     ) async -> CookieReseedOutcome {
         let gate = TimeoutGate()
+        reseedToken &+= 1
+        let token = reseedToken
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<CookieReseedOutcome, Never>) in
                 if gate.isCancelled || Task.isCancelled {
                     gate.didResume = true
+                    if reseedToken == token {
+                        isReseedingCookies = false
+                    }
                     continuation.resume(returning: .timedOut)
                     return
                 }
                 gate.reseedTask = Task { @MainActor [weak self] in
-                    let outcome = await self?.reseedCookiesFromVault(expectedGeneration: expectedGeneration) ?? .transientFailure
+                    let outcome = await self?.reseedCookiesFromVault(
+                        expectedGeneration: expectedGeneration,
+                        expectedReseedToken: token
+                    ) ?? .transientFailure
                     guard !gate.didResume else { return }
                     gate.didResume = true
                     gate.timeoutTask?.cancel()
@@ -1141,19 +1206,27 @@ public final class TradingViewWebSessionManager {
                     gate.reseedTask = nil
                     continuation.resume(returning: outcome)
                 }
-                gate.timeoutTask = Task { @MainActor in
+                gate.timeoutTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .milliseconds(milliseconds))
                     guard !Task.isCancelled, !gate.didResume else { return }
                     gate.didResume = true
                     gate.reseedTask?.cancel()
                     gate.reseedTask = nil
                     gate.timeoutTask = nil
+                    if let self, self.reseedToken == token {
+                        self.reseedToken &+= 1
+                        self.isReseedingCookies = false
+                    }
                     continuation.resume(returning: .timedOut)
                 }
             }
         } onCancel: {
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
                 gate.cancelAll()
+                if let self, self.reseedToken == token {
+                    self.reseedToken &+= 1
+                    self.isReseedingCookies = false
+                }
             }
         }
     }
@@ -1230,7 +1303,7 @@ public final class TradingViewWebSessionManager {
 
     private var consecutiveCrashReloadCount: Int = 0
 
-    fileprivate func handleWebContentProcessTerminated() {
+    internal func handleWebContentProcessTerminated() {
         guard let wv = webView else { return }
         // Do not reload an off-screen WebView or enter an infinite crash-reload loop
         guard wv.window != nil else {
@@ -1244,17 +1317,27 @@ public final class TradingViewWebSessionManager {
         }
         consecutiveCrashReloadCount += 1
         let gen = lifecycleGeneration
+        reseedToken &+= 1
+        let token = reseedToken
         let target = savedChartURL() ?? currentURL ?? URL(string: Self.defaultChartURLString)!
         reseedTask?.cancel()
         reseedTask = Task { @MainActor [weak self, weak wv] in
             guard let self else { return }
-            let outcome = await self.reseedCookiesFromVault(expectedGeneration: gen)
-            guard !Task.isCancelled, self.lifecycleGeneration == gen else { return }
+            let outcome = await self.reseedCookiesFromVault(
+                expectedGeneration: gen,
+                expectedReseedToken: token
+            )
+            guard !Task.isCancelled,
+                  self.lifecycleGeneration == gen,
+                  self.reseedToken == token
+            else { return }
             if outcome == .completedCleanly {
                 self.hasCompletedInitialCookieReseed = true
             }
             guard let wv, wv === self.webView, wv.window != nil else { return }
-            wv.load(URLRequest(url: target))
+            if self.autoLoadInitialRequest {
+                wv.load(URLRequest(url: target))
+            }
         }
     }
 

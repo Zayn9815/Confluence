@@ -160,10 +160,7 @@ public struct MarketsFeedsSettingsView: View {
                     Picker(SettingHelpKey.chartEngine.copy.label, selection: Binding(
                         get: { coordinator.settings.payload.chartEngine },
                         set: { newEngine in
-                            coordinator.settings.payload.chartEngine = newEngine
-                            if newEngine == .tradingViewWeb && !coordinator.settings.payload.showTradingViewOption {
-                                coordinator.settings.payload.showTradingViewOption = true
-                            }
+                            coordinator.settings.setChartEngine(newEngine)
                         }
                     )) {
                         ForEach(ChartEngineOption.allCases) { engine in
@@ -183,10 +180,7 @@ public struct MarketsFeedsSettingsView: View {
                 Toggle(isOn: Binding(
                     get: { coordinator.settings.payload.showTradingViewOption },
                     set: { enabled in
-                        coordinator.settings.payload.showTradingViewOption = enabled
-                        if !enabled && coordinator.settings.payload.chartEngine == .tradingViewWeb {
-                            coordinator.settings.payload.chartEngine = .nativeLevels
-                        }
+                        coordinator.settings.setShowTradingViewOption(enabled)
                     }
                 )) {
                     HStack(spacing: DesignTokens.Spacing.xxs) {

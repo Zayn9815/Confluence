@@ -664,9 +664,9 @@ public struct SignalsTabView: View {
     private var effectiveDisplaySignals: [TradeSignal] {
         var list = coordinator.displaySignals
         if let bypass = deepLinkBypassSignal,
-           coordinator.signals.contains(where: { $0.fingerprint == bypass.fingerprint }),
+           let latest = coordinator.signals.first(where: { $0.fingerprint == bypass.fingerprint }),
            !list.contains(where: { $0.fingerprint == bypass.fingerprint }) {
-            list.append(bypass)
+            list.append(latest)
         }
         return list
     }

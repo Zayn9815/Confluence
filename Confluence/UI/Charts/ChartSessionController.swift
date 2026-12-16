@@ -43,6 +43,185 @@ public enum ChartPagingPolicy {
     }
 }
 
+/// Pure generation & cancellation guard coordinating initial chart reloads and pan-left
+/// historical page fetches against `ChartSessionController`, ensuring cancelled or superseded
+/// tasks never invoke `beginInitialLoad`/`beginOlderPageLoad` or strand loading indicators.
+internal struct ChartLoadGenerationGuard: Sendable, Equatable {
+    internal struct InitialLoadToken: Sendable, Equatable {
+        let loadGeneration: Int
+    }
+
+    internal struct OlderPageToken: Sendable, Equatable {
+        let loadGeneration: Int
+        let olderPageGeneration: Int
+    }
+
+    internal private(set) var loadGeneration: Int = 0
+    internal private(set) var olderPageGeneration: Int = 0
+
+    internal init() {}
+
+    internal func isCurrentInitialLoad(_ token: InitialLoadToken) -> Bool {
+        token.loadGeneration == loadGeneration
+    }
+
+    internal func isCurrentOlderPage(_ token: OlderPageToken) -> Bool {
+        token.loadGeneration == loadGeneration && token.olderPageGeneration == olderPageGeneration
+    }
+
+    @MainActor
+    internal mutating func prepareInitialLoad(
+        session: ChartSessionController,
+        isNativeLevelsActive: Bool,
+        hasCoordinator: Bool = true
+    ) -> InitialLoadToken? {
+        loadGeneration &+= 1
+        olderPageGeneration &+= 1
+        if session.isLoadingOlder {
+            session.failOlderPageLoad()
+        }
+        guard isNativeLevelsActive, hasCoordinator else {
+            if session.isLoadingInitial {
+                session.failInitialLoad()
+            }
+            return nil
+        }
+        return InitialLoadToken(loadGeneration: loadGeneration)
+    }
+
+    @MainActor
+    internal mutating func invalidateAll(session: ChartSessionController) {
+        loadGeneration &+= 1
+        olderPageGeneration &+= 1
+        if session.isLoadingInitial {
+            session.failInitialLoad()
+        }
+        if session.isLoadingOlder {
+            session.failOlderPageLoad()
+        }
+    }
+
+    @MainActor
+    internal mutating func invalidateForTimeframeChange(
+        session: ChartSessionController,
+        isNativeLevelsActive: Bool
+    ) {
+        olderPageGeneration &+= 1
+        if session.isLoadingOlder {
+            session.failOlderPageLoad()
+        }
+        if !isNativeLevelsActive {
+            loadGeneration &+= 1
+            if session.isLoadingInitial {
+                session.failInitialLoad()
+            }
+        }
+    }
+
+    @MainActor
+    internal func beginInitialLoadIfCurrent(
+        token: InitialLoadToken,
+        isCancelled: Bool,
+        isNativeLevelsActive: Bool,
+        hasCoordinator: Bool,
+        session: ChartSessionController,
+        timeframe: Timeframe
+    ) -> Bool {
+        guard !isCancelled,
+              token.loadGeneration == loadGeneration,
+              isNativeLevelsActive,
+              hasCoordinator
+        else {
+            if token.loadGeneration == loadGeneration && session.isLoadingInitial {
+                session.failInitialLoad()
+            }
+            return false
+        }
+        session.beginInitialLoad(for: timeframe)
+        return true
+    }
+
+    internal func canCommitInitialLoad(
+        token: InitialLoadToken,
+        isCancelled: Bool,
+        isNativeLevelsActive: Bool,
+        expectedTimeframe: Timeframe,
+        currentTimeframe: Timeframe
+    ) -> Bool {
+        !isCancelled
+            && isNativeLevelsActive
+            && token.loadGeneration == loadGeneration
+            && currentTimeframe == expectedTimeframe
+    }
+
+    @MainActor
+    internal func cleanupInitialLoadIfNeeded(
+        token: InitialLoadToken,
+        didFinish: Bool,
+        session: ChartSessionController
+    ) {
+        guard !didFinish, token.loadGeneration == loadGeneration, session.isLoadingInitial else { return }
+        session.failInitialLoad()
+    }
+
+    internal mutating func reserveOlderPageToken() -> OlderPageToken {
+        olderPageGeneration &+= 1
+        return OlderPageToken(
+            loadGeneration: loadGeneration,
+            olderPageGeneration: olderPageGeneration
+        )
+    }
+
+    @MainActor
+    internal func beginOlderPageLoadIfCurrent(
+        token: OlderPageToken,
+        isCancelled: Bool,
+        isNativeLevelsActive: Bool,
+        expectedTimeframe: Timeframe,
+        session: ChartSessionController
+    ) -> Bool {
+        guard !isCancelled,
+              token.loadGeneration == loadGeneration,
+              token.olderPageGeneration == olderPageGeneration,
+              isNativeLevelsActive,
+              session.timeframe == expectedTimeframe,
+              !session.isLoadingInitial,
+              !session.isLoadingOlder,
+              !session.hasReachedHistoryEnd
+        else { return false }
+        session.beginOlderPageLoad()
+        return true
+    }
+
+    internal func canCommitOlderPageLoad(
+        token: OlderPageToken,
+        isCancelled: Bool,
+        isNativeLevelsActive: Bool,
+        expectedTimeframe: Timeframe,
+        currentTimeframe: Timeframe
+    ) -> Bool {
+        !isCancelled
+            && isNativeLevelsActive
+            && token.loadGeneration == loadGeneration
+            && token.olderPageGeneration == olderPageGeneration
+            && currentTimeframe == expectedTimeframe
+    }
+
+    @MainActor
+    internal func cleanupOlderPageLoadIfNeeded(
+        token: OlderPageToken,
+        didFinish: Bool,
+        session: ChartSessionController
+    ) {
+        guard !didFinish,
+              token.loadGeneration == loadGeneration,
+              token.olderPageGeneration == olderPageGeneration,
+              session.isLoadingOlder
+        else { return }
+        session.failOlderPageLoad()
+    }
+}
+
 /// Display-only controller for `FullScreenChartSheet` managing closed history, lazy pan-left paging,
 /// and live display-only forming candle updates. Forming candles NEVER flow back to `SignalEngine`.
 @MainActor

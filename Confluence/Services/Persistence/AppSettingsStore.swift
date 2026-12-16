@@ -409,6 +409,28 @@ public final class AppSettingsStore {
         payload.appearanceMode = currentlyDark ? .light : .dark
     }
 
+    /// Atomically updates `chartEngine` for explicit user Settings selections.
+    /// When selecting `.tradingViewWeb` while `showTradingViewOption` is `false`, enables
+    /// `showTradingViewOption` BEFORE assigning `chartEngine` so `normalizeChartEngineIfNeeded()`
+    /// preserves the user's choice in a single persistence write.
+    public func setChartEngine(_ engine: ChartEngineOption) {
+        var updated = payload
+        if engine == .tradingViewWeb && !updated.showTradingViewOption {
+            updated.showTradingViewOption = true
+        }
+        updated.chartEngine = engine
+        payload = updated
+    }
+
+    /// Atomically updates `showTradingViewOption` and normalizes `chartEngine` to `.nativeLevels`
+    /// when TradingView is turned off, in a single persistence write.
+    public func setShowTradingViewOption(_ enabled: Bool) {
+        var updated = payload
+        updated.showTradingViewOption = enabled
+        updated.normalizeChartEngineIfNeeded()
+        payload = updated
+    }
+
     public func contractSpec(for symbol: String, marketClass: MarketClass) -> InstrumentContractSpec {
         payload.customContractSpecs[symbol] ?? InstrumentContractSpec.defaultSpec(for: symbol, marketClass: marketClass)
     }

@@ -188,9 +188,8 @@ public struct FullScreenChartSheet: View {
     @State private var surfaceMode: SurfaceMode
     @State private var lastLoadedNativeTimeframe: Timeframe? = nil
     @State private var loadTask: Task<Void, Never>? = nil
-    @State private var loadGeneration: Int = 0
     @State private var olderPageTask: Task<Void, Never>? = nil
-    @State private var olderPageGeneration: Int = 0
+    @State private var loadGuard = ChartLoadGenerationGuard()
     @State private var selectedStrategyChipID: String? = nil
     @State private var inspectedStrategyEvidence: StrategyChartEvidence? = nil
 
@@ -1032,14 +1031,7 @@ public struct FullScreenChartSheet: View {
                     loadTask = nil
                     olderPageTask?.cancel()
                     olderPageTask = nil
-                    loadGeneration &+= 1
-                    olderPageGeneration &+= 1
-                    if session.isLoadingInitial {
-                        session.failInitialLoad()
-                    }
-                    if session.isLoadingOlder {
-                        session.failOlderPageLoad()
-                    }
+                    loadGuard.invalidateAll(session: session)
                     coordinator?.liveOrderFlowService.unfocus(symbol: symbol)
                 }
             }
@@ -1053,12 +1045,7 @@ public struct FullScreenChartSheet: View {
                 loadTask = nil
                 olderPageTask?.cancel()
                 olderPageTask = nil
-                if session.isLoadingInitial {
-                    session.failInitialLoad()
-                }
-                if session.isLoadingOlder {
-                    session.failOlderPageLoad()
-                }
+                loadGuard.invalidateAll(session: session)
                 if !isReplayMode {
                     coordinator?.livePriceService.release(owner: "chart_\(symbol)_\(sheetInstanceId)")
                     coordinator?.liveOrderFlowService.unfocus(symbol: symbol)
@@ -1386,20 +1373,17 @@ public struct FullScreenChartSheet: View {
                             guard session.timeframe != tf else { return }
                             olderPageTask?.cancel()
                             olderPageTask = nil
-                            olderPageGeneration &+= 1
-                            if session.isLoadingOlder {
-                                session.failOlderPageLoad()
-                            }
+                            let isNativeActive = (activeChartEngine == .nativeLevels)
+                            loadGuard.invalidateForTimeframeChange(
+                                session: session,
+                                isNativeLevelsActive: isNativeActive
+                            )
                             session.timeframe = tf
-                            if activeChartEngine == .nativeLevels {
+                            if isNativeActive {
                                 scheduleReloadChartData()
                             } else {
                                 loadTask?.cancel()
                                 loadTask = nil
-                                loadGeneration &+= 1
-                                if session.isLoadingInitial {
-                                    session.failInitialLoad()
-                                }
                             }
                         } label: {
                             Text(tf.displayLabel)
@@ -1465,38 +1449,40 @@ public struct FullScreenChartSheet: View {
         loadTask = nil
         olderPageTask?.cancel()
         olderPageTask = nil
-        loadGeneration &+= 1
-        olderPageGeneration &+= 1
-        if session.isLoadingOlder {
-            session.failOlderPageLoad()
-        }
-        guard activeChartEngine == .nativeLevels else {
-            if session.isLoadingInitial {
-                session.failInitialLoad()
-            }
-            return
-        }
-        let generation = loadGeneration
+        guard let token = loadGuard.prepareInitialLoad(
+            session: session,
+            isNativeLevelsActive: activeChartEngine == .nativeLevels,
+            hasCoordinator: coordinator != nil
+        ) else { return }
         loadTask = Task { @MainActor in
-            await reloadChartData(generation: generation)
+            await reloadChartData(token: token)
         }
     }
 
-    private func reloadChartData(generation: Int) async {
-        guard activeChartEngine == .nativeLevels else {
-            if generation == loadGeneration && session.isLoadingInitial {
-                session.failInitialLoad()
+    private func reloadChartData(token: ChartLoadGenerationGuard.InitialLoadToken) async {
+        var didFinish = false
+        defer {
+            loadGuard.cleanupInitialLoadIfNeeded(
+                token: token,
+                didFinish: didFinish,
+                session: session
+            )
+            if loadGuard.isCurrentInitialLoad(token) {
+                loadTask = nil
             }
-            return
         }
-        guard let coordinator else {
-            if generation == loadGeneration && session.isLoadingInitial {
-                session.failInitialLoad()
-            }
-            return
-        }
+        guard !Task.isCancelled, loadGuard.isCurrentInitialLoad(token) else { return }
+
         let targetTimeframe = session.timeframe
-        session.beginInitialLoad(for: targetTimeframe)
+        guard loadGuard.beginInitialLoadIfCurrent(
+            token: token,
+            isCancelled: Task.isCancelled,
+            isNativeLevelsActive: activeChartEngine == .nativeLevels,
+            hasCoordinator: coordinator != nil,
+            session: session,
+            timeframe: targetTimeframe
+        ), let coordinator else { return }
+
         loadError = nil
 
         do {
@@ -1505,30 +1491,36 @@ public struct FullScreenChartSheet: View {
                 timeframe: targetTimeframe,
                 limit: 500
             )
-            guard !Task.isCancelled, generation == loadGeneration else { return }
+            guard loadGuard.canCommitInitialLoad(
+                token: token,
+                isCancelled: Task.isCancelled,
+                isNativeLevelsActive: activeChartEngine == .nativeLevels,
+                expectedTimeframe: targetTimeframe,
+                currentTimeframe: session.timeframe
+            ) else { return }
             guard !res.candles.isEmpty else {
                 loadError = "Provider returned 0 closed candles for \(symbol)."
-                session.failInitialLoad()
                 return
             }
             activeProviderName = res.providerName
             proxySymbolUsed = res.proxySymbolUsed
             session.finishInitialLoad(candles: res.candles)
             lastLoadedNativeTimeframe = targetTimeframe
+            didFinish = true
         } catch is CancellationError {
-            if generation == loadGeneration && session.isLoadingInitial {
-                session.failInitialLoad()
-            }
             return
         } catch let urlErr as URLError where urlErr.code == .cancelled {
-            if !Task.isCancelled && generation == loadGeneration {
-                session.failInitialLoad()
-            }
             return
         } catch {
-            guard !Task.isCancelled, generation == loadGeneration else { return }
-            loadError = error.localizedDescription
-            session.failInitialLoad()
+            if loadGuard.canCommitInitialLoad(
+                token: token,
+                isCancelled: Task.isCancelled,
+                isNativeLevelsActive: activeChartEngine == .nativeLevels,
+                expectedTimeframe: targetTimeframe,
+                currentTimeframe: session.timeframe
+            ) {
+                loadError = error.localizedDescription
+            }
         }
     }
 
@@ -1536,6 +1528,7 @@ public struct FullScreenChartSheet: View {
     private func loadOlderPageIfNeeded(visibleFromLogical: Double) {
         guard activeChartEngine == .nativeLevels,
               !isReplayMode,
+              olderPageTask == nil,
               let coordinator,
               let oldestOpen = session.oldestOpenTimeEpochSeconds
         else { return }
@@ -1549,37 +1542,61 @@ public struct FullScreenChartSheet: View {
         ) else { return }
 
         let targetTF = session.timeframe
-        let reqLoadGen = loadGeneration
-        olderPageGeneration &+= 1
-        let reqOlderGen = olderPageGeneration
-        session.beginOlderPageLoad()
-
-        olderPageTask?.cancel()
+        let token = loadGuard.reserveOlderPageToken()
         olderPageTask = Task { @MainActor in
-            do {
-                let res = try await coordinator.fetchChartCandles(
-                    symbol: symbol,
-                    timeframe: targetTF,
-                    limit: 500,
-                    endTimeEpochSeconds: oldestOpen - 1.0
-                )
-                guard !Task.isCancelled,
-                      reqLoadGen == loadGeneration,
-                      reqOlderGen == olderPageGeneration,
-                      session.timeframe == targetTF
-                else {
-                    if reqLoadGen == loadGeneration && reqOlderGen == olderPageGeneration {
-                        session.failOlderPageLoad()
-                    }
-                    return
-                }
-                let serverNow = res.serverDateEpochSeconds ?? Date().timeIntervalSince1970
-                session.finishOlderPageLoad(olderCandles: res.candles, serverNowEpochSeconds: serverNow)
-            } catch {
-                if reqLoadGen == loadGeneration && reqOlderGen == olderPageGeneration {
-                    session.failOlderPageLoad()
-                }
+            await loadOlderPage(
+                token: token,
+                targetTimeframe: targetTF,
+                oldestOpen: oldestOpen,
+                coordinator: coordinator
+            )
+        }
+    }
+
+    private func loadOlderPage(
+        token: ChartLoadGenerationGuard.OlderPageToken,
+        targetTimeframe: Timeframe,
+        oldestOpen: TimeInterval,
+        coordinator: MarketScannerCoordinator
+    ) async {
+        var didFinish = false
+        defer {
+            loadGuard.cleanupOlderPageLoadIfNeeded(
+                token: token,
+                didFinish: didFinish,
+                session: session
+            )
+            if loadGuard.isCurrentOlderPage(token) {
+                olderPageTask = nil
             }
+        }
+        guard loadGuard.beginOlderPageLoadIfCurrent(
+            token: token,
+            isCancelled: Task.isCancelled,
+            isNativeLevelsActive: activeChartEngine == .nativeLevels,
+            expectedTimeframe: targetTimeframe,
+            session: session
+        ) else { return }
+
+        do {
+            let res = try await coordinator.fetchChartCandles(
+                symbol: symbol,
+                timeframe: targetTimeframe,
+                limit: 500,
+                endTimeEpochSeconds: oldestOpen - 1.0
+            )
+            guard loadGuard.canCommitOlderPageLoad(
+                token: token,
+                isCancelled: Task.isCancelled,
+                isNativeLevelsActive: activeChartEngine == .nativeLevels,
+                expectedTimeframe: targetTimeframe,
+                currentTimeframe: session.timeframe
+            ) else { return }
+            let serverNow = res.serverDateEpochSeconds ?? Date().timeIntervalSince1970
+            session.finishOlderPageLoad(olderCandles: res.candles, serverNowEpochSeconds: serverNow)
+            didFinish = true
+        } catch {
+            // defer guarantees failOlderPageLoad() if this token still owns the older-page generation
         }
     }
 

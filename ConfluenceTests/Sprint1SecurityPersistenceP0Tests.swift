@@ -1,6 +1,8 @@
 import Foundation
 import CryptoKit
 import Security
+import UIKit
+import WebKit
 import XCTest
 @testable import Confluence
 import SignalEngine
@@ -1565,6 +1567,15 @@ final class Sprint1SecurityPersistenceP0Tests: XCTestCase {
         }
     }
 
+    private actor SequentialInvocationCounter {
+        private var count: Int = 0
+
+        func next() -> Int {
+            count += 1
+            return count
+        }
+    }
+
     @MainActor
     func testP012CookieVaultClearSequenceAndGenerationGuardBlocksStaleAndMigrationResurrection() async throws {
         let tempDir = FileManager.default.temporaryDirectory
@@ -1687,5 +1698,224 @@ final class Sprint1SecurityPersistenceP0Tests: XCTestCase {
             FileManager.default.fileExists(atPath: logoutSealedURL.path),
             "Fresh login after in-page logout must persist normally"
         )
+    }
+
+    @MainActor
+    func testP012EmptyCookiesNeverBlockOffScreenWebViewTeardownAndReseedTokenProtectsReseedFlag() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("confluence_p012_teardown_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyData = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        let futureExp = Date().timeIntervalSince1970 + 86_400
+        let sessionCookie = PersistedWebCookieRecord(
+            name: "sessionid",
+            value: "tv_teardown_guard_secret",
+            domain: ".tradingview.com",
+            path: "/",
+            expiresEpochSeconds: futureExp,
+            isSecure: true,
+            isHTTPOnly: true
+        )
+
+        let vault = CookieVaultStorage(directoryURL: tempDir, keyDataProvider: { keyData })
+        let rawSealedURL = await vault.sealedVaultURL()
+        let sealedURL = try XCTUnwrap(rawSealedURL)
+
+        let manager = TradingViewWebSessionManager(
+            cookieVault: vault,
+            cookieRecordsProvider: { [] },
+            idleTeardownDelay: .milliseconds(40),
+            cookieFlushDelay: .zero,
+            autoLoadInitialRequest: false
+        )
+
+        // 1. Direct empty-cookie persistCookiesNow clears vault & advances cookieWriteGeneration
+        //    WITHOUT mutating lifecycleGeneration, so teardownWebViewKeepingCookies still reclaims the WebView.
+        let wv1 = manager.obtainWebView(
+            initialSymbol: "BTC/USDT",
+            initialTimeframe: .h1,
+            preferDesktop: false,
+            isDark: true
+        )
+        XCTAssertNil(wv1.superview)
+        XCTAssertTrue(manager.hasRetainedWebView)
+        let reseedTask1 = try XCTUnwrap(manager.reseedTask)
+        await reseedTask1.value
+        XCTAssertTrue(manager.hasCompletedInitialCookieReseed)
+
+        await manager.persistCookieRecords([sessionCookie])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sealedURL.path))
+
+        let lifecycleGenBeforeEmpty = manager.lifecycleGeneration
+        let writeGenBeforeEmpty = manager.cookieWriteGeneration
+        await manager.persistCookiesNow(expectedGeneration: lifecycleGenBeforeEmpty)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: sealedURL.path),
+            "Empty-cookie persistCookiesNow after clean reseed must still wipe sealed vault"
+        )
+        XCTAssertEqual(
+            manager.lifecycleGeneration,
+            lifecycleGenBeforeEmpty,
+            "Empty-cookie persistCookiesNow must NEVER mutate lifecycleGeneration"
+        )
+        XCTAssertEqual(
+            manager.cookieWriteGeneration,
+            writeGenBeforeEmpty &+ 1,
+            "Empty-cookie persistCookiesNow must advance cookieWriteGeneration to block stale saves"
+        )
+
+        await manager.teardownWebViewKeepingCookies(expectedGeneration: lifecycleGenBeforeEmpty)
+        XCTAssertFalse(
+            manager.hasRetainedWebView,
+            "Off-screen WebView must still be reclaimed by teardownWebViewKeepingCookies after empty-cookie persistCookiesNow"
+        )
+
+        // 2. detachFromHost() (empty-cookie flush + idle teardown) still reclaims off-screen WebView.
+        let wv2 = manager.obtainWebView(
+            initialSymbol: "ETH/USDT",
+            initialTimeframe: .h1,
+            preferDesktop: false,
+            isDark: true
+        )
+        XCTAssertNil(wv2.superview)
+        let reseedTask2 = try XCTUnwrap(manager.reseedTask)
+        await reseedTask2.value
+        await manager.persistCookieRecords([sessionCookie])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sealedURL.path))
+
+        manager.detachFromHost()
+        let flushTask = try XCTUnwrap(manager.cookieFlushTask)
+        let idleTask = try XCTUnwrap(manager.idleTeardownTask)
+        await flushTask.value
+        await idleTask.value
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sealedURL.path))
+        XCTAssertFalse(
+            manager.hasRetainedWebView,
+            "detachFromHost idle teardown must reclaim off-screen WebView even after empty-cookie flush"
+        )
+
+        // 3. handleMemoryWarning() preserves mounted WebView, then reclaims off-screen WebView with empty cookies.
+        let hostView = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        let wv3 = manager.obtainWebView(
+            initialSymbol: "SOL/USDT",
+            initialTimeframe: .h1,
+            preferDesktop: false,
+            isDark: true
+        )
+        hostView.addSubview(wv3)
+        let reseedTask3 = try XCTUnwrap(manager.reseedTask)
+        await reseedTask3.value
+        await manager.persistCookieRecords([sessionCookie])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sealedURL.path))
+
+        manager.handleMemoryWarning()
+        XCTAssertNil(manager.idleTeardownTask)
+        XCTAssertTrue(manager.hasRetainedWebView, "handleMemoryWarning must never tear down a mounted WebView")
+
+        wv3.removeFromSuperview()
+        manager.handleMemoryWarning()
+        let memWarningTask = try XCTUnwrap(manager.idleTeardownTask)
+        await memWarningTask.value
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sealedURL.path))
+        XCTAssertFalse(
+            manager.hasRetainedWebView,
+            "handleMemoryWarning must reclaim off-screen WebView even after empty-cookie persistCookiesNow"
+        )
+
+        // 4. flushCookieVaultOnBackground() preserves mounted WebView, then reclaims off-screen WebView with empty cookies.
+        let wv4 = manager.obtainWebView(
+            initialSymbol: "XAU/USD",
+            initialTimeframe: .h1,
+            preferDesktop: false,
+            isDark: true
+        )
+        hostView.addSubview(wv4)
+        let reseedTask4 = try XCTUnwrap(manager.reseedTask)
+        await reseedTask4.value
+        await manager.persistCookieRecords([sessionCookie])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sealedURL.path))
+
+        manager.flushCookieVaultOnBackground()
+        let mountedBgTask = try XCTUnwrap(manager.backgroundFlushTask)
+        await mountedBgTask.value
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sealedURL.path))
+        XCTAssertTrue(manager.hasRetainedWebView, "flushCookieVaultOnBackground must not tear down a mounted WebView")
+
+        await manager.persistCookieRecords([sessionCookie])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sealedURL.path))
+        wv4.removeFromSuperview()
+        manager.flushCookieVaultOnBackground()
+        let offscreenBgTask = try XCTUnwrap(manager.backgroundFlushTask)
+        await offscreenBgTask.value
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sealedURL.path))
+        XCTAssertFalse(
+            manager.hasRetainedWebView,
+            "flushCookieVaultOnBackground must reclaim off-screen WebView even after empty-cookie persistCookiesNow"
+        )
+
+        // 5. reseedToken isolates isReseedingCookies when an unwinding stale reseed exits in the same lifecycleGeneration.
+        let reseedDir = tempDir.appendingPathComponent("reseed_token", isDirectory: true)
+        try FileManager.default.createDirectory(at: reseedDir, withIntermediateDirectories: true)
+        // Expired cookie exercises full sealed decrypt + keyDataProvider gate without mutating global WKHTTPCookieStore.
+        let expiredCookie = PersistedWebCookieRecord(
+            name: "sessionid",
+            value: "tv_expired_seed_only",
+            domain: ".tradingview.com",
+            path: "/",
+            expiresEpochSeconds: Date().timeIntervalSince1970 - 60,
+            isSecure: true,
+            isHTTPOnly: true
+        )
+        let seedReseedVault = CookieVaultStorage(directoryURL: reseedDir, keyDataProvider: { keyData })
+        let seededExpired = await seedReseedVault.save([expiredCookie])
+        XCTAssertTrue(seededExpired)
+
+        let gate1 = DeterministicKeyGate(keyData: keyData)
+        let gate2 = DeterministicKeyGate(keyData: keyData)
+        await gate1.arm()
+        await gate2.arm()
+
+        let counter = SequentialInvocationCounter()
+        let gatedVault = CookieVaultStorage(directoryURL: reseedDir, keyDataProvider: {
+            let callIndex = await counter.next()
+            if callIndex == 1 {
+                return await gate1.provideKey()
+            }
+            return await gate2.provideKey()
+        })
+        let reseedManager = TradingViewWebSessionManager(
+            cookieVault: gatedVault,
+            autoLoadInitialRequest: false
+        )
+
+        let firstReseed = Task { @MainActor in
+            await reseedManager.runInitialCookieReseed(timeoutMilliseconds: 5_000)
+        }
+        await gate1.waitUntilSuspended()
+        XCTAssertTrue(reseedManager.isReseedingCookies)
+
+        // Preempt reseed #1 while still suspended in keyDataProvider(), then launch reseed #2 in SAME lifecycleGeneration.
+        firstReseed.cancel()
+        let secondReseed = Task { @MainActor in
+            await reseedManager.runInitialCookieReseed(timeoutMilliseconds: 5_000)
+        }
+        await gate2.waitUntilSuspended()
+        XCTAssertTrue(reseedManager.isReseedingCookies)
+
+        await gate1.release()
+        let firstOutcome = await firstReseed.value
+        XCTAssertEqual(firstOutcome, .timedOut)
+        XCTAssertTrue(
+            reseedManager.isReseedingCookies,
+            "Unwinding stale reseed from same lifecycleGeneration must NOT clear isReseedingCookies while newer reseed is active"
+        )
+
+        await gate2.release()
+        let secondOutcome = await secondReseed.value
+        XCTAssertEqual(secondOutcome, .completedCleanly)
+        XCTAssertFalse(reseedManager.isReseedingCookies)
+        XCTAssertTrue(reseedManager.hasCompletedInitialCookieReseed)
     }
 }

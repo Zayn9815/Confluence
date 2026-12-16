@@ -408,5 +408,35 @@ final class ThemeContrastAndTokensTests: XCTestCase {
 
         store.payload.chartEngine = .tradingViewWeb
         XCTAssertEqual(store.payload.chartEngine, .nativeLevels)
+
+        // 4. R1 regression guard: explicit Settings Picker selection of .tradingViewWeb while
+        // showTradingViewOption == false must atomically enable showTradingViewOption BEFORE
+        // assigning chartEngine so normalizeChartEngineIfNeeded() does not discard the pick.
+        store.setChartEngine(.tradingViewWeb)
+        XCTAssertTrue(store.payload.showTradingViewOption)
+        XCTAssertEqual(store.payload.chartEngine, .tradingViewWeb)
+        XCTAssertEqual(
+            runtimeDefaults.string(forKey: ChartEngineOption.appStorageKey),
+            ChartEngineOption.tradingViewWeb.rawValue
+        )
+
+        let reloadedAfterSelect = AppSettingsStore(defaults: runtimeDefaults)
+        XCTAssertTrue(reloadedAfterSelect.payload.showTradingViewOption)
+        XCTAssertEqual(reloadedAfterSelect.payload.chartEngine, .tradingViewWeb)
+
+        // Turning off via setShowTradingViewOption(false) normalizes back to .nativeLevels
+        store.setShowTradingViewOption(false)
+        XCTAssertFalse(store.payload.showTradingViewOption)
+        XCTAssertEqual(store.payload.chartEngine, .nativeLevels)
+
+        // Selecting .nativeLevels while showTradingViewOption == false leaves toggle off
+        store.setChartEngine(.nativeLevels)
+        XCTAssertFalse(store.payload.showTradingViewOption)
+        XCTAssertEqual(store.payload.chartEngine, .nativeLevels)
+
+        // Re-enabling showTradingViewOption preserves .nativeLevels until user picks .tradingViewWeb
+        store.setShowTradingViewOption(true)
+        XCTAssertTrue(store.payload.showTradingViewOption)
+        XCTAssertEqual(store.payload.chartEngine, .nativeLevels)
     }
 }

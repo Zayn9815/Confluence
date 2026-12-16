@@ -304,4 +304,243 @@ final class Phase2ExportsAndChartsTests: XCTestCase {
         }
         return rows
     }
+
+    // MARK: - 3.3 FullScreenChartSheet Load-Guard FSM Regression
+
+    @MainActor
+    func testChartLoadGenerationGuardPreventsStaleBeginLoadAndStrandedLoadingFlags() throws {
+        func makeClosedCandles(count: Int, timeframe: Timeframe, startEpoch: TimeInterval) -> [Candle] {
+            let step = timeframe.seconds
+            return (0..<count).map { idx in
+                let open = startEpoch + Double(idx) * step
+                let close = open + step
+                let base = 100.0 + Double(idx) * 0.25
+                return Candle(
+                    openTimeEpochSeconds: open,
+                    closeTimeEpochSeconds: close,
+                    open: base,
+                    high: base + 1.0,
+                    low: base - 1.0,
+                    close: base + 0.5,
+                    volume: 100.0,
+                    isClosed: true
+                )
+            }
+        }
+
+        let initial1H = makeClosedCandles(count: 120, timeframe: .h1, startEpoch: 1_760_000_000)
+        let candles4H = makeClosedCandles(count: 120, timeframe: .h4, startEpoch: 1_760_000_000)
+        let session = ChartSessionController(
+            symbol: "BTC/USDT",
+            marketClass: .crypto,
+            timeframe: .h1,
+            initialCandles: initial1H
+        )
+        var loadGuard = ChartLoadGenerationGuard()
+
+        // 1. Counterexample #1 (.levels -> .tradingView -> .levels):
+        //    Cancelled queued loadTask(gen=1) must NEVER call beginInitialLoad or strand isLoadingInitial.
+        let token1 = try XCTUnwrap(
+            loadGuard.prepareInitialLoad(session: session, isNativeLevelsActive: true, hasCoordinator: true)
+        )
+        XCTAssertEqual(token1.loadGeneration, 1)
+        XCTAssertFalse(session.isLoadingInitial)
+
+        // Switch to TradingView cancels queued task & bumps generation (1 -> 2), then switch back to Levels.
+        loadGuard.invalidateAll(session: session)
+        XCTAssertEqual(loadGuard.loadGeneration, 2)
+        XCTAssertFalse(session.isLoadingInitial)
+
+        // Cancelled stale token1 executes its MainActor turn after returning to Levels.
+        XCTAssertFalse(
+            loadGuard.beginInitialLoadIfCurrent(
+                token: token1,
+                isCancelled: true,
+                isNativeLevelsActive: true,
+                hasCoordinator: true,
+                session: session,
+                timeframe: .h1
+            ),
+            "Cancelled stale load token must be rejected BEFORE beginInitialLoad"
+        )
+        XCTAssertFalse(
+            loadGuard.beginInitialLoadIfCurrent(
+                token: token1,
+                isCancelled: false,
+                isNativeLevelsActive: true,
+                hasCoordinator: true,
+                session: session,
+                timeframe: .h1
+            ),
+            "Superseded load token must be rejected BEFORE beginInitialLoad even if not marked cancelled"
+        )
+        loadGuard.cleanupInitialLoadIfNeeded(token: token1, didFinish: false, session: session)
+        XCTAssertFalse(session.isLoadingInitial, "isLoadingInitial must not be stranded after stale token unwind")
+        XCTAssertEqual(session.closedCandles.count, 120)
+
+        // Live quote ingestion must remain unblocked (isLoadingInitial == false).
+        let liveEpoch = (initial1H.last?.closeTimeEpochSeconds ?? 1_760_500_000) + 60.0
+        let forming = session.ingestLiveQuote(
+            LivePriceQuote(
+                symbol: "BTC/USDT",
+                price: 135.0,
+                asOfEpochSeconds: liveEpoch,
+                sourceLabel: "Binance Vision WS",
+                isStreaming: true
+            )
+        )
+        XCTAssertNotNil(forming, "Live quote ingestion must remain active when isLoadingInitial is false")
+
+        // 2. Counterexample #2 (Rapid TF switch 1H -> 4H where gen=B completes before cancelled gen=A runs):
+        let token1H = try XCTUnwrap(
+            loadGuard.prepareInitialLoad(session: session, isNativeLevelsActive: true, hasCoordinator: true)
+        )
+        loadGuard.invalidateForTimeframeChange(session: session, isNativeLevelsActive: true)
+        session.timeframe = .h4
+        let token4H = try XCTUnwrap(
+            loadGuard.prepareInitialLoad(session: session, isNativeLevelsActive: true, hasCoordinator: true)
+        )
+
+        XCTAssertTrue(
+            loadGuard.beginInitialLoadIfCurrent(
+                token: token4H,
+                isCancelled: false,
+                isNativeLevelsActive: true,
+                hasCoordinator: true,
+                session: session,
+                timeframe: .h4
+            )
+        )
+        XCTAssertTrue(session.isLoadingInitial)
+        XCTAssertTrue(
+            loadGuard.canCommitInitialLoad(
+                token: token4H,
+                isCancelled: false,
+                isNativeLevelsActive: true,
+                expectedTimeframe: .h4,
+                currentTimeframe: session.timeframe
+            )
+        )
+        session.finishInitialLoad(candles: candles4H)
+        loadGuard.cleanupInitialLoadIfNeeded(token: token4H, didFinish: true, session: session)
+        XCTAssertFalse(session.isLoadingInitial)
+        XCTAssertEqual(session.timeframe, .h4)
+
+        // Cancelled earlier 1H task runs AFTER 4H finished -> must be a complete no-op.
+        XCTAssertFalse(
+            loadGuard.beginInitialLoadIfCurrent(
+                token: token1H,
+                isCancelled: true,
+                isNativeLevelsActive: true,
+                hasCoordinator: true,
+                session: session,
+                timeframe: .h1
+            )
+        )
+        loadGuard.cleanupInitialLoadIfNeeded(token: token1H, didFinish: false, session: session)
+        XCTAssertFalse(session.isLoadingInitial)
+        XCTAssertEqual(session.timeframe, .h4)
+        XCTAssertEqual(session.closedCandles.count, candles4H.count)
+
+        // 3. Post-beginInitialLoad raw cancellation (e.g., URLError(.cancelled) or cancelled return while
+        //    generation is still current) ALWAYS resets isLoadingInitial via guaranteed cleanup.
+        let tokenCancelledInFlight = try XCTUnwrap(
+            loadGuard.prepareInitialLoad(session: session, isNativeLevelsActive: true, hasCoordinator: true)
+        )
+        XCTAssertTrue(
+            loadGuard.beginInitialLoadIfCurrent(
+                token: tokenCancelledInFlight,
+                isCancelled: false,
+                isNativeLevelsActive: true,
+                hasCoordinator: true,
+                session: session,
+                timeframe: .h4
+            )
+        )
+        XCTAssertTrue(session.isLoadingInitial)
+        XCTAssertFalse(
+            loadGuard.canCommitInitialLoad(
+                token: tokenCancelledInFlight,
+                isCancelled: true,
+                isNativeLevelsActive: true,
+                expectedTimeframe: .h4,
+                currentTimeframe: session.timeframe
+            )
+        )
+        loadGuard.cleanupInitialLoadIfNeeded(
+            token: tokenCancelledInFlight,
+            didFinish: false,
+            session: session
+        )
+        XCTAssertFalse(
+            session.isLoadingInitial,
+            "Current-generation cancelled initial load must always call failInitialLoad()"
+        )
+
+        // 4. Older-page pre-beginOlderPageLoad guard, onDisappear dual-generation bump, and stale cleanup isolation.
+        let olderCancelled = loadGuard.reserveOlderPageToken()
+        XCTAssertFalse(
+            loadGuard.beginOlderPageLoadIfCurrent(
+                token: olderCancelled,
+                isCancelled: true,
+                isNativeLevelsActive: true,
+                expectedTimeframe: .h4,
+                session: session
+            ),
+            "Cancelled queued older-page task must be rejected BEFORE beginOlderPageLoad"
+        )
+        XCTAssertFalse(session.isLoadingOlder)
+
+        let olderActive = loadGuard.reserveOlderPageToken()
+        XCTAssertTrue(
+            loadGuard.beginOlderPageLoadIfCurrent(
+                token: olderActive,
+                isCancelled: false,
+                isNativeLevelsActive: true,
+                expectedTimeframe: .h4,
+                session: session
+            )
+        )
+        XCTAssertTrue(session.isLoadingOlder)
+
+        // Stale older token cleanup must NOT clear the active older-page load.
+        loadGuard.cleanupOlderPageLoadIfNeeded(token: olderCancelled, didFinish: false, session: session)
+        XCTAssertTrue(session.isLoadingOlder)
+
+        // Simulated onDisappear invalidates BOTH generations and clears both loading flags.
+        let loadGenBeforeDisappear = loadGuard.loadGeneration
+        let olderGenBeforeDisappear = loadGuard.olderPageGeneration
+        loadGuard.invalidateAll(session: session)
+        XCTAssertEqual(loadGuard.loadGeneration, loadGenBeforeDisappear &+ 1)
+        XCTAssertEqual(loadGuard.olderPageGeneration, olderGenBeforeDisappear &+ 1)
+        XCTAssertFalse(session.isLoadingInitial)
+        XCTAssertFalse(session.isLoadingOlder)
+        XCTAssertFalse(
+            loadGuard.canCommitOlderPageLoad(
+                token: olderActive,
+                isCancelled: false,
+                isNativeLevelsActive: true,
+                expectedTimeframe: .h4,
+                currentTimeframe: session.timeframe
+            )
+        )
+
+        // Current-generation older-page load cancelled mid-flight still resets isLoadingOlder via cleanup.
+        let olderRawCancel = loadGuard.reserveOlderPageToken()
+        XCTAssertTrue(
+            loadGuard.beginOlderPageLoadIfCurrent(
+                token: olderRawCancel,
+                isCancelled: false,
+                isNativeLevelsActive: true,
+                expectedTimeframe: .h4,
+                session: session
+            )
+        )
+        XCTAssertTrue(session.isLoadingOlder)
+        loadGuard.cleanupOlderPageLoadIfNeeded(token: olderRawCancel, didFinish: false, session: session)
+        XCTAssertFalse(
+            session.isLoadingOlder,
+            "Current-generation cancelled older-page load must always call failOlderPageLoad()"
+        )
+    }
 }
