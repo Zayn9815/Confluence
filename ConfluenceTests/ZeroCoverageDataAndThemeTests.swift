@@ -44,7 +44,7 @@ private final class StubHTTPTransport: HTTPTransport, @unchecked Sendable {
     }
 }
 
-private final class ZeroCoverageURLProtocolStub: URLProtocol, @unchecked Sendable {
+private final class ZeroCoverageURLProtocolStub: URLProtocol {
     typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
 
     private struct State {
