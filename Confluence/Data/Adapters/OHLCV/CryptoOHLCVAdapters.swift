@@ -38,6 +38,7 @@ public struct OHLCVFetchResult: Sendable {
     public let proxySymbolUsed: String?
     public let serverDateEpochSeconds: TimeInterval?
     public let didFallback: Bool
+    public let verifiedClockSkewSeconds: TimeInterval?
 
     public init(
         candles: [Candle],
@@ -45,7 +46,8 @@ public struct OHLCVFetchResult: Sendable {
         latencyMs: Double,
         proxySymbolUsed: String? = nil,
         serverDateEpochSeconds: TimeInterval? = nil,
-        didFallback: Bool = false
+        didFallback: Bool = false,
+        verifiedClockSkewSeconds: TimeInterval? = nil
     ) {
         self.candles = candles
         self.providerName = providerName
@@ -53,6 +55,7 @@ public struct OHLCVFetchResult: Sendable {
         self.proxySymbolUsed = proxySymbolUsed
         self.serverDateEpochSeconds = serverDateEpochSeconds
         self.didFallback = didFallback
+        self.verifiedClockSkewSeconds = verifiedClockSkewSeconds
     }
 }
 
@@ -129,7 +132,8 @@ public struct CryptoOHLCVRouter: Sendable {
                     latencyMs: result.latencyMs,
                     proxySymbolUsed: result.proxySymbolUsed,
                     serverDateEpochSeconds: result.serverDateEpochSeconds,
-                    didFallback: fellBack
+                    didFallback: fellBack,
+                    verifiedClockSkewSeconds: result.verifiedClockSkewSeconds
                 )
             } catch is CancellationError {
                 throw CancellationError()
@@ -172,7 +176,8 @@ public struct CryptoOHLCVRouter: Sendable {
             throw NetworkAdapterError.decodingFailed("Binance klines root is not array")
         }
 
-        let nowSec = (res.serverDate ?? Date()).timeIntervalSince1970
+        let fallbackSkew = await http.estimatedClockSkewSeconds()
+        let nowSec = res.effectiveServerNowEpochSeconds(fallbackSkewSeconds: fallbackSkew)
         var out: [Candle] = []
         out.reserveCapacity(rawRows.count)
 
@@ -201,7 +206,13 @@ public struct CryptoOHLCVRouter: Sendable {
         guard !out.isEmpty else {
             throw NetworkAdapterError.decodingFailed("Binance Vision returned 0 valid candles")
         }
-        return OHLCVFetchResult(candles: out, providerName: "Binance Vision", latencyMs: res.latencyMs, serverDateEpochSeconds: nowSec)
+        return OHLCVFetchResult(
+            candles: out,
+            providerName: "Binance Vision",
+            latencyMs: res.latencyMs,
+            serverDateEpochSeconds: res.serverDate?.timeIntervalSince1970,
+            verifiedClockSkewSeconds: res.verifiedClockSkewSeconds
+        )
     }
 
     private func fetchOKX(
@@ -261,7 +272,13 @@ public struct CryptoOHLCVRouter: Sendable {
         guard !out.isEmpty else {
             throw NetworkAdapterError.decodingFailed("OKX returned 0 valid candles")
         }
-        return OHLCVFetchResult(candles: out, providerName: "OKX", latencyMs: res.latencyMs, serverDateEpochSeconds: (res.serverDate ?? Date()).timeIntervalSince1970)
+        return OHLCVFetchResult(
+            candles: out,
+            providerName: "OKX",
+            latencyMs: res.latencyMs,
+            serverDateEpochSeconds: res.serverDate?.timeIntervalSince1970,
+            verifiedClockSkewSeconds: res.verifiedClockSkewSeconds
+        )
     }
 
     private func fetchKraken(asset: AssetDescriptor, timeframe: Timeframe) async throws -> OHLCVFetchResult {
@@ -290,7 +307,8 @@ public struct CryptoOHLCVRouter: Sendable {
             throw NetworkAdapterError.decodingFailed("Kraken missing result")
         }
 
-        let nowSec = (res.serverDate ?? Date()).timeIntervalSince1970
+        let fallbackSkew = await http.estimatedClockSkewSeconds()
+        let nowSec = res.effectiveServerNowEpochSeconds(fallbackSkewSeconds: fallbackSkew)
         var out: [Candle] = []
         for (key, val) in resultObj where key != "last" {
             guard let rows = val as? [[Any]] else { continue }
@@ -317,7 +335,13 @@ public struct CryptoOHLCVRouter: Sendable {
         guard !out.isEmpty else {
             throw NetworkAdapterError.decodingFailed("Kraken returned 0 valid candles")
         }
-        return OHLCVFetchResult(candles: out, providerName: "Kraken", latencyMs: res.latencyMs, serverDateEpochSeconds: nowSec)
+        return OHLCVFetchResult(
+            candles: out,
+            providerName: "Kraken",
+            latencyMs: res.latencyMs,
+            serverDateEpochSeconds: res.serverDate?.timeIntervalSince1970,
+            verifiedClockSkewSeconds: res.verifiedClockSkewSeconds
+        )
     }
 
     private func fetchBybit(
@@ -358,7 +382,8 @@ public struct CryptoOHLCVRouter: Sendable {
             throw NetworkAdapterError.decodingFailed("Bybit retCode=\(decoded.retCode)")
         }
 
-        let nowSec = (res.serverDate ?? Date()).timeIntervalSince1970
+        let fallbackSkew = await http.estimatedClockSkewSeconds()
+        let nowSec = res.effectiveServerNowEpochSeconds(fallbackSkewSeconds: fallbackSkew)
         var out: [Candle] = []
         out.reserveCapacity(rows.count)
         // Bybit returns newest-first; normalize to ascending UTC
@@ -385,7 +410,13 @@ public struct CryptoOHLCVRouter: Sendable {
         guard !out.isEmpty else {
             throw NetworkAdapterError.decodingFailed("Bybit returned 0 valid candles")
         }
-        return OHLCVFetchResult(candles: out, providerName: "Bybit", latencyMs: res.latencyMs, serverDateEpochSeconds: nowSec)
+        return OHLCVFetchResult(
+            candles: out,
+            providerName: "Bybit",
+            latencyMs: res.latencyMs,
+            serverDateEpochSeconds: res.serverDate?.timeIntervalSince1970,
+            verifiedClockSkewSeconds: res.verifiedClockSkewSeconds
+        )
     }
 
     private func asDouble(_ any: Any) -> Double? {

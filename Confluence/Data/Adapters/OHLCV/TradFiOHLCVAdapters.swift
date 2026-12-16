@@ -99,7 +99,8 @@ public struct TradFiOHLCVRouter: Sendable {
                             latencyMs: res.latencyMs,
                             proxySymbolUsed: res.proxySymbolUsed,
                             serverDateEpochSeconds: res.serverDateEpochSeconds,
-                            didFallback: fellBack
+                            didFallback: fellBack,
+                            verifiedClockSkewSeconds: res.verifiedClockSkewSeconds
                         )
                     } catch NetworkAdapterError.httpStatus(let code, _) where code == 404 {
                         await biquoteCache.markUnsupported(bqSym)
@@ -118,7 +119,8 @@ public struct TradFiOHLCVRouter: Sendable {
                         latencyMs: res.latencyMs,
                         proxySymbolUsed: res.proxySymbolUsed,
                         serverDateEpochSeconds: res.serverDateEpochSeconds,
-                        didFallback: fellBack
+                        didFallback: fellBack,
+                        verifiedClockSkewSeconds: res.verifiedClockSkewSeconds
                     )
                 }
             } catch is CancellationError {
@@ -191,7 +193,8 @@ public struct TradFiOHLCVRouter: Sendable {
 
             do {
                 let res = try await http.send(req, maxRetries: 1)
-                let serverNow = (res.serverDate ?? Date()).timeIntervalSince1970
+                let fallbackSkew = await http.estimatedClockSkewSeconds()
+                let serverNow = res.effectiveServerNowEpochSeconds(fallbackSkewSeconds: fallbackSkew)
                 let candles = try Self.parseYahooChartJSON(
                     data: res.data,
                     timeframe: needs4HResample ? .h1 : timeframe,
@@ -208,7 +211,8 @@ public struct TradFiOHLCVRouter: Sendable {
                     candles: finalBars,
                     providerName: "Yahoo Finance",
                     latencyMs: res.latencyMs,
-                    serverDateEpochSeconds: serverNow
+                    serverDateEpochSeconds: res.serverDate?.timeIntervalSince1970,
+                    verifiedClockSkewSeconds: res.verifiedClockSkewSeconds
                 )
             } catch is CancellationError {
                 throw CancellationError()
@@ -225,17 +229,26 @@ public struct TradFiOHLCVRouter: Sendable {
         // Automatic 15m -> 30m causal resampling fallback when Yahoo native 30m fails or returns empty
         if timeframe == .m30 {
             let m15Res = try await fetchYahooFinance(asset: asset, timeframe: .m15, endTimeEpochSeconds: endTimeEpochSeconds)
-            let serverNow = m15Res.serverDateEpochSeconds ?? Date().timeIntervalSince1970
+            let localNow = Date().timeIntervalSince1970
+            let resampleNow: TimeInterval
+            if let verifiedSkew = m15Res.verifiedClockSkewSeconds, verifiedSkew.isFinite {
+                resampleNow = localNow + verifiedSkew
+            } else if let m15ServerDate = m15Res.serverDateEpochSeconds, m15ServerDate.isFinite {
+                resampleNow = m15ServerDate
+            } else {
+                resampleNow = localNow + (await http.estimatedClockSkewSeconds())
+            }
             let resampled = CandleHygieneEngine.resample15MTo30M(
                 m15Candles: m15Res.candles,
-                serverNowEpochSeconds: serverNow
+                serverNowEpochSeconds: resampleNow
             )
             if !resampled.isEmpty {
                 return OHLCVFetchResult(
                     candles: resampled,
                     providerName: "Yahoo Finance (15m→30m)",
                     latencyMs: m15Res.latencyMs,
-                    serverDateEpochSeconds: serverNow
+                    serverDateEpochSeconds: m15Res.serverDateEpochSeconds,
+                    verifiedClockSkewSeconds: m15Res.verifiedClockSkewSeconds
                 )
             }
         }
@@ -346,7 +359,8 @@ public struct TradFiOHLCVRouter: Sendable {
         guard let url = URL(string: urlStr) else { throw NetworkAdapterError.invalidURL(urlStr) }
 
         let res = try await http.send(URLRequest(url: url), maxRetries: 1)
-        let serverNow = (res.serverDate ?? Date()).timeIntervalSince1970
+        let fallbackSkew = await http.estimatedClockSkewSeconds()
+        let serverNow = res.effectiveServerNowEpochSeconds(fallbackSkewSeconds: fallbackSkew)
         struct BiquoteOHLCRoot: Decodable {
             struct Bar: Decodable {
                 let openTime: String
@@ -388,7 +402,8 @@ public struct TradFiOHLCVRouter: Sendable {
             candles: out.sorted { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds },
             providerName: "biquote.io",
             latencyMs: res.latencyMs,
-            serverDateEpochSeconds: serverNow
+            serverDateEpochSeconds: res.serverDate?.timeIntervalSince1970,
+            verifiedClockSkewSeconds: res.verifiedClockSkewSeconds
         )
     }
 }

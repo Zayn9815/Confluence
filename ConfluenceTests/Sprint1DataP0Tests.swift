@@ -886,4 +886,354 @@ final class Sprint1DataP0Tests: XCTestCase {
         let medianAfterEviction = await client.estimatedClockSkewSeconds()
         XCTAssertEqual(medianAfterEviction, 1.1, accuracy: 1e-6)
     }
+
+    // MARK: - Iteration 2 Challenger Regression Tests (P0-08, P0-09, P0-10)
+
+    func testP008SemanticKeyTrimsCountryFoldsDiacriticsHashesNonASCIIAndPreservesBiquoteForecast() throws {
+        let releaseDate = Date(timeIntervalSince1970: 1_794_490_200) // 2026-11-12T13:30:00Z
+
+        // 1. Country code whitespace trimming produces identical keys
+        let trimmedCountry = EconomicCalendarService.makeSemanticKey(
+            countryCode: "US",
+            name: "CPI m/m",
+            canonical: .cpi,
+            date: releaseDate
+        )
+        let paddedCountry = EconomicCalendarService.makeSemanticKey(
+            countryCode: " us ",
+            name: "CPI m/m",
+            canonical: .cpi,
+            date: releaseDate
+        )
+        XCTAssertEqual(trimmedCountry, paddedCountry)
+
+        // 2. Diacritic folding differentiates accented names instead of stripping leading accented letters
+        let frenchKey = EconomicCalendarService.makeSemanticKey(
+            countryCode: "EU",
+            name: "Économie Index",
+            canonical: nil,
+            date: releaseDate
+        )
+        let germanKey = EconomicCalendarService.makeSemanticKey(
+            countryCode: "EU",
+            name: "Äconomie Index",
+            canonical: nil,
+            date: releaseDate
+        )
+        XCTAssertNotEqual(frenchKey, germanKey)
+        XCTAssertTrue(frenchKey.contains("|economie_index|"))
+        XCTAssertTrue(germanKey.contains("|aconomie_index|"))
+
+        // 3. CJK and symbol-only titles fall back to deterministic FNV-1a 64-bit hex hash (zero empty-slug collision)
+        let cjk1 = EconomicCalendarService.makeSemanticKey(countryCode: "JP", name: "消費者物価指数", canonical: nil, date: releaseDate)
+        let cjk2 = EconomicCalendarService.makeSemanticKey(countryCode: "JP", name: "鉱工業生産", canonical: nil, date: releaseDate)
+        XCTAssertNotEqual(cjk1, cjk2)
+        XCTAssertFalse(cjk1.contains("||"), "Non-ASCII titles must never collapse to empty slug")
+        XCTAssertTrue(cjk1.contains("|h_"))
+        XCTAssertEqual(
+            cjk1,
+            EconomicCalendarService.makeSemanticKey(countryCode: "JP", name: "  消費者物価指数  ", canonical: nil, date: releaseDate)
+        )
+
+        let sym1 = EconomicCalendarService.makeSemanticKey(countryCode: "US", name: "—", canonical: nil, date: releaseDate)
+        let sym2 = EconomicCalendarService.makeSemanticKey(countryCode: "US", name: "...", canonical: nil, date: releaseDate)
+        XCTAssertNotEqual(sym1, sym2)
+
+        // 4. Biquote duplicate nil-actual row with missing forecast/previous MUST NOT clobber populated forecast/previous
+        let json = """
+        [
+          {
+            "id": "bq:rich",
+            "eventId": "ev:100",
+            "time": "2026-11-12T13:30:00Z",
+            "countryCode": " US ",
+            "currency": " usd ",
+            "name": "CPI m/m",
+            "importance": "high",
+            "actual": null,
+            "forecast": 0.3,
+            "previous": 0.2,
+            "timeMode": "exact"
+          },
+          {
+            "id": "bq:sparse-dup",
+            "eventId": "ev:100-dup",
+            "time": "2026-11-12T13:30:00Z",
+            "countryCode": "US",
+            "currency": "USD",
+            "name": "CPI m/m",
+            "importance": "high",
+            "actual": null,
+            "forecast": null,
+            "previous": null,
+            "timeMode": "exact"
+          }
+        ]
+        """.data(using: .utf8)!
+
+        let events = try EconomicCalendarService.parseBiquoteCalendarJSON(data: json)
+        XCTAssertEqual(events.count, 1)
+        let event = try XCTUnwrap(events.first)
+        XCTAssertEqual(event.countryCode, "US")
+        XCTAssertEqual(event.currency, "USD")
+        XCTAssertNil(event.actual)
+        XCTAssertEqual(event.forecast, 0.3, "Sparse nil-actual duplicate must not overwrite populated forecast")
+        XCTAssertEqual(event.previous, 0.2, "Sparse nil-actual duplicate must not overwrite populated previous")
+    }
+
+    func testP009BybitLinearResyncDisablesSpotFallbackAnd10000PrefixIsNotMangled() async throws {
+        // 1. 10000-prefixed tokens must NOT have leading "1000" stripped into "0SATS" / "0WHY"
+        let sats10k = CryptoOrderFlowVenueSymbols.resolve(symbol: "10000SATS/USDT")
+        XCTAssertEqual(sats10k.base, "10000SATS")
+        XCTAssertEqual(sats10k.bybitLinearPriceDivisor, 1.0)
+        XCTAssertEqual(sats10k.binanceFuturesPriceDivisor, 1.0)
+
+        let why10k = CryptoOrderFlowVenueSymbols.resolve(symbol: "10000WHY/USDT")
+        XCTAssertEqual(why10k.base, "10000WHY")
+        XCTAssertEqual(why10k.bybitLinearPriceDivisor, 1.0)
+
+        // 2. When Bybit linear REST fails while spot REST succeeds:
+        //    - allowSpotFallback: true returns spot book
+        //    - allowSpotFallback: false (used during Bybit Linear WS resync) returns nil so spot keys never mix into 1000x linear WS deltas
+        struct LinearFailSpotOkTransport: HTTPTransport {
+            func send(_ request: URLRequest, maxRetries: Int) async throws -> HTTPResponseData {
+                let urlStr = request.url?.absoluteString ?? ""
+                if urlStr.contains("category=linear") {
+                    throw NetworkAdapterError.httpStatus(404, "linear unavailable")
+                }
+                if urlStr.contains("category=spot&symbol=PEPEUSDT") {
+                    let body = """
+                    {
+                      "retCode": 0,
+                      "result": {
+                        "b": [["0.00001001", "5000000"]],
+                        "a": [["0.00001005", "4000000"]]
+                      }
+                    }
+                    """
+                    return HTTPResponseData(
+                        data: Data(body.utf8),
+                        statusCode: 200,
+                        headers: [:],
+                        serverDate: nil,
+                        latencyMs: 20.0
+                    )
+                }
+                throw NetworkAdapterError.httpStatus(404, "not mocked")
+            }
+
+            func estimatedClockSkewSeconds() async -> TimeInterval { 0.0 }
+        }
+
+        let adapter = CryptoOrderFlowAdapter(http: LinearFailSpotOkTransport())
+
+        let withFallback = await adapter.fetchDeepBook(
+            symbol: "PEPE/USDT",
+            assetClass: .crypto,
+            venue: "Bybit",
+            allowSpotFallback: true
+        )
+        let spotBook = try XCTUnwrap(withFallback)
+        XCTAssertEqual(spotBook.bids.first?.price ?? 0, 0.00001001, accuracy: 1e-12)
+
+        let withoutFallback = await adapter.fetchDeepBook(
+            symbol: "PEPE/USDT",
+            assetClass: .crypto,
+            venue: "Bybit",
+            allowSpotFallback: false
+        )
+        XCTAssertNil(withoutFallback, "Bybit linear WS resync must never fall back to spot REST orderbook keys")
+    }
+
+    func testP010HostAllowlistRFC1035ValidationAndEmptyAgeHeaderRejection() {
+        let malformedHosts: [String] = [
+            ".okx.com",
+            "..okx.com",
+            "okx.com..",
+            "evil..okx.com",
+            "evil .okx.com",
+            " okx.com",
+            "okx.com ",
+            "evil@attacker.okx.com",
+            "evil.com/.okx.com",
+            "evil:80.okx.com",
+            "-bad.okx.com",
+            "bad-.okx.com",
+            "evil\n.okx.com",
+            "okx.com\n"
+        ]
+        for host in malformedHosts {
+            XCTAssertFalse(
+                URLSessionHTTPClient.isAuthoritativeClockHost(host),
+                "Malformed host '\(host)' must be rejected by RFC-1035 validator"
+            )
+        }
+
+        // Absent Age header -> 0.0; empty/whitespace/malformed present Age header -> nil (rejected)
+        XCTAssertEqual(URLSessionHTTPClient.parseAgeHeaderSeconds(nil), 0.0)
+        XCTAssertNil(URLSessionHTTPClient.parseAgeHeaderSeconds(""))
+        XCTAssertNil(URLSessionHTTPClient.parseAgeHeaderSeconds("   "))
+        XCTAssertNil(URLSessionHTTPClient.parseAgeHeaderSeconds("-1"))
+        XCTAssertNil(URLSessionHTTPClient.parseAgeHeaderSeconds("NaN"))
+        XCTAssertNil(URLSessionHTTPClient.parseAgeHeaderSeconds("11, 0"))
+        XCTAssertEqual(URLSessionHTTPClient.parseAgeHeaderSeconds("10"), 10.0)
+
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let emptyAgeSample = URLSessionHTTPClient.computeClockSkewSample(
+            host: "www.okx.com",
+            statusCode: 200,
+            headers: ["Age": ""],
+            serverDate: now,
+            receiveDate: now,
+            latencyMs: 50.0
+        )
+        XCTAssertNil(emptyAgeSample, "Present empty Age header must be rejected rather than treated as Age: 0")
+
+        let whitespaceAgeSample = URLSessionHTTPClient.computeClockSkewSample(
+            host: "www.okx.com",
+            statusCode: 200,
+            headers: ["age": "   "],
+            serverDate: now,
+            receiveDate: now,
+            latencyMs: 50.0
+        )
+        XCTAssertNil(whitespaceAgeSample)
+    }
+
+    func testP010EndToEndCDNAge600AndMissingDateHeaderPreserveClockSkewSafety() async throws {
+        // Case A: CDN-cached biquote.io OHLCV response with Age: 600 and stale Date (T - 600s)
+        // must produce verifiedClockSkewSeconds == nil so resolveServerClock falls back cleanly
+        // to HTTPClient's 0.0s skew instead of aborting CandleHygieneEngine with .excessiveClockSkew!
+        struct CDNAge600Transport: HTTPTransport {
+            let body: Data
+            let staleServerDate: Date
+
+            func send(_ request: URLRequest, maxRetries: Int) async throws -> HTTPResponseData {
+                let headers = ["age": "600"]
+                let receiveDate = Date()
+                let verified = URLSessionHTTPClient.computeClockSkewSample(
+                    host: request.url?.host,
+                    statusCode: 200,
+                    headers: headers,
+                    serverDate: staleServerDate,
+                    receiveDate: receiveDate,
+                    latencyMs: 40.0
+                )
+                return HTTPResponseData(
+                    data: body,
+                    statusCode: 200,
+                    headers: headers,
+                    serverDate: staleServerDate,
+                    latencyMs: 40.0,
+                    verifiedClockSkewSeconds: verified
+                )
+            }
+
+            func estimatedClockSkewSeconds() async -> TimeInterval { 0.0 }
+        }
+
+        let eur = try XCTUnwrap(WatchlistDefaults.descriptor(for: "EUR/USD"))
+        let localNow = Date().timeIntervalSince1970
+        let barOpen = floor((localNow - 7_200.0) / 3_600.0) * 3_600.0
+        let iso = ISO8601DateFormatter()
+        let barTimeStr = iso.string(from: Date(timeIntervalSince1970: barOpen))
+        let biquoteBody = """
+        {
+          "bars": [
+            {"openTime": "\(barTimeStr)", "open": 1.0800, "high": 1.0820, "low": 1.0790, "close": 1.0815, "volume": 0, "isOpen": false}
+          ]
+        }
+        """.data(using: .utf8)!
+
+        let cdnTransport = CDNAge600Transport(
+            body: biquoteBody,
+            staleServerDate: Date(timeIntervalSince1970: localNow - 600.0)
+        )
+        let tradFiRouter = TradFiOHLCVRouter(http: cdnTransport)
+        let bqRes = try await tradFiRouter.fetchCandles(asset: eur, timeframe: .h1, preference: .biquote)
+        XCTAssertNil(bqRes.verifiedClockSkewSeconds, "Age: 600 response must not emit verifiedClockSkewSeconds")
+
+        let cdnFallbackSkew = await cdnTransport.estimatedClockSkewSeconds()
+        let cdnClock = MarketScannerCoordinator.resolveServerClock(
+            verifiedClockSkewSeconds: bqRes.verifiedClockSkewSeconds,
+            nowLocalEpochSeconds: localNow,
+            fallbackClockSkewSeconds: cdnFallbackSkew
+        )
+        XCTAssertEqual(cdnClock.clockSkew, 0.0, accuracy: 1e-6)
+        let cdnSanitized = CandleHygieneEngine.sanitize(
+            rawCandles: bqRes.candles,
+            symbol: eur.symbol,
+            marketClass: eur.marketClass,
+            timeframe: .h1,
+            providerName: bqRes.providerName,
+            serverNowEpochSeconds: cdnClock.serverNow,
+            clockSkewSeconds: cdnClock.clockSkew,
+            enforceMinimumBars: false,
+            asset: eur
+        )
+        XCTAssertNotEqual(
+            cdnSanitized.report.rejectionReason,
+            .excessiveClockSkew,
+            "CDN Age: 600 response must NEVER trigger .excessiveClockSkew scan abort"
+        )
+
+        // Case B: Missing HTTP Date header (serverDate == nil) while global device skew is +240s
+        // must keep serverDateEpochSeconds == nil & verifiedClockSkewSeconds == nil so resolveServerClock
+        // preserves the +240s skew and CandleHygieneEngine catches .excessiveClockSkew!
+        struct MissingDateSkewedTransport: HTTPTransport {
+            let body: Data
+
+            func send(_ request: URLRequest, maxRetries: Int) async throws -> HTTPResponseData {
+                HTTPResponseData(
+                    data: body,
+                    statusCode: 200,
+                    headers: [:],
+                    serverDate: nil,
+                    latencyMs: 30.0,
+                    verifiedClockSkewSeconds: nil
+                )
+            }
+
+            func estimatedClockSkewSeconds() async -> TimeInterval { 240.0 }
+        }
+
+        let btc = try XCTUnwrap(WatchlistDefaults.descriptor(for: "BTC/USDT"))
+        let openMs = Int64(barOpen * 1_000.0)
+        let closeMs = Int64((barOpen + 3_600.0) * 1_000.0 - 1.0)
+        let binanceBody = """
+        [
+          [\(openMs), "64000.0", "64500.0", "63800.0", "64200.0", "120.5", \(closeMs)]
+        ]
+        """.data(using: .utf8)!
+
+        let missingDateTransport = MissingDateSkewedTransport(body: binanceBody)
+        let cryptoRouter = CryptoOHLCVRouter(http: missingDateTransport)
+        let btcRes = try await cryptoRouter.fetchCandles(asset: btc, timeframe: .h1, primary: .binanceVision)
+        XCTAssertNil(btcRes.serverDateEpochSeconds, "Adapter must NEVER coalesce nil Date header into local Date()")
+        XCTAssertNil(btcRes.verifiedClockSkewSeconds)
+
+        let globalSkew = await missingDateTransport.estimatedClockSkewSeconds()
+        let missingDateClock = MarketScannerCoordinator.resolveServerClock(
+            verifiedClockSkewSeconds: btcRes.verifiedClockSkewSeconds,
+            nowLocalEpochSeconds: localNow,
+            fallbackClockSkewSeconds: globalSkew
+        )
+        XCTAssertEqual(missingDateClock.clockSkew, 240.0, accuracy: 1e-6)
+        let skewedSanitized = CandleHygieneEngine.sanitize(
+            rawCandles: btcRes.candles,
+            symbol: btc.symbol,
+            marketClass: btc.marketClass,
+            timeframe: .h1,
+            providerName: btcRes.providerName,
+            serverNowEpochSeconds: missingDateClock.serverNow,
+            clockSkewSeconds: missingDateClock.clockSkew,
+            enforceMinimumBars: false,
+            asset: btc
+        )
+        XCTAssertEqual(
+            skewedSanitized.report.rejectionReason,
+            .excessiveClockSkew,
+            "Missing Date header must fall back to +240s global skew and trigger .excessiveClockSkew"
+        )
+    }
 }

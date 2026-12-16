@@ -119,13 +119,22 @@ public actor EconomicCalendarService {
         canonical: CanonicalMacroIndicator?,
         date: Date
     ) -> String {
-        let titleSlug = name
+        let normalizedCountry = countryCode
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let foldedName = trimmedName
+            .folding(options: .diacriticInsensitive, locale: Locale(identifier: "en_US_POSIX"))
             .lowercased()
+        let asciiSlug = foldedName
             .replacingOccurrences(of: #"[^a-z0-9]+"#, with: "_", options: .regularExpression)
             .trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        let titleSlug = asciiSlug.isEmpty
+            ? "h_\(stableFNV1aHex(trimmedName.lowercased()))"
+            : asciiSlug
         let minuteBucket = Int(date.timeIntervalSince1970 / 60.0)
         let canonicalPrefix = canonical?.rawValue ?? "other"
-        return "\(countryCode.uppercased())|\(canonicalPrefix)|\(titleSlug)|\(minuteBucket)"
+        return "\(normalizedCountry)|\(canonicalPrefix)|\(titleSlug)|\(minuteBucket)"
     }
 
     public static func parseBiquoteCalendarJSON(data: Data) throws -> [EconomicEvent] {
@@ -157,8 +166,10 @@ public actor EconomicCalendarService {
             let imp = MacroImportance(rawValue: r.importance.lowercased()) ?? .low
             let mode = CalendarTimeMode(rawValue: (r.timeMode ?? "exact").lowercased()) ?? .tentative
             let canonical = MacroPolarityTable.canonicalIndicator(for: r.name)
+            let normalizedCountry = r.countryCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            let normalizedCurrency = r.currency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
             let semanticKey = makeSemanticKey(
-                countryCode: r.countryCode,
+                countryCode: normalizedCountry,
                 name: r.name,
                 canonical: canonical,
                 date: date
@@ -168,8 +179,8 @@ public actor EconomicCalendarService {
                 semanticKey: semanticKey,
                 source: .biquote,
                 upstreamEventId: r.eventId ?? r.id,
-                countryCode: r.countryCode.uppercased(),
-                currency: r.currency.uppercased(),
+                countryCode: normalizedCountry,
+                currency: normalizedCurrency,
                 name: r.name,
                 canonicalIndicator: canonical,
                 importance: imp,
@@ -184,8 +195,14 @@ public actor EconomicCalendarService {
                 supportsActualRelease: true
             )
             if let existing = dedup[semanticKey] {
-                if existing.actual == nil || ev.actual != nil {
+                if ev.actual != nil {
                     dedup[semanticKey] = ev
+                } else if existing.actual == nil {
+                    let existingScore = (existing.isExactClock ? 2 : 0) + (existing.forecast != nil ? 1 : 0) + (existing.previous != nil ? 1 : 0)
+                    let incomingScore = (ev.isExactClock ? 2 : 0) + (ev.forecast != nil ? 1 : 0) + (ev.previous != nil ? 1 : 0)
+                    if incomingScore >= existingScore {
+                        dedup[semanticKey] = ev
+                    }
                 }
             } else {
                 dedup[semanticKey] = ev

@@ -241,6 +241,15 @@ public enum WinRateBreakdown {
             }
             if let tk = rec.trapKey, !tk.isEmpty {
                 existingTrapKeys.insert(tk)
+            } else if let tf = rec.timeframe,
+                      let barClose = rec.entryBarCloseEpochSeconds,
+                      barClose.isFinite,
+                      abs(barClose) < 1e15,
+                      rec.direction == .long || rec.direction == .short {
+                // Pre-Sprint-1 legacy `.trapAlert` records lacking `trapKey` synthesize the canonical
+                // trap key so they never double-count against `trapOutcomes`.
+                let trapDir: TrapDirection = (rec.direction == .short) ? .bullTrap : .bearTrap
+                existingTrapKeys.insert("\(rec.symbol)|\(tf.rawValue)|\(trapDir.rawValue)|\(Int(barClose))")
             }
         }
 

@@ -60,7 +60,7 @@ public struct CryptoOrderFlowVenueSymbols: Sendable, Equatable {
         }
 
         let normalizedBase: String
-        if base.hasPrefix("1000") && base.count > 4 {
+        if base.hasPrefix("1000") && thousandMultiplierBases.contains(String(base.dropFirst(4))) {
             normalizedBase = String(base.dropFirst(4))
         } else if base.hasSuffix("1000") && thousandMultiplierBases.contains(String(base.dropLast(4))) {
             normalizedBase = String(base.dropLast(4))
@@ -139,10 +139,13 @@ public actor CryptoOrderFlowAdapter {
 
     /// Deep-book only refresh (OKX `sz=100` / Bybit `limit=50` / Binance `limit=100`) used by `LiveOrderFlowService`
     /// every 12–15s to prevent narrow-range `books5` blindness and delta drift.
+    /// Pass `allowSpotFallback: false` when resyncing a Bybit Linear WebSocket book so spot REST IEEE-754 keys
+    /// never mix into a 1000x-scaled linear delta stream.
     public func fetchDeepBook(
         symbol: String,
         assetClass: MarketClass,
-        venue: String
+        venue: String,
+        allowSpotFallback: Bool = true
     ) async -> (bids: [OrderBookLevel], asks: [OrderBookLevel])? {
         guard assetClass == .crypto else { return nil }
         let syms = CryptoOrderFlowVenueSymbols.resolve(symbol: symbol)
@@ -151,6 +154,7 @@ public actor CryptoOrderFlowAdapter {
             if let swap = await fetchOKXOrderBook(instId: syms.okxSwapInstId) {
                 return swap
             }
+            guard allowSpotFallback else { return nil }
             return await fetchOKXOrderBook(instId: syms.okxSpotInstId)
         case "Bybit":
             if let linear = await fetchBybitOrderBook(
@@ -160,6 +164,7 @@ public actor CryptoOrderFlowAdapter {
             ) {
                 return linear
             }
+            guard allowSpotFallback else { return nil }
             return await fetchBybitOrderBook(
                 category: "spot",
                 symbol: syms.bybitSpotSymbol,

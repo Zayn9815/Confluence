@@ -6,13 +6,41 @@ public struct HTTPResponseData: Sendable {
     public let headers: [String: String]
     public let serverDate: Date?
     public let latencyMs: Double
+    public let verifiedClockSkewSeconds: TimeInterval?
 
-    public init(data: Data, statusCode: Int, headers: [String: String], serverDate: Date?, latencyMs: Double) {
+    public init(
+        data: Data,
+        statusCode: Int,
+        headers: [String: String],
+        serverDate: Date?,
+        latencyMs: Double,
+        verifiedClockSkewSeconds: TimeInterval? = nil
+    ) {
         self.data = data
         self.statusCode = statusCode
         self.headers = headers
         self.serverDate = serverDate
         self.latencyMs = latencyMs
+        self.verifiedClockSkewSeconds = verifiedClockSkewSeconds
+    }
+
+    /// Returns the best available UTC epoch timestamp for intra-adapter closed-bar checks,
+    /// rejecting stale/malformed CDN `Age` headers and falling back to `localNow + fallbackSkewSeconds`.
+    public func effectiveServerNowEpochSeconds(
+        localNowEpochSeconds: TimeInterval = Date().timeIntervalSince1970,
+        fallbackSkewSeconds: TimeInterval = 0.0
+    ) -> TimeInterval {
+        if let verified = verifiedClockSkewSeconds, verified.isFinite {
+            return localNowEpochSeconds + verified
+        }
+        let rawAge = headers["age"] ?? headers.first(where: { $0.key.lowercased() == "age" })?.value
+        if let ageSeconds = URLSessionHTTPClient.parseAgeHeaderSeconds(rawAge),
+           ageSeconds <= URLSessionHTTPClient.maxClockSkewAgeSeconds,
+           let sd = serverDate {
+            return sd.timeIntervalSince1970
+        }
+        let safeFallback = fallbackSkewSeconds.isFinite ? fallbackSkewSeconds : 0.0
+        return localNowEpochSeconds + safeFallback
     }
 }
 
@@ -77,13 +105,42 @@ public actor URLSessionHTTPClient: HTTPTransport {
         latestClockSkewSeconds
     }
 
+    private static func isLowerASCIIAlphaNum(_ byte: UInt8) -> Bool {
+        (byte >= 0x61 && byte <= 0x7A) || (byte >= 0x30 && byte <= 0x39)
+    }
+
+    /// Strict RFC-1035 hostname validator: ASCII-only, <= 253 bytes, non-empty dot-separated labels
+    /// matching `[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?` (rejects leading/trailing dots, `..`, whitespace,
+    /// `@`, `/`, `:`, control characters, leading/trailing hyphens, and non-ASCII lookalikes).
+    internal static func isValidRFC1035Hostname(_ normalizedLowerHost: String) -> Bool {
+        guard !normalizedLowerHost.isEmpty,
+              normalizedLowerHost.utf8.count <= 253,
+              normalizedLowerHost.utf8.allSatisfy({ $0 < 0x80 })
+        else { return false }
+        let labels = normalizedLowerHost.split(separator: ".", omittingEmptySubsequences: false)
+        guard !labels.isEmpty else { return false }
+        for label in labels {
+            let bytes = Array(label.utf8)
+            let count = bytes.count
+            guard count >= 1 && count <= 63 else { return false }
+            guard isLowerASCIIAlphaNum(bytes[0]), isLowerASCIIAlphaNum(bytes[count - 1]) else {
+                return false
+            }
+            for b in bytes {
+                guard isLowerASCIIAlphaNum(b) || b == 0x2D else { return false }
+            }
+        }
+        return true
+    }
+
     public static func isAuthoritativeClockHost(_ host: String?) -> Bool {
-        guard let host else { return false }
-        let normalized = host
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        guard !normalized.isEmpty else { return false }
+        guard let host, !host.isEmpty, host.utf8.allSatisfy({ $0 < 0x80 }) else { return false }
+        var normalized = host.lowercased()
+        // Strip AT MOST one trailing FQDN root dot; reject leading dots, `..`, whitespace, or invalid labels.
+        if normalized.hasSuffix(".") {
+            normalized.removeLast()
+        }
+        guard isValidRFC1035Hostname(normalized) else { return false }
         for domain in authoritativeClockHosts {
             if normalized == domain || normalized.hasSuffix(".\(domain)") {
                 return true
@@ -95,7 +152,11 @@ public actor URLSessionHTTPClient: HTTPTransport {
     public static func parseAgeHeaderSeconds(_ raw: String?) -> Double? {
         guard let raw else { return 0.0 }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return 0.0 }
+        // Differentiate absent header (`nil -> 0.0`) from malformed present empty/whitespace `Age: ""` (`-> nil`).
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("+"),
+              !trimmed.lowercased().hasPrefix("0x")
+        else { return nil }
         guard let parsed = Double(trimmed), parsed.isFinite, parsed >= 0.0 else {
             return nil
         }
@@ -135,6 +196,14 @@ public actor URLSessionHTTPClient: HTTPTransport {
         return adjustedSkew
     }
 
+    private func appendVerifiedClockSkewSample(_ sample: TimeInterval) {
+        clockSkewSamples.append(sample)
+        if clockSkewSamples.count > Self.clockSkewMedianWindowSize {
+            clockSkewSamples.removeFirst(clockSkewSamples.count - Self.clockSkewMedianWindowSize)
+        }
+        latestClockSkewSeconds = Self.median(of: clockSkewSamples)
+    }
+
     @discardableResult
     public func recordClockSkewSampleIfEligible(
         host: String?,
@@ -154,11 +223,7 @@ public actor URLSessionHTTPClient: HTTPTransport {
         ) else {
             return false
         }
-        clockSkewSamples.append(sample)
-        if clockSkewSamples.count > Self.clockSkewMedianWindowSize {
-            clockSkewSamples.removeFirst(clockSkewSamples.count - Self.clockSkewMedianWindowSize)
-        }
-        latestClockSkewSeconds = Self.median(of: clockSkewSamples)
+        appendVerifiedClockSkewSample(sample)
         return true
     }
 
@@ -209,7 +274,7 @@ public actor URLSessionHTTPClient: HTTPTransport {
                 }
 
                 let responseHost = http.url?.host ?? request.url?.host
-                recordClockSkewSampleIfEligible(
+                let verifiedSkew = Self.computeClockSkewSample(
                     host: responseHost,
                     statusCode: http.statusCode,
                     headers: lowerHeaders,
@@ -217,13 +282,17 @@ public actor URLSessionHTTPClient: HTTPTransport {
                     receiveDate: receiveDate,
                     latencyMs: latencyMs
                 )
+                if let verifiedSkew {
+                    appendVerifiedClockSkewSample(verifiedSkew)
+                }
 
                 return HTTPResponseData(
                     data: data,
                     statusCode: http.statusCode,
                     headers: lowerHeaders,
                     serverDate: serverDate,
-                    latencyMs: latencyMs
+                    latencyMs: latencyMs,
+                    verifiedClockSkewSeconds: verifiedSkew
                 )
             } catch is CancellationError {
                 throw CancellationError()

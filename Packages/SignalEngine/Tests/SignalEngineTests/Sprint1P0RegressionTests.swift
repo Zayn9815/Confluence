@@ -874,5 +874,464 @@ final class Sprint1P0RegressionTests: XCTestCase {
             XCTAssertNil(LocaleDecimalParser.parse(bad, locale: us), "Expected nil in en_US for malformed input '\(bad)'")
             XCTAssertNil(LocaleDecimalParser.parse(bad, locale: de), "Expected nil in de_DE for malformed input '\(bad)'")
         }
+
+        // Iteration 2 (P0-16 Challenger): fr_FR (NNBSP grouping), de_CH (apostrophe grouping), and en_US double-dot typos
+        let fr = Locale(identifier: "fr_FR")
+        let ch = Locale(identifier: "de_CH")
+
+        // fr_FR: '.' is NOT fr_FR's groupingSeparator (NNBSP), so 3-decimal FX/JPY prices parse as decimals (zero 1,000x jump)
+        XCTAssertEqual(LocaleDecimalParser.parse("150.250", locale: fr) ?? -1, 150.25, accuracy: 1e-9)
+        XCTAssertEqual(LocaleDecimalParser.parse("1.085", locale: fr) ?? -1, 1.085, accuracy: 1e-9)
+        XCTAssertEqual(LocaleDecimalParser.parse("1.250", locale: fr) ?? -1, 1.25, accuracy: 1e-9)
+        XCTAssertEqual(LocaleDecimalParser.parse("10.000", locale: fr) ?? -1, 10.0, accuracy: 1e-9)
+        XCTAssertEqual(LocaleDecimalParser.parse("1\u{202F}000,50", locale: fr) ?? -1, 1_000.50, accuracy: 1e-9)
+        XCTAssertEqual(LocaleDecimalParser.parse("1\u{00A0}000,50", locale: fr) ?? -1, 1_000.50, accuracy: 1e-9)
+        XCTAssertNil(LocaleDecimalParser.parse("1.085.000", locale: fr))
+
+        // de_CH: Swiss apostrophe (' and U+2019) validated 3-digit grouping + comma does NOT trigger 1,000x grouping
+        XCTAssertEqual(LocaleDecimalParser.parse("1'250.50", locale: ch) ?? -1, 1_250.50, accuracy: 1e-9)
+        XCTAssertEqual(LocaleDecimalParser.parse("1\u{2019}250.50", locale: ch) ?? -1, 1_250.50, accuracy: 1e-9)
+        XCTAssertEqual(LocaleDecimalParser.parse("1'250'000", locale: ch) ?? -1, 1_250_000.0, accuracy: 1e-9)
+        XCTAssertEqual(LocaleDecimalParser.parse("-1'250.50", locale: ch) ?? 0, -1_250.50, accuracy: 1e-9)
+        XCTAssertEqual(LocaleDecimalParser.parse("1,250", locale: ch) ?? -1, 1.25, accuracy: 1e-9)
+        XCTAssertEqual(LocaleDecimalParser.parse("1,25", locale: ch) ?? -1, 1.25, accuracy: 1e-9)
+        for badApostrophe in ["1'23.4", "1''000", "'1000", "1000'", "0'001", "1.23'4", "1'234,567.89", "1'000.", "'"] {
+            XCTAssertNil(LocaleDecimalParser.parse(badApostrophe, locale: ch), "Malformed apostrophe '\(badApostrophe)' must return nil")
+        }
+
+        // en_US double-dot typos rejected as nil while valid grouping stays intact
+        XCTAssertNil(LocaleDecimalParser.parse("1.085.000", locale: us))
+        XCTAssertNil(LocaleDecimalParser.parse("100.500.200", locale: us))
+        XCTAssertNil(LocaleDecimalParser.parse("1.234.567", locale: us))
+        XCTAssertEqual(LocaleDecimalParser.parse("1,234,567", locale: us) ?? -1, 1_234_567.0, accuracy: 1e-9)
+        XCTAssertEqual(LocaleDecimalParser.parse("1.234.567", locale: de) ?? -1, 1_234_567.0, accuracy: 1e-9)
+    }
+
+    // MARK: - Iteration 2 Challenger Regression Tests (P0-14, P0-03, P0-06)
+
+    func testP0_14_LiveBearishOrderFlowConfirmingOpposingBullTrapFlipsToTrapAlert() throws {
+        let base: TimeInterval = 1_760_000_400
+        let btc = WatchlistDefaults.descriptor(for: "BTC/USDT")!
+        let candles = (0..<30).map { i in
+            let p = 60_000.0 + Double(i) * 120.0
+            return makeBar(openTime: base + Double(i) * 3_600, step: 3_600, open: p - 60, high: p + 140, low: p - 120, close: p + 80, volume: 600)
+        }
+        let nowEpoch = base + 30 * 3_600
+
+        let ict = ICTAnalysis(
+            swings: [
+                SwingPivot(index: 22, confirmedAtIndex: 24, price: 62_300, isHigh: false),
+                SwingPivot(index: 25, confirmedAtIndex: 27, price: 63_200, isHigh: true)
+            ],
+            structureBreaks: [
+                StructureBreak(kind: .bos, direction: .long, brokenLevel: 63_200, breakBarIndex: 28, brokenSwingIndex: 25)
+            ],
+            fvgs: [],
+            orderBlocks: [],
+            liquiditySweeps: [],
+            currentStructureBias: .long,
+            equilibriumPrice: 62_750,
+            dealingRangeHigh: 63_200,
+            dealingRangeLow: 62_300,
+            dealingZone: .discount,
+            contributions: [
+                StrategyContribution(id: "ict_bos", name: "ICT BOS", group: .ictSmc, direction: .long, weight: 1.2, historicalWinRate: 0.62, detail: "BOS"),
+                StrategyContribution(id: "ict_fvg", name: "Bull FVG", group: .ictSmc, direction: .long, weight: 1.1, historicalWinRate: 0.61, detail: "FVG")
+            ]
+        )
+        let candleContribs = [
+            StrategyContribution(id: "candle_bullish_engulfing", name: "Bullish Engulfing", group: .candlestick, direction: .long, weight: 1.1, historicalWinRate: 0.60, detail: "Engulfing")
+        ]
+        let momentum = TrendMomentumSnapshot(
+            ema20: 63_000, ema50: 62_400, ema200: 60_800,
+            rsi14: 58, atr14: 350, rvol: 1.8, htfTrendDirection: .long,
+            contributions: [
+                StrategyContribution(id: "momentum_ema_pullback", name: "EMA Pullback", group: .trendMomentum, direction: .long, weight: 1.0, historicalWinRate: 0.59, detail: "EMA"),
+                StrategyContribution(id: "momentum_rvol", name: "RVOL", group: .trendMomentum, direction: .long, weight: 1.0, historicalWinRate: 0.58, detail: "RVOL")
+            ]
+        )
+        let trendingRegime = RegimeAssessment(regime: .trending, riskState: .safe, atrPercent: 0.55, atrZScore: 0.2, efficiencyRatio: 0.72, rollingDrawdownPercent: 1.0, summary: "Trending")
+        let crisisRegime = RegimeAssessment(regime: .crisis, riskState: .reduce, atrPercent: 3.5, atrZScore: 3.2, efficiencyRatio: 0.25, rollingDrawdownPercent: 12.0, summary: "Crisis")
+        var cfg = EngineConfig(minimumConfidencePercent: 55.0, minimumRiskReward: 1.2, isOrderFlowEnabled: true)
+        cfg.enabledStrategies = Set(StrategyID.allCases)
+
+        let bullTrap82 = BehavioralTrap(
+            id: "bull-trap-82",
+            symbol: "BTC/USDT",
+            direction: .bullTrap,
+            triggerKind: .liquiditySwingSweep,
+            level: 63_600.0,
+            extremePrice: 63_900.0,
+            triggerBarIndex: 29,
+            triggerEpochSeconds: nowEpoch,
+            state: .trigger,
+            expiresAtEpochSeconds: nowEpoch + 86_400,
+            pierceATRMultiple: 0.85,
+            rvolMultiple: 2.5,
+            detail: "High-conviction Bull Trap confirmed by bearish Order Flow",
+            computedScore: 82.0,
+            alignedPillarCount: 3
+        )
+
+        // Strongly Bearish live Order Flow: conflicts hard with retail .long, ALIGNS with Bull Trap .short
+        let sellTrades = (0..<24).map { i in
+            OrderFlowTrade(
+                price: 63_540.0 - Double(i) * 2.0,
+                quantity: 12.0,
+                isBuyerMaker: true,
+                timestampEpochSeconds: nowEpoch - Double(24 - i)
+            )
+        }
+        let bearishOF = OrderFlowSnapshot(
+            timestampEpochSeconds: nowEpoch,
+            venue: "OKX",
+            isLiveWebSocket: true,
+            midPrice: 63_550.0,
+            bestBid: 63_545.0,
+            bestAsk: 63_555.0,
+            spreadBps: 1.57,
+            bids: [
+                OrderBookLevel(price: 63_545.0, quantity: 2.0),
+                OrderBookLevel(price: 63_500.0, quantity: 2.0),
+                OrderBookLevel(price: 63_450.0, quantity: 2.0)
+            ],
+            asks: [
+                OrderBookLevel(price: 63_555.0, quantity: 120.0),
+                OrderBookLevel(price: 63_600.0, quantity: 240.0),
+                OrderBookLevel(price: 63_700.0, quantity: 300.0)
+            ],
+            recentTrades: sellTrades,
+            recentLiquidations: [],
+            confirmedWallPrices: [63_600.0, 63_700.0]
+        )
+
+        // 1. Pre-flip OF hard veto against retail .long MUST NOT suppress opposing Bull Trap when OF aligns with .short
+        let flipped = try XCTUnwrap(ConfluenceScorer.score(
+            asset: btc, timeframe: .h1, htfTimeframe: .h4,
+            candles: candles, htfBias: .long, ict: ict, htfICT: nil,
+            candlestickContributions: candleContribs, momentum: momentum,
+            regimeAssessment: trendingRegime, traps: [bullTrap82],
+            positioning: nil, preNewsShield: nil, macroImpulse: nil,
+            config: cfg, dataProvider: "OKX", isMarketClosed: false,
+            nowEpochSeconds: nowEpoch, orderFlowSnapshot: bearishOF, isLiveEvaluation: true
+        ))
+        XCTAssertEqual(flipped.category, .trapAlert, "Bearish OF confirming Bull Trap must emit .trapAlert, never kill it to .weakSignal")
+        XCTAssertEqual(flipped.direction, .short)
+        XCTAssertEqual(flipped.trapDirection, .bullTrap)
+        XCTAssertGreaterThanOrEqual(flipped.confidencePercent, 82.0 - 1e-6)
+        XCTAssertEqual(flipped.orderFlowStatus, "aligned")
+        XCTAssertFalse(flipped.rejectionReasons.contains { $0.contains("Order Flow conflict veto") })
+        XCTAssertFalse(flipped.rejectionReasons.contains { $0.contains("Opposing unresolved BULL TRAP") })
+
+        // 2. Crisis regime STILL overrides everything and forces .weakSignal even with opposing Bull Trap
+        let crisisTrap = ConfluenceScorer.score(
+            asset: btc, timeframe: .h1, htfTimeframe: .h4,
+            candles: candles, htfBias: .long, ict: ict, htfICT: nil,
+            candlestickContributions: candleContribs, momentum: momentum,
+            regimeAssessment: crisisRegime, traps: [bullTrap82],
+            positioning: nil, preNewsShield: nil, macroImpulse: nil,
+            config: cfg, dataProvider: "OKX", isMarketClosed: false,
+            nowEpochSeconds: nowEpoch, orderFlowSnapshot: bearishOF, isLiveEvaluation: true
+        )
+        XCTAssertEqual(crisisTrap?.category, .weakSignal, "Crisis circuit-breaker must always force .weakSignal")
+
+        // 3. Post-flip Order Flow hard veto: strongly Bullish OF conflicts with flipped .short -> downgrades to .weakSignal
+        let buyTrades = (0..<24).map { i in
+            OrderFlowTrade(
+                price: 63_560.0 + Double(i) * 2.0,
+                quantity: 12.0,
+                isBuyerMaker: false,
+                timestampEpochSeconds: nowEpoch - Double(24 - i)
+            )
+        }
+        let bullishOF = OrderFlowSnapshot(
+            timestampEpochSeconds: nowEpoch,
+            venue: "OKX",
+            isLiveWebSocket: true,
+            midPrice: 63_550.0,
+            bestBid: 63_545.0,
+            bestAsk: 63_555.0,
+            spreadBps: 1.57,
+            bids: [
+                OrderBookLevel(price: 63_545.0, quantity: 120.0),
+                OrderBookLevel(price: 63_500.0, quantity: 240.0),
+                OrderBookLevel(price: 63_400.0, quantity: 300.0)
+            ],
+            asks: [
+                OrderBookLevel(price: 63_555.0, quantity: 2.0),
+                OrderBookLevel(price: 63_600.0, quantity: 2.0),
+                OrderBookLevel(price: 63_700.0, quantity: 2.0)
+            ],
+            recentTrades: buyTrades,
+            recentLiquidations: [],
+            confirmedWallPrices: [63_500.0, 63_400.0]
+        )
+        let postFlipVetoed = ConfluenceScorer.score(
+            asset: btc, timeframe: .h1, htfTimeframe: .h4,
+            candles: candles, htfBias: .long, ict: ict, htfICT: nil,
+            candlestickContributions: candleContribs, momentum: momentum,
+            regimeAssessment: trendingRegime, traps: [bullTrap82],
+            positioning: nil, preNewsShield: nil, macroImpulse: nil,
+            config: cfg, dataProvider: "OKX", isMarketClosed: false,
+            nowEpochSeconds: nowEpoch, orderFlowSnapshot: bullishOF, isLiveEvaluation: true
+        )
+        XCTAssertNotEqual(postFlipVetoed?.category, .trapAlert, "Post-flip strong opposing OF must downgrade flipped trap and skip trap conviction floor")
+        XCTAssertNil(postFlipVetoed, "Downgraded flipped trap with opposing technicals + opposing OF drops below 50% floor")
+
+        // 3b. Non-flipping aligned Bear Trap (.long) + retail .long + strongly Bearish OF -> hard vetoed to .weakSignal
+        let alignedBearTrap = BehavioralTrap(
+            id: "aligned-bear-trap-82",
+            symbol: "BTC/USDT",
+            direction: .bearTrap,
+            triggerKind: .liquiditySwingSweep,
+            level: 63_400.0,
+            extremePrice: 63_100.0,
+            triggerBarIndex: 29,
+            triggerEpochSeconds: nowEpoch,
+            state: .trigger,
+            expiresAtEpochSeconds: nowEpoch + 86_400,
+            pierceATRMultiple: 0.85,
+            rvolMultiple: 2.5,
+            detail: "Aligned Bear Trap blocked by bearish Order Flow",
+            computedScore: 82.0,
+            alignedPillarCount: 3
+        )
+        let alignedTrapVetoed = try XCTUnwrap(ConfluenceScorer.score(
+            asset: btc, timeframe: .h1, htfTimeframe: .h4,
+            candles: candles, htfBias: .long, ict: ict, htfICT: nil,
+            candlestickContributions: candleContribs, momentum: momentum,
+            regimeAssessment: trendingRegime, traps: [alignedBearTrap],
+            positioning: nil, preNewsShield: nil, macroImpulse: nil,
+            config: cfg, dataProvider: "OKX", isMarketClosed: false,
+            nowEpochSeconds: nowEpoch, orderFlowSnapshot: bearishOF, isLiveEvaluation: true
+        ))
+        XCTAssertEqual(alignedTrapVetoed.category, .weakSignal, "Same-direction trap with strong opposing OF must still be hard-vetoed to .weakSignal")
+        XCTAssertTrue(alignedTrapVetoed.rejectionReasons.contains { $0.contains("Order Flow conflict veto") })
+
+        // 4. Non-flip .trapAlert where TradeLevelCalculator.calculate returns nil:
+        //    synthesizeTrapLevels produces valid levels AND strips stale "Could not anchor structural invalidation levels",
+        //    and nil computedScore applies the 50.0 default conviction floor instead of dropping below 50%.
+        var invertedLastCandles = candles
+        let lastBar = invertedLastCandles[invertedLastCandles.count - 1]
+        invertedLastCandles[invertedLastCandles.count - 1] = Candle(
+            openTimeEpochSeconds: lastBar.openTimeEpochSeconds,
+            closeTimeEpochSeconds: lastBar.closeTimeEpochSeconds,
+            open: lastBar.open,
+            high: lastBar.low - 10.0, // forces TradeLevelCalculator.calculate to return nil
+            low: lastBar.high + 10.0,
+            close: lastBar.close,
+            volume: lastBar.volume,
+            isClosed: true
+        )
+        let emptyICT = ICTAnalysis(
+            swings: [], structureBreaks: [], fvgs: [], orderBlocks: [], liquiditySweeps: [],
+            currentStructureBias: .neutral, equilibriumPrice: nil, dealingRangeHigh: nil,
+            dealingRangeLow: nil, dealingZone: nil, contributions: []
+        )
+        let neutralMom = TrendMomentumSnapshot(
+            ema20: 63_000, ema50: 62_400, ema200: 60_800,
+            rsi14: 50, atr14: 350, rvol: 1.5, htfTrendDirection: .neutral, contributions: []
+        )
+        let nilScoreTrap = BehavioralTrap(
+            id: "nil-score-trap",
+            symbol: "BTC/USDT",
+            direction: .bullTrap,
+            triggerKind: .liquiditySwingSweep,
+            level: 63_600.0,
+            extremePrice: 63_900.0,
+            triggerBarIndex: 29,
+            triggerEpochSeconds: nowEpoch,
+            state: .trigger,
+            expiresAtEpochSeconds: nowEpoch + 86_400,
+            pierceATRMultiple: 0.75,
+            detail: "Direct scorer trap with nil computedScore",
+            computedScore: nil
+        )
+        var nonFlipCfg = EngineConfig(minimumConfidencePercent: 70.0, minimumRiskReward: 1.2, isOrderFlowEnabled: false)
+        nonFlipCfg.enabledStrategies = Set(StrategyID.allCases)
+        let nonFlipTrap = try XCTUnwrap(ConfluenceScorer.score(
+            asset: btc, timeframe: .h1, htfTimeframe: .h4,
+            candles: invertedLastCandles, htfBias: .long, ict: emptyICT, htfICT: nil,
+            candlestickContributions: [], momentum: neutralMom,
+            regimeAssessment: trendingRegime, traps: [nilScoreTrap],
+            positioning: nil, preNewsShield: nil, macroImpulse: nil,
+            config: nonFlipCfg, dataProvider: "Fixture", isMarketClosed: false,
+            nowEpochSeconds: nowEpoch, orderFlowSnapshot: nil, isLiveEvaluation: false
+        ), "Trap with nil computedScore must use 50% conviction floor and not be silently dropped")
+        XCTAssertEqual(nonFlipTrap.category, .trapAlert)
+        XCTAssertEqual(nonFlipTrap.direction, .short)
+        XCTAssertNotNil(nonFlipTrap.levels, "Non-flip trapAlert must synthesize trap levels when calculate() returns nil")
+        XCTAssertGreaterThanOrEqual(nonFlipTrap.confidencePercent, 50.0)
+        XCTAssertFalse(
+            nonFlipTrap.rejectionReasons.contains("Could not anchor structural invalidation levels"),
+            "Stale invalidation-level rejection must be removed once synthesizeTrapLevels succeeds"
+        )
+    }
+
+    func testP0_03_ByOriginSynthesizesFallbackTrapKeyForLegacyNilTrapKeyRecords() throws {
+        let triggerEpoch: TimeInterval = 1_760_004_000
+        let legacyShortTrap = SignalOutcomeRecord(
+            signalId: "legacy-fp-bull-trap",
+            symbol: "BTC/USDT",
+            marketClass: .crypto,
+            category: .trapAlert,
+            direction: .short,
+            predictedProbability: 0.72,
+            status: .hitTP1,
+            netReturnPercent: 2.0,
+            rMultiple: 2.0,
+            strategyIds: ["trap_liquidity_swing_sweep"],
+            hadMacroCatalyst: false,
+            resolvedAtEpochSeconds: triggerEpoch + 7_200,
+            timeframe: .h1,
+            entryBarCloseEpochSeconds: triggerEpoch,
+            lifecycleStatus: .resolved,
+            filledAtEpochSeconds: triggerEpoch + 3_600,
+            fillWindowBars: 12,
+            isLegacyImmediateFill: false,
+            trapKey: nil
+        )
+        let legacyLongTrap = SignalOutcomeRecord(
+            signalId: "legacy-fp-bear-trap",
+            symbol: "ETH/USDT",
+            marketClass: .crypto,
+            category: .trapAlert,
+            direction: .long,
+            predictedProbability: 0.70,
+            status: .hitSL,
+            netReturnPercent: -1.0,
+            rMultiple: -1.0,
+            strategyIds: ["trap_liquidity_swing_sweep"],
+            hadMacroCatalyst: false,
+            resolvedAtEpochSeconds: triggerEpoch + 7_200,
+            timeframe: .h1,
+            entryBarCloseEpochSeconds: triggerEpoch,
+            lifecycleStatus: .resolved,
+            filledAtEpochSeconds: triggerEpoch + 3_600,
+            fillWindowBars: 12,
+            isLegacyImmediateFill: false,
+            trapKey: nil
+        )
+
+        let matchingTrapOutcomes: [TrapOutcomeSummaryItem] = [
+            TrapOutcomeSummaryItem(id: "BTC/USDT|1h|BULL TRAP|\(Int(triggerEpoch))", outcome: .respected),
+            TrapOutcomeSummaryItem(id: "ETH/USDT|1h|BEAR TRAP|\(Int(triggerEpoch))", outcome: .invalidated)
+        ]
+
+        let breakdown = WinRateBreakdown.byOrigin(
+            records: [legacyShortTrap, legacyLongTrap],
+            trapOutcomes: matchingTrapOutcomes
+        )
+        let trapsStat = try XCTUnwrap(breakdown.first { $0.group == .trapAlerts })
+        XCTAssertEqual(trapsStat.wins, 1, "Legacy trapKey == nil short trapAlert must deduplicate against BULL TRAP TrapOutcomeSummaryItem")
+        XCTAssertEqual(trapsStat.losses, 1, "Legacy trapKey == nil long trapAlert must deduplicate against BEAR TRAP TrapOutcomeSummaryItem")
+        XCTAssertEqual(trapsStat.totalResolved, 2, "Zero double-counting on pre-Sprint-1 legacy trap records")
+    }
+
+    func testP0_06_WalkForwardReplaySplitLegCompoundingMatchesSameBarAndZeroPhantomBEDrawdown() {
+        let base: TimeInterval = 1_760_000_400
+        let btc = WatchlistDefaults.descriptor(for: "BTC/USDT")!
+
+        // Build 46 deterministic warmup + trigger bars ending with a Bullish Engulfing closing at 100.0 on bar 45
+        func makePrefixBars() -> [Candle] {
+            var bars: [Candle] = []
+            for i in 0..<44 {
+                let c = 90.0 + Double(i) * 0.22
+                let o = c - 0.18
+                let pad = (i % 2 == 0) ? 0.42 : 0.48
+                bars.append(makeBar(
+                    openTime: base + Double(i) * 3_600,
+                    step: 3_600,
+                    open: o,
+                    high: c + pad,
+                    low: o - pad,
+                    close: c,
+                    volume: 500.0
+                ))
+            }
+            // Bar 44: bearish pullback bar
+            bars.append(makeBar(openTime: base + 44 * 3_600, step: 3_600, open: 99.45, high: 99.65, low: 98.85, close: 99.05, volume: 500.0))
+            // Bar 45: strong bullish engulfing closing at exactly 100.0 (SL=98, TP1=104, TP2=108 under fixedPercent)
+            bars.append(makeBar(openTime: base + 45 * 3_600, step: 3_600, open: 99.00, high: 100.10, low: 98.95, close: 100.00, volume: 650.0))
+            // Bar 46: fills cleanly at open=100.0 (slippageR=0) and stays safely above SL=98.0
+            bars.append(makeBar(openTime: base + 46 * 3_600, step: 3_600, open: 100.00, high: 100.30, low: 99.90, close: 100.20, volume: 500.0))
+            return bars
+        }
+
+        let cfg = EngineConfig(
+            minimumConfidencePercent: 52.0,
+            minimumRiskReward: 1.5,
+            maxStopLossPercentCryptoStocks: 3.0,
+            levelCalculationMode: .fixedPercent,
+            fixedStopLossPercent: 2.0,
+            fixedTP1Percent: 4.0,
+            fixedTP2Percent: 8.0,
+            enableTP2Target: true,
+            minimumAlignedStrategies: 1,
+            signalCooldownSeconds: 86_400 * 30,
+            enabledStrategies: [.candleBullishEngulfing],
+            isOrderFlowEnabled: false
+        )
+
+        // Scenario A: Same-bar TP2 on bar 47 (expected net R = 0.5*(1.9) + 0.5*(3.9) = 2.90R -> +2.90%)
+        var sameBarTP2 = makePrefixBars()
+        sameBarTP2.append(makeBar(openTime: base + 47 * 3_600, step: 3_600, open: 100.20, high: 108.50, low: 100.10, close: 108.20, volume: 600.0))
+        for i in 48..<52 {
+            sameBarTP2.append(makeBar(openTime: base + Double(i) * 3_600, step: 3_600, open: 108.20, high: 108.30, low: 108.10, close: 108.25, volume: 500.0))
+        }
+
+        // Scenario B: Split-bar TP1 (bar 47) -> TP2 (bar 48) (must match same-bar TP2 equity identically: +2.90%, NOT +2.918%)
+        var splitBarTP2 = makePrefixBars()
+        splitBarTP2.append(makeBar(openTime: base + 47 * 3_600, step: 3_600, open: 100.20, high: 105.00, low: 100.10, close: 104.50, volume: 600.0))
+        splitBarTP2.append(makeBar(openTime: base + 48 * 3_600, step: 3_600, open: 104.50, high: 108.50, low: 104.00, close: 108.20, volume: 600.0))
+        for i in 49..<52 {
+            splitBarTP2.append(makeBar(openTime: base + Double(i) * 3_600, step: 3_600, open: 108.20, high: 108.30, low: 108.10, close: 108.25, volume: 500.0))
+        }
+
+        // Scenario C: Split-bar TP1 (bar 47) -> BE (bar 48) (expected net R = 0.5*(1.9) + 0.5*(-0.1) = 0.90R -> +0.90%, maxDrawdown == 0.0%)
+        var splitBarBE = makePrefixBars()
+        splitBarBE.append(makeBar(openTime: base + 47 * 3_600, step: 3_600, open: 100.20, high: 105.00, low: 100.10, close: 104.50, volume: 600.0))
+        splitBarBE.append(makeBar(openTime: base + 48 * 3_600, step: 3_600, open: 104.50, high: 104.60, low: 99.80, close: 100.20, volume: 600.0))
+        for i in 49..<52 {
+            splitBarBE.append(makeBar(openTime: base + Double(i) * 3_600, step: 3_600, open: 100.20, high: 100.30, low: 100.10, close: 100.25, volume: 500.0))
+        }
+
+        // Scenario D: Future-timestamped malformed bar (high < low) must not corrupt replayServerNow
+        var withMalformedFuture = sameBarTP2
+        withMalformedFuture.append(Candle(
+            openTimeEpochSeconds: base + 500 * 3_600,
+            closeTimeEpochSeconds: base + 501 * 3_600,
+            open: 110.0, high: 100.0, low: 120.0, close: 105.0,
+            volume: 500.0, isClosed: true
+        ))
+
+        let sameReport = WalkForwardReplayEngine.run(asset: btc, entryCandles: sameBarTP2, timeframe: .h1, config: cfg, warmupBars: 45, roundTripCostBps: 20.0)
+        let splitTP2Report = WalkForwardReplayEngine.run(asset: btc, entryCandles: splitBarTP2, timeframe: .h1, config: cfg, warmupBars: 45, roundTripCostBps: 20.0)
+        let splitBEReport = WalkForwardReplayEngine.run(asset: btc, entryCandles: splitBarBE, timeframe: .h1, config: cfg, warmupBars: 45, roundTripCostBps: 20.0)
+        let malformedReport = WalkForwardReplayEngine.run(asset: btc, entryCandles: withMalformedFuture, timeframe: .h1, config: cfg, warmupBars: 45, roundTripCostBps: 20.0)
+
+        XCTAssertEqual(sameReport.strongSignalsEmitted, 1)
+        XCTAssertEqual(splitTP2Report.strongSignalsEmitted, 1)
+        XCTAssertEqual(splitBEReport.strongSignalsEmitted, 1)
+
+        XCTAssertEqual(sameReport.strategyNetReturnPercent, 2.90, accuracy: 1e-9)
+        XCTAssertEqual(
+            splitTP2Report.strategyNetReturnPercent,
+            sameReport.strategyNetReturnPercent,
+            accuracy: 1e-9,
+            "Split-bar TP1 -> TP2 must anchor both legs to fill-time entryEquity and match same-bar TP2 identically"
+        )
+        XCTAssertEqual(splitTP2Report.maxDrawdownPercent, 0.0, accuracy: 1e-12)
+
+        XCTAssertEqual(splitBEReport.strategyNetReturnPercent, 0.90, accuracy: 1e-9)
+        XCTAssertEqual(
+            splitBEReport.maxDrawdownPercent,
+            0.0,
+            accuracy: 1e-12,
+            "Split-bar TP1 -> BE realizing net profit must produce 0.0% phantom drawdown"
+        )
+
+        XCTAssertEqual(malformedReport.barsEvaluated, sameReport.barsEvaluated)
+        XCTAssertEqual(malformedReport.strategyNetReturnPercent, sameReport.strategyNetReturnPercent, accuracy: 1e-12)
     }
 }

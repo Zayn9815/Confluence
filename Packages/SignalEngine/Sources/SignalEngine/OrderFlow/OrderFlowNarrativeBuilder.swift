@@ -151,7 +151,9 @@ public enum OrderFlowNarrativeBuilder {
         let blockingWallPrice = resolvedBlockingWallPrice(
             summary: summary,
             direction: direction,
-            wallBlocksTP1: wallBlocksTP1
+            wallBlocksTP1: wallBlocksTP1,
+            entry: entry,
+            target1: target1
         )
 
         let bidPct = Int((summary.bidPressureFraction * 100.0).rounded())
@@ -360,18 +362,31 @@ public enum OrderFlowNarrativeBuilder {
     private static func resolvedBlockingWallPrice(
         summary: ChartOrderFlowSummary,
         direction: TradeDirection,
-        wallBlocksTP1: Bool
+        wallBlocksTP1: Bool,
+        entry: Double?,
+        target1: Double?
     ) -> Double? {
         guard wallBlocksTP1 else { return nil }
         if let explicit = summary.blockingWallPrice, explicit.isFinite, explicit > 0 {
             return explicit
         }
         // Backwards-compatible fallback for legacy persisted summaries lacking `blockingWallPrice`:
-        // only fall back to `askWallPrice`/`bidWallPrice` when that nearest wall is confirmed.
-        if direction == .long, summary.askWallConfirmed, let aw = summary.askWallPrice, aw.isFinite, aw > 0 {
+        // only fall back to `askWallPrice`/`bidWallPrice` when that nearest wall is confirmed AND
+        // strictly lies inside the (entry, target1) path so a confirmed wall outside the target path
+        // is never displayed as blocking Target 1.
+        guard let e = entry, let t1 = target1, e.isFinite, t1.isFinite else { return nil }
+        if direction == .long,
+           summary.askWallConfirmed,
+           let aw = summary.askWallPrice,
+           aw.isFinite, aw > 0,
+           e < aw && aw < t1 {
             return aw
         }
-        if direction == .short, summary.bidWallConfirmed, let bw = summary.bidWallPrice, bw.isFinite, bw > 0 {
+        if direction == .short,
+           summary.bidWallConfirmed,
+           let bw = summary.bidWallPrice,
+           bw.isFinite, bw > 0,
+           t1 < bw && bw < e {
             return bw
         }
         return nil
@@ -595,7 +610,7 @@ public enum OrderFlowNarrativeBuilder {
         let effectiveBidPrice: Double? = useBlockingForBid ? blockingWallPrice : summary.bidWallPrice
         if let bidPrice = effectiveBidPrice, bidPrice.isFinite, bidPrice > 0 {
             let matchesNearestBid: Bool = {
-                guard let nearest = summary.bidWallPrice, nearest.isFinite, nearest > 0 else { return false }
+                guard summary.bidWallConfirmed, let nearest = summary.bidWallPrice, nearest.isFinite, nearest > 0 else { return false }
                 let tol = max(bidPrice * 0.0005, 1e-8)
                 return abs(nearest - bidPrice) <= tol
             }()
@@ -640,7 +655,7 @@ public enum OrderFlowNarrativeBuilder {
         let effectiveAskPrice: Double? = useBlockingForAsk ? blockingWallPrice : summary.askWallPrice
         if let askPrice = effectiveAskPrice, askPrice.isFinite, askPrice > 0 {
             let matchesNearestAsk: Bool = {
-                guard let nearest = summary.askWallPrice, nearest.isFinite, nearest > 0 else { return false }
+                guard summary.askWallConfirmed, let nearest = summary.askWallPrice, nearest.isFinite, nearest > 0 else { return false }
                 let tol = max(askPrice * 0.0005, 1e-8)
                 return abs(nearest - askPrice) <= tol
             }()

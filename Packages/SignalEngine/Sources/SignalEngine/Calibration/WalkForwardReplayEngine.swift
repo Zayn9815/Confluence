@@ -64,6 +64,7 @@ public enum WalkForwardReplayEngine {
         var filledAt: TimeInterval?
         var tp1HitAt: TimeInterval?
         var realizedLeg1R: Double
+        var entryEquity: Double
     }
 
     private struct TrackedReplayTrap: Sendable {
@@ -77,7 +78,7 @@ public enum WalkForwardReplayEngine {
     /// - Pre-sanitizes entry & HTF candles via `CandleHygieneEngine.sanitize(...)` (stripping synthetic OTC volume and malformed/duplicate bars).
     /// - Enforces non-overlapping position concurrency (`maxConcurrentPositionsPerSymbol = 1` default) with explicit `pending -> open -> trackingTP2 -> closed` lifecycle.
     /// - Queries `SessionCalendar.sessionStatus(asset:at:)` at every bar close instead of hardcoding `isMarketClosed = false`.
-    /// - Realizes equity & drawdown strictly on exit bars (and leg-1 TP1 partial bars when TP2 is split), with a hard `equity = max(0.0, equity)` bankruptcy floor.
+    /// - Realizes equity & drawdown strictly on exit bars (and leg-1 TP1 locked-floor bars when TP2 is split), anchored additively to fill-time `entryEquity` with a hard `equity = max(0.0, equity)` bankruptcy floor.
     /// - Uses rolling 300-bar slices to eliminate `O(N^2)` prefix copying and computes causal `trapAccuracy` via `TrapEvaluationHelper`.
     public static func run(
         asset: AssetDescriptor,
@@ -94,7 +95,16 @@ public enum WalkForwardReplayEngine {
         let effectiveMaxConcurrent = max(1, maxConcurrentPositionsPerSymbol)
 
         let replayServerNow: TimeInterval = entryCandles
-            .filter { $0.isClosed && $0.closeTimeEpochSeconds.isFinite }
+            .filter { bar in
+                bar.isClosed
+                    && bar.openTimeEpochSeconds.isFinite
+                    && bar.closeTimeEpochSeconds.isFinite
+                    && bar.closeTimeEpochSeconds > bar.openTimeEpochSeconds
+                    && bar.open.isFinite && bar.high.isFinite && bar.low.isFinite && bar.close.isFinite
+                    && bar.open > 0 && bar.high > 0 && bar.low > 0 && bar.close > 0
+                    && bar.high >= max(bar.open, bar.close)
+                    && bar.low <= min(bar.open, bar.close)
+            }
             .map(\.closeTimeEpochSeconds)
             .max() ?? 0.0
 
@@ -159,10 +169,12 @@ public enum WalkForwardReplayEngine {
         var trapCount = 0
         var htfCursor = 0
 
-        func realizeEquity(deltaR: Double) {
-            guard deltaR.isFinite, equity > 0.0 else { return }
-            // Fixed 1% risk per trade (1R = 1% equity change) with hard bankruptcy floor at 0.0
-            let nextEquity = max(0.0, equity * (1.0 + deltaR / 100.0))
+        func realizeEquity(deltaR: Double, baseEquity: Double) {
+            guard deltaR.isFinite, baseEquity.isFinite, baseEquity > 0.0, equity > 0.0 else { return }
+            // Fixed 1% risk per trade (1R = 1% of fill-time entryEquity) with hard bankruptcy floor at 0.0.
+            // Scaling split-leg realizations additively off `pos.entryEquity` ensures split-bar TP1 -> TP2
+            // matches same-bar TP2 compounding exactly without compounding leg 2 on leg-1's modified equity.
+            let nextEquity = max(0.0, equity + baseEquity * (deltaR / 100.0))
             equity = nextEquity.isFinite ? nextEquity : 0.0
             peakEquity = max(peakEquity, equity)
             if peakEquity > 0.0 {
@@ -256,6 +268,7 @@ public enum WalkForwardReplayEngine {
                             pos.fillSlippageR = slippageR
                             pos.filledAt = nowEpoch
                             pos.barsHeld = 1
+                            pos.entryEquity = equity
 
                             // Conservative Fill-Bar Rule: check SL ONLY on the fill bar (TP begins next bar)
                             let slHitOnFill = (dir == .long) ? (bar.low <= lv.stopLoss) : (bar.high >= lv.stopLoss)
@@ -267,7 +280,7 @@ public enum WalkForwardReplayEngine {
                                     direction: dir,
                                     roundTripCostBps: costBps
                                 )
-                                realizeEquity(deltaR: finalR)
+                                realizeEquity(deltaR: finalR, baseEquity: pos.entryEquity)
                                 outcomes.append(makeOutcome(
                                     for: pos,
                                     status: .hitSL,
@@ -320,7 +333,7 @@ public enum WalkForwardReplayEngine {
                                 direction: dir,
                                 roundTripCostBps: costBps
                             )
-                            realizeEquity(deltaR: finalR)
+                            realizeEquity(deltaR: finalR, baseEquity: pos.entryEquity)
                             outcomes.append(makeOutcome(
                                 for: pos,
                                 status: .hitSL,
@@ -339,7 +352,7 @@ public enum WalkForwardReplayEngine {
                                 roundTripCostBps: costBps,
                                 hasDistinctTP2: true
                             )
-                            realizeEquity(deltaR: finalR)
+                            realizeEquity(deltaR: finalR, baseEquity: pos.entryEquity)
                             outcomes.append(makeOutcome(
                                 for: pos,
                                 status: .hitTP2,
@@ -358,7 +371,7 @@ public enum WalkForwardReplayEngine {
                                     roundTripCostBps: costBps,
                                     hasDistinctTP2: false
                                 )
-                                realizeEquity(deltaR: finalR)
+                                realizeEquity(deltaR: finalR, baseEquity: pos.entryEquity)
                                 outcomes.append(makeOutcome(
                                     for: pos,
                                     status: .hitTP1,
@@ -367,8 +380,10 @@ public enum WalkForwardReplayEngine {
                                     resolvedAt: nowEpoch
                                 ))
                             } else {
-                                // Realize leg-1 TP1 partial strictly on the TP1 bar, then trail runner to TP2 / BE
-                                let leg1LockedR = EntryFillPolicy.partialTP1LockedR(
+                                // Realize the guaranteed locked TP1+BE floor (`0.50 * leg1NetR - 0.50 * costR`)
+                                // off fill-time `entryEquity` so TP1 -> BE produces zero phantom drawdown
+                                // and TP1 -> TP2 realizes the exact remaining leg-2 upside cleanly.
+                                let leg1LockedFloorR = EntryFillPolicy.finalizedTP1NetR(
                                     tp1: lv.tp1,
                                     fillAnchor: pos.fillAnchorPrice,
                                     entryPrice: lv.entryMid,
@@ -377,11 +392,11 @@ public enum WalkForwardReplayEngine {
                                     roundTripCostBps: costBps,
                                     hasDistinctTP2: true
                                 )
-                                realizeEquity(deltaR: leg1LockedR)
+                                realizeEquity(deltaR: leg1LockedFloorR, baseEquity: pos.entryEquity)
                                 pos.phase = .trackingTP2
                                 pos.tp1HitAt = nowEpoch
                                 pos.runnerBarsElapsed = 0
-                                pos.realizedLeg1R = leg1LockedR
+                                pos.realizedLeg1R = leg1LockedFloorR
                                 nextPositions.append(pos)
                             }
                         } else if pos.barsHeld >= pos.maxLookforwardBars {
@@ -416,7 +431,7 @@ public enum WalkForwardReplayEngine {
                                 roundTripCostBps: costBps,
                                 hasDistinctTP2: true
                             )
-                            realizeEquity(deltaR: finalR - pos.realizedLeg1R)
+                            realizeEquity(deltaR: finalR - pos.realizedLeg1R, baseEquity: pos.entryEquity)
                             outcomes.append(makeOutcome(
                                 for: pos,
                                 status: .hitTP1,
@@ -435,7 +450,7 @@ public enum WalkForwardReplayEngine {
                                 roundTripCostBps: costBps,
                                 hasDistinctTP2: true
                             )
-                            realizeEquity(deltaR: finalR - pos.realizedLeg1R)
+                            realizeEquity(deltaR: finalR - pos.realizedLeg1R, baseEquity: pos.entryEquity)
                             outcomes.append(makeOutcome(
                                 for: pos,
                                 status: .hitTP2,
@@ -453,7 +468,7 @@ public enum WalkForwardReplayEngine {
                                 roundTripCostBps: costBps,
                                 hasDistinctTP2: true
                             )
-                            realizeEquity(deltaR: finalR - pos.realizedLeg1R)
+                            realizeEquity(deltaR: finalR - pos.realizedLeg1R, baseEquity: pos.entryEquity)
                             outcomes.append(makeOutcome(
                                 for: pos,
                                 status: .hitTP1,
@@ -602,7 +617,8 @@ public enum WalkForwardReplayEngine {
                 fillSlippageR: nil,
                 filledAt: nil,
                 tp1HitAt: nil,
-                realizedLeg1R: 0.0
+                realizedLeg1R: 0.0,
+                entryEquity: equity
             ))
         }
 

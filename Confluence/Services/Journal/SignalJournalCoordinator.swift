@@ -288,8 +288,10 @@ public final class SignalJournalCoordinator {
                 }
             }
 
-            let currentPrice = livePrices[signal.symbol]
+            // Strictly closed-candle authoritative creation price (never unclosed live WebSocket ticks).
+            let closedPrice = candlesBySymbol[signal.symbol]?.last(where: \.isClosed)?.close
                 ?? candlesBySymbol[signal.symbol]?.last?.close
+                ?? signal.recentCandles.last(where: \.isClosed)?.close
                 ?? signal.recentCandles.last?.close
                 ?? signal.levels?.entryMid
                 ?? 0
@@ -297,7 +299,7 @@ public final class SignalJournalCoordinator {
             guard let candidate = SignalJournalEngine.createEntry(
                 from: signal,
                 section: section,
-                currentPrice: currentPrice,
+                currentPrice: closedPrice,
                 now: now,
                 filterReason: reason
             ) else {
@@ -420,7 +422,10 @@ public final class SignalJournalCoordinator {
 
             let atrSeries = TrendMomentumDetector.computeATR(candles: candles, period: 14)
             let atr = atrSeries.last ?? (candles.last?.rangeSize ?? (trap.level * 0.003))
-            let currentPrice = livePrices[trap.symbol] ?? candles.last?.close ?? trap.level
+            // Strictly closed-candle authoritative creation price (never unclosed live WebSocket ticks).
+            let closedPrice = candles.last(where: \.isClosed)?.close
+                ?? candles.last?.close
+                ?? trap.level
 
             guard let candidate = SignalJournalEngine.createTrapEntry(
                 from: trap,
@@ -428,7 +433,7 @@ public final class SignalJournalCoordinator {
                 timeframe: timeframe,
                 candles: candles,
                 atr: atr,
-                currentPrice: currentPrice,
+                currentPrice: closedPrice,
                 now: now,
                 score: trapScore,
                 section: targetSection,
@@ -472,6 +477,16 @@ public final class SignalJournalCoordinator {
         recordTimestampViolations(violations)
         store.pruneClosedJournalEntries(keepingNewest: Self.maxClosedHistoryCount)
         loadFromStore()
+
+        // Reserve livePrices strictly for display-only JournalLiveTickSlot updates on newly captured open entries.
+        let insertedIDs = Set(inserted.map(\.id))
+        for entry in allEntries where insertedIDs.contains(entry.id) && !entry.isLookaheadQuarantined && entry.status.isOpen {
+            if let liveP = livePrices[entry.symbol], liveP.isFinite, liveP > 0 {
+                let metrics = Self.computeDisplayLiveMetrics(for: entry, livePrice: liveP)
+                updateTickSlot(entryID: entry.id, metrics: metrics)
+            }
+        }
+
         onStatsChanged?()
         return inserted.count - violations.count
     }

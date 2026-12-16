@@ -508,7 +508,12 @@ private actor OrderFlowStreamProcessor {
                 }
                 let result = handleBybitMessage(text, priceDivisor: venueSymbols.bybitLinearPriceDivisor)
                 if result.needsResync {
-                    if let deep = await adapter.fetchDeepBook(symbol: symbol, assetClass: .crypto, venue: "Bybit") {
+                    if let deep = await adapter.fetchDeepBook(
+                        symbol: symbol,
+                        assetClass: .crypto,
+                        venue: "Bybit",
+                        allowSpotFallback: false
+                    ) {
                         guard !Task.isCancelled, generation == myGen else { break }
                         replaceDeepBook(bids: deep.bids, asks: deep.asks)
                     }

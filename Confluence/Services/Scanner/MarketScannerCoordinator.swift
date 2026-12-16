@@ -740,7 +740,8 @@ public final class MarketScannerCoordinator {
             let sig = signalsByFP[rec.signalId]
             let derivedTrapKey: String? = rec.trapKey ?? {
                 guard let sig, sig.category == .trapAlert, let td = sig.trapDirection else { return nil }
-                if let matchedTrap = sig.overlays.traps.first(where: { $0.direction == td }) ?? sig.overlays.traps.first {
+                if let matchedTrap = sig.overlays.traps.last(where: { $0.direction == td && $0.isActionable })
+                    ?? sig.overlays.traps.last(where: { $0.direction == td }) {
                     return "\(sig.symbol)|\(sig.timeframe.rawValue)|\(matchedTrap.direction.rawValue)|\(Int(matchedTrap.triggerEpochSeconds))"
                 }
                 return "\(sig.symbol)|\(sig.timeframe.rawValue)|\(td.rawValue)|\(Int(sig.barCloseEpochSeconds))"
@@ -1258,20 +1259,17 @@ public final class MarketScannerCoordinator {
         return (okxSnap, cotRecords)
     }
 
-    /// Prefers per-response `serverDateEpochSeconds` over global `URLSessionHTTPClient.estimatedClockSkewSeconds()`
-    /// so any stale clock sample from an unrelated host cannot skew OHLCV hygiene evaluation.
+    /// Prefers pre-verified per-response `verifiedClockSkewSeconds` (computed at exact receive time inside
+    /// `URLSessionHTTPClient.send` with authoritative host, 2xx, `latencyMs < 5000`, `Age <= 10`, and RTT midpoint
+    /// adjustment) over the rolling median `fallbackClockSkewSeconds`, preventing CDN `Age: 600` aborts,
+    /// `async let` HTF stall drift, and missing-`Date` masking of device clock skew.
     internal nonisolated static func resolveServerClock(
-        responseServerDateEpochSeconds: TimeInterval?,
-        responseCapturedAtLocalEpochSeconds: TimeInterval,
+        verifiedClockSkewSeconds: TimeInterval?,
         nowLocalEpochSeconds: TimeInterval,
         fallbackClockSkewSeconds: TimeInterval
     ) -> (serverNow: TimeInterval, clockSkew: TimeInterval) {
-        if let respServerDate = responseServerDateEpochSeconds,
-           respServerDate.isFinite,
-           respServerDate > 0,
-           responseCapturedAtLocalEpochSeconds.isFinite {
-            let perResponseSkew = respServerDate - responseCapturedAtLocalEpochSeconds
-            return (nowLocalEpochSeconds + perResponseSkew, perResponseSkew)
+        if let verifiedSkew = verifiedClockSkewSeconds, verifiedSkew.isFinite {
+            return (nowLocalEpochSeconds + verifiedSkew, verifiedSkew)
         }
         let safeFallback = fallbackClockSkewSeconds.isFinite ? fallbackClockSkewSeconds : 0.0
         return (nowLocalEpochSeconds + safeFallback, safeFallback)
@@ -1355,7 +1353,6 @@ public final class MarketScannerCoordinator {
                     htfCandlesRaw = []
                 }
             }
-            let entryCapturedAtLocal = Date().timeIntervalSince1970
 
             try Task.checkCancellation()
 
@@ -1378,8 +1375,7 @@ public final class MarketScannerCoordinator {
             try Task.checkCancellation()
             let fallbackSkew = await http.estimatedClockSkewSeconds()
             let resolvedClock = resolveServerClock(
-                responseServerDateEpochSeconds: entryRes.serverDateEpochSeconds,
-                responseCapturedAtLocalEpochSeconds: entryCapturedAtLocal,
+                verifiedClockSkewSeconds: entryRes.verifiedClockSkewSeconds,
                 nowLocalEpochSeconds: Date().timeIntervalSince1970,
                 fallbackClockSkewSeconds: fallbackSkew
             )
@@ -2014,8 +2010,7 @@ public final class MarketScannerCoordinator {
         var entryCandles: [Candle] = []
         var htfCandles: [Candle] = []
         var providerName = "Cached Feed"
-        var entryServerDateEpochSeconds: TimeInterval? = nil
-        var entryCapturedAtLocal: TimeInterval = Date().timeIntervalSince1970
+        var entryVerifiedClockSkewSeconds: TimeInterval? = nil
 
         do {
             if asset.marketClass == .crypto {
@@ -2033,8 +2028,7 @@ public final class MarketScannerCoordinator {
                 entryCandles = eRes.candles
                 htfCandles = hRes.candles
                 providerName = eRes.providerName
-                entryServerDateEpochSeconds = eRes.serverDateEpochSeconds
-                entryCapturedAtLocal = Date().timeIntervalSince1970
+                entryVerifiedClockSkewSeconds = eRes.verifiedClockSkewSeconds
             } else {
                 async let eTask = tradFiRouter.fetchCandles(
                     asset: asset,
@@ -2050,8 +2044,7 @@ public final class MarketScannerCoordinator {
                 entryCandles = eRes.candles
                 htfCandles = hRes.candles
                 providerName = eRes.providerName
-                entryServerDateEpochSeconds = eRes.serverDateEpochSeconds
-                entryCapturedAtLocal = Date().timeIntervalSince1970
+                entryVerifiedClockSkewSeconds = eRes.verifiedClockSkewSeconds
             }
         } catch {
             // Honest fallback to last persisted signal candles if live feed rate-limits
@@ -2081,8 +2074,7 @@ public final class MarketScannerCoordinator {
 
         let fallbackSkew = await http.estimatedClockSkewSeconds()
         let resolvedClock = Self.resolveServerClock(
-            responseServerDateEpochSeconds: entryServerDateEpochSeconds,
-            responseCapturedAtLocalEpochSeconds: entryCapturedAtLocal,
+            verifiedClockSkewSeconds: entryVerifiedClockSkewSeconds,
             nowLocalEpochSeconds: Date().timeIntervalSince1970,
             fallbackClockSkewSeconds: fallbackSkew
         )
@@ -2534,13 +2526,10 @@ public final class MarketScannerCoordinator {
             )
         }
 
-        let resCapturedAtLocal = Date().timeIntervalSince1970
-
         try Task.checkCancellation()
         let fallbackSkew = await http.estimatedClockSkewSeconds()
         let resolvedClock = Self.resolveServerClock(
-            responseServerDateEpochSeconds: res.serverDateEpochSeconds,
-            responseCapturedAtLocalEpochSeconds: resCapturedAtLocal,
+            verifiedClockSkewSeconds: res.verifiedClockSkewSeconds,
             nowLocalEpochSeconds: Date().timeIntervalSince1970,
             fallbackClockSkewSeconds: fallbackSkew
         )
@@ -2591,7 +2580,8 @@ public final class MarketScannerCoordinator {
             latencyMs: res.latencyMs,
             proxySymbolUsed: res.proxySymbolUsed,
             serverDateEpochSeconds: res.serverDateEpochSeconds,
-            didFallback: res.didFallback
+            didFallback: res.didFallback,
+            verifiedClockSkewSeconds: res.verifiedClockSkewSeconds
         )
     }
 

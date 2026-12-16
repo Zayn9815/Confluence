@@ -79,7 +79,7 @@ public struct ConfluenceBackupArchive: Codable, Sendable {
         trackedJournalEntries = (try? c.decodeIfPresent([TrackedJournalTrade].self, forKey: .trackedJournalEntries)) ?? []
         tvLastChartURL = try? c.decodeIfPresent(String.self, forKey: .tvLastChartURL)
         trapLogs = (try? c.decodeIfPresent([TrapLogSnapshot].self, forKey: .trapLogs)) ?? []
-        integritySHA256 = try? c.decodeIfPresent(String.self, forKey: .integritySHA256)
+        integritySHA256 = try c.decodeIfPresent(String.self, forKey: .integritySHA256)
         // Legacy v1/v2 backups omitting v3 fields (or containing obsolete "demoWallet") decode cleanly.
     }
 }
@@ -225,6 +225,29 @@ public enum BackupArchiveService {
     }
 
     public static func decodeAndValidateArchive(from data: Data) throws -> ConfluenceBackupArchive {
+        let rawJSONObject: [String: Any]
+        do {
+            guard let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw BackupArchiveError.invalidJSON("Backup root must be a JSON object.")
+            }
+            rawJSONObject = dict
+        } catch let err as BackupArchiveError {
+            throw err
+        } catch {
+            throw BackupArchiveError.invalidJSON(error.localizedDescription)
+        }
+
+        // Inspect raw JSON before decoding so `"integritySHA256": null` or non-string tampering (e.g. `12345`)
+        // fails deterministically with `.integrityCheckFailed` instead of bypassing validation.
+        let hasExplicitIntegrityKey = rawJSONObject.keys.contains("integritySHA256")
+        if hasExplicitIntegrityKey {
+            guard let rawDigest = rawJSONObject["integritySHA256"] as? String,
+                  !rawDigest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else {
+                throw BackupArchiveError.integrityCheckFailed
+            }
+        }
+
         let archive: ConfluenceBackupArchive
         do {
             archive = try JSONDecoder().decode(ConfluenceBackupArchive.self, from: data)
@@ -242,12 +265,15 @@ public enum BackupArchiveService {
             throw BackupArchiveError.invalidBundleIdentifier(archive.appBundleId)
         }
 
-        // Verify SHA-256 integrity digest when present (v3 archives always embed it; v1/v2 without it remain importable).
-        if let expectedDigest = archive.integritySHA256 {
+        // v3+ archives MUST carry a valid SHA-256 digest; legacy v1/v2 without the key remain importable
+        // unless an explicit `integritySHA256` key was supplied.
+        if archive.schemaVersion >= 3 || hasExplicitIntegrityKey {
+            guard let expectedDigest = archive.integritySHA256 else {
+                throw BackupArchiveError.integrityCheckFailed
+            }
             let trimmedExpected = expectedDigest.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !trimmedExpected.isEmpty,
-                  let jsonObject = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let actualDigest = try? canonicalPayloadDigest(fromJSONObject: jsonObject),
+                  let actualDigest = try? canonicalPayloadDigest(fromJSONObject: rawJSONObject),
                   actualDigest == trimmedExpected
             else {
                 throw BackupArchiveError.integrityCheckFailed
@@ -289,11 +315,29 @@ public enum BackupArchiveService {
         }
     }
 
-    private static func isStrictTradingViewChartURL(_ urlString: String) -> Bool {
+    private static func mirroredLedgerStatus(for status: SignalOutcomeStatus) -> TradeLedgerStatus {
+        switch status {
+        case .hitTP2: return .tp2Win
+        case .hitTP1: return .tp1Win
+        case .hitSL: return .slLoss
+        case .expired: return .expired
+        case .notFilled: return .notFilled
+        case .invalidated: return .invalidated
+        case .open: return .open
+        case .pending: return .pending
+        }
+    }
+
+    internal static func isStrictTradingViewChartURL(_ urlString: String) -> Bool {
         guard let parsed = URL(string: urlString),
-              parsed.scheme?.lowercased() == "https",
-              let host = parsed.host?.lowercased(),
-              (host == "tradingview.com" || host.hasSuffix(".tradingview.com")),
+              let components = URLComponents(url: parsed, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "https",
+              components.user == nil,
+              components.password == nil,
+              parsed.user == nil,
+              parsed.password == nil,
+              let host = components.host,
+              TradingViewWebSessionManager.isStrictTradingViewHost(host),
               parsed.path.hasPrefix("/chart")
         else { return false }
         return true
@@ -327,13 +371,19 @@ public enum BackupArchiveService {
             UserDefaults.standard.set(tvURLString, forKey: tvLastChartURLDefaultsKey)
         }
 
+        // Snapshot pre-existing local terminal ledger rows BEFORE signal upserts seed fresh `.pending` rows.
+        let preExistingLocalTerminalLedgerIds: Set<String> = (mode == .merge)
+            ? Set(dataStore.fetchTradeLedger(limit: 0).filter { ledgerPrecedence($0.status) >= 2 }.map(\.fingerprint))
+            : []
+
         for sig in archive.signals {
             dataStore.upsertSignal(sig)
         }
-        let existingLedgerById: [String: TradeLedgerSnapshot] = (mode == .merge)
+
+        var existingLedgerById: [String: TradeLedgerSnapshot] = (mode == .merge)
             ? Dictionary(dataStore.fetchTradeLedger(limit: 0).map { ($0.fingerprint, $0) }, uniquingKeysWith: { first, _ in first })
             : [:]
-        let existingOutcomesById: [String: SignalOutcomeRecord] = (mode == .merge)
+        var existingOutcomesById: [String: SignalOutcomeRecord] = (mode == .merge)
             ? Dictionary(dataStore.fetchOutcomeRecords().map { ($0.signalId, $0) }, uniquingKeysWith: { _, latest in latest })
             : [:]
 
@@ -343,58 +393,120 @@ public enum BackupArchiveService {
                 if let local = existingLedgerById[ledger.fingerprint] {
                     let localRank = ledgerPrecedence(local.status)
                     if candRank < localRank { continue }
-                    if candRank == localRank && localRank >= 2 && local.status != ledger.status { continue }
+                    if candRank <= localRank && localRank >= 2 { continue }
                 }
                 if let localOutcome = existingOutcomesById[ledger.fingerprint] {
                     let localOutcomeRank = outcomePrecedence(localOutcome.status)
                     if candRank < localOutcomeRank { continue }
+                    if candRank <= localOutcomeRank && localOutcomeRank >= 2 { continue }
                 }
             }
             dataStore.upsertTradeLedgerSnapshot(ledger)
+            if mode == .merge {
+                existingLedgerById[ledger.fingerprint] = ledger
+            }
         }
 
         var acceptedOutcomeCount = 0
         for outcome in archive.outcomes {
             if mode == .merge {
                 let candRank = outcomePrecedence(outcome.status)
+                let mirroredStatus = mirroredLedgerStatus(for: outcome.status)
                 if let localOutcome = existingOutcomesById[outcome.signalId] {
                     let localRank = outcomePrecedence(localOutcome.status)
                     if candRank < localRank { continue }
-                    if candRank == localRank && localRank >= 2 && localOutcome.status != outcome.status { continue }
+                    if candRank <= localRank && localRank >= 2 { continue }
                     if candRank == localRank && localOutcome.filledAtEpochSeconds != nil && outcome.filledAtEpochSeconds == nil { continue }
                 }
                 if let localLedger = existingLedgerById[outcome.signalId] {
                     let localLedgerRank = ledgerPrecedence(localLedger.status)
                     if candRank < localLedgerRank { continue }
+                    if candRank <= localLedgerRank && localLedgerRank >= 2 {
+                        // Allow pairing an archive outcome with an archive ledger row of the exact same status
+                        // when no pre-existing local terminal ledger row existed; block all other equal-rank overwrites.
+                        let isSameArchiveMatchingStatus = !preExistingLocalTerminalLedgerIds.contains(outcome.signalId)
+                            && localLedger.status == mirroredStatus
+                        if !isSameArchiveMatchingStatus {
+                            continue
+                        }
+                    }
                 }
             }
             dataStore.updateOutcome(outcome)
             acceptedOutcomeCount += 1
+            if mode == .merge {
+                existingOutcomesById[outcome.signalId] = outcome
+                if let localLedger = existingLedgerById[outcome.signalId] {
+                    existingLedgerById[outcome.signalId] = TradeLedgerSnapshot(
+                        fingerprint: localLedger.fingerprint,
+                        symbol: localLedger.symbol,
+                        marketClass: localLedger.marketClass,
+                        timeframe: localLedger.timeframe,
+                        direction: localLedger.direction,
+                        entryLow: localLedger.entryLow,
+                        entryHigh: localLedger.entryHigh,
+                        entryMid: localLedger.entryMid,
+                        stopLoss: localLedger.stopLoss,
+                        tp1: localLedger.tp1,
+                        tp2: localLedger.tp2,
+                        confidencePercent: localLedger.confidencePercent,
+                        regime: localLedger.regime,
+                        killzone: localLedger.killzone,
+                        dataProvider: localLedger.dataProvider,
+                        alignedStrategyIDs: localLedger.alignedStrategyIDs,
+                        status: mirroredLedgerStatus(for: outcome.status),
+                        netRMultiple: outcome.rMultiple,
+                        createdAt: localLedger.createdAt,
+                        exitedAt: outcome.resolvedAtEpochSeconds.map { Date(timeIntervalSince1970: $0) } ?? localLedger.exitedAt
+                    )
+                }
+            }
         }
 
+        var existingJournalById: [String: JournalEntrySnapshot] = (mode == .merge)
+            ? Dictionary(dataStore.fetchJournalEntries(limit: 0).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            : [:]
+        var acceptedJournalCount = 0
         for entry in archive.journalEntries {
+            if mode == .merge, let local = existingJournalById[entry.id] {
+                let canAdvanceOpenToResolved = (local.outcome == .open && entry.outcome != .open)
+                if !canAdvanceOpenToResolved {
+                    continue
+                }
+            }
             dataStore.upsertJournalEntry(entry)
+            acceptedJournalCount += 1
+            if mode == .merge {
+                existingJournalById[entry.id] = entry
+            }
         }
 
         var acceptedTrackedCount = 0
         if !archive.trackedJournalEntries.isEmpty {
-            let existingTrackedById: [String: TrackedJournalTrade] = (mode == .merge)
+            var existingTrackedById: [String: TrackedJournalTrade] = (mode == .merge)
                 ? Dictionary(dataStore.loadTrackedJournalEntries().map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 : [:]
-            let toImport = archive.trackedJournalEntries.filter { candidate in
-                guard mode == .merge, let local = existingTrackedById[candidate.id] else { return true }
-                if !local.status.isOpen && candidate.status.isOpen { return false }
-                if local.isWinLocked && !candidate.isWinLocked { return false }
-                if local.isWinLocked && candidate.status == .loss { return false }
-                if local.filledAt != nil && candidate.filledAt == nil { return false }
-                let localRank = trackedPrecedence(local.status)
-                let candRank = trackedPrecedence(candidate.status)
-                if candRank < localRank { return false }
-                if candRank == localRank && !local.status.isOpen && local.status != candidate.status { return false }
-                return true
+            var toImport: [TrackedJournalTrade] = []
+            for candidate in archive.trackedJournalEntries {
+                if mode == .merge, let local = existingTrackedById[candidate.id] {
+                    if !local.status.isOpen && candidate.status.isOpen { continue }
+                    if local.isWinLocked && !candidate.isWinLocked { continue }
+                    if local.isWinLocked && candidate.status == .loss { continue }
+                    if local.filledAt != nil && candidate.filledAt == nil { continue }
+                    let localRank = trackedPrecedence(local.status)
+                    let candRank = trackedPrecedence(candidate.status)
+                    if candRank < localRank { continue }
+                    if candRank <= localRank && !local.status.isOpen { continue }
+                }
+                toImport.append(candidate)
+                if mode == .merge {
+                    existingTrackedById[candidate.id] = candidate
+                }
             }
-            let violations = dataStore.upsertTrackedJournalEntries(toImport)
-            acceptedTrackedCount = max(0, toImport.count - violations.count)
+            if !toImport.isEmpty {
+                let violations = dataStore.upsertTrackedJournalEntries(toImport)
+                acceptedTrackedCount = max(0, toImport.count - violations.count)
+            }
         }
 
         var importedTrapCount = 0
@@ -410,7 +522,7 @@ public enum BackupArchiveService {
         return BackupImportSummary(
             signalsImported: archive.signals.count,
             outcomesImported: acceptedOutcomeCount,
-            journalImported: acceptedTrackedCount + archive.journalEntries.count,
+            journalImported: acceptedTrackedCount + acceptedJournalCount,
             settingsRestored: shouldRestoreSettings,
             schemaVersion: archive.schemaVersion,
             trapLogsImported: importedTrapCount

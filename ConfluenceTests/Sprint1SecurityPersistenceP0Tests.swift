@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Security
 import XCTest
 @testable import Confluence
 import SignalEngine
@@ -354,22 +355,26 @@ final class Sprint1SecurityPersistenceP0Tests: XCTestCase {
         let resourceValues = try sealedURL.resourceValues(forKeys: [.isExcludedFromBackupKey])
         XCTAssertEqual(resourceValues.isExcludedFromBackup, true, "Sealed cookie vault MUST be excluded from iCloud/Finder backups")
 
-        let loaded = await vault.load()
+        let loadResult = await vault.load()
+        guard case .loaded(let loaded) = loadResult else {
+            XCTFail("Expected .loaded cookie records, got \(loadResult)")
+            return
+        }
         XCTAssertEqual(loaded.count, 2, "Only strict TradingView cookies must load back")
         XCTAssertEqual(Set(loaded.map(\.domain)), Set([".tradingview.com", "www.tradingview.com"]))
         XCTAssertNil(evilCookie.toHTTPCookie(nowEpochSeconds: Date().timeIntervalSince1970))
         XCTAssertNil(spoofCookie.toHTTPCookie(nowEpochSeconds: Date().timeIntervalSince1970))
 
-        // Wrong symmetric key must fail decryption safely
+        // Wrong symmetric key must report .transientFailure (never .empty) so vault is not wiped
         let wrongKeyVault = CookieVaultStorage(directoryURL: tempDir, keyDataProvider: { wrongKeyData })
         let wrongLoaded = await wrongKeyVault.load()
-        XCTAssertTrue(wrongLoaded.isEmpty)
+        XCTAssertEqual(wrongLoaded, .transientFailure)
 
         // 3. Logout clear removes sealed vault permanently
         await vault.clear()
         XCTAssertFalse(FileManager.default.fileExists(atPath: sealedURL.path))
         let afterClear = await vault.load()
-        XCTAssertTrue(afterClear.isEmpty)
+        XCTAssertEqual(afterClear, .empty)
 
         // Saving empty array also clears vault
         await vault.save([validDotCookie])
@@ -390,7 +395,11 @@ final class Sprint1SecurityPersistenceP0Tests: XCTestCase {
         try legacyPlaintext.write(to: legacyURL, options: .atomic)
         XCTAssertTrue(FileManager.default.fileExists(atPath: legacyURL.path))
 
-        let migrated = await migrationVault.load()
+        let migratedResult = await migrationVault.load()
+        guard case .loaded(let migrated) = migratedResult else {
+            XCTFail("Expected .loaded migrated cookies, got \(migratedResult)")
+            return
+        }
         XCTAssertEqual(migrated.count, 1)
         XCTAssertEqual(migrated.first?.name, "sessionid")
         XCTAssertFalse(FileManager.default.fileExists(atPath: legacyURL.path), "Legacy plaintext tv_session_cookies.json MUST be deleted after migration")
@@ -800,28 +809,589 @@ final class Sprint1SecurityPersistenceP0Tests: XCTestCase {
         XCTAssertEqual(store.loadTrackedJournalEntries().first { $0.id == liveTrade.id }?.status, .live)
     }
 
-    func testP010ResolveServerClockPrefersPerResponseServerDateOverFallbackSkew() {
-        let localCaptured: TimeInterval = 1_760_000_100
-        let localNow: TimeInterval = 1_760_000_102 // 2s later after positioning/orderflow calls
-        let responseServerDate: TimeInterval = 1_760_000_098 // true server clock is -2s relative to local
+    func testP010ResolveServerClockPrefersVerifiedClockSkewOverFallbackAndEliminatesHTFStallDrift() {
+        let localNow: TimeInterval = 1_760_000_112 // e.g., 12s after HTF retry stall
 
+        // Pre-verified skew computed at exact HTTP receiveDate (-2.0s) is immune to subsequent HTF stall drift
         let resolved = MarketScannerCoordinator.resolveServerClock(
-            responseServerDateEpochSeconds: responseServerDate,
-            responseCapturedAtLocalEpochSeconds: localCaptured,
+            verifiedClockSkewSeconds: -2.0,
             nowLocalEpochSeconds: localNow,
-            fallbackClockSkewSeconds: -600.0 // poisoned global fallback must be ignored
+            fallbackClockSkewSeconds: -600.0
         )
         XCTAssertEqual(resolved.clockSkew, -2.0, accuracy: 1e-6)
-        XCTAssertEqual(resolved.serverNow, 1_760_000_100, accuracy: 1e-6)
+        XCTAssertEqual(resolved.serverNow, localNow - 2.0, accuracy: 1e-6)
 
-        // Nil responseServerDate cleanly falls back to HTTP client skew
+        // Nil verifiedClockSkewSeconds (e.g., CDN Age: 600 or missing Date header) falls back cleanly to HTTPClient skew
         let fallback = MarketScannerCoordinator.resolveServerClock(
-            responseServerDateEpochSeconds: nil,
-            responseCapturedAtLocalEpochSeconds: localCaptured,
+            verifiedClockSkewSeconds: nil,
             nowLocalEpochSeconds: localNow,
-            fallbackClockSkewSeconds: 4.5
+            fallbackClockSkewSeconds: 240.0
         )
-        XCTAssertEqual(fallback.clockSkew, 4.5, accuracy: 1e-6)
-        XCTAssertEqual(fallback.serverNow, localNow + 4.5, accuracy: 1e-6)
+        XCTAssertEqual(fallback.clockSkew, 240.0, accuracy: 1e-6)
+        XCTAssertEqual(fallback.serverNow, localNow + 240.0, accuracy: 1e-6)
+    }
+
+    // MARK: - Iteration 2 Challenger Regression Tests (P0-13, P0-12, P0-01, P0-03)
+
+    @MainActor
+    func testP013V3ArchiveRejectsAllSHA256IntegrityBypasses() throws {
+        let store = ConfluenceDataStore(inMemory: true)
+        let settings = AppSettingsStore()
+        let archive = BackupArchiveService.buildArchive(
+            settings: settings.payload,
+            store: store,
+            appVersion: "3.0.0"
+        )
+        let encoded = try BackupArchiveService.encodeRedactedArchiveData(archive)
+        let rawBaseObj = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+        let baseObj = try XCTUnwrap(rawBaseObj)
+
+        // 1. Deleted integritySHA256 key on v3 archive -> MUST throw .integrityCheckFailed
+        var deletedKeyObj = baseObj
+        deletedKeyObj.removeValue(forKey: "integritySHA256")
+        let deletedKeyData = try JSONSerialization.data(withJSONObject: deletedKeyObj)
+        XCTAssertThrowsError(try BackupArchiveService.decodeAndValidateArchive(from: deletedKeyData)) { error in
+            guard case BackupArchiveError.integrityCheckFailed = error else {
+                XCTFail("Expected integrityCheckFailed when integritySHA256 is deleted on v3, got \(error)")
+                return
+            }
+        }
+
+        // 2. Null integritySHA256 on v3 archive -> MUST throw .integrityCheckFailed
+        var nullKeyObj = baseObj
+        nullKeyObj["integritySHA256"] = NSNull()
+        let nullKeyData = try JSONSerialization.data(withJSONObject: nullKeyObj)
+        XCTAssertThrowsError(try BackupArchiveService.decodeAndValidateArchive(from: nullKeyData)) { error in
+            guard case BackupArchiveError.integrityCheckFailed = error else {
+                XCTFail("Expected integrityCheckFailed when integritySHA256 is null, got \(error)")
+                return
+            }
+        }
+
+        // 3. Non-string integritySHA256 (e.g. 12345) -> MUST throw .integrityCheckFailed AND fail strict Codable decode
+        var numberKeyObj = baseObj
+        numberKeyObj["integritySHA256"] = 12345
+        let numberKeyData = try JSONSerialization.data(withJSONObject: numberKeyObj)
+        XCTAssertThrowsError(try BackupArchiveService.decodeAndValidateArchive(from: numberKeyData)) { error in
+            guard case BackupArchiveError.integrityCheckFailed = error else {
+                XCTFail("Expected integrityCheckFailed when integritySHA256 is non-string, got \(error)")
+                return
+            }
+        }
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(ConfluenceBackupArchive.self, from: numberKeyData),
+            "ConfluenceBackupArchive.init(from:) must decode integritySHA256 strictly (no try?)"
+        )
+
+        // 4. Empty/whitespace integritySHA256 -> MUST throw .integrityCheckFailed
+        var emptyKeyObj = baseObj
+        emptyKeyObj["integritySHA256"] = "   "
+        let emptyKeyData = try JSONSerialization.data(withJSONObject: emptyKeyObj)
+        XCTAssertThrowsError(try BackupArchiveService.decodeAndValidateArchive(from: emptyKeyData)) { error in
+            guard case BackupArchiveError.integrityCheckFailed = error else {
+                XCTFail("Expected integrityCheckFailed when integritySHA256 is blank, got \(error)")
+                return
+            }
+        }
+    }
+
+    @MainActor
+    func testP013MergeBlocksIntraArchiveCrossTableEqualRankAndJournalEntryDowngrades() throws {
+        let base: TimeInterval = 1_760_000_000
+        let settings = AppSettingsStore()
+        let savedOriginal = settings.payload
+        defer { settings.payload = savedOriginal }
+
+        func makeOutcome(id: String, status: SignalOutcomeStatus, r: Double) -> SignalOutcomeRecord {
+            SignalOutcomeRecord(
+                signalId: id,
+                symbol: "BTC/USDT",
+                marketClass: .crypto,
+                category: .strongSignal,
+                direction: .long,
+                predictedProbability: 0.84,
+                status: status,
+                netReturnPercent: r * 2.0,
+                rMultiple: r,
+                strategyIds: [StrategyID.ictBos.rawValue],
+                hadMacroCatalyst: false,
+                resolvedAtEpochSeconds: base + 7_200,
+                timeframe: .h1,
+                lifecycleStatus: .resolved,
+                filledAtEpochSeconds: base + 3_600,
+                fillWindowBars: 12,
+                isLegacyImmediateFill: false
+            )
+        }
+
+        func makeLedger(id: String, status: TradeLedgerStatus, r: Double) -> TradeLedgerSnapshot {
+            TradeLedgerSnapshot(
+                fingerprint: id,
+                symbol: "BTC/USDT",
+                marketClass: .crypto,
+                timeframe: .h1,
+                direction: .long,
+                entryLow: 99.8,
+                entryHigh: 100.2,
+                entryMid: 100.0,
+                stopLoss: 98.0,
+                tp1: 104.0,
+                tp2: 106.0,
+                confidencePercent: 84.0,
+                regime: .trending,
+                killzone: .newYork,
+                dataProvider: "Binance Vision",
+                alignedStrategyIDs: [StrategyID.ictBos.rawValue],
+                status: status,
+                netRMultiple: r,
+                createdAt: Date(timeIntervalSince1970: base),
+                exitedAt: Date(timeIntervalSince1970: base + 7_200)
+            )
+        }
+
+        // Local store setup:
+        // - fp-local-sl: local TradeLedgerEntry = .slLoss (rank 2, NO PersistedOutcomeRecord)
+        // - fp-local-tp2: local PersistedOutcomeRecord = .hitTP2 (3.2R) + ledger .tp2Win (3.2R)
+        // - j-closed: local closed JournalEntry (.win, "Local closed note")
+        // - j-open-edited: local open JournalEntry (.open, "Local manual note")
+        // - j-open-advance: local open JournalEntry (.open) -> archive resolves to .win (allowed!)
+        let localStore = ConfluenceDataStore(inMemory: true)
+        localStore.upsertTradeLedgerSnapshot(makeLedger(id: "fp-local-sl", status: .slLoss, r: -1.0))
+        localStore.updateOutcome(makeOutcome(id: "fp-local-tp2", status: .hitTP2, r: 3.2))
+        localStore.upsertTradeLedgerSnapshot(makeLedger(id: "fp-local-tp2", status: .tp2Win, r: 3.2))
+        localStore.upsertJournalEntry(JournalEntrySnapshot(
+            id: "j-closed", symbol: "BTC/USDT", marketClass: .crypto, timeframe: .h1,
+            direction: .long, plannedEntry: 100, stopLoss: 98, tp1: 104,
+            outcome: .win, actualRMultiple: 2.0, notes: "Local closed note"
+        ))
+        localStore.upsertJournalEntry(JournalEntrySnapshot(
+            id: "j-open-edited", symbol: "ETH/USDT", marketClass: .crypto, timeframe: .h1,
+            direction: .long, plannedEntry: 3000, stopLoss: 2950, tp1: 3100,
+            outcome: .open, notes: "Local manual note"
+        ))
+        localStore.upsertJournalEntry(JournalEntrySnapshot(
+            id: "j-open-advance", symbol: "SOL/USDT", marketClass: .crypto, timeframe: .h1,
+            direction: .long, plannedEntry: 150, stopLoss: 145, tp1: 160,
+            outcome: .open, notes: "Initial open note"
+        ))
+
+        // Craft archive testing ALL 4 merge attack cases + 1 valid clean pair:
+        // 1. Intra-archive duplicate outcomes: [fp-intra: .hitTP2 (3.0R), fp-intra: .hitTP1 (1.5R)]
+        // 2. Cross-table new signal: tradeLedger[fp-cross: .tp2Win] + outcomes[fp-cross: .hitTP1]
+        // 3. Cross-table rank-2 overwrite: archive outcome[fp-local-sl: .expired] vs local ledger .slLoss
+        // 4. Equal-rank terminal overwrite: archive outcome[fp-local-tp2: .hitTP2 (1.8R)] vs local .hitTP2 (3.2R)
+        // 5. JournalEntry overwrites: stale .open over j-closed, stale .open over j-open-edited, valid .win over j-open-advance
+        // 6. Clean normal new pair: tradeLedger[fp-clean-pair: .tp2Win] + outcomes[fp-clean-pair: .hitTP2]
+        let archive = ConfluenceBackupArchive(
+            schemaVersion: ConfluenceBackupArchive.currentSchemaVersion,
+            appVersion: "3.0.0",
+            settings: settings.payload,
+            signals: [],
+            outcomes: [
+                makeOutcome(id: "fp-intra", status: .hitTP2, r: 3.0),
+                makeOutcome(id: "fp-intra", status: .hitTP1, r: 1.5),
+                makeOutcome(id: "fp-cross", status: .hitTP1, r: 1.5),
+                makeOutcome(id: "fp-local-sl", status: .expired, r: 0.0),
+                makeOutcome(id: "fp-local-tp2", status: .hitTP2, r: 1.8),
+                makeOutcome(id: "fp-clean-pair", status: .hitTP2, r: 2.8)
+            ],
+            tradeLedger: [
+                makeLedger(id: "fp-cross", status: .tp2Win, r: 3.0),
+                makeLedger(id: "fp-clean-pair", status: .tp2Win, r: 2.8)
+            ],
+            journalEntries: [
+                JournalEntrySnapshot(
+                    id: "j-closed", symbol: "BTC/USDT", marketClass: .crypto, timeframe: .h1,
+                    direction: .long, plannedEntry: 100, stopLoss: 98, tp1: 104,
+                    outcome: .open, notes: "Stale backup open"
+                ),
+                JournalEntrySnapshot(
+                    id: "j-open-edited", symbol: "ETH/USDT", marketClass: .crypto, timeframe: .h1,
+                    direction: .long, plannedEntry: 3000, stopLoss: 2950, tp1: 3100,
+                    outcome: .open, notes: "Stale backup note"
+                ),
+                JournalEntrySnapshot(
+                    id: "j-open-advance", symbol: "SOL/USDT", marketClass: .crypto, timeframe: .h1,
+                    direction: .long, plannedEntry: 150, stopLoss: 145, tp1: 160,
+                    outcome: .win, actualRMultiple: 2.0, notes: "Resolved from backup"
+                )
+            ]
+        )
+        let encoded = try BackupArchiveService.encodeRedactedArchiveData(archive)
+
+        _ = try BackupArchiveService.restoreArchive(
+            from: encoded,
+            mode: .merge,
+            settingsStore: settings,
+            dataStore: localStore
+        )
+
+        let outcomesById = Dictionary(localStore.fetchOutcomeRecords().map { ($0.signalId, $0) }, uniquingKeysWith: { _, latest in latest })
+        let ledgerById = Dictionary(localStore.fetchTradeLedger(limit: 0).map { ($0.fingerprint, $0) }, uniquingKeysWith: { first, _ in first })
+        let journalById = Dictionary(localStore.fetchJournalEntries(limit: 0).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+
+        // 1. Intra-archive [hitTP2, hitTP1] must NOT downgrade to hitTP1
+        XCTAssertEqual(outcomesById["fp-intra"]?.status, .hitTP2)
+        XCTAssertEqual(outcomesById["fp-intra"]?.rMultiple ?? 0, 3.0, accuracy: 1e-6)
+
+        // 2. Cross-table [tradeLedger: .tp2Win, outcome: .hitTP1] must NOT downgrade ledger to .tp1Win
+        XCTAssertEqual(ledgerById["fp-cross"]?.status, .tp2Win)
+        XCTAssertNil(outcomesById["fp-cross"], "Downgraded .hitTP1 outcome must be skipped when archive ledger already recorded .tp2Win")
+
+        // 3. Local .slLoss (rank 2) must NOT be overwritten by backup .expired (rank 2)
+        XCTAssertEqual(ledgerById["fp-local-sl"]?.status, .slLoss)
+        XCTAssertNil(outcomesById["fp-local-sl"])
+
+        // 4. Local .hitTP2 (3.2R) must NOT be overwritten by backup .hitTP2 (1.8R)
+        XCTAssertEqual(outcomesById["fp-local-tp2"]?.status, .hitTP2)
+        XCTAssertEqual(outcomesById["fp-local-tp2"]?.rMultiple ?? 0, 3.2, accuracy: 1e-6)
+
+        // 5. Local JournalEntry rows preserved unless advancing .open -> resolved
+        XCTAssertEqual(journalById["j-closed"]?.outcome, .win)
+        XCTAssertEqual(journalById["j-closed"]?.notes, "Local closed note")
+        XCTAssertEqual(journalById["j-open-edited"]?.notes, "Local manual note")
+        XCTAssertEqual(journalById["j-open-advance"]?.outcome, .win)
+
+        // 6. Clean matching archive pair restores BOTH tradeLedger and outcome cleanly
+        XCTAssertEqual(ledgerById["fp-clean-pair"]?.status, .tp2Win)
+        XCTAssertEqual(outcomesById["fp-clean-pair"]?.status, .hitTP2)
+    }
+
+    func testP012AndP013RejectMalformedRFC1035TradingViewDomainsAndChartURLs() {
+        let malformedDomains = [
+            "evil..tradingview.com",
+            ".evil..tradingview.com",
+            "evil.com/.tradingview.com",
+            "evil.com@.tradingview.com",
+            "evil.com?.tradingview.com",
+            "evil.com#.tradingview.com",
+            "foo bar.tradingview.com",
+            "evil\r\n.tradingview.com",
+            "evil:80.tradingview.com",
+            "-bad.tradingview.com",
+            "bad-.tradingview.com",
+            "tradingview.com.",
+            " tradingview.com "
+        ]
+        for raw in malformedDomains {
+            XCTAssertFalse(
+                TradingViewWebSessionManager.isStrictTradingViewHost(raw),
+                "Malformed TV host '\(raw)' must be rejected"
+            )
+            XCTAssertFalse(
+                TradingViewWebSessionManager.isStrictTradingViewCookieDomain(raw),
+                "Malformed TV cookie domain '\(raw)' must be rejected"
+            )
+        }
+
+        XCTAssertTrue(BackupArchiveService.isStrictTradingViewChartURL("https://www.tradingview.com/chart/AbCd123/?symbol=BINANCE:BTCUSDT"))
+        XCTAssertFalse(BackupArchiveService.isStrictTradingViewChartURL("https://.tradingview.com/chart/abc"))
+        XCTAssertFalse(BackupArchiveService.isStrictTradingViewChartURL("https://evil..tradingview.com/chart/abc"))
+        XCTAssertFalse(BackupArchiveService.isStrictTradingViewChartURL("https://user:pass@www.tradingview.com/chart/abc"))
+        XCTAssertFalse(BackupArchiveService.isStrictTradingViewChartURL("https://user@www.tradingview.com/chart/abc"))
+        XCTAssertFalse(BackupArchiveService.isStrictTradingViewChartURL("http://www.tradingview.com/chart/abc"))
+    }
+
+    @MainActor
+    func testP012TransientKeychainErrorReseedTimeoutAndFailedMigrationNeverWipeCookies() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("confluence_p012_races_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let keyData = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        let futureExp = Date().timeIntervalSince1970 + 86_400
+        let sessionCookie = PersistedWebCookieRecord(
+            name: "sessionid",
+            value: "tv_live_cookie_abc",
+            domain: ".tradingview.com",
+            path: "/",
+            expiresEpochSeconds: futureExp,
+            isSecure: true,
+            isHTTPOnly: true
+        )
+
+        // Seed a valid sealed cookie vault on disk
+        let seedVault = CookieVaultStorage(directoryURL: tempDir, keyDataProvider: { keyData })
+        let savedSeed = await seedVault.save([sessionCookie])
+        XCTAssertTrue(savedSeed)
+        let rawSealedURL = await seedVault.sealedVaultURL()
+        let sealedURL = try XCTUnwrap(rawSealedURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sealedURL.path))
+
+        // 1. Transient Keychain error (-25308 errSecInteractionNotAllowed) on initial load:
+        //    hasCompletedInitialCookieReseed MUST stay false and persistCookieRecords([]) MUST NOT wipe sealed vault!
+        let lockedVault = CookieVaultStorage(directoryURL: tempDir, keyDataProvider: {
+            throw KeychainError.osStatus(errSecInteractionNotAllowed)
+        })
+        let lockedLoadResult = await lockedVault.load()
+        XCTAssertEqual(lockedLoadResult, .transientFailure)
+
+        let lockedManager = TradingViewWebSessionManager(cookieVault: lockedVault)
+        let lockedOutcome = await lockedManager.runInitialCookieReseed(timeoutMilliseconds: 500)
+        XCTAssertEqual(lockedOutcome, .transientFailure)
+        XCTAssertFalse(lockedManager.hasCompletedInitialCookieReseed)
+        await lockedManager.persistCookieRecords([])
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: sealedURL.path),
+            "Transient Keychain error must NEVER cause persistCookiesNow to delete tv_session_cookies.sealed"
+        )
+
+        // 2. Reseed timeout fires while Keychain/disk load is still pending:
+        //    hasCompletedInitialCookieReseed MUST stay false and persistCookieRecords([]) MUST NOT wipe sealed vault!
+        let slowVault = CookieVaultStorage(directoryURL: tempDir, keyDataProvider: {
+            try await Task.sleep(for: .milliseconds(400))
+            return keyData
+        })
+        let slowManager = TradingViewWebSessionManager(cookieVault: slowVault)
+        let timeoutOutcome = await slowManager.runInitialCookieReseed(timeoutMilliseconds: 40)
+        XCTAssertEqual(timeoutOutcome, .timedOut)
+        XCTAssertFalse(slowManager.hasCompletedInitialCookieReseed)
+        try? await Task.sleep(for: .milliseconds(30))
+        await slowManager.persistCookieRecords([])
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: sealedURL.path),
+            "Reseed timeout must NEVER cause persistCookiesNow to delete tv_session_cookies.sealed"
+        )
+
+        // 3. Clean sign-out after a clean reseed DOES wipe the sealed vault
+        let signOutDir = tempDir.appendingPathComponent("signout", isDirectory: true)
+        try FileManager.default.createDirectory(at: signOutDir, withIntermediateDirectories: true)
+        let signOutVault = CookieVaultStorage(directoryURL: signOutDir, keyDataProvider: { keyData })
+        let signOutManager = TradingViewWebSessionManager(cookieVault: signOutVault)
+        let cleanOutcome = await signOutManager.runInitialCookieReseed(timeoutMilliseconds: 500)
+        XCTAssertEqual(cleanOutcome, .completedCleanly)
+        XCTAssertTrue(signOutManager.hasCompletedInitialCookieReseed)
+        await signOutManager.persistCookieRecords([sessionCookie])
+        let rawSignOutSealedURL = await signOutVault.sealedVaultURL()
+        let signOutSealedURL = try XCTUnwrap(rawSignOutSealedURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: signOutSealedURL.path))
+        await signOutManager.persistCookieRecords([])
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: signOutSealedURL.path),
+            "Normal sign-out after clean reseed must wipe tv_session_cookies.sealed"
+        )
+
+        // 4. Legacy plaintext migration with transient Keychain error MUST preserve tv_session_cookies.json for retry
+        let migFailDir = tempDir.appendingPathComponent("migration_fail", isDirectory: true)
+        try FileManager.default.createDirectory(at: migFailDir, withIntermediateDirectories: true)
+        let failingMigVault = CookieVaultStorage(directoryURL: migFailDir, keyDataProvider: {
+            throw KeychainError.osStatus(errSecInteractionNotAllowed)
+        })
+        let rawLegacyURL = await failingMigVault.legacyPlaintextURL()
+        let legacyURL = try XCTUnwrap(rawLegacyURL)
+        try JSONEncoder().encode([sessionCookie]).write(to: legacyURL, options: .atomic)
+
+        let failedMigResult = await failingMigVault.load()
+        XCTAssertEqual(failedMigResult, .transientFailure)
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: legacyURL.path),
+            "Failed legacy migration must preserve tv_session_cookies.json until sealed write succeeds"
+        )
+
+        // Subsequent launch with unlocked Keychain completes migration cleanly and deletes legacy plaintext
+        let retryMigVault = CookieVaultStorage(directoryURL: migFailDir, keyDataProvider: { keyData })
+        let retryMigResult = await retryMigVault.load()
+        guard case .loaded(let migratedRecords) = retryMigResult else {
+            XCTFail("Expected .loaded after Keychain unlock retry, got \(retryMigResult)")
+            return
+        }
+        XCTAssertEqual(migratedRecords.count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyURL.path))
+    }
+
+    @MainActor
+    func testP001CaptureFromScanUsesClosedCandleOnlyAndReservesLivePricesForDisplaySlot() throws {
+        let store = ConfluenceDataStore(inMemory: true)
+        let suiteName = "confluence.test.p001.capture.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let coordinator = SignalJournalCoordinator(store: store, defaults: defaults)
+        let base: TimeInterval = 1_760_000_000
+
+        // Case 1: Closed bar closed at 101.0 (ABOVE entry zone [99.8, 100.2]), while unclosed live quote
+        // sits right inside entry zone at 100.0 -> authoritative entry MUST start `.pending`, NOT `.live`!
+        let closedBarAboveZone = Candle(
+            openTimeEpochSeconds: base,
+            closeTimeEpochSeconds: base + 3_600,
+            open: 100.5,
+            high: 101.3,
+            low: 100.4,
+            close: 101.0,
+            volume: 1_200,
+            isClosed: true
+        )
+        let pendingSig = makeSignal(
+            fingerprint: "fp-capture-pending",
+            symbol: "BTC/USDT",
+            timeframe: .h1,
+            barClose: base + 3_600
+        )
+        let capturedPending = coordinator.captureFromScan(
+            signals: [pendingSig],
+            traps: [],
+            candlesBySymbol: ["BTC/USDT": [closedBarAboveZone]],
+            livePrices: ["BTC/USDT": 100.0],
+            timeframe: .h1,
+            now: base + 3_650
+        )
+        XCTAssertEqual(capturedPending, 1)
+        let createdPending = try XCTUnwrap(coordinator.allEntries.first { $0.symbol == "BTC/USDT" })
+        XCTAssertEqual(createdPending.status, .pending, "Unclosed live quote inside entry zone must NEVER trigger authoritative immediate_zone_fill")
+        XCTAssertNil(createdPending.fillPrice)
+        XCTAssertNil(createdPending.filledAt)
+        XCTAssertEqual(coordinator.liveTickSlot(for: createdPending.id).metrics?.price ?? 0, 100.0, accuracy: 1e-6)
+
+        // Case 2: Closed bar closed at 100.0 (inside entry zone [99.8, 100.2]), while unclosed live quote
+        // wicked past 0.10R adverse to 99.0 -> valid closed-bar setup MUST still be captured (never dropped!)
+        // with fillPrice == 100.0 (closed bar close), while display slot shows live mark 99.0.
+        let closedBarInZone = Candle(
+            openTimeEpochSeconds: base,
+            closeTimeEpochSeconds: base + 3_600,
+            open: 100.2,
+            high: 100.4,
+            low: 99.9,
+            close: 100.0,
+            volume: 1_500,
+            isClosed: true
+        )
+        let ethSig = makeSignal(
+            fingerprint: "fp-capture-closed-fill",
+            symbol: "ETH/USDT",
+            timeframe: .h1,
+            barClose: base + 3_600
+        )
+        let capturedClosedFill = coordinator.captureFromScan(
+            signals: [ethSig],
+            traps: [],
+            candlesBySymbol: ["ETH/USDT": [closedBarInZone]],
+            livePrices: ["ETH/USDT": 99.0],
+            timeframe: .h1,
+            now: base + 3_650
+        )
+        XCTAssertEqual(capturedClosedFill, 1, "Unclosed live wick past 0.10R must NEVER drop a valid closed-bar setup")
+        let createdEth = try XCTUnwrap(coordinator.allEntries.first { $0.symbol == "ETH/USDT" })
+        XCTAssertEqual(createdEth.status, .live)
+        XCTAssertEqual(createdEth.fillPrice ?? 0, 100.0, accuracy: 1e-6)
+        XCTAssertEqual(coordinator.liveTickSlot(for: createdEth.id).metrics?.price ?? 0, 99.0, accuracy: 1e-6)
+    }
+
+    @MainActor
+    func testP003LegacyTrapKeyBackfillPrefersLatestActionableMatchingTrap() throws {
+        let store = ConfluenceDataStore(inMemory: true)
+        let settings = AppSettingsStore()
+        let base: TimeInterval = 1_760_000_000
+
+        let olderInvalidTrap = BehavioralTrap(
+            id: "trap-old-invalid",
+            symbol: "BTC/USDT",
+            direction: .bullTrap,
+            triggerKind: .liquiditySwingSweep,
+            level: 63_000,
+            extremePrice: 63_400,
+            triggerBarIndex: 1,
+            triggerEpochSeconds: base - 14_400,
+            state: .invalid,
+            expiresAtEpochSeconds: base,
+            pierceATRMultiple: 0.6,
+            detail: "Old invalidated bull trap",
+            computedScore: 68,
+            alignedPillarCount: 2
+        )
+        let latestActionableTrap = BehavioralTrap(
+            id: "trap-latest-actionable",
+            symbol: "BTC/USDT",
+            direction: .bullTrap,
+            triggerKind: .liquiditySwingSweep,
+            level: 64_000,
+            extremePrice: 64_500,
+            triggerBarIndex: 5,
+            triggerEpochSeconds: base,
+            state: .trigger,
+            expiresAtEpochSeconds: base + 86_400,
+            pierceATRMultiple: 0.8,
+            detail: "Fresh actionable bull trap",
+            computedScore: 82,
+            alignedPillarCount: 3
+        )
+
+        let trapSignal = TradeSignal(
+            id: "fp-legacy-trap-backfill",
+            fingerprint: "fp-legacy-trap-backfill",
+            symbol: "BTC/USDT",
+            displayName: "BTC/USDT",
+            marketClass: .crypto,
+            timeframe: .h1,
+            htfTimeframe: .h4,
+            category: .trapAlert,
+            direction: .short,
+            trapDirection: .bullTrap,
+            tier: .trapWarning,
+            confidencePercent: 82.0,
+            regime: .meanReverting,
+            riskState: .safe,
+            killzone: .newYork,
+            htfBias: .short,
+            generatedAtEpochSeconds: base,
+            barCloseEpochSeconds: base,
+            levels: makeLevels(entryLow: 63_900, entryHigh: 64_100, entryMid: 64_000, stopLoss: 64_600, tp1: 62_800, tp2: 62_200),
+            alignedStrategies: [],
+            rejectionReasons: [],
+            psychologyReport: makePsychologyReport(),
+            overlays: ChartOverlayData(traps: [olderInvalidTrap, latestActionableTrap]),
+            dataProvider: "Binance Vision"
+        )
+        store.upsertSignal(trapSignal)
+
+        // Legacy outcome record lacking trapKey (`trapKey: nil`)
+        let legacyOutcome = SignalOutcomeRecord(
+            signalId: trapSignal.fingerprint,
+            symbol: "BTC/USDT",
+            marketClass: .crypto,
+            category: .trapAlert,
+            direction: .short,
+            predictedProbability: 0.82,
+            status: .hitTP1,
+            netReturnPercent: 2.0,
+            rMultiple: 2.0,
+            strategyIds: [],
+            hadMacroCatalyst: false,
+            resolvedAtEpochSeconds: base + 7_200,
+            timeframe: .h1,
+            lifecycleStatus: .resolved,
+            filledAtEpochSeconds: base + 3_600,
+            fillWindowBars: 12,
+            isLegacyImmediateFill: false,
+            trapKey: nil
+        )
+        store.updateOutcome(legacyOutcome)
+
+        // Matching TrapLogEntry for the latest actionable trap
+        let matchingTrapLog = TrapLogSnapshot(
+            trapKey: "BTC/USDT|1h|BULL TRAP|\(Int(base))",
+            symbol: "BTC/USDT",
+            timeframe: .h1,
+            direction: .bullTrap,
+            triggerKind: .liquiditySwingSweep,
+            priceLevel: 64_000,
+            positioningContext: "OKX",
+            triggeredAt: Date(timeIntervalSince1970: base),
+            activatedAt: Date(timeIntervalSince1970: base + 3_600),
+            returnedAt: Date(timeIntervalSince1970: base + 7_200),
+            invalidatedAt: nil,
+            currentState: .returned,
+            postTrapOutcome: .respected,
+            isBackfilled: false
+        )
+        store.upsertTrapLogSnapshot(matchingTrapLog)
+
+        let coordinator = MarketScannerCoordinator(settings: settings, store: store)
+        let trapCard = try XCTUnwrap(coordinator.originWinRates.first { $0.group == .trapAlerts })
+        XCTAssertEqual(
+            trapCard.wins,
+            1,
+            "Legacy trapKey backfill must select the latest actionable same-direction trap so TrapLogEntry deduplicates cleanly instead of double-counting"
+        )
     }
 }

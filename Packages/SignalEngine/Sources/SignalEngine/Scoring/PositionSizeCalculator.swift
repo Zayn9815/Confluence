@@ -329,6 +329,7 @@ public enum LocaleDecimalParser {
             .replacingOccurrences(of: " ", with: "")
             .replacingOccurrences(of: "\u{00A0}", with: "")
             .replacingOccurrences(of: "\u{202F}", with: "")
+            .replacingOccurrences(of: "\u{2019}", with: "'")
         guard !s.isEmpty else { return nil }
 
         // Preserve optional leading sign (+ or -) for negative broker price offsets
@@ -336,7 +337,7 @@ public enum LocaleDecimalParser {
         if s.hasPrefix("-") || s.hasPrefix("+") {
             signPrefix = String(s.removeFirst())
         }
-        guard !s.isEmpty, s.allSatisfy({ $0.isASCII && ($0.isNumber || $0 == "." || $0 == ",") }) else {
+        guard !s.isEmpty, s.allSatisfy({ $0.isASCII && ($0.isNumber || $0 == "." || $0 == "," || $0 == "'") }) else {
             return nil
         }
 
@@ -350,10 +351,34 @@ public enum LocaleDecimalParser {
             return true
         }
 
+        let localeDec = locale.decimalSeparator ?? "."
+        let localeGroup = locale.groupingSeparator ?? (localeDec == "," ? "." : ",")
+
+        let hasApostrophe = s.contains("'")
         let hasComma = s.contains(",")
         let hasDot = s.contains(".")
         let normalized: String
-        if hasComma && hasDot {
+
+        if hasApostrophe {
+            // Swiss/Liechtenstein apostrophe grouping (e.g. "1'250.50", "1’250.50", "1'250'000").
+            // Reject ambiguous mixed comma+dot alongside apostrophes, and validate strict 3-digit integer grouping.
+            guard !(hasComma && hasDot) else { return nil }
+            if hasDot || hasComma {
+                let decimalSep: Character = hasDot ? "." : ","
+                let decParts = s.split(separator: decimalSep, omittingEmptySubsequences: false)
+                guard decParts.count == 2,
+                      !decParts[1].isEmpty,
+                      decParts[1].allSatisfy(\.isNumber)
+                else { return nil }
+                let grpParts = decParts[0].split(separator: "'", omittingEmptySubsequences: false)
+                guard isValidThousandsGrouping(grpParts) else { return nil }
+                normalized = "\(grpParts.joined()).\(decParts[1])"
+            } else {
+                let grpParts = s.split(separator: "'", omittingEmptySubsequences: false)
+                guard isValidThousandsGrouping(grpParts) else { return nil }
+                normalized = grpParts.joined()
+            }
+        } else if hasComma && hasDot {
             guard let lastComma = s.lastIndex(of: ","), let lastDot = s.lastIndex(of: ".") else {
                 return nil
             }
@@ -370,17 +395,23 @@ public enum LocaleDecimalParser {
             let sep: Character = hasComma ? "," : "."
             let parts = s.split(separator: sep, omittingEmptySubsequences: false)
             if parts.count > 2 {
-                guard isValidThousandsGrouping(parts) else { return nil } // rejects "100.50.2"
+                // Reject multiple dots whenever '.' is the locale's decimal separator or not its grouping separator
+                // (prevents en_US/de_CH/fr_FR double-dot typos like "1.085.000" while keeping de_DE "1.234.567"
+                // and international comma-grouped millions like "1,000,000" / "1,234,567").
+                if sep == "." && (String(sep) == localeDec || String(sep) != localeGroup) {
+                    return nil
+                }
+                guard isValidThousandsGrouping(parts) else { return nil } // rejects "100.50.2", "1,23,456"
                 normalized = parts.joined()
             } else {
-                // 2 parts: treat as thousands ONLY if valid 3-digit grouping AND sep != locale decimalSeparator
-                let localeDec = locale.decimalSeparator ?? "."
-                let sepIsGrouping = String(sep) != localeDec
+                // 2 parts: treat as thousands ONLY when sep explicitly matches locale.groupingSeparator
+                // (prevents 1,000x misparse in fr_FR "150.250" and de_CH "1,250" where grouping is NNBSP / apostrophe).
+                let sepIsGrouping = (String(sep) == localeGroup) && (String(sep) != localeDec)
                 if sepIsGrouping && isValidThousandsGrouping(parts) {
                     normalized = parts.joined() // "10.000" in de_DE -> 10000; "10,000" in en_US -> 10000
                 } else {
                     guard parts.count == 2, !parts[1].isEmpty else { return nil }
-                    normalized = "\(parts[0]).\(parts[1])" // "1,5" -> 1.5; "0.001" -> 0.001
+                    normalized = "\(parts[0]).\(parts[1])" // "1,5" -> 1.5; "150.250" in fr_FR -> 150.25; "0.001" -> 0.001
                 }
             }
         } else {

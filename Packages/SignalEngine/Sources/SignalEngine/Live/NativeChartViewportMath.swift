@@ -267,7 +267,7 @@ public struct StrategyFocusPriceRange: Sendable, Equatable {
         self.high = max(low, high)
     }
 
-    public var midpoint: Double { (low + high) * 0.5 }
+    public var midpoint: Double { low * 0.5 + high * 0.5 }
 }
 
 public struct NativeChartVerticalBoundsResult: Sendable, Equatable {
@@ -329,7 +329,8 @@ public enum NativeChartVerticalBounds {
                 fallback = 1.0
             }
             minY = fallback * 0.99
-            maxY = fallback * 1.01
+            let hiFallback = fallback * 1.01
+            maxY = hiFallback.isFinite ? hiFallback : fallback
             refClose = fallback
         }
 
@@ -357,7 +358,7 @@ public enum NativeChartVerticalBounds {
             }
         }
 
-        let mid = (minY + maxY) * 0.5
+        let mid = minY * 0.5 + maxY * 0.5
         let baseSpan = max(maxY - minY, max(abs(mid) * 0.001, 1e-9))
 
         var edgeNotice: OffScreenStrategyEdgeNotice? = nil
@@ -386,12 +387,28 @@ public enum NativeChartVerticalBounds {
             }
         }
 
-        let finalSpan = max(maxY - minY, max(abs((minY + maxY) * 0.5) * 0.001, 1e-9))
+        let finalMid = minY * 0.5 + maxY * 0.5
+        let finalSpan = max(maxY - minY, max(abs(finalMid) * 0.001, 1e-9))
         let safePad = min(0.30, max(0.03, paddingFraction))
-        let pad = finalSpan * safePad
+        let rawPad = finalSpan * safePad
+        let pad = rawPad.isFinite ? rawPad : 0.0
         let relativeFloor = max(Double.leastNormalMagnitude, minY * 0.005)
-        let lowBound = max(relativeFloor, minY - pad)
-        let highBound = max(lowBound + Double.leastNormalMagnitude, maxY + pad)
+        let rawLow = minY - pad
+        var lowBound = (rawLow.isFinite && rawLow > relativeFloor) ? rawLow : relativeFloor
+        let rawHigh = maxY + pad
+        var highBound = rawHigh.isFinite ? rawHigh : maxY
+        if !lowBound.isFinite || lowBound <= 0 {
+            lowBound = 0.99
+        }
+        if !highBound.isFinite || highBound <= lowBound {
+            let bumped = lowBound.nextUp
+            if bumped.isFinite && bumped > lowBound {
+                highBound = bumped
+            } else {
+                lowBound = max(Double.leastNormalMagnitude, lowBound * 0.99)
+                highBound = maxY.isFinite && maxY > lowBound ? maxY : 1.01
+            }
+        }
 
         return NativeChartVerticalBoundsResult(
             lowBound: lowBound,

@@ -83,6 +83,19 @@ internal struct PersistedWebCookieRecord: Codable, Sendable, Equatable {
     }
 }
 
+internal enum CookieVaultLoadResult: Sendable, Equatable {
+    case loaded([PersistedWebCookieRecord])
+    case empty
+    case transientFailure
+
+    var records: [PersistedWebCookieRecord] {
+        if case .loaded(let items) = self {
+            return items
+        }
+        return []
+    }
+}
+
 internal actor CookieVaultStorage {
     static let defaultSealedFileName = "tv_session_cookies.sealed"
     static let defaultLegacyPlaintextFileName = "tv_session_cookies.json"
@@ -120,18 +133,19 @@ internal actor CookieVaultStorage {
         directoryURLProvider()?.appendingPathComponent(legacyFileName, isDirectory: false)
     }
 
-    func save(_ records: [PersistedWebCookieRecord]) async {
+    @discardableResult
+    func save(_ records: [PersistedWebCookieRecord]) async -> Bool {
         let filtered = records.filter {
             TradingViewWebSessionManager.isStrictTradingViewCookieDomain($0.domain)
         }
         guard !filtered.isEmpty else {
             clear()
-            return
+            return true
         }
-        guard let url = sealedVaultURL() else { return }
+        guard let url = sealedVaultURL() else { return false }
         do {
             let keyData = try await keyDataProvider()
-            guard keyData.count == 32 else { return }
+            guard keyData.count == 32 else { return false }
             let key = SymmetricKey(data: keyData)
 
             let dir = url.deletingLastPathComponent()
@@ -139,7 +153,7 @@ internal actor CookieVaultStorage {
 
             let plaintext = try JSONEncoder().encode(filtered)
             let sealedBox = try AES.GCM.seal(plaintext, using: key)
-            guard let combined = sealedBox.combined else { return }
+            guard let combined = sealedBox.combined else { return false }
 
             try combined.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
 
@@ -148,41 +162,64 @@ internal actor CookieVaultStorage {
             resourceValues.isExcludedFromBackup = true
             try? mutableURL.setResourceValues(resourceValues)
 
-            // Ensure any legacy plaintext file is permanently removed once sealed storage succeeds.
-            if let legacy = legacyPlaintextURL(), FileManager.default.fileExists(atPath: legacy.path) {
+            // Ensure any legacy plaintext file is permanently removed ONLY after sealed storage succeeds on disk.
+            if FileManager.default.fileExists(atPath: url.path),
+               let legacy = legacyPlaintextURL(),
+               FileManager.default.fileExists(atPath: legacy.path) {
                 try? FileManager.default.removeItem(at: legacy)
             }
+            return true
         } catch {
             // Non-fatal: WebKit's default store still holds cookies in-process.
+            return false
         }
     }
 
-    func load() async -> [PersistedWebCookieRecord] {
+    func load() async -> CookieVaultLoadResult {
         let fm = FileManager.default
         if let url = sealedVaultURL(), fm.fileExists(atPath: url.path) {
-            // Defensively remove any stray legacy plaintext file if sealed vault already exists.
-            if let legacy = legacyPlaintextURL(), fm.fileExists(atPath: legacy.path) {
-                try? fm.removeItem(at: legacy)
+            let combined: Data
+            do {
+                combined = try Data(contentsOf: url)
+            } catch {
+                return .transientFailure
             }
-            guard let combined = try? Data(contentsOf: url),
-                  let keyData = try? await keyDataProvider(),
-                  keyData.count == 32
-            else { return [] }
+            let keyData: Data
+            do {
+                keyData = try await keyDataProvider()
+            } catch {
+                return .transientFailure
+            }
+            guard keyData.count == 32 else {
+                return .transientFailure
+            }
             let key = SymmetricKey(data: keyData)
             guard let box = try? AES.GCM.SealedBox(combined: combined),
                   let plaintext = try? AES.GCM.open(box, using: key),
                   let records = try? JSONDecoder().decode([PersistedWebCookieRecord].self, from: plaintext)
-            else { return [] }
-            return records.filter {
+            else {
+                return .transientFailure
+            }
+            // Defensively remove any stray legacy plaintext file now that sealed vault decrypted cleanly.
+            if let legacy = legacyPlaintextURL(), fm.fileExists(atPath: legacy.path) {
+                try? fm.removeItem(at: legacy)
+            }
+            let valid = records.filter {
                 TradingViewWebSessionManager.isStrictTradingViewCookieDomain($0.domain)
             }
+            return valid.isEmpty ? .empty : .loaded(valid)
         }
 
         // One-time migration from legacy plaintext `tv_session_cookies.json` -> AES-GCM `.sealed` + delete plaintext.
         if let legacy = legacyPlaintextURL(), fm.fileExists(atPath: legacy.path) {
+            let legacyData: Data
+            do {
+                legacyData = try Data(contentsOf: legacy)
+            } catch {
+                return .transientFailure
+            }
             let migrated: [PersistedWebCookieRecord]
-            if let legacyData = try? Data(contentsOf: legacy),
-               let decoded = try? JSONDecoder().decode([PersistedWebCookieRecord].self, from: legacyData) {
+            if let decoded = try? JSONDecoder().decode([PersistedWebCookieRecord].self, from: legacyData) {
                 migrated = decoded.filter {
                     TradingViewWebSessionManager.isStrictTradingViewCookieDomain($0.domain)
                 }
@@ -192,17 +229,21 @@ internal actor CookieVaultStorage {
 
             if migrated.isEmpty {
                 try? fm.removeItem(at: legacy)
-            } else {
-                await save(migrated)
-                // Always ensure legacy plaintext is deleted even if save failed on an edge case.
+                return .empty
+            }
+
+            let saved = await save(migrated)
+            if saved, let sealedURL = sealedVaultURL(), fm.fileExists(atPath: sealedURL.path) {
                 if fm.fileExists(atPath: legacy.path) {
                     try? fm.removeItem(at: legacy)
                 }
+                return .loaded(migrated)
             }
-            return migrated
+            // Keychain/disk save failed transiently: preserve legacy plaintext for retry on next unlock.
+            return .transientFailure
         }
 
-        return []
+        return .empty
     }
 
     func clear() {
@@ -445,21 +486,23 @@ public final class TradingViewWebSessionManager {
     private var backObservation: NSKeyValueObservation?
     private var forwardObservation: NSKeyValueObservation?
     private var hasLoadedInitialPage: Bool = false
-    private var hasCompletedInitialCookieReseed: Bool = false
+    internal private(set) var hasCompletedInitialCookieReseed: Bool = false
     private var lastSyncedKey: String? = nil
     private var lifecycleGeneration: UInt64 = 0
     private var isReseedingCookies: Bool = false
     private var cookieFlushTask: Task<Void, Never>?
     private var idleTeardownTask: Task<Void, Never>?
     private var backgroundFlushTaskID: UIBackgroundTaskIdentifier = .invalid
-    private let cookieVault = CookieVaultStorage()
+    private let cookieVault: CookieVaultStorage
 
     private static let scriptBridgeName = "confluenceBridge"
     private static let defaultChartURLString = "https://www.tradingview.com/chart/"
     private static let safariUserAgent =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
-    private init() {}
+    internal init(cookieVault: CookieVaultStorage = CookieVaultStorage()) {
+        self.cookieVault = cookieVault
+    }
 
     // MARK: - Lazy WebView Lifecycle
 
@@ -744,44 +787,64 @@ public final class TradingViewWebSessionManager {
         }
     }
 
-    private func persistCookiesNow() async {
+    internal enum CookieReseedOutcome: Sendable, Equatable {
+        case completedCleanly
+        case transientFailure
+        case timedOut
+    }
+
+    internal func persistCookieRecords(_ records: [PersistedWebCookieRecord]) async {
         guard !isReseedingCookies else { return }
-        let cookieStore = WKWebsiteDataStore.default().httpCookieStore
-        let allCookies = await cookieStore.allCookies()
-        let tvCookies = allCookies.filter {
+        let tvRecords = records.filter {
             Self.isStrictTradingViewCookieDomain($0.domain)
         }
-        if tvCookies.isEmpty {
-            // Once initial reseed + page load started, empty TradingView cookies indicate sign-out:
-            // wipe persisted vault files so cold restart never resurrects a signed-out session.
+        if tvRecords.isEmpty {
+            // Once initial reseed + page load completed cleanly (no timeout, no transient Keychain error),
+            // empty TradingView cookies indicate sign-out: wipe persisted vault files so cold restart never
+            // resurrects a signed-out session.
             if hasLoadedInitialPage && hasCompletedInitialCookieReseed {
                 await cookieVault.clear()
             }
             return
         }
 
-        let records = tvCookies.map(PersistedWebCookieRecord.init(cookie:))
-        await cookieVault.save(records)
+        await cookieVault.save(tvRecords)
     }
 
-    private func reseedCookiesFromVault() async {
-        let records = await cookieVault.load()
-        guard !records.isEmpty else { return }
+    private func persistCookiesNow() async {
+        guard !isReseedingCookies else { return }
+        let cookieStore = WKWebsiteDataStore.default().httpCookieStore
+        let allCookies = await cookieStore.allCookies()
+        let records = allCookies.map(PersistedWebCookieRecord.init(cookie:))
+        await persistCookieRecords(records)
+    }
 
+    @discardableResult
+    private func reseedCookiesFromVault() async -> CookieReseedOutcome {
         isReseedingCookies = true
         defer { isReseedingCookies = false }
 
-        let now = Date().timeIntervalSince1970
-        let validCookies = records
-            .filter { Self.isStrictTradingViewCookieDomain($0.domain) }
-            .compactMap { $0.toHTTPCookie(nowEpochSeconds: now) }
-            .filter { Self.isStrictTradingViewCookieDomain($0.domain) }
-        guard !validCookies.isEmpty else { return }
+        let loadResult = await cookieVault.load()
+        if Task.isCancelled { return .timedOut }
+        switch loadResult {
+        case .transientFailure:
+            return .transientFailure
+        case .empty:
+            return .completedCleanly
+        case .loaded(let records):
+            let now = Date().timeIntervalSince1970
+            let validCookies = records
+                .filter { Self.isStrictTradingViewCookieDomain($0.domain) }
+                .compactMap { $0.toHTTPCookie(nowEpochSeconds: now) }
+                .filter { Self.isStrictTradingViewCookieDomain($0.domain) }
+            guard !validCookies.isEmpty else { return .completedCleanly }
 
-        let cookieStore = WKWebsiteDataStore.default().httpCookieStore
-        for cookie in validCookies {
-            if Task.isCancelled { break }
-            await cookieStore.setCookie(cookie)
+            let cookieStore = WKWebsiteDataStore.default().httpCookieStore
+            for cookie in validCookies {
+                if Task.isCancelled { return .timedOut }
+                await cookieStore.setCookie(cookie)
+            }
+            return .completedCleanly
         }
     }
 
@@ -854,6 +917,18 @@ public final class TradingViewWebSessionManager {
 
     // MARK: - Internal Delegate & Observer Callbacks
 
+    internal func runInitialCookieReseed(timeoutMilliseconds: Int = 1500) async -> CookieReseedOutcome {
+        let gen = lifecycleGeneration
+        hasLoadedInitialPage = true
+        hasCompletedInitialCookieReseed = false
+        let outcome = await reseedCookiesWithTimeout(milliseconds: timeoutMilliseconds)
+        guard lifecycleGeneration == gen else { return .timedOut }
+        if outcome == .completedCleanly {
+            hasCompletedInitialCookieReseed = true
+        }
+        return outcome
+    }
+
     private func seedCookiesAndLoadInitial(
         webView wv: WKWebView,
         fallbackSymbol: String,
@@ -871,8 +946,8 @@ public final class TradingViewWebSessionManager {
         )
 
         Task { @MainActor [weak self, weak wv] in
-            await self?.reseedCookiesWithTimeout(milliseconds: 1500)
-            self?.hasCompletedInitialCookieReseed = true
+            guard let self else { return }
+            _ = await self.runInitialCookieReseed(timeoutMilliseconds: 1500)
             guard let wv else { return }
             wv.load(URLRequest(url: initialURL))
         }
@@ -881,22 +956,27 @@ public final class TradingViewWebSessionManager {
     @MainActor
     private final class TimeoutGate {
         var didResume = false
+        var timeoutTask: Task<Void, Never>?
     }
 
-    private func reseedCookiesWithTimeout(milliseconds: Int) async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+    private func reseedCookiesWithTimeout(milliseconds: Int) async -> CookieReseedOutcome {
+        await withCheckedContinuation { (continuation: CheckedContinuation<CookieReseedOutcome, Never>) in
             let gate = TimeoutGate()
-            Task { @MainActor [weak self] in
-                await self?.reseedCookiesFromVault()
+            let reseedTask = Task { @MainActor [weak self] in
+                let outcome = await self?.reseedCookiesFromVault() ?? .transientFailure
                 guard !gate.didResume else { return }
                 gate.didResume = true
-                continuation.resume()
+                gate.timeoutTask?.cancel()
+                gate.timeoutTask = nil
+                continuation.resume(returning: outcome)
             }
-            Task { @MainActor in
+            gate.timeoutTask = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(milliseconds))
-                guard !gate.didResume else { return }
+                guard !Task.isCancelled, !gate.didResume else { return }
                 gate.didResume = true
-                continuation.resume()
+                gate.timeoutTask = nil
+                reseedTask.cancel()
+                continuation.resume(returning: .timedOut)
             }
         }
     }
@@ -987,7 +1067,11 @@ public final class TradingViewWebSessionManager {
         consecutiveCrashReloadCount += 1
         let target = savedChartURL() ?? currentURL ?? URL(string: Self.defaultChartURLString)!
         Task { @MainActor [weak self, weak wv] in
-            await self?.reseedCookiesFromVault()
+            guard let self else { return }
+            let outcome = await self.reseedCookiesFromVault()
+            if outcome == .completedCleanly {
+                self.hasCompletedInitialCookieReseed = true
+            }
             guard let wv, wv.window != nil else { return }
             wv.load(URLRequest(url: target))
         }
@@ -1003,34 +1087,30 @@ public final class TradingViewWebSessionManager {
     }
 
     internal nonisolated static func isStrictTradingViewHost(_ host: String) -> Bool {
-        let lower = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !lower.isEmpty, !lower.hasPrefix(".") else { return false }
+        guard !host.isEmpty, host.utf8.allSatisfy({ $0 < 0x80 }) else { return false }
+        let lower = host.lowercased()
+        guard URLSessionHTTPClient.isValidRFC1035Hostname(lower) else { return false }
         return lower == "tradingview.com" || lower.hasSuffix(".tradingview.com")
     }
 
     /// Validates an HTTP cookie domain (permitting a single optional RFC-6265 leading `.`) strictly against `tradingview.com`.
     internal nonisolated static func isStrictTradingViewCookieDomain(_ domain: String) -> Bool {
-        let trimmed = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !trimmed.isEmpty else { return false }
-        let normalizedHost = trimmed.hasPrefix(".") ? String(trimmed.dropFirst()) : trimmed
+        guard !domain.isEmpty, domain.utf8.allSatisfy({ $0 < 0x80 }) else { return false }
+        let lower = domain.lowercased()
+        let normalizedHost = lower.hasPrefix(".") ? String(lower.dropFirst()) : lower
         guard !normalizedHost.isEmpty, !normalizedHost.hasPrefix(".") else { return false }
         return isStrictTradingViewHost(normalizedHost)
     }
 
     private func persistChartURLIfEligible(_ url: URL) {
-        guard let host = url.host?.lowercased(),
-              Self.isStrictTradingViewHost(host),
-              url.path.hasPrefix("/chart")
-        else { return }
+        guard BackupArchiveService.isStrictTradingViewChartURL(url.absoluteString) else { return }
         UserDefaults.standard.set(url.absoluteString, forKey: BackupArchiveService.tvLastChartURLDefaultsKey)
     }
 
     private func savedChartURL() -> URL? {
         guard let raw = UserDefaults.standard.string(forKey: BackupArchiveService.tvLastChartURLDefaultsKey),
-              let url = URL(string: raw),
-              let host = url.host?.lowercased(),
-              Self.isStrictTradingViewHost(host),
-              url.path.hasPrefix("/chart")
+              BackupArchiveService.isStrictTradingViewChartURL(raw),
+              let url = URL(string: raw)
         else { return nil }
         return url
     }

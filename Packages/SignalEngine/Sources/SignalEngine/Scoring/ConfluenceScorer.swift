@@ -478,16 +478,23 @@ public enum ConfluenceScorer {
             } else {
                 tier = .aligned
             }
-        } else if isOrderFlowHardVeto || regimeAssessment.regime == .crisis {
-            // Hard veto forces weak_and_filtered (never strongSignal or trapAlert)
+        } else if regimeAssessment.regime == .crisis {
+            // Hard crisis circuit-breaker ALWAYS forces weak_and_filtered (never strongSignal or trapAlert)
             category = .weakSignal
             tier = .weakFiltered
             trapDir = freshTrap?.direction
         } else if let trap = freshTrap,
-                  (trap.state == .trigger || trap.state == .returned || trap.triggerKind == .postNewsWhipsawTrap) {
+                  (trap.state == .trigger || trap.state == .returned || trap.triggerKind == .postNewsWhipsawTrap),
+                  (trap.direction.institutionalDirection != dominantDirection || !isOrderFlowHardVeto) {
+            // Allow opposing traps to flip so post-flip Order Flow hard-veto is evaluated strictly against `finalDirection`
             category = .trapAlert
             tier = .trapWarning
             trapDir = trap.direction
+        } else if isOrderFlowHardVeto {
+            // Hard Order Flow veto forces weak_and_filtered (never strongSignal or non-flipping trapAlert)
+            category = .weakSignal
+            tier = .weakFiltered
+            trapDir = freshTrap?.direction
         } else {
             category = .weakSignal
             tier = .weakFiltered
@@ -506,8 +513,18 @@ public enum ConfluenceScorer {
             to base: SignalStrengthBreakdown,
             isTrapCategory: Bool
         ) -> (breakdown: SignalStrengthBreakdown, confidence: Double) {
-            guard isTrapCategory, let trapScore = freshTrap?.computedScore, trapScore.isFinite else {
+            guard isTrapCategory, let trap = freshTrap else {
                 return (base, base.finalConfidencePercent)
+            }
+            let trapScore: Double
+            if let computed = trap.computedScore {
+                guard computed.isFinite else {
+                    return (base, base.finalConfidencePercent)
+                }
+                trapScore = computed
+            } else {
+                // Direct ConfluenceScorer.score() callers may omit computedScore; match the L257 50.0 default floor
+                trapScore = 50.0
             }
             let cappedTrapScore = isMarketClosed ? min(trapScore, 72.0) : min(92.0, trapScore)
             let lifted = max(base.finalConfidencePercent, cappedTrapScore)
@@ -658,13 +675,24 @@ public enum ConfluenceScorer {
             if let levels {
                 finalLevels = levels
             } else if category == .trapAlert, let trap = freshTrap {
-                finalLevels = TradeLevelCalculator.synthesizeTrapLevels(
+                let synthesized = TradeLevelCalculator.synthesizeTrapLevels(
                     trap: trap,
                     candles: candles,
                     atr: momentum.atr14,
                     marketClass: asset.marketClass,
                     timeframe: timeframe
                 )
+                finalLevels = synthesized
+                if let lv = synthesized {
+                    rejectionReasons.removeAll { $0 == "Could not anchor structural invalidation levels" }
+                    if lv.riskRewardRatio < config.minimumRiskReward - 1e-6 {
+                        rejectionReasons.append("R:R 1:\(String(format: "%.2f", lv.riskRewardRatio)) below 1:\(String(format: "%.1f", config.minimumRiskReward)) floor")
+                    }
+                    let maxSL = config.maxStopLossPercent(for: asset.marketClass)
+                    if lv.riskPercent > maxSL {
+                        rejectionReasons.append("Stop-loss \(String(format: "%.2f", lv.riskPercent))% exceeds \(String(format: "%.1f", maxSL))% cap")
+                    }
+                }
             } else {
                 finalLevels = nil
             }

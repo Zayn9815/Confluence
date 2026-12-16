@@ -745,4 +745,163 @@ final class Sprint1P0ViewportOrderFlowTests: XCTestCase {
         let legacyAssessment = try JSONDecoder().decode(OrderFlowAssessment.self, from: legacyAssessmentData)
         XCTAssertNil(legacyAssessment.blockingWall)
     }
+
+    func testLegacyConfirmedNonBlockingNearestWallOutsideEntryTP1IsNeverDisplayedAsBlocking() throws {
+        let precision = ChartPricePrecision.resolve(symbol: "BTC/USDT", marketClass: .crypto, referencePrice: 60_100.0)
+
+        // 1. Long legacy summary (blockingWallPrice == nil, confirmedWallBlocksTP1 == true) with a CONFIRMED
+        //    nearest ask wall at 60_050 strictly BELOW entry 60_100 (outside (60_100, 61_200)).
+        let legacyLongOutside = ChartOrderFlowSummary(
+            obiWeighted: -0.25,
+            cvdRatio: 0.05,
+            alignment: OrderFlowAlignment.conflicting.rawValue,
+            venue: "OKX",
+            isLiveStream: true,
+            askWallPrice: 60_050.0,
+            askWallConfirmed: true,
+            spreadBps: 1.5,
+            askWallDistanceBps: 8.3,
+            askWallSizeMultiple: 5.2,
+            confirmedWallBlocksTP1: true,
+            tradeSampleCount: 30,
+            capturedAtEpochSeconds: 1_760_000_000,
+            blockingWallPrice: nil
+        )
+        let longNarrative = OrderFlowNarrativeBuilder.build(
+            summary: legacyLongOutside,
+            direction: .long,
+            entry: 60_100.0,
+            stopLoss: 59_400.0,
+            target1: 61_200.0,
+            target2: 62_400.0,
+            precision: precision
+        )
+        XCTAssertTrue(longNarrative.heroVerdict.contains("Blocking Target 1"))
+        XCTAssertFalse(longNarrative.heroVerdict.contains("60050"), "Confirmed wall below entry must NEVER be printed as blocking TP1")
+        XCTAssertFalse(longNarrative.actionableTakeaway.contains("60050"), "Takeaway must NEVER cite a non-blocking wall outside (entry, target1)")
+        let longAskCard = try XCTUnwrap(longNarrative.wallLevelComparisons.first { $0.side == "Ask Wall" })
+        XCTAssertFalse(longAskCard.isBlockingTarget, "Wall at 60050 outside (60100, 61200) must not be marked isBlockingTarget")
+
+        // 2. Short mirror: confirmed nearest bid wall at 60_200 strictly ABOVE entry 60_100 (outside (59_000, 60_100))
+        let legacyShortOutside = ChartOrderFlowSummary(
+            obiWeighted: 0.25,
+            cvdRatio: -0.05,
+            alignment: OrderFlowAlignment.conflicting.rawValue,
+            venue: "OKX",
+            isLiveStream: true,
+            bidWallPrice: 60_200.0,
+            bidWallConfirmed: true,
+            spreadBps: 1.5,
+            bidWallDistanceBps: 16.6,
+            bidWallSizeMultiple: 4.8,
+            confirmedWallBlocksTP1: true,
+            tradeSampleCount: 30,
+            capturedAtEpochSeconds: 1_760_000_000,
+            blockingWallPrice: nil
+        )
+        let shortNarrative = OrderFlowNarrativeBuilder.build(
+            summary: legacyShortOutside,
+            direction: .short,
+            entry: 60_100.0,
+            stopLoss: 60_700.0,
+            target1: 59_000.0,
+            target2: 58_000.0,
+            precision: precision
+        )
+        XCTAssertTrue(shortNarrative.heroVerdict.contains("Blocking Target 1"))
+        XCTAssertFalse(shortNarrative.heroVerdict.contains("60200"))
+        XCTAssertFalse(shortNarrative.actionableTakeaway.contains("60200"))
+        let shortBidCard = try XCTUnwrap(shortNarrative.wallLevelComparisons.first { $0.side == "Bid Wall" })
+        XCTAssertFalse(shortBidCard.isBlockingTarget)
+
+        // 3. Unconfirmed flash wall within 5 bps of confirmed blockingWallPrice must NEVER lend its sizeMultiple
+        let flashNearbyAsk = ChartOrderFlowSummary(
+            obiWeighted: -0.20,
+            cvdRatio: 0.0,
+            alignment: OrderFlowAlignment.conflicting.rawValue,
+            venue: "OKX",
+            isLiveStream: true,
+            askWallPrice: 60_640.0, // 1.65 bps away from 60_650.0, but UNCONFIRMED!
+            askWallConfirmed: false,
+            spreadBps: 1.5,
+            askWallDistanceBps: 89.8,
+            askWallSizeMultiple: 3.1,
+            confirmedWallBlocksTP1: true,
+            tradeSampleCount: 30,
+            capturedAtEpochSeconds: 1_760_000_000,
+            blockingWallPrice: 60_650.0
+        )
+        let flashAskNarrative = OrderFlowNarrativeBuilder.build(
+            summary: flashNearbyAsk,
+            direction: .long,
+            entry: 60_100.0,
+            stopLoss: 59_400.0,
+            target1: 61_200.0,
+            target2: 62_400.0,
+            precision: precision
+        )
+        let confirmedAskCard = try XCTUnwrap(flashAskNarrative.wallLevelComparisons.first { $0.side == "Ask Wall" })
+        XCTAssertEqual(confirmedAskCard.price, 60_650.0)
+        XCTAssertTrue(confirmedAskCard.isConfirmed)
+        XCTAssertNil(confirmedAskCard.sizeMultiple, "Unconfirmed flash wall within 5 bps must NEVER lend its sizeMultiple to confirmed blocking wall")
+
+        let flashNearbyBid = ChartOrderFlowSummary(
+            obiWeighted: 0.20,
+            cvdRatio: 0.0,
+            alignment: OrderFlowAlignment.conflicting.rawValue,
+            venue: "OKX",
+            isLiveStream: true,
+            bidWallPrice: 59_360.0, // 1.68 bps away from 59_350.0, but UNCONFIRMED!
+            bidWallConfirmed: false,
+            spreadBps: 1.5,
+            bidWallDistanceBps: 90.0,
+            bidWallSizeMultiple: 3.4,
+            confirmedWallBlocksTP1: true,
+            tradeSampleCount: 30,
+            capturedAtEpochSeconds: 1_760_000_000,
+            blockingWallPrice: 59_350.0
+        )
+        let flashBidNarrative = OrderFlowNarrativeBuilder.build(
+            summary: flashNearbyBid,
+            direction: .short,
+            entry: 59_900.0,
+            stopLoss: 60_600.0,
+            target1: 58_800.0,
+            target2: 57_600.0,
+            precision: precision
+        )
+        let confirmedBidCard = try XCTUnwrap(flashBidNarrative.wallLevelComparisons.first { $0.side == "Bid Wall" })
+        XCTAssertEqual(confirmedBidCard.price, 59_350.0)
+        XCTAssertTrue(confirmedBidCard.isConfirmed)
+        XCTAssertNil(confirmedBidCard.sizeMultiple, "Unconfirmed flash bid wall within 5 bps must NEVER lend its sizeMultiple")
+    }
+
+    func testComputeAutoFitOverflowSafeOnExtremeMagnitudeCandles() {
+        let blankOverlay = ChartSignalOverlayModel(
+            symbol: "BTC/USDT",
+            marketClass: .crypto,
+            timeframe: .h1
+        )
+        let hugeCandles = [
+            Candle(
+                openTimeEpochSeconds: 1_760_000_000,
+                closeTimeEpochSeconds: 1_760_003_600,
+                open: 1e308,
+                high: 1.79e308,
+                low: 1e308,
+                close: 1.5e308,
+                volume: 10.0,
+                isClosed: true
+            )
+        ]
+        let hugeFit = NativeChartVerticalBounds.computeAutoFit(
+            visibleCandles: hugeCandles,
+            includeSetupLevels: false,
+            overlayModel: blankOverlay
+        )
+        XCTAssertTrue(hugeFit.lowBound.isFinite, "lowBound must remain finite on extreme 1e308 candles")
+        XCTAssertTrue(hugeFit.highBound.isFinite, "highBound must remain finite on extreme 1e308 candles")
+        XCTAssertGreaterThan(hugeFit.lowBound, 0.0)
+        XCTAssertLessThan(hugeFit.lowBound, hugeFit.highBound)
+    }
 }
