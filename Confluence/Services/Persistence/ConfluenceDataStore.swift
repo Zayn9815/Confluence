@@ -1,5 +1,6 @@
 import Foundation
 import os
+import SQLite3
 import SwiftData
 import SignalEngine
 
@@ -108,6 +109,7 @@ public final class ConfluenceDataStore {
             self.container = try ModelContainer(for: schema, configurations: [config])
         } catch {
             let isCorruptionOrMigration = Self.isLikelySchemaOrCorruptionError(error)
+                || (!inMemory && Self.isCorruptSQLiteStoreFile(at: config.url))
             if !inMemory && isCorruptionOrMigration {
                 // Quarantine corrupted/incompatible SQLite trio (.store, -wal, -shm) and recreate a clean store.
                 Self.quarantineStoreFiles(at: config.url)
@@ -123,6 +125,77 @@ public final class ConfluenceDataStore {
             }
         }
         backfillPersistedOutcomesIfNeeded(isCustomOrMemory: inMemory || customStoreURL != nil)
+    }
+
+    /// Directly probes an on-disk SQLite store file when SwiftData wraps Core Data load failures
+    /// inside an opaque `SwiftDataError.loadIssueModelContainer` without preserving `NSUnderlyingErrorKey`.
+    /// Returns `true` strictly for invalid SQLite headers or SQLite corruption (`SQLITE_CORRUPT`/`SQLITE_NOTADB`/failed `PRAGMA quick_check`),
+    /// and returns `false` on transient lock/permission/missing-file conditions so user data is never destroyed spuriously.
+    internal nonisolated static func isCorruptSQLiteStoreFile(at url: URL) -> Bool {
+        let path = url.path
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: path),
+              let attrs = try? fm.attributesOfItem(atPath: path),
+              let fileSize = (attrs[.size] as? NSNumber)?.int64Value,
+              fileSize > 0
+        else {
+            return false
+        }
+
+        // 1. Verify the 16-byte SQLite3 magic header directly (catches truncated/non-SQLite files cleanly).
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return false
+        }
+        defer { try? handle.close() }
+        let header: Data
+        do {
+            header = try handle.read(upToCount: 16) ?? Data()
+        } catch {
+            return false
+        }
+        let sqliteMagic = Data("SQLite format 3\0".utf8)
+        if header.count < 16 || header != sqliteMagic {
+            return true
+        }
+
+        // 2. Probe B-tree integrity read-only via SQLite3 (`PRAGMA quick_check(1)`).
+        var db: OpaquePointer?
+        let openRC = sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil)
+        defer {
+            if let db {
+                _ = sqlite3_close(db)
+            }
+        }
+        if openRC == SQLITE_CORRUPT || openRC == SQLITE_NOTADB {
+            return true
+        }
+        guard openRC == SQLITE_OK, let db else {
+            return false
+        }
+
+        var stmt: OpaquePointer?
+        let prepRC = sqlite3_prepare_v2(db, "PRAGMA quick_check(1);", -1, &stmt, nil)
+        defer {
+            if let stmt {
+                _ = sqlite3_finalize(stmt)
+            }
+        }
+        if prepRC == SQLITE_CORRUPT || prepRC == SQLITE_NOTADB {
+            return true
+        }
+        guard prepRC == SQLITE_OK, let stmt else {
+            return false
+        }
+
+        let stepRC = sqlite3_step(stmt)
+        if stepRC == SQLITE_CORRUPT || stepRC == SQLITE_NOTADB {
+            return true
+        }
+        if stepRC == SQLITE_ROW, let cText = sqlite3_column_text(stmt, 0) {
+            let result = String(cString: cText).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return result != "ok"
+        }
+        return false
     }
 
     /// Walks underlying and detailed error chains to classify genuine SQLite corruption (`11`/`26`)

@@ -114,6 +114,15 @@ final class ConfluenceSmokeUITests: XCTestCase {
         }
     }
 
+    @MainActor
+    private func element(withIdentifier id: String, in app: XCUIApplication) -> XCUIElement {
+        let button = app.buttons[id].firstMatch
+        if button.exists { return button }
+        let cell = app.cells[id].firstMatch
+        if cell.exists { return cell }
+        return app.descendants(matching: .any)[id].firstMatch
+    }
+
     // MARK: - 3. Settings Hub Controls & Appearance Drill-Down
 
     @MainActor
@@ -124,24 +133,10 @@ final class ConfluenceSmokeUITests: XCTestCase {
         settingsTab.tap()
         assertNavBarTitle("Settings", in: app)
 
-        // Toggle "Show Advanced Settings" and confirm value flips cleanly
-        let advancedToggle = app.switches["settings.toggle.advanced"].firstMatch
-        if !advancedToggle.exists {
-            app.swipeUp()
-        }
-        XCTAssertTrue(advancedToggle.waitForExistence(timeout: 5), "Advanced settings toggle must exist")
-        let initialValue = advancedToggle.value as? String
-        advancedToggle.tap()
-        if (advancedToggle.value as? String) == initialValue {
-            advancedToggle.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
-        }
-        let updatedValue = advancedToggle.value as? String
-        XCTAssertNotEqual(updatedValue, initialValue, "Toggling Show Advanced Settings must flip switch state")
-
-        // Drill down into Appearance & Feedback and verify Theme & Accessibility section
-        let appearanceRow = app.buttons["settings.row.appearance"].firstMatch
-        if !appearanceRow.isHittable {
-            app.swipeDown()
+        // Drill down into Appearance & Feedback (top row in Settings List) and verify Theme & Accessibility section
+        var appearanceRow = element(withIdentifier: "settings.row.appearance", in: app)
+        if !appearanceRow.waitForExistence(timeout: 5) {
+            appearanceRow = app.descendants(matching: .any)["settings.row.appearance"].firstMatch
         }
         XCTAssertTrue(appearanceRow.waitForExistence(timeout: 5), "Appearance & Feedback row must exist")
         appearanceRow.tap()
@@ -159,6 +154,20 @@ final class ConfluenceSmokeUITests: XCTestCase {
         XCTAssertTrue(backButton.waitForExistence(timeout: 5))
         backButton.tap()
         assertNavBarTitle("Settings", in: app)
+
+        // Toggle "Show Advanced Settings" and confirm value flips cleanly
+        let advancedToggle = app.switches["settings.toggle.advanced"].firstMatch
+        if !advancedToggle.exists || !advancedToggle.isHittable {
+            app.swipeUp()
+        }
+        XCTAssertTrue(advancedToggle.waitForExistence(timeout: 5), "Advanced settings toggle must exist")
+        let initialValue = advancedToggle.value as? String
+        advancedToggle.tap()
+        if (advancedToggle.value as? String) == initialValue {
+            advancedToggle.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+        }
+        let updatedValue = advancedToggle.value as? String
+        XCTAssertNotEqual(updatedValue, initialValue, "Toggling Show Advanced Settings must flip switch state")
     }
 
     // MARK: - 4. Markets Watchlist -> Native Full-Screen Chart Sheet Open & Clean Dismiss
@@ -171,18 +180,24 @@ final class ConfluenceSmokeUITests: XCTestCase {
         marketsTab.tap()
         assertNavBarTitle("Markets", in: app)
 
-        // Locate BTC/USDT row in watchlist (scrolling if scanner/traps summary cards push it below fold)
-        let btcRow = app.buttons["markets.watchlist.row.BTC/USDT"].firstMatch
+        // Locate BTC/USDT row in watchlist (scrolling ScrollView if scanner/traps cards push it below fold)
+        let scrollContainer = app.scrollViews.firstMatch
+        var btcRow = element(withIdentifier: "markets.watchlist.row.BTC/USDT", in: app)
         var attempts = 0
-        while (!btcRow.exists || !btcRow.isHittable) && attempts < 4 {
-            app.swipeUp()
+        while (!btcRow.exists || !btcRow.isHittable) && attempts < 5 {
+            if scrollContainer.exists {
+                scrollContainer.swipeUp()
+            } else {
+                app.swipeUp()
+            }
+            btcRow = element(withIdentifier: "markets.watchlist.row.BTC/USDT", in: app)
             attempts += 1
         }
         XCTAssertTrue(btcRow.waitForExistence(timeout: 6), "BTC/USDT watchlist row should be reachable")
         btcRow.tap()
 
         // Verify FullScreenChartSheet opens with Done button and BTC/USDT navigation title
-        let doneButton = app.buttons["chart.sheet.done"].firstMatch
+        let doneButton = element(withIdentifier: "chart.sheet.done", in: app)
         XCTAssertTrue(doneButton.waitForExistence(timeout: 8), "Full-screen chart sheet Done button should appear")
 
         let titlePredicate = NSPredicate(format: "label CONTAINS[c] %@", "BTC/USDT")

@@ -73,7 +73,6 @@ private struct MarketsWatchlistRowLeaf: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityElement(children: .combine)
             .accessibilityLabel("\(asset.symbol), \(asset.displayName), price \(priceText)")
             .accessibilityHint("Opens interactive chart")
             .accessibilityIdentifier("markets.watchlist.row.\(asset.symbol)")

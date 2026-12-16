@@ -612,8 +612,8 @@ final class ZeroCoverageDataAndThemeTests: XCTestCase {
         let hasTaskDisabled = await ofService.processorForTesting?.hasActiveStreamTaskForTesting ?? false
         XCTAssertFalse(hasTaskDisabled, "Disabled order flow service must never start a stream task")
 
-        ofService.setEnabled(true)
         ofService.setForegroundActive(false)
+        ofService.setEnabled(true)
         ofService.focus(symbol: "BTC/USDT", assetClass: .crypto, direction: .long)
         await ofService.flushPendingCommands()
         XCTAssertNil(ofService.activeSymbol, "Backgrounded order flow service must never activate a symbol")
