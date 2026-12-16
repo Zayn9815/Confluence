@@ -882,7 +882,7 @@ internal final class SimpleRSSParser: NSObject, XMLParserDelegate {
         options: []
     )
     private static let anyHTMLTagRegex = try? NSRegularExpression(
-        pattern: #"<[^>]+>"#,
+        pattern: #"</?[a-zA-Z][a-zA-Z0-9:-]*(?:\s[^>]*)?/?>|<!--[\s\S]*?-->"#,
         options: []
     )
     private static let numericEntityRegex = try? NSRegularExpression(
@@ -1013,6 +1013,9 @@ internal final class SimpleRSSParser: NSObject, XMLParserDelegate {
     }
 
     private func appendText(_ string: String) {
+        if elementStack.contains("script") || elementStack.contains("style") {
+            return
+        }
         if isDirectChildOfItem("title") {
             currentTitle += string
         } else if isDirectChildOfItem("link") {

@@ -318,19 +318,25 @@ public enum CandleHygieneEngine {
         )
     }
 
-    /// Causally resamples closed 1H candles into UTC-aligned 4H candles (00:00, 04:00, 08:00, 12:00, 16:00, 20:00 UTC).
-    /// Drops malformed bars, non-1H durations, incomplete constituent buckets (<4 bars for continuous sessions),
-    /// and any open bucket whose closeTime exceeds `serverNowEpochSeconds`.
+    /// Causally resamples closed 1H candles into 4H candles:
+    /// - Continuous & 23/5 markets (`.crypto`, `.forex`, `.indices`, `.metals`, `nil`): UTC-aligned 4H buckets
+    ///   (`00:00, 04:00, 08:00, 12:00, 16:00, 20:00 UTC`), using `MarketHolidayCalendar.openSessionElapsedSeconds`
+    ///   for `.indices`/`.metals` so scheduled 3-hour CME Globex/COMEX daily rollover buckets (`17:00–18:00 ET`)
+    ///   require 3 constituent bars while normal 4-hour buckets still require all 4.
+    /// - US Cash Equities / ETFs (`.stocks`) with `:30`-offset NYSE RTH bars: exact `America/New_York` RTH halves
+    ///   (`09:30–13:30 ET` = 4 bars, `13:30–16:00 ET` = 3 bars incl. final 30m close; or `09:30–13:00 ET` = 4 bars
+    ///   on NYSE `earlyClose1300ET` days), guaranteeing zero closed-bar repainting, zero 30m lookahead, and
+    ///   preservation of Winter EST closing bars.
     public static func resample1HTo4H(
         hourlyCandles: [Candle],
         serverNowEpochSeconds: TimeInterval,
         marketClass: MarketClass? = nil,
         minimumConstituentBars: Int? = nil
     ) -> [Candle] {
+        guard serverNowEpochSeconds.isFinite else { return [] }
         let bucketSeconds: TimeInterval = Timeframe.h4.seconds
         let expectedSourceStep: TimeInterval = Timeframe.h1.seconds
         let allowStockHalfHourBar = (marketClass == .stocks)
-        let requiredConstituents = max(1, minimumConstituentBars ?? (allowStockHalfHourBar ? 2 : 4))
 
         var dedupedByOpen: [TimeInterval: Candle] = [:]
         for bar in hourlyCandles where bar.isClosed
@@ -346,6 +352,109 @@ public enum CandleHygieneEngine {
             guard isValid1H || isValidStockFinalHalfHour else { continue }
             dedupedByOpen[bar.openTimeEpochSeconds] = bar
         }
+
+        let nyCal = MarketHolidayCalendar.newYorkCalendar
+        let hasHalfHourStockBars = allowStockHalfHourBar && dedupedByOpen.values.contains { bar in
+            nyCal.component(.minute, from: Date(timeIntervalSince1970: bar.openTimeEpochSeconds)) == 30
+        }
+
+        if hasHalfHourStockBars {
+            struct StockHalfBucketKey: Hashable, Comparable {
+                let bucketStart: TimeInterval
+                let bucketClose: TimeInterval
+                let expectedCount: Int
+
+                static func < (lhs: StockHalfBucketKey, rhs: StockHalfBucketKey) -> Bool {
+                    if lhs.bucketStart != rhs.bucketStart {
+                        return lhs.bucketStart < rhs.bucketStart
+                    }
+                    return lhs.bucketClose < rhs.bucketClose
+                }
+            }
+
+            var stockBuckets: [StockHalfBucketKey: [Candle]] = [:]
+            for bar in dedupedByOpen.values {
+                let openDate = Date(timeIntervalSince1970: bar.openTimeEpochSeconds)
+                let comps = nyCal.dateComponents([.year, .month, .day, .weekday], from: openDate)
+                guard let year = comps.year,
+                      let month = comps.month,
+                      let day = comps.day,
+                      let weekday = comps.weekday,
+                      weekday >= 2 && weekday <= 6
+                else { continue }
+
+                let holiday = MarketHolidayCalendar.nyseHoliday(year: year, month: month, day: day)
+                if holiday?.kind == .fullClose { continue }
+                let isEarlyClose = (holiday?.kind == .earlyClose1300ET)
+
+                let dayStart = nyCal.startOfDay(for: openDate)
+                guard let rthOpen = nyCal.date(bySettingHour: 9, minute: 30, second: 0, of: dayStart)?.timeIntervalSince1970,
+                      let morningClose = nyCal.date(
+                        bySettingHour: 13,
+                        minute: isEarlyClose ? 0 : 30,
+                        second: 0,
+                        of: dayStart
+                      )?.timeIntervalSince1970,
+                      let afternoonClose = nyCal.date(bySettingHour: 16, minute: 0, second: 0, of: dayStart)?.timeIntervalSince1970
+                else { continue }
+
+                if bar.openTimeEpochSeconds >= rthOpen &&
+                   bar.openTimeEpochSeconds < morningClose &&
+                   bar.closeTimeEpochSeconds <= morningClose {
+                    let key = StockHalfBucketKey(
+                        bucketStart: rthOpen,
+                        bucketClose: morningClose,
+                        expectedCount: 4
+                    )
+                    stockBuckets[key, default: []].append(bar)
+                } else if !isEarlyClose &&
+                          bar.openTimeEpochSeconds >= morningClose &&
+                          bar.openTimeEpochSeconds < afternoonClose &&
+                          bar.closeTimeEpochSeconds <= afternoonClose {
+                    let key = StockHalfBucketKey(
+                        bucketStart: morningClose,
+                        bucketClose: afternoonClose,
+                        expectedCount: 3
+                    )
+                    stockBuckets[key, default: []].append(bar)
+                }
+            }
+
+            var result: [Candle] = []
+            for key in stockBuckets.keys.sorted() {
+                guard key.bucketClose <= serverNowEpochSeconds else { continue }
+                let requiredConstituents = max(1, minimumConstituentBars ?? key.expectedCount)
+                guard let group = stockBuckets[key]?.sorted(by: { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }),
+                      group.count >= requiredConstituents,
+                      group.allSatisfy({ $0.closeTimeEpochSeconds <= key.bucketClose }),
+                      let first = group.first,
+                      let last = group.last
+                else { continue }
+
+                let high = group.map(\.high).max() ?? first.high
+                let low = group.map(\.low).min() ?? first.low
+                let volumes = group.compactMap { v -> Double? in
+                    guard let vol = v.volume, vol.isFinite, vol >= 0 else { return nil }
+                    return vol
+                }
+                let totalVolume: Double? = (volumes.count == group.count && !volumes.isEmpty) ? volumes.reduce(0, +) : nil
+
+                result.append(
+                    Candle(
+                        openTimeEpochSeconds: key.bucketStart,
+                        closeTimeEpochSeconds: key.bucketClose,
+                        open: first.open,
+                        high: high,
+                        low: low,
+                        close: last.close,
+                        volume: totalVolume,
+                        isClosed: true
+                    )
+                )
+            }
+            return result
+        }
+
         var buckets: [TimeInterval: [Candle]] = [:]
         for bar in dedupedByOpen.values {
             let bucketStart = floor(bar.openTimeEpochSeconds / bucketSeconds) * bucketSeconds
@@ -355,12 +464,39 @@ public enum CandleHygieneEngine {
         var result: [Candle] = []
         for bucketStart in buckets.keys.sorted() {
             let bucketClose = bucketStart + bucketSeconds
-            guard bucketClose <= serverNowEpochSeconds else { continue }
             guard let group = buckets[bucketStart]?.sorted(by: { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }),
-                  group.count >= requiredConstituents,
                   let first = group.first,
                   let last = group.last
             else { continue }
+
+            let effectiveBucketClose = max(bucketClose, last.closeTimeEpochSeconds)
+            guard effectiveBucketClose <= serverNowEpochSeconds else { continue }
+
+            let requiredConstituents: Int
+            if let explicitMin = minimumConstituentBars {
+                requiredConstituents = max(1, explicitMin)
+            } else if let mc = marketClass, mc == .indices || mc == .metals {
+                let openSec = MarketHolidayCalendar.openSessionElapsedSeconds(
+                    marketClass: mc,
+                    isUSCashEquityETF: false,
+                    from: bucketStart,
+                    to: bucketClose
+                )
+                if openSec >= 4.0 * expectedSourceStep - 60.0 {
+                    requiredConstituents = 4
+                } else if openSec >= 3.0 * expectedSourceStep - 60.0 {
+                    // Scheduled 1-hour CME Globex / COMEX daily rollover (17:00-18:00 ET)
+                    requiredConstituents = 3
+                } else {
+                    requiredConstituents = 4
+                }
+            } else if allowStockHalfHourBar {
+                requiredConstituents = 2
+            } else {
+                requiredConstituents = 4
+            }
+
+            guard group.count >= requiredConstituents else { continue }
 
             let high = group.map(\.high).max() ?? first.high
             let low = group.map(\.low).min() ?? first.low
@@ -373,7 +509,7 @@ public enum CandleHygieneEngine {
             result.append(
                 Candle(
                     openTimeEpochSeconds: bucketStart,
-                    closeTimeEpochSeconds: bucketClose,
+                    closeTimeEpochSeconds: effectiveBucketClose,
                     open: first.open,
                     high: high,
                     low: low,

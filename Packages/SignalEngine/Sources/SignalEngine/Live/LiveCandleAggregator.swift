@@ -143,6 +143,9 @@ public struct LiveCandleAggregator: Sendable, Equatable {
             timeframe: timeframe,
             phaseOffsetSeconds: bucketPhaseOffsetSeconds
         )
+        if let minOpen = minAllowedOpenEpochSeconds, bucketOpen < minOpen {
+            return .rejected(reason: "Tick maps to an already-closed candle bucket")
+        }
         if let current = formingCandle, bucketOpen < current.openTimeEpochSeconds {
             return .rejected(reason: "Out-of-order tick for an earlier candle bucket")
         }

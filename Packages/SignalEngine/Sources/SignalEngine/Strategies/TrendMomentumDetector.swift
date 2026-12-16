@@ -73,12 +73,14 @@ public enum TrendMomentumDetector {
         let barDur = lastBar.closeTimeEpochSeconds - lastBar.openTimeEpochSeconds
         let isIntraday = timeframe.map { $0 != .d1 } ?? (barDur.isFinite && barDur > 0 && barDur < 12.0 * 3_600.0)
         let useToDRVOL = isUSEquity && isIntraday
-        let rvol = computeRVOL(
+        let rvolResult = computeRVOLWithBasis(
             candles: candles,
             lastIdx: lastIdx,
             lookback: 20,
             useUSEquityTimeOfDayNormalization: useToDRVOL
         )
+        let rvol = rvolResult?.value
+        let usedToDRVOLBasis = rvolResult?.usedTimeOfDayBasis ?? false
 
         // Trend stack bias (strict comparison so exact close == ema20 stays neutral)
         var trendDir: TradeDirection = .neutral
@@ -313,7 +315,7 @@ public enum TrendMomentumDetector {
                     direction: dir,
                     weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .momentumRvol),
                     historicalWinRate: 0.55,
-                    detail: "Relative volume expanded to \(String(format: "%.2f", rv))x \(useToDRVOL ? "same-time-of-day" : "20-bar") average.",
+                    detail: "Relative volume expanded to \(String(format: "%.2f", rv))x \(usedToDRVOLBasis ? "same-time-of-day" : "20-bar") average.",
                     strength: strength
                 )
             )
@@ -401,6 +403,20 @@ public enum TrendMomentumDetector {
         lookback: Int = 20,
         useUSEquityTimeOfDayNormalization: Bool = false
     ) -> Double? {
+        computeRVOLWithBasis(
+            candles: candles,
+            lastIdx: lastIdx,
+            lookback: lookback,
+            useUSEquityTimeOfDayNormalization: useUSEquityTimeOfDayNormalization
+        )?.value
+    }
+
+    private static func computeRVOLWithBasis(
+        candles: [Candle],
+        lastIdx: Int,
+        lookback: Int,
+        useUSEquityTimeOfDayNormalization: Bool
+    ) -> (value: Double, usedTimeOfDayBasis: Bool)? {
         guard lookback > 0, lastIdx >= 5, lastIdx < candles.count,
               let currentVol = candles[lastIdx].volume, currentVol.isFinite, currentVol > 0 else { return nil }
 
@@ -442,7 +458,7 @@ public enum TrendMomentumDetector {
                     let avg = sameTimeVolumes.reduce(0, +) / Double(sameTimeVolumes.count)
                     if avg.isFinite && avg > 0 {
                         let rvol = currentVol / avg
-                        return rvol.isFinite ? rvol : nil
+                        return rvol.isFinite ? (rvol, true) : nil
                     }
                 }
             }
@@ -454,6 +470,6 @@ public enum TrendMomentumDetector {
         let avg = prior.reduce(0, +) / Double(prior.count)
         guard avg.isFinite, avg > 0 else { return nil }
         let rvol = currentVol / avg
-        return rvol.isFinite ? rvol : nil
+        return rvol.isFinite ? (rvol, false) : nil
     }
 }

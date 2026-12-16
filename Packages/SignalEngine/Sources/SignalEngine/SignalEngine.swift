@@ -336,18 +336,26 @@ public enum SignalEngine {
         )
         let latestMacro = macroClusters.last
 
-        // Group 3 #1: Decouple 48h causal trap macro history from the 2h/4h catalyst TTL,
+        // Group 3 #1: Decouple causal trap macro history (120h / 26-bar window) from the 2h/4h catalyst TTL,
         // strictly requiring `scheduledEpochSeconds < lastBarCloseTime` (and `<= nowEpochSeconds`)
-        // and filtering by `asset.exposedMacroCurrencies` so active whipsaw traps stay prefix-invariant.
+        // and filtering by `asset.exposedMacroCurrencies` so Friday post-news whipsaw traps survive weekends
+        // and 3-day holiday weekends with 100% prefix invariance.
         let lastBarCloseTime = entryCandles.last?.closeTimeEpochSeconds ?? nowEpochSeconds
         let trapMacroCutoff = min(lastBarCloseTime, nowEpochSeconds)
+        let oldestWindowCandleOpen = entryCandles.isEmpty
+            ? trapMacroCutoff
+            : entryCandles[max(0, entryCandles.count - 26)].openTimeEpochSeconds
+        let trapMacroLowerBound = min(
+            trapMacroCutoff - TrapLifecycleEngine.defaultTrapMacroHistoryWindowSeconds,
+            oldestWindowCandleOpen - 900.0
+        )
         let trapMacroEvents = calendarEvents
             .filter { ev in
                 exposedCurrencies.contains(ev.currency.uppercased()) &&
                 ev.isPublished &&
                 ev.scheduledEpochSeconds.isFinite &&
                 ev.scheduledEpochSeconds < trapMacroCutoff &&
-                (trapMacroCutoff - ev.scheduledEpochSeconds) <= 48.0 * 3_600.0
+                ev.scheduledEpochSeconds >= trapMacroLowerBound
             }
             .sorted { $0.scheduledEpochSeconds < $1.scheduledEpochSeconds }
         var trapMacroClusters: [MacroClusterImpulse] = []

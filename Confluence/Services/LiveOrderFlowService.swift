@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 import SignalEngine
 
 internal enum OKXParsedWebSocketEvent: Sendable, Equatable {
@@ -77,13 +78,19 @@ internal struct BybitOrderBookState: Sendable {
             lastSeq = seq
             lastUpdateId = updateId
         } else {
+            // Validate both updateId and seq before mutating state so rejected out-of-order frames
+            // leave lastUpdateId and lastSeq completely untouched.
+            if let prevU = lastUpdateId, let currU = updateId, currU != 1, currU <= prevU {
+                return BybitBookDeltaResult(didUpdate: false, needsResync: false, didPruneCrossedLevels: false)
+            }
+            if let prev = lastSeq, let curr = seq, curr <= prev {
+                return BybitBookDeltaResult(didUpdate: false, needsResync: false, didPruneCrossedLevels: false)
+            }
+
             if let currU = updateId, currU == 1 {
                 // Bybit emits u == 1 on service restart requiring a fresh snapshot
                 needsResync = true
             } else if let prevU = lastUpdateId, let currU = updateId {
-                if currU <= prevU {
-                    return BybitBookDeltaResult(didUpdate: false, needsResync: false, didPruneCrossedLevels: false)
-                }
                 if currU > prevU + 1 {
                     needsResync = true
                 }
@@ -93,9 +100,6 @@ internal struct BybitOrderBookState: Sendable {
             }
 
             if let prev = lastSeq, let curr = seq {
-                if curr <= prev {
-                    return BybitBookDeltaResult(didUpdate: false, needsResync: false, didPruneCrossedLevels: false)
-                }
                 if curr > prev + 100 {
                     needsResync = true
                 }
@@ -165,8 +169,19 @@ internal struct WallPersistenceTracker: Sendable {
         init(isBid: Bool, price: Double) {
             self.isBid = isBid
             // 2 bps log-scale buckets so sub-cent coins (e.g. PEPE) and BTC never collide or overflow
+            guard price.isFinite, price > 0 else {
+                self.logBucket = Int64.min
+                return
+            }
             let safePrice = max(price, 1e-12)
-            self.logBucket = Int64((log(safePrice) / log(1.0002)).rounded())
+            let rawBucket = (log(safePrice) / log(1.0002)).rounded()
+            if rawBucket.isFinite,
+               rawBucket >= Double(Int64.min / 2),
+               rawBucket <= Double(Int64.max / 2) {
+                self.logBucket = Int64(rawBucket)
+            } else {
+                self.logBucket = Int64.min
+            }
         }
     }
 
@@ -200,7 +215,7 @@ internal struct WallPersistenceTracker: Sendable {
             let median = (sizes.count % 2 == 0) ? ((sizes[midIdx - 1] + sizes[midIdx]) * 0.5) : sizes[midIdx]
             guard median > 0 else { return }
             let threshold = median * OrderFlowAnalyzer.wallMedianMultipleThreshold
-            for lv in levels where lv.quantity >= threshold {
+            for lv in levels where lv.quantity >= threshold && lv.price.isFinite && lv.price > 0 {
                 let bucket = WallBucketKey(isBid: isBid, price: lv.price)
                 currentWallBuckets[bucket] = lv.price
             }
@@ -511,7 +526,7 @@ internal enum LiveOrderFlowParser {
     }
 }
 
-private struct OrderFlowFocusConfig: Sendable, Equatable {
+internal struct OrderFlowFocusConfig: Sendable, Equatable {
     var isEnabled: Bool
     var assetClass: MarketClass
     var direction: TradeDirection
@@ -522,13 +537,14 @@ private struct OrderFlowFocusConfig: Sendable, Equatable {
 
 /// Background actor executing WebSocket receives, JSON parsing, orderbook merging/sorting,
 /// anti-spoofing wall persistence, and `OrderFlowAnalyzer.evaluate` strictly OFF `@MainActor`.
-private actor OrderFlowStreamProcessor {
+internal actor OrderFlowStreamProcessor {
     private let adapter: CryptoOrderFlowAdapter
     private let onPublish: @Sendable (UInt64, OrderFlowSnapshot, OrderFlowAssessment) async -> Void
     private let onVenueState: @Sendable (UInt64, String?, Bool) async -> Void
 
     private var config: OrderFlowFocusConfig
     private var generation: UInt64 = 0
+    private var isPermanentlyStopped: Bool = false
     private var streamTask: Task<Void, Never>?
 
     private var bybitBook = BybitOrderBookState()
@@ -543,6 +559,18 @@ private actor OrderFlowStreamProcessor {
     private static let maxRollingTrades = 120
     private static let maxRollingLiquidations = 40
 
+    internal var isStoppedPermanentlyForTesting: Bool {
+        isPermanentlyStopped
+    }
+
+    internal var hasActiveStreamTaskForTesting: Bool {
+        streamTask != nil
+    }
+
+    internal var currentConfigForTesting: OrderFlowFocusConfig {
+        config
+    }
+
     init(
         adapter: CryptoOrderFlowAdapter,
         initialConfig: OrderFlowFocusConfig,
@@ -556,7 +584,7 @@ private actor OrderFlowStreamProcessor {
     }
 
     func updateConfig(_ newConfig: OrderFlowFocusConfig, generation expectedGen: UInt64, reevaluateNow: Bool) async {
-        guard expectedGen == self.generation else { return }
+        guard !isPermanentlyStopped, expectedGen == self.generation else { return }
         self.config = newConfig
         if reevaluateNow, let snap = lastSnapshot {
             await publishEvaluation(from: snap, generation: generation, force: true)
@@ -564,7 +592,7 @@ private actor OrderFlowStreamProcessor {
     }
 
     func stop(generation newGen: UInt64, clearBuffers: Bool) {
-        guard newGen >= self.generation else { return }
+        guard !isPermanentlyStopped, newGen >= self.generation else { return }
         self.generation = newGen
         streamTask?.cancel()
         streamTask = nil
@@ -575,6 +603,7 @@ private actor OrderFlowStreamProcessor {
     }
 
     func stopImmediately() {
+        self.isPermanentlyStopped = true
         self.generation &+= 1
         streamTask?.cancel()
         streamTask = nil
@@ -583,7 +612,7 @@ private actor OrderFlowStreamProcessor {
     }
 
     func start(symbol: String, config newConfig: OrderFlowFocusConfig, generation myGen: UInt64) {
-        guard myGen >= self.generation else { return }
+        guard !isPermanentlyStopped, myGen >= self.generation else { return }
         stop(generation: myGen, clearBuffers: true)
         self.config = newConfig
         let syms = CryptoOrderFlowVenueSymbols.resolve(symbol: symbol)
@@ -599,9 +628,11 @@ private actor OrderFlowStreamProcessor {
         venueSymbols: CryptoOrderFlowVenueSymbols,
         generation myGen: UInt64
     ) async {
+        guard !Task.isCancelled, !isPermanentlyStopped, generation == myGen else { return }
+
         // 1. Seed immediately with a fast REST snapshot so HUD appears within < 1s
         if let initial = await adapter.fetchSnapshot(symbol: symbol, assetClass: .crypto) {
-            guard !Task.isCancelled, generation == myGen else { return }
+            guard !Task.isCancelled, !isPermanentlyStopped, generation == myGen else { return }
             seedBuffers(from: initial)
             await publishEvaluation(from: initial, generation: myGen, force: true)
         }
@@ -611,7 +642,7 @@ private actor OrderFlowStreamProcessor {
         var venueIndex = 0
         var backoffSeconds: Double = 1.5
 
-        while !Task.isCancelled && generation == myGen {
+        while !Task.isCancelled && !isPermanentlyStopped && generation == myGen {
             let venue = venues[venueIndex % venues.count]
             let sessionStart = Date().timeIntervalSince1970
             await onVenueState(myGen, venue, false)
@@ -621,7 +652,7 @@ private actor OrderFlowStreamProcessor {
                 venueSymbols: venueSymbols,
                 generation: myGen
             )
-            if Task.isCancelled || generation != myGen { break }
+            if Task.isCancelled || isPermanentlyStopped || generation != myGen { break }
             await onVenueState(myGen, venue, false)
 
             let sessionUptime = Date().timeIntervalSince1970 - sessionStart
@@ -690,6 +721,7 @@ private actor OrderFlowStreamProcessor {
         venueSymbols: CryptoOrderFlowVenueSymbols,
         generation myGen: UInt64
     ) async -> Bool {
+        guard !Task.isCancelled, !isPermanentlyStopped, generation == myGen else { return false }
         guard let url = URL(string: "wss://ws.okx.com:8443/ws/v5/public") else { return false }
         let session = URLSession(configuration: .ephemeral)
         let ws = session.webSocketTask(with: url)
@@ -756,10 +788,10 @@ private actor OrderFlowStreamProcessor {
 
         var receivedAny = false
         var markedStreaming = false
-        while !Task.isCancelled && generation == myGen {
+        while !Task.isCancelled && !isPermanentlyStopped && generation == myGen {
             do {
                 let message = try await receiveMessage(from: ws, session: session)
-                guard generation == myGen else { break }
+                guard !isPermanentlyStopped, generation == myGen else { break }
                 let text: String
                 switch message {
                 case .string(let s): text = s
@@ -802,6 +834,7 @@ private actor OrderFlowStreamProcessor {
         venueSymbols: CryptoOrderFlowVenueSymbols,
         generation myGen: UInt64
     ) async -> Bool {
+        guard !Task.isCancelled, !isPermanentlyStopped, generation == myGen else { return false }
         guard let url = URL(string: "wss://stream.bybit.com/v5/public/linear") else { return false }
         let session = URLSession(configuration: .ephemeral)
         let ws = session.webSocketTask(with: url)
@@ -853,10 +886,10 @@ private actor OrderFlowStreamProcessor {
         bybitBook.lastUpdateId = nil
         var receivedAny = false
         var markedStreaming = false
-        while !Task.isCancelled && generation == myGen {
+        while !Task.isCancelled && !isPermanentlyStopped && generation == myGen {
             do {
                 let message = try await receiveMessage(from: ws, session: session)
-                guard generation == myGen else { break }
+                guard !isPermanentlyStopped, generation == myGen else { break }
                 let text: String
                 switch message {
                 case .string(let s): text = s
@@ -882,7 +915,7 @@ private actor OrderFlowStreamProcessor {
                         venue: "Bybit",
                         allowSpotFallback: false
                     ) {
-                        guard !Task.isCancelled, generation == myGen else { break }
+                        guard !Task.isCancelled, !isPermanentlyStopped, generation == myGen else { break }
                         bybitBook.replaceDeepBook(bids: deep.bids, asks: deep.asks)
                     } else {
                         bybitBook.lastSeq = nil
@@ -910,6 +943,7 @@ private actor OrderFlowStreamProcessor {
         venueSymbols: CryptoOrderFlowVenueSymbols,
         generation myGen: UInt64
     ) async -> Bool {
+        guard !Task.isCancelled, !isPermanentlyStopped, generation == myGen else { return false }
         guard let url = LiveOrderFlowParser.binanceStreamURL(for: venueSymbols.binanceFuturesSymbol) else {
             return false
         }
@@ -960,10 +994,10 @@ private actor OrderFlowStreamProcessor {
 
         var receivedAny = false
         var markedStreaming = false
-        while !Task.isCancelled && generation == myGen {
+        while !Task.isCancelled && !isPermanentlyStopped && generation == myGen {
             do {
                 let message = try await receiveMessage(from: ws, session: session)
-                guard generation == myGen else { break }
+                guard !isPermanentlyStopped, generation == myGen else { break }
                 let text: String
                 switch message {
                 case .string(let s): text = s
@@ -991,11 +1025,11 @@ private actor OrderFlowStreamProcessor {
     }
 
     private func isCurrentGeneration(_ gen: UInt64) -> Bool {
-        generation == gen
+        !isPermanentlyStopped && generation == gen
     }
 
     private func replaceDeepBookIfCurrent(bids: [OrderBookLevel], asks: [OrderBookLevel], generation gen: UInt64) {
-        guard generation == gen else { return }
+        guard !isPermanentlyStopped, generation == gen else { return }
         replaceDeepBook(bids: bids, asks: asks)
     }
 
@@ -1103,6 +1137,7 @@ private actor OrderFlowStreamProcessor {
     }
 
     private func emitLiveSnapshotIfDue(venue: String, generation myGen: UInt64) async {
+        guard !isPermanentlyStopped, generation == myGen else { return }
         let now = Date().timeIntervalSince1970
         let minInterval: TimeInterval = config.isLowPowerMode ? (1.0 / 1.5) : 0.25
         guard (now - lastPublishTime) >= minInterval else { return }
@@ -1133,7 +1168,7 @@ private actor OrderFlowStreamProcessor {
         generation myGen: UInt64,
         force: Bool
     ) async {
-        guard generation == myGen else { return }
+        guard !isPermanentlyStopped, generation == myGen else { return }
         let now = Date().timeIntervalSince1970
         let minInterval: TimeInterval = config.isLowPowerMode ? (1.0 / 1.5) : 0.25
         if !force && (now - lastPublishTime) < minInterval { return }
@@ -1154,6 +1189,12 @@ private actor OrderFlowStreamProcessor {
     }
 }
 
+private struct OrderFlowPendingCommandRegistry: Sendable {
+    var isStopped: Bool = false
+    var tasks: [UUID: Task<Void, Never>] = [:]
+    var earlyCompletedIDs: Set<UUID> = []
+}
+
 /// Foreground-only, focused single-symbol Crypto-Only live Order Flow WebSocket service.
 /// - **Hard Crypto-Only Gate:** Never opens sockets or network requests for non-crypto markets or when OFF.
 /// - **Off-MainActor Processing:** All WebSocket JSON parsing, orderbook sorting, wall persistence, and
@@ -1172,6 +1213,9 @@ public final class LiveOrderFlowService {
 
     @ObservationIgnored private nonisolated(unsafe) var processor: OrderFlowStreamProcessor?
     @ObservationIgnored private nonisolated(unsafe) var commandQueueTail: Task<Void, Never>?
+    @ObservationIgnored private let pendingCommandRegistry = OSAllocatedUnfairLock<OrderFlowPendingCommandRegistry>(
+        initialState: OrderFlowPendingCommandRegistry()
+    )
     @ObservationIgnored private var isForegroundActive: Bool = false
     @ObservationIgnored private var isEnabled: Bool = false
     @ObservationIgnored private var focusedSymbol: String?
@@ -1183,6 +1227,10 @@ public final class LiveOrderFlowService {
     @ObservationIgnored private var sessionGeneration: UInt64 = 0
     @ObservationIgnored private var isSessionActive: Bool = false
     @ObservationIgnored private nonisolated(unsafe) var powerModeObserver: NSObjectProtocol?
+
+    internal var processorForTesting: OrderFlowStreamProcessor? {
+        processor
+    }
 
     public init(adapter: CryptoOrderFlowAdapter) {
         let initialConfig = OrderFlowFocusConfig(
@@ -1232,21 +1280,53 @@ public final class LiveOrderFlowService {
         if let observer = powerModeObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+        let tasksToCancel = pendingCommandRegistry.withLock { state -> [Task<Void, Never>] in
+            state.isStopped = true
+            let tasks = Array(state.tasks.values)
+            state.tasks.removeAll()
+            state.earlyCompletedIDs.removeAll()
+            return tasks
+        }
+        for task in tasksToCancel {
+            task.cancel()
+        }
         commandQueueTail?.cancel()
         if let proc = processor {
-            Task(priority: .utility) {
+            Task(priority: .userInitiated) {
                 await proc.stopImmediately()
             }
         }
     }
 
     private func enqueueProcessorCommand(_ operation: @escaping @Sendable () async -> Void) {
+        let id = UUID()
         let previous = commandQueueTail
-        commandQueueTail = Task(priority: .utility) {
+        let registry = pendingCommandRegistry
+        let task = Task(priority: .utility) {
+            defer {
+                registry.withLock { state in
+                    if state.tasks.removeValue(forKey: id) == nil && !state.isStopped {
+                        state.earlyCompletedIDs.insert(id)
+                    }
+                }
+            }
             await previous?.value
             if Task.isCancelled { return }
             await operation()
         }
+        let shouldCancel = registry.withLock { state -> Bool in
+            if state.isStopped {
+                return true
+            }
+            if state.earlyCompletedIDs.remove(id) == nil {
+                state.tasks[id] = task
+            }
+            return false
+        }
+        if shouldCancel {
+            task.cancel()
+        }
+        commandQueueTail = task
     }
 
     /// Awaits completion of queued processor lifecycle/config commands (for deterministic tests).

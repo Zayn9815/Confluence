@@ -1,9 +1,10 @@
 import Foundation
 
 public enum TrapLifecycleEngine {
-    /// Default 48-hour historical macro window for post-news whipsaw trap lifecycle evaluation,
-    /// decoupled from the short 2h/4h directional catalyst TTL so active whipsaw traps preserve prefix invariance.
-    public static let defaultTrapMacroHistoryWindowSeconds: TimeInterval = 48.0 * 3_600.0
+    /// Default 120-hour (5-day) historical macro window for post-news whipsaw trap lifecycle evaluation,
+    /// decoupled from the short 2h/4h directional catalyst TTL so active Friday whipsaw traps survive
+    /// full weekends and 3-day holiday weekends while preserving strict prefix invariance.
+    public static let defaultTrapMacroHistoryWindowSeconds: TimeInterval = 120.0 * 3_600.0
 
     /// Closed-bar lifetime per bar duration so TradFi weekend closures and daily (`1D`) bars
     /// never suffer premature wall-clock expiry.
@@ -33,7 +34,7 @@ public enum TrapLifecycleEngine {
         return max(baseStep, 10.0 * magnitude)
     }
 
-    /// Builds causal macro impulses over a 48h history window (decoupled from the 2h/4h catalyst TTL)
+    /// Builds causal macro impulses over a 120h (5-day) history window (decoupled from the 2h/4h catalyst TTL)
     /// filtered to the asset's exposed macro currencies.
     public static func buildTrapMacroImpulses(
         events: [EconomicEvent],

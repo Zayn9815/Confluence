@@ -769,6 +769,86 @@ final class Sprint2Track2CTests: XCTestCase {
         XCTAssertNil(HeadlineSentimentClassifier.analyzeNewsCatalyst(for: btc, breakingNews: [], fearGreed: staleFG, nowEpochSeconds: now))
         let freshFG = FearGreedSnapshot(value: 10, classification: "Extreme Fear", updatedEpochSeconds: now - 12.0 * 3_600.0, source: "Alt")
         XCTAssertNotNil(HeadlineSentimentClassifier.analyzeNewsCatalyst(for: btc, breakingNews: [], fearGreed: freshFG, nowEpochSeconds: now))
+
+        // 6. Negation clause barriers: everyday bearish "drops/halts on/after/as/amid ..." MUST stay bearish (never invert!)
+        let xau = WatchlistDefaults.descriptor(for: "XAU/USD")!
+        let btcDropsHack = HeadlineSentimentClassifier.classify(
+            id: "bar-1", title: "Bitcoin drops after exchange hack", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(btcDropsHack.sentiment, .bearish, "'Bitcoin drops after exchange hack' must NOT falsely negate to bullish")
+        XCTAssertLessThan(btcDropsHack.polarityScore, -0.8)
+
+        let goldDropsInflation = HeadlineSentimentClassifier.classify(
+            id: "bar-2", title: "Gold drops on hotter inflation", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(goldDropsInflation.sentiment, .bearish)
+        XCTAssertLessThan(HeadlineSentimentClassifier.currencyAwarePolarity(for: goldDropsInflation, asset: xau), 0.0)
+
+        let eurDropsFedHike = HeadlineSentimentClassifier.classify(
+            id: "bar-3", title: "EUR/USD drops on Fed rate hike", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(eurDropsFedHike.sentiment, .bearish)
+        XCTAssertLessThan(
+            HeadlineSentimentClassifier.currencyAwarePolarity(for: eurDropsFedHike, asset: eurusd),
+            0.0,
+            "'EUR/USD drops on Fed rate hike' must yield negative EUR/USD currencyAwarePolarity"
+        )
+
+        let stocksDropPowell = HeadlineSentimentClassifier.classify(
+            id: "bar-4", title: "Stocks drop on hawkish Powell", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(stocksDropPowell.sentiment, .bearish)
+
+        let appleDropsMiss = HeadlineSentimentClassifier.classify(
+            id: "bar-5", title: "Apple drops after earnings miss", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(appleDropsMiss.sentiment, .bearish)
+
+        let haltsAfterHack = HeadlineSentimentClassifier.classify(
+            id: "bar-6", title: "Exchange halts withdrawals after hack", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(haltsAfterHack.sentiment, .bearish)
+
+        // Phrasal two-word negators + "on" MUST remain negated
+        let holdsOffRateCut = HeadlineSentimentClassifier.classify(
+            id: "bar-7", title: "Fed holds off on rate cut", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(holdsOffRateCut.sentiment, .bearish, "'Fed holds off on rate cut' must remain negated bearish")
+        XCTAssertLessThan(holdsOffRateCut.polarityScore, -0.8)
+
+        let walksBackCuts = HeadlineSentimentClassifier.classify(
+            id: "bar-8", title: "Powell walks back on rate cuts", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(walksBackCuts.sentiment, .bearish)
+
+        // 7. Multi-word central-bank token span distance attribution
+        let ecbHawkishUSD = HeadlineSentimentClassifier.classify(
+            id: "span-1", title: "European Central Bank hawkish on USD", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertGreaterThan(
+            HeadlineSentimentClassifier.currencyAwarePolarity(for: ecbHawkishUSD, asset: eurusd),
+            0.0,
+            "'European Central Bank hawkish on USD' must attribute hawkish stance to EUR (bullish EUR/USD), not USD"
+        )
+
+        let rbaHikeLiftsUSD = HeadlineSentimentClassifier.classify(
+            id: "span-2", title: "Reserve Bank of Australia rate hike lifts USD", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        let audusd = AssetDescriptor(
+            symbol: "AUD/USD", displayName: "AUD/USD", marketClass: .forex,
+            baseCurrency: "AUD", quoteCurrency: "USD", roundNumberStep: 0.01, priceDecimals: 4
+        )
+        XCTAssertGreaterThan(
+            HeadlineSentimentClassifier.currencyAwarePolarity(for: rbaHikeLiftsUSD, asset: audusd),
+            0.0,
+            "'Reserve Bank of Australia rate hike lifts USD' must attribute rate hike to AUD (bullish AUD/USD)"
+        )
+        XCTAssertEqual(
+            HeadlineSentimentClassifier.currencyAwarePolarity(for: rbaHikeLiftsUSD, asset: eurusd),
+            0.0,
+            accuracy: 1e-9,
+            "RBA rate hike must not misattribute to USD and leak onto EUR/USD"
+        )
     }
 
     func testNewsTradeAnalyzerExpiredTTLForexFactoryPendingOrderFlowOriginAndNeutralVerdict() {
@@ -833,6 +913,165 @@ final class Sprint2Track2CTests: XCTestCase {
         let newsSummary = NewsTradeAnalyzer.summarize(newsItem: fedItem)
         let eurImpact = newsSummary.assetImpacts.first { $0.symbol == "EUR/USD" }
         XCTAssertEqual(eurImpact?.direction, .bearish, "NewsTradeAnalyzer must delegate to shared proximity-aware currencyAwarePolarity")
+    }
+
+    func testNewsTradeAnalyzerStrongSignalOriginTechnicalOnlyAndOrderFlowVeto() throws {
+        let btc = try XCTUnwrap(WatchlistDefaults.descriptor(for: "BTC/USDT"))
+        // Anchor final bar close at 16:00 UTC (crypto funding prime window)
+        var utcComps = DateComponents()
+        utcComps.year = 2026
+        utcComps.month = 6
+        utcComps.day = 15
+        utcComps.hour = 16
+        utcComps.minute = 0
+        let now = MarketHolidayCalendar.utcCalendar.date(from: utcComps)!.timeIntervalSince1970
+        let baseEpoch = now - 65.0 * 3_600.0
+
+        // Construct clean uptrending 65-bar BTC/USDT 1H series aligning 4 independent strategies across 2 pillars:
+        // candle_bullish_engulfing + candle_displacement (.priceAction) and momentum_ema_pullback + momentum_rvol (.momentum),
+        // with trending regime (ER ~0.61, lastBarTRMult ~1.51) and breakout above all prior highs (zero blocking swings).
+        var trendCandles: [Candle] = []
+        var price = 60_000.0
+        for i in 0..<62 {
+            let o = price
+            let c = price + 25.0
+            trendCandles.append(makeBar(
+                index: i, open: o, high: c + 190.0, low: o - 190.0, close: c,
+                volume: 1_000.0, step: 3_600.0, baseEpoch: baseEpoch
+            ))
+            price = c
+        }
+        // Bar 62: modest pullback toward EMA-20
+        trendCandles.append(makeBar(
+            index: 62, open: price, high: price + 80.0, low: price - 200.0, close: price - 140.0,
+            volume: 1_000.0, step: 3_600.0, baseEpoch: baseEpoch
+        ))
+        price -= 140.0
+        // Bar 63 (prev): bearish pullback dipping into EMA-20
+        let b63Open = price
+        let b63Close = price - 100.0
+        trendCandles.append(makeBar(
+            index: 63, open: b63Open, high: b63Open + 80.0, low: b63Close - 80.0, close: b63Close,
+            volume: 1_000.0, step: 3_600.0, baseEpoch: baseEpoch
+        ))
+        // Bar 64 (last): bullish engulfing + displacement (~1.54x ATR, 92% body) + EMA-20 bounce + 3.2x RVOL
+        let b64Open = b63Close - 10.0
+        let b64Close = b63Open + 460.0
+        trendCandles.append(makeBar(
+            index: 64, open: b64Open, high: b64Close + 25.0, low: b64Open - 25.0, close: b64Close,
+            volume: 3_200.0, step: 3_600.0, baseEpoch: baseEpoch
+        ))
+
+        let liveCfg = EngineConfig(
+            minimumConfidencePercent: 65.0,
+            minimumRiskReward: 1.5,
+            minimumAlignedStrategies: 3,
+            enabledStrategies: [.candleBullishEngulfing, .candleDisplacement, .momentumEmaPullback, .momentumRvol],
+            isOrderFlowEnabled: true
+        )
+
+        let neutralSummary = NewsMarketSummary(
+            title: "In-Line Macro Update", source: "Wire", timestampEpochSeconds: now - 300,
+            url: nil, severity: .low, headlineBias: .neutral, recap: "In-line macro print.",
+            whyItMovesMarket: [], assetImpacts: [
+                NewsAssetImpactSummary(symbol: "BTC/USDT", displayName: "Bitcoin", direction: .neutral, rationale: "Neutral", severity: .low)
+            ],
+            isPreReleasePending: false, isWhipsawGuardActive: false
+        )
+
+        // 1. Neutral news + real strong signal -> origin == .news AND verdict == .technicalOnlySetup (NOT .actionableSetup!)
+        let neutralEval = NewsTradeAnalyzer.evaluateTrade(
+            summary: neutralSummary,
+            asset: btc,
+            rawEntryCandles: trendCandles,
+            rawHTFCandles: [],
+            timeframe: .h1,
+            config: liveCfg,
+            dataProvider: "OKX",
+            serverNowEpochSeconds: now,
+            orderFlowSnapshot: nil
+        )
+        let baseSignal = try XCTUnwrap(neutralEval.signal, "Clean 4-strategy trending BTC setup must produce a signal")
+        XCTAssertEqual(baseSignal.category, .strongSignal, "Baseline BTC setup must clear all technical gates as .strongSignal")
+        XCTAssertEqual(baseSignal.direction, .long)
+        XCTAssertEqual(baseSignal.origin, .news, "NewsTradeAnalyzer.evaluateTrade must stamp signal.origin == .news")
+        XCTAssertEqual(neutralEval.verdict, .technicalOnlySetup, "Neutral news with strong technical setup must yield .technicalOnlySetup (NOT .actionableSetup)")
+
+        // 2. Bullish news + same strong signal without conflicting Order Flow -> .actionableSetup
+        let bullishSummary = NewsMarketSummary(
+            title: "Spot Bitcoin ETF Record Inflows", source: "Wire", timestampEpochSeconds: now - 300,
+            url: nil, severity: .high, headlineBias: .bullish, recap: "Strong institutional inflows.",
+            whyItMovesMarket: [], assetImpacts: [
+                NewsAssetImpactSummary(symbol: "BTC/USDT", displayName: "Bitcoin", direction: .bullish, rationale: "Bullish inflows", severity: .high)
+            ],
+            isPreReleasePending: false, isWhipsawGuardActive: false
+        )
+        let alignedEval = NewsTradeAnalyzer.evaluateTrade(
+            summary: bullishSummary,
+            asset: btc,
+            rawEntryCandles: trendCandles,
+            rawHTFCandles: [],
+            timeframe: .h1,
+            config: liveCfg,
+            dataProvider: "OKX",
+            serverNowEpochSeconds: now,
+            orderFlowSnapshot: nil
+        )
+        XCTAssertEqual(alignedEval.signal?.origin, .news)
+        XCTAssertEqual(alignedEval.verdict, .actionableSetup)
+
+        // 3. Forward conflicting crypto OrderFlowSnapshot (confirmed blocking Ask Wall strictly between entry & TP1)
+        //    -> orderFlowStatus == "conflicting", hard veto downgrades category, and verdict == .waitNoTrade!
+        let lv = try XCTUnwrap(baseSignal.levels)
+        let mid = lv.entryMid
+        let wallPrice = (lv.entryMid + lv.tp1) * 0.5
+        let sellTrades = (0..<24).map { i in
+            OrderFlowTrade(
+                price: mid - Double(i) * 5.0,
+                quantity: 8.0,
+                isBuyerMaker: true,
+                timestampEpochSeconds: now - Double(24 - i)
+            )
+        }
+        let conflictingOF = OrderFlowSnapshot(
+            timestampEpochSeconds: now - 1.0,
+            venue: "OKX",
+            isLiveWebSocket: true,
+            midPrice: mid,
+            bestBid: mid - 5.0,
+            bestAsk: mid + 5.0,
+            spreadBps: (10.0 / mid) * 10_000.0,
+            bids: [
+                OrderBookLevel(price: mid - 5.0, quantity: 6.0),
+                OrderBookLevel(price: mid - 25.0, quantity: 6.0),
+                OrderBookLevel(price: mid - 50.0, quantity: 6.0)
+            ],
+            asks: [
+                OrderBookLevel(price: mid + 5.0, quantity: 10.0),
+                OrderBookLevel(price: wallPrice, quantity: 140.0), // 14x median confirmed Ask Wall blocking Entry -> TP1
+                OrderBookLevel(price: lv.tp1 + 50.0, quantity: 10.0)
+            ],
+            recentTrades: sellTrades,
+            recentLiquidations: [],
+            confirmedWallPrices: [wallPrice]
+        )
+
+        let vetoedEval = NewsTradeAnalyzer.evaluateTrade(
+            summary: bullishSummary,
+            asset: btc,
+            rawEntryCandles: trendCandles,
+            rawHTFCandles: [],
+            timeframe: .h1,
+            config: liveCfg,
+            dataProvider: "OKX",
+            serverNowEpochSeconds: now,
+            orderFlowSnapshot: conflictingOF
+        )
+        let vetoedSignal = try XCTUnwrap(vetoedEval.signal)
+        XCTAssertEqual(vetoedSignal.origin, .news)
+        XCTAssertEqual(vetoedSignal.orderFlowStatus, "conflicting", "Forwarded blocking Ask Wall snapshot must set orderFlowStatus == 'conflicting'")
+        XCTAssertNotEqual(vetoedSignal.category, .strongSignal, "Confirmed blocking Ask Wall must hard-veto .strongSignal")
+        XCTAssertEqual(vetoedEval.verdict, .waitNoTrade, "Hard Order Flow conflict must downgrade NewsTradeAnalyzer verdict to .waitNoTrade")
     }
 
     // MARK: - 6. OrderFlowAnalyzer & OrderFlowNarrativeBuilder
@@ -1173,5 +1412,54 @@ final class Sprint2Track2CTests: XCTestCase {
         XCTAssertEqual(pills.map(\.id), ["valid"])
         XCTAssertTrue(RightAxisPillLayout.resolve(items: [RightAxisPillInput(id: "a", targetY: 100, priority: 90)], plotHeight: 300, pillHeight: .nan).isEmpty)
         XCTAssertTrue(RightAxisPillLayout.resolve(items: [RightAxisPillInput(id: "a", targetY: 100, priority: 90)], plotHeight: 300, minGap: -1.0).isEmpty)
+    }
+
+    func testStrategyChartEvidenceRSIDivergenceIncludesLastIdxMinus2Pivot() throws {
+        // Construct 41 bars (indices 0...40, lastIdx = 40, windowStart = 28, windowEnd = 38 = lastIdx - 2)
+        // where the ONLY local swing low pivot inside 28...38 is strictly at i == 38 (lastIdx - 2).
+        let base: TimeInterval = 1_760_000_000
+        var bars: [Candle] = []
+        for i in 0..<38 {
+            let p = 130.0 - Double(i) * 1.0
+            let o = p + 0.4
+            let c = p - 0.5
+            bars.append(makeBar(index: i, open: o, high: o + 0.3, low: c - 0.3, close: c, step: 3_600.0, baseEpoch: base))
+        }
+        // Bar 38 (lastIdx - 2): sharp flush forming the sole local swing low (low = 88.0, oversold RSI < 40)
+        bars.append(makeBar(index: 38, open: 92.5, high: 92.8, low: 88.0, close: 88.5, step: 3_600.0, baseEpoch: base))
+        // Bar 39 (lastIdx - 1): bounce confirming bar 38 as local low pivot
+        bars.append(makeBar(index: 39, open: 88.8, high: 95.5, low: 88.8, close: 95.0, step: 3_600.0, baseEpoch: base))
+        // Bar 40 (lastIdx): sweeps lower low (87.5 < 88.0) and closes strongly bullish with higher RSI
+        bars.append(makeBar(index: 40, open: 95.0, high: 98.0, low: 87.5, close: 97.5, step: 3_600.0, baseEpoch: base))
+
+        let mom = TrendMomentumDetector.analyze(candles: bars, enabled: [.momentumRsiDivergence])
+        let divContrib = try XCTUnwrap(
+            mom.contributions.first(where: { $0.id == "momentum_rsi_divergence" && $0.direction == .long }),
+            "TrendMomentumDetector must detect bullish RSI divergence anchored to lastIdx - 2 pivot"
+        )
+
+        let sig = makeTradeSignal(
+            direction: .long,
+            candles: bars,
+            strategies: [divContrib]
+        )
+        let rsiChip = StrategyChipItem(
+            id: "momentum_rsi_divergence",
+            strategyID: .momentumRsiDivergence,
+            shortTitle: "RSI Div",
+            fullTitle: "Bullish RSI Divergence",
+            direction: .long
+        )
+        let evidence = try XCTUnwrap(
+            StrategyChartEvidenceBuilder.build(chip: rsiChip, signal: sig, chartCandles: bars, chartTimeframe: .h1)
+        )
+        XCTAssertTrue(
+            evidence.formationExplanation.contains("Price pushed to a lower low"),
+            "buildRSIDivergence must match lastIdx - 2 pivot instead of falling back to generic evidence: \(evidence.formationExplanation)"
+        )
+        XCTAssertEqual(evidence.causalCandles.count, 2)
+        XCTAssertEqual(evidence.causalCandles[0].barEpochSeconds, bars[38].openTimeEpochSeconds, "Badge #1 must highlight bar[lastIdx - 2]")
+        XCTAssertEqual(evidence.causalCandles[1].barEpochSeconds, bars[40].openTimeEpochSeconds, "Badge #2 must highlight bar[lastIdx]")
+        XCTAssertFalse(evidence.lines.isEmpty, "Divergence evidence must include the connecting swing-low line")
     }
 }

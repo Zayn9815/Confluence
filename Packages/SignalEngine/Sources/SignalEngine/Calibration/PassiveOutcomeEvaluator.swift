@@ -1367,32 +1367,36 @@ public enum PassiveOutcomeEvaluator {
         records: [SignalOutcomeRecord],
         filter: CalibrationFilterConfig = .legacyAll
     ) -> [StrategyDiagnosticBreakdown] {
-        let eligible = records.filter { filter.matchesRecord($0) && filter.isCountedInWinRateDenominator($0.status) }
-        var grouped: [String: [SignalOutcomeRecord]] = [:]
-        for rec in eligible {
+        let scopedResolved = records.filter { filter.matchesRecord($0) && $0.isResolved }
+        var groupedAll: [String: [SignalOutcomeRecord]] = [:]
+        for rec in scopedResolved {
             for sid in Set(rec.strategyIds) {
-                grouped[sid, default: []].append(rec)
+                groupedAll[sid, default: []].append(rec)
             }
         }
 
-        return grouped.map { sid, items in
-            let wins = items.filter { filter.isCountedWin($0.status) }.count
-            let losses = items.count - wins
-            let winRate = Double(wins) / Double(max(items.count, 1))
-            let expR = items.reduce(0.0) { $0 + $1.rMultiple } / Double(max(items.count, 1))
-            let brier = items.reduce(0.0) { acc, rec in
+        return groupedAll.compactMap { sid, allItems -> StrategyDiagnosticBreakdown? in
+            let countedItems = allItems.filter { filter.isCountedInWinRateDenominator($0.status) }
+            guard !countedItems.isEmpty else { return nil }
+            let wins = countedItems.filter { filter.isCountedWin($0.status) }.count
+            let losses = countedItems.count - wins
+            let winRate = Double(wins) / Double(max(countedItems.count, 1))
+            // Compute expectancyR across ALL resolved filled trades (including .hitTP1 partials even under .tp2Only),
+            // matching `summarize` and `strategyRankings` 1:1.
+            let expR = allItems.reduce(0.0) { $0 + $1.rMultiple } / Double(max(allItems.count, 1))
+            let brier = countedItems.reduce(0.0) { acc, rec in
                 let y = filter.isCountedWin(rec.status) ? 1.0 : 0.0
                 let d = rec.predictedProbability - y
                 return acc + d * d
-            } / Double(max(items.count, 1))
+            } / Double(max(countedItems.count, 1))
 
-            let byPair = Dictionary(grouping: items, by: \.symbol).map { sym, list in
+            let byPair = Dictionary(grouping: allItems, by: \.symbol).map { sym, list in
                 (sym, list.reduce(0.0) { $0 + $1.rMultiple } / Double(max(list.count, 1)))
             }
             let bestPairs = byPair.filter { $0.1 > 0 }.sorted { $0.1 > $1.1 }.prefix(3).map(\.0)
             let worstPairs = byPair.filter { $0.1 <= 0 }.sorted { $0.1 < $1.1 }.prefix(3).map(\.0)
 
-            let byRegime = Dictionary(grouping: items, by: { $0.regime?.badgeLabel ?? "UNKNOWN" }).map { reg, list in
+            let byRegime = Dictionary(grouping: allItems, by: { $0.regime?.badgeLabel ?? "UNKNOWN" }).map { reg, list in
                 (reg, list.reduce(0.0) { $0 + $1.rMultiple } / Double(max(list.count, 1)))
             }
             let bestRegimes = byRegime.filter { $0.1 > 0 }.sorted { $0.1 > $1.1 }.prefix(2).map(\.0)
@@ -1403,7 +1407,7 @@ public enum PassiveOutcomeEvaluator {
             return StrategyDiagnosticBreakdown(
                 strategyId: sid,
                 displayName: prettyName,
-                totalSetups: items.count,
+                totalSetups: countedItems.count,
                 wins: wins,
                 losses: losses,
                 winRate: winRate,
@@ -1413,7 +1417,7 @@ public enum PassiveOutcomeEvaluator {
                 worstPairs: worstPairs,
                 bestRegimes: bestRegimes,
                 worstRegimes: worstRegimes,
-                winRateCI: WilsonInterval.compute(wins: wins, total: items.count)
+                winRateCI: WilsonInterval.compute(wins: wins, total: countedItems.count)
             )
         }.sorted { $0.expectancyR > $1.expectancyR }
     }

@@ -170,20 +170,32 @@ public enum HeadlineSentimentClassifier {
         return (normalized, tokens)
     }
 
-    /// True if any single-word or two-word negator occurs within the 3 tokens immediately preceding `matchStart`.
+    private static let negationClauseBarriers: Set<String> = [
+        "on", "after", "as", "amid", "following", "over", "because",
+        "despite", "while", "when", "if", "but", "from", "due"
+    ]
+
+    /// True if any single-word or two-word negator occurs within the 3 tokens immediately preceding `matchStart`
+    /// without crossing a causal/clause preposition barrier (except phrasal two-word negators immediately followed
+    /// by `"on"`, e.g. `"Fed holds off on rate cut"` or `"Powell walks back on rate cuts"`).
     private static func isNegated(tokens: [String], before matchStart: Int) -> Bool {
         guard matchStart > 0 else { return false }
         let windowStart = max(0, matchStart - 3)
-        for idx in windowStart..<matchStart {
-            if singleWordNegators.contains(tokens[idx]) {
-                return true
-            }
-            if idx + 1 < matchStart {
-                let first = tokens[idx]
-                let second = tokens[idx + 1]
-                if twoWordNegators.contains(where: { $0.0 == first && $0.1 == second }) {
+        for idx in stride(from: matchStart - 1, through: windowStart, by: -1) {
+            let tok = tokens[idx]
+            if negationClauseBarriers.contains(tok) {
+                if tok == "on", idx >= 2,
+                   twoWordNegators.contains(where: { $0.0 == tokens[idx - 2] && $0.1 == tokens[idx - 1] }) {
                     return true
                 }
+                break
+            }
+            if singleWordNegators.contains(tok) {
+                return true
+            }
+            if idx >= 1,
+               twoWordNegators.contains(where: { $0.0 == tokens[idx - 1] && $0.1 == tok }) {
+                return true
             }
         }
         return false
@@ -330,24 +342,31 @@ public enum HeadlineSentimentClassifier {
         let (_, tokens) = tokenize("\(item.title) \(item.summary ?? "")")
         guard !tokens.isEmpty else { return item.polarityScore }
 
-        var hawkishAnchors: [Int] = []
-        var dovishAnchors: [Int] = []
+        struct TokenSpan {
+            let start: Int
+            let end: Int
+        }
+
+        var hawkishAnchors: [TokenSpan] = []
+        var dovishAnchors: [TokenSpan] = []
 
         for phrase in hawkishStancePhrases {
             for idx in findPhraseOccurrences(phrase, in: tokens) {
+                let span = TokenSpan(start: idx, end: idx + phrase.count - 1)
                 if isNegated(tokens: tokens, before: idx) {
-                    dovishAnchors.append(idx)
+                    dovishAnchors.append(span)
                 } else {
-                    hawkishAnchors.append(idx)
+                    hawkishAnchors.append(span)
                 }
             }
         }
         for phrase in dovishStancePhrases {
             for idx in findPhraseOccurrences(phrase, in: tokens) {
+                let span = TokenSpan(start: idx, end: idx + phrase.count - 1)
                 if isNegated(tokens: tokens, before: idx) {
-                    hawkishAnchors.append(idx)
+                    hawkishAnchors.append(span)
                 } else {
-                    dovishAnchors.append(idx)
+                    dovishAnchors.append(span)
                 }
             }
         }
@@ -358,10 +377,10 @@ public enum HeadlineSentimentClassifier {
         guard hasHawkish != hasDovish else { return item.polarityScore }
 
         let stance: MacroStance = hasHawkish ? .hawkish : .dovish
-        let anchorIndices = hasHawkish ? hawkishAnchors : dovishAnchors
+        let anchorSpans = hasHawkish ? hawkishAnchors : dovishAnchors
 
-        // Proximity-based central-bank attribution: select the CB/currency token closest to the stance cue,
-        // preferring subjects strictly preceding the stance phrase (e.g., "Fed hike hits ECB" -> USD).
+        // Proximity-based central-bank attribution: select the CB/currency phrase whose token span is closest
+        // to the stance cue span, preferring subjects strictly preceding the stance phrase (e.g., "Fed hike hits ECB" -> USD).
         struct CBCandidate {
             let currency: String
             let tokenIndex: Int
@@ -373,11 +392,19 @@ public enum HeadlineSentimentClassifier {
         var candidates: [CBCandidate] = []
         for cue in cbCurrencyCues {
             for pos in findPhraseOccurrences(cue.phrase, in: tokens) {
+                let cueEnd = pos + cue.phrase.count - 1
                 var bestDist = Int.max
                 var beforeBest = false
-                for anchor in anchorIndices {
-                    let dist = abs(pos - anchor)
-                    let isBefore = pos <= anchor
+                for anchor in anchorSpans {
+                    let dist: Int
+                    if cueEnd < anchor.start {
+                        dist = anchor.start - cueEnd
+                    } else if pos > anchor.end {
+                        dist = pos - anchor.end
+                    } else {
+                        dist = 0
+                    }
+                    let isBefore = cueEnd <= anchor.start
                     if dist < bestDist || (dist == bestDist && isBefore && !beforeBest) {
                         bestDist = dist
                         beforeBest = isBefore

@@ -1084,4 +1084,87 @@ final class Sprint2Track2BTests: XCTestCase {
         )
         XCTAssertEqual(shortAtTP2, shortFinalTP2, accuracy: 1e-12)
     }
+
+    func testLiveCandleAggregatorRejectsAfterHoursUSStockTicksAfterClosed1DAndFinal1HSeeds() {
+        // 1. Closed 1D US equity seed [Mon 13:30 UTC, Mon 20:00 UTC] (EDT): after-hours tick at Mon 20:01 UTC
+        //    maps back to Mon 13:30 UTC (< minAllowedOpenEpochSeconds = Mon 20:00 UTC) and MUST be rejected!
+        let monOpen1D = utcEpoch(2026, 6, 15, 13, 30)
+        let monClose = utcEpoch(2026, 6, 15, 20, 0)
+        let tueOpen = utcEpoch(2026, 6, 16, 13, 30)
+        let closed1DSeed = makeBar(openTime: monOpen1D, closeTime: monClose, open: 200, high: 206, low: 199, close: 205, volume: 50_000)
+        var agg1D = LiveCandleAggregator(timeframe: .d1, seed: closed1DSeed, marketClass: .stocks)
+
+        let afterHours1D = agg1D.ingest(LiveTick(price: 205.4, epochSeconds: monClose + 60, volume: 100))
+        if case .rejected = afterHours1D {
+            XCTAssertNil(agg1D.formingCandle, "Rejected after-hours 1D tick must not create a forming bar overwriting the closed seed")
+        } else {
+            XCTFail("After-hours Mon 20:01 UTC tick after closed [13:30, 20:00] 1D US equity seed MUST be rejected")
+        }
+
+        // Next morning's regular open tick at Tue 13:30:05 UTC MUST be accepted cleanly!
+        let nextDay1D = agg1D.ingest(LiveTick(price: 206.0, epochSeconds: tueOpen + 5, volume: 250))
+        if case .formingUpdated(let bar) = nextDay1D {
+            XCTAssertEqual(bar.openTimeEpochSeconds, tueOpen, accuracy: 1e-6)
+            XCTAssertEqual(bar.open, 206.0, accuracy: 1e-6)
+        } else {
+            XCTFail("Next-morning Tue 13:30:05 UTC tick MUST start a new 1D forming bar")
+        }
+
+        // 2. Closed final 1H 30m US equity seed [Mon 19:30 UTC, Mon 20:00 UTC]: after-hours tick at Mon 20:01 UTC
+        //    maps back to Mon 19:30 UTC (< Mon 20:00 UTC) and MUST be rejected!
+        let monFinal1HOpen = utcEpoch(2026, 6, 15, 19, 30)
+        let closedFinal1HSeed = makeBar(openTime: monFinal1HOpen, closeTime: monClose, open: 204.5, high: 205.5, low: 204.0, close: 205.0, volume: 8_000)
+        var agg1H = LiveCandleAggregator(timeframe: .h1, seed: closedFinal1HSeed, marketClass: .stocks)
+
+        let afterHours1H = agg1H.ingest(LiveTick(price: 205.2, epochSeconds: monClose + 60, volume: 50))
+        if case .rejected = afterHours1H {
+            XCTAssertNil(agg1H.formingCandle, "Rejected after-hours 1H tick must not overwrite final closed 1H bar")
+        } else {
+            XCTFail("After-hours Mon 20:01 UTC tick after closed [19:30, 20:00] final 1H US equity seed MUST be rejected")
+        }
+
+        let nextDay1H = agg1H.ingest(LiveTick(price: 206.1, epochSeconds: tueOpen + 5, volume: 120))
+        if case .formingUpdated(let bar) = nextDay1H {
+            XCTAssertEqual(bar.openTimeEpochSeconds, tueOpen, accuracy: 1e-6)
+            XCTAssertEqual(bar.open, 206.1, accuracy: 1e-6)
+        } else {
+            XCTFail("Next-morning Tue 13:30:05 UTC tick MUST be accepted on 1H aggregator")
+        }
+    }
+
+    func testAnalyzeStrategyPerformanceTP2OnlyPreservesTP1ExpectancyR() throws {
+        let base: TimeInterval = 1_760_000_000
+        let records: [SignalOutcomeRecord] = [
+            SignalOutcomeRecord(
+                signalId: "tp2-win", symbol: "BTC/USDT", marketClass: .crypto, category: .strongSignal,
+                direction: .long, predictedProbability: 0.80, status: .hitTP2,
+                netReturnPercent: 6.0, rMultiple: 3.0, strategyIds: ["ict_bos"],
+                hadMacroCatalyst: false, resolvedAtEpochSeconds: base + 3_600,
+                lifecycleStatus: .resolved, isLegacyImmediateFill: false
+            ),
+            SignalOutcomeRecord(
+                signalId: "tp1-partial", symbol: "BTC/USDT", marketClass: .crypto, category: .strongSignal,
+                direction: .long, predictedProbability: 0.75, status: .hitTP1,
+                netReturnPercent: 2.0, rMultiple: 1.0, strategyIds: ["ict_bos"],
+                hadMacroCatalyst: false, resolvedAtEpochSeconds: base + 7_200,
+                lifecycleStatus: .resolved, isLegacyImmediateFill: false
+            ),
+            SignalOutcomeRecord(
+                signalId: "sl-loss", symbol: "BTC/USDT", marketClass: .crypto, category: .strongSignal,
+                direction: .long, predictedProbability: 0.70, status: .hitSL,
+                netReturnPercent: -2.0, rMultiple: -1.0, strategyIds: ["ict_bos"],
+                hadMacroCatalyst: false, resolvedAtEpochSeconds: base + 10_800,
+                lifecycleStatus: .resolved, isLegacyImmediateFill: false
+            )
+        ]
+
+        let tp2Filter = CalibrationFilterConfig(winDefinition: .tp2Only, excludeLegacyImmediateFill: true)
+        let summary = PassiveOutcomeEvaluator.summarize(records: records, filter: tp2Filter)
+        let diag = try XCTUnwrap(PassiveOutcomeEvaluator.analyzeStrategyPerformance(records: records, filter: tp2Filter).first { $0.strategyId == "ict_bos" })
+
+        XCTAssertEqual(diag.totalSetups, 2, "TP2-only win rate denominator excludes .hitTP1 partial")
+        XCTAssertEqual(diag.wins, 1)
+        XCTAssertEqual(diag.expectancyR, 1.0, accuracy: 1e-9, "expectancyR must average all 3 resolved filled trades (3.0 + 1.0 - 1.0)/3 = 1.0R")
+        XCTAssertEqual(diag.expectancyR, summary.expectancyR, accuracy: 1e-9, "analyzeStrategyPerformance expectancyR must match summarize under .tp2Only")
+    }
 }

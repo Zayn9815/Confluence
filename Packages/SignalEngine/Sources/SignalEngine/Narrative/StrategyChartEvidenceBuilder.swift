@@ -1637,8 +1637,8 @@ public enum StrategyChartEvidenceBuilder {
             let windowStart = max(1, lastIdx - 12)
             let windowEnd = lastIdx - 2
             let rsiOffset = lastIdx - (rsiSeries.count - 1)
-            if windowStart < windowEnd {
-                for i in windowStart..<windowEnd {
+            if windowStart <= windowEnd {
+                for i in windowStart...windowEnd {
                     let isPivot = isLong
                         ? (candles[i].low <= candles[i - 1].low && candles[i].low <= candles[i + 1].low)
                         : (candles[i].high >= candles[i - 1].high && candles[i].high >= candles[i + 1].high)

@@ -732,25 +732,49 @@ public actor OpenAICompatibleJudgeClient: AIJudgeClient {
         return nil
     }
 
-    /// Scans ALL top-level balanced `{...}` blocks (respecting string literals and escape sequences)
-    /// so leading prose with braces (e.g. `"Evaluating {setup}: {\"regime\":...}"`) never traps JSON extraction.
-    public static func extractJSONObjectString(from raw: String) -> String {
-        var cleaned = raw
-        for thinkRegex in Self.thinkRegexes {
-            let fullRange = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
-            cleaned = thinkRegex.stringByReplacingMatches(in: cleaned, options: [], range: fullRange, withTemplate: "")
+    private static func extractFirstBalancedJSONObject(in text: String, startingAt startIdx: String.Index) -> String? {
+        guard startIdx < text.endIndex, text[startIdx] == "{" else { return nil }
+        var depth = 0
+        var inString = false
+        var isEscaped = false
+        var idx = startIdx
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if inString {
+                if isEscaped {
+                    isEscaped = false
+                } else if ch == "\\" {
+                    isEscaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+            } else {
+                if ch == "\"" && depth > 0 {
+                    inString = true
+                } else if ch == "{" {
+                    depth += 1
+                } else if ch == "}" {
+                    depth -= 1
+                    if depth == 0 {
+                        return String(text[startIdx...idx])
+                    }
+                }
+            }
+            idx = text.index(after: idx)
         }
-        let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        return nil
+    }
 
+    private static func scanTopLevelBalancedJSONObjects(in text: String) -> [String] {
         var candidates: [String] = []
         var depth = 0
         var inString = false
         var isEscaped = false
         var startIdx: String.Index? = nil
 
-        var idx = trimmed.startIndex
-        while idx < trimmed.endIndex {
-            let ch = trimmed[idx]
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let ch = text[idx]
             if inString {
                 if isEscaped {
                     isEscaped = false
@@ -771,35 +795,91 @@ public actor OpenAICompatibleJudgeClient: AIJudgeClient {
                     if depth > 0 {
                         depth -= 1
                         if depth == 0, let start = startIdx {
-                            candidates.append(String(trimmed[start...idx]))
+                            candidates.append(String(text[start...idx]))
                             startIdx = nil
                         }
                     }
                 }
             }
-            idx = trimmed.index(after: idx)
+            idx = text.index(after: idx)
+        }
+        return candidates
+    }
+
+    /// Ranks balanced JSON object candidates so full `ReflexJudgment` payloads (and objects containing
+    /// all core judgment keys) strictly outrank partial prose echoes like `{"regime":"trending"}`.
+    private static func scoreJSONCandidate(_ candidate: String, decoder: JSONDecoder) -> Int {
+        guard let data = candidate.data(using: .utf8),
+              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return 0 }
+
+        if let judgment = try? decoder.decode(ReflexJudgment.self, from: data) {
+            return judgment.isSchemaValid() ? 5 : 4
         }
 
-        // 1st preference: valid JSON object matching ReflexJudgment keys
-        var firstValidJSONObject: String? = nil
-        for candidate in candidates {
-            guard let data = candidate.data(using: .utf8),
-                  let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            else { continue }
-            if dict["regime"] != nil || dict["setup_quality"] != nil || dict["invalidation_check"] != nil {
-                return candidate
+        let coreKeys = ["regime", "direction", "setup_quality", "confidence", "agree"]
+        if coreKeys.allSatisfy({ dict[$0] != nil }) {
+            return 3
+        }
+        if dict["regime"] != nil || dict["setup_quality"] != nil || dict["invalidation_check"] != nil {
+            return 2
+        }
+        return 1
+    }
+
+    /// Scans ALL top-level balanced `{...}` blocks (respecting string literals and escape sequences),
+    /// preferring complete `ReflexJudgment` payloads over partial prose fragments, and recovering
+    /// cleanly when prose before the JSON contains an unmatched leading `{`.
+    public static func extractJSONObjectString(from raw: String) -> String {
+        var cleaned = raw
+        for thinkRegex in Self.thinkRegexes {
+            let fullRange = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+            cleaned = thinkRegex.stringByReplacingMatches(in: cleaned, options: [], range: fullRange, withTemplate: "")
+        }
+        let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        let decoder = JSONDecoder()
+
+        let topLevelCandidates = Self.scanTopLevelBalancedJSONObjects(in: trimmed)
+        var bestCandidate: String? = nil
+        var bestScore = 0
+        for candidate in topLevelCandidates {
+            let score = Self.scoreJSONCandidate(candidate, decoder: decoder)
+            if score > bestScore {
+                bestScore = score
+                bestCandidate = candidate
+                if bestScore == 5 {
+                    return candidate
+                }
             }
-            if firstValidJSONObject == nil {
-                firstValidJSONObject = candidate
+        }
+
+        // Recovery pass: if prose before JSON contained an unmatched `{` (swallowing the real
+        // payload into an unclosed outer brace or invalid wrapper), try balanced extraction starting
+        // from each subsequent `{` index (bounded to 64 starts for O(N) safety).
+        if bestScore < 3 {
+            var braceChecks = 0
+            var idx = trimmed.startIndex
+            while idx < trimmed.endIndex && braceChecks < 64 {
+                if trimmed[idx] == "{" {
+                    braceChecks += 1
+                    if let candidate = Self.extractFirstBalancedJSONObject(in: trimmed, startingAt: idx) {
+                        let score = Self.scoreJSONCandidate(candidate, decoder: decoder)
+                        if score > bestScore {
+                            bestScore = score
+                            bestCandidate = candidate
+                            if bestScore == 5 {
+                                return candidate
+                            }
+                        }
+                    }
+                }
+                idx = trimmed.index(after: idx)
             }
         }
 
-        // 2nd preference: any valid JSON object
-        if let valid = firstValidJSONObject {
-            return valid
+        if let best = bestCandidate {
+            return best
         }
-
-        // Fallback: first balanced brace block or raw trimmed text
-        return candidates.first ?? trimmed
+        return topLevelCandidates.first ?? trimmed
     }
 }

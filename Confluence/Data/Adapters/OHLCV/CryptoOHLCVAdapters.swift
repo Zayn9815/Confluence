@@ -104,6 +104,10 @@ public struct CryptoOHLCVRouter: Sendable {
             order = [.kraken, .binanceVision, .okx, .bybit]
         }
 
+        let validEndSec: TimeInterval? = endTimeEpochSeconds.flatMap {
+            ($0.isFinite && $0 > 0 && ($0 * 1000.0) < Double(Int64.max / 2)) ? $0 : nil
+        }
+
         var errors: [String] = []
         var attemptedFailureCount = 0
         var allOffline = true
@@ -113,17 +117,17 @@ public struct CryptoOHLCVRouter: Sendable {
                 let result: OHLCVFetchResult
                 switch venue {
                 case .binanceVision:
-                    result = try await fetchBinanceVision(asset: asset, timeframe: timeframe, limit: limit, endTimeEpochSeconds: endTimeEpochSeconds)
+                    result = try await fetchBinanceVision(asset: asset, timeframe: timeframe, limit: limit, endTimeEpochSeconds: validEndSec)
                 case .okx:
-                    result = try await fetchOKX(asset: asset, timeframe: timeframe, limit: limit, endTimeEpochSeconds: endTimeEpochSeconds)
+                    result = try await fetchOKX(asset: asset, timeframe: timeframe, limit: limit, endTimeEpochSeconds: validEndSec)
                 case .kraken:
-                    if endTimeEpochSeconds != nil {
+                    if validEndSec != nil {
                         // Kraken OHLC endpoint does not support end-time paging; skip cleanly without counting as a failure
                         continue
                     }
                     result = try await fetchKraken(asset: asset, timeframe: timeframe)
                 case .bybit:
-                    result = try await fetchBybit(asset: asset, timeframe: timeframe, limit: limit, endTimeEpochSeconds: endTimeEpochSeconds)
+                    result = try await fetchBybit(asset: asset, timeframe: timeframe, limit: limit, endTimeEpochSeconds: validEndSec)
                 }
                 let fellBack = (attemptedFailureCount > 0)
                 if fellBack {
@@ -167,7 +171,8 @@ public struct CryptoOHLCVRouter: Sendable {
         }
         let interval = timeframe.rawValue
         var urlStr = "https://data-api.binance.vision/api/v3/klines?symbol=\(sym)&interval=\(interval)&limit=\(min(max(limit, 1), 500))"
-        if let endSec = endTimeEpochSeconds {
+        if let endSec = endTimeEpochSeconds,
+           endSec.isFinite, endSec > 0, (endSec * 1000.0) < Double(Int64.max / 2) {
             let endMs = Int64(endSec * 1000.0)
             urlStr += "&endTime=\(endMs)"
         }
@@ -238,11 +243,14 @@ public struct CryptoOHLCVRouter: Sendable {
         }
         // OKX `/api/v5/market/candles` caps at the latest ~1,440 bars; deep historical paging
         // (`endTimeEpochSeconds != nil`) MUST use `/api/v5/market/history-candles` (max limit=100).
-        let isDeepPaging = (endTimeEpochSeconds != nil)
+        let validEndSec: TimeInterval? = endTimeEpochSeconds.flatMap {
+            ($0.isFinite && $0 > 0 && ($0 * 1000.0) < Double(Int64.max / 2)) ? $0 : nil
+        }
+        let isDeepPaging = (validEndSec != nil)
         let endpointPath = isDeepPaging ? "/api/v5/market/history-candles" : "/api/v5/market/candles"
         let clampedLimit = isDeepPaging ? min(max(limit, 1), 100) : min(max(limit, 1), 300)
         var urlStr = "https://www.okx.com\(endpointPath)?instId=\(instId)&bar=\(bar)&limit=\(clampedLimit)"
-        if let endSec = endTimeEpochSeconds {
+        if let endSec = validEndSec {
             let afterMs = Int64(endSec * 1000.0)
             urlStr += "&after=\(afterMs)"
         }
@@ -372,7 +380,8 @@ public struct CryptoOHLCVRouter: Sendable {
         case .d1: bybitInterval = "D"
         }
         var urlStr = "https://api.bybit.com/v5/market/kline?category=spot&symbol=\(sym)&interval=\(bybitInterval)&limit=\(min(max(limit, 1), 500))"
-        if let endSec = endTimeEpochSeconds {
+        if let endSec = endTimeEpochSeconds,
+           endSec.isFinite, endSec > 0, (endSec * 1000.0) < Double(Int64.max / 2) {
             let endMs = Int64(endSec * 1000.0)
             urlStr += "&end=\(endMs)"
         }

@@ -150,7 +150,8 @@ public enum CorrelationAnalyzer {
 
     /// Computes rolling Pearson correlation (`-1.0...1.0`) of log returns on aligned closed candles.
     /// Prefers exact `openTimeEpochSeconds` alignment; when exact overlap is below `minimumAlignedReturnBars + 1`
-    /// (e.g., `:30`-offset US Stock 1H bars vs `:00`-offset Crypto/FX 1H bars), aligns pairs within `<= 0.5 * step`.
+    /// (e.g., `1D` US stocks closing 20:00/21:00 UTC vs Crypto/FX closing 24:00 UTC, or `:30`-offset 1H equities vs `:00`-offset Crypto/FX),
+    /// aligns pairs on `closeTimeEpochSeconds` within `<= 0.5 * step`.
     public static func rollingPearsonCorrelation(
         seriesA: [Candle],
         seriesB: [Candle],
@@ -197,13 +198,29 @@ public enum CorrelationAnalyzer {
                 }
             }
         } else {
-            // Tolerance alignment (`<= 0.5 * step`) for phase-shifted bars such as `:30` US equities vs `:00` Crypto/FX
-            let sortedA = mapA.keys.sorted()
-            let sortedB = mapB.keys.sorted()
+            // Tolerance alignment (`<= 0.5 * step`) on `closeTimeEpochSeconds` for phase-shifted bars:
+            // - 1D US stocks (20:00/21:00 UTC close) vs 1D Crypto/FX (24:00 UTC close): diff = 3-4h <= 12h (same trading day!)
+            // - 1H :30 US equities (14:30 UTC close) vs 1H :00 Crypto/FX (14:00/15:00 UTC close): diff = 30m <= 30m!
+            let closeMapA = Dictionary(
+                closedA.compactMap { bar -> (Int, Double)? in
+                    guard bar.closeTimeEpochSeconds.isFinite && bar.closeTimeEpochSeconds > 0 else { return nil }
+                    return (Int(bar.closeTimeEpochSeconds.rounded()), bar.close)
+                },
+                uniquingKeysWith: { _, latest in latest }
+            )
+            let closeMapB = Dictionary(
+                closedB.compactMap { bar -> (Int, Double)? in
+                    guard bar.closeTimeEpochSeconds.isFinite && bar.closeTimeEpochSeconds > 0 else { return nil }
+                    return (Int(bar.closeTimeEpochSeconds.rounded()), bar.close)
+                },
+                uniquingKeysWith: { _, latest in latest }
+            )
+            let sortedA = closeMapA.keys.sorted()
+            let sortedB = closeMapB.keys.sorted()
             let stepA = inferStep(from: sortedA, fallbackBars: closedA)
             let stepB = inferStep(from: sortedB, fallbackBars: closedB)
             let baseStep = max(60, min(stepA, stepB))
-            let tolerance = baseStep / 2 // Exact 1,800s on 1H bars matches :30 vs :00 cleanly
+            let tolerance = baseStep / 2
 
             var matched: [(tA: Int, cA: Double, tB: Int, cB: Double)] = []
             var i = 0
@@ -222,7 +239,7 @@ public enum CorrelationAnalyzer {
                         j += 1
                         continue
                     }
-                    if let cA = mapA[tA], let cB = mapB[tB] {
+                    if let cA = closeMapA[tA], let cB = closeMapB[tB] {
                         matched.append((tA, cA, tB, cB))
                     }
                     i += 1

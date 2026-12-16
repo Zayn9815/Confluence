@@ -308,10 +308,20 @@ public actor CFTCCOTAdapter {
     private let nowProvider: @Sendable () -> Date
     private var memoryCache: [String: [CFTCCOTRecord]] = [:]
     private var lastFetchedAt: Date?
+    private var lastDisaggFetchedAt: Date?
+    private var lastTFFFetchedAt: Date?
     private var didLoadDiskCache: Bool = false
     private var unknownCodeExpiresAt: [String: Date] = [:]
 
     private static let unknownCodeNegativeCacheTTLSeconds: TimeInterval = 24 * 3_600
+
+    internal var lastFetchedTimestampsForTesting: (disagg: Date?, tff: Date?, aggregate: Date?) {
+        (lastDisaggFetchedAt, lastTFFFetchedAt, lastFetchedAt)
+    }
+
+    internal func isNegativelyCachedForTesting(_ contractCode: String) -> Bool {
+        unknownCodeExpiresAt[contractCode] != nil
+    }
 
     public init(
         http: any HTTPTransport,
@@ -435,6 +445,8 @@ public actor CFTCCOTAdapter {
         if let disk = Self.loadDiskCache(from: self.cacheURL) {
             self.memoryCache = disk.recordsByContract
             self.lastFetchedAt = disk.fetchedAt
+            self.lastDisaggFetchedAt = disk.disaggFetchedAt
+            self.lastTFFFetchedAt = disk.tffFetchedAt
         }
     }
 
@@ -450,8 +462,23 @@ public actor CFTCCOTAdapter {
             return []
         }
 
+        let tracked = Self.trackedContractCodes()
+        let isDisaggCode = tracked.disaggregated.contains(contractCode)
+        let isTFFCode = tracked.tff.contains(contractCode)
+
+        let relevantFetchedAt: Date?
+        if isDisaggCode && !isTFFCode {
+            relevantFetchedAt = lastDisaggFetchedAt
+        } else if isTFFCode && !isDisaggCode {
+            relevantFetchedAt = lastTFFFetchedAt
+        } else if let d = lastDisaggFetchedAt, let t = lastTFFFetchedAt {
+            relevantFetchedAt = min(d, t)
+        } else {
+            relevantFetchedAt = nil
+        }
+
         let isStaleAgainstRelease: Bool
-        if let fetched = lastFetchedAt {
+        if let fetched = relevantFetchedAt {
             isStaleAgainstRelease = fetched < releaseBoundary
         } else {
             isStaleAgainstRelease = true
@@ -459,25 +486,35 @@ public actor CFTCCOTAdapter {
 
         let shouldRefresh = forceRefresh || memoryCache[contractCode] == nil || isStaleAgainstRelease
         if shouldRefresh {
-            let tracked = Self.trackedContractCodes()
-            let extraCode: String? = (tracked.disaggregated.contains(contractCode) || tracked.tff.contains(contractCode))
-                ? nil
-                : contractCode
-            try await refreshAllTrackedContracts(extraTFFCode: extraCode)
-            if memoryCache[contractCode] == nil {
-                unknownCodeExpiresAt[contractCode] = now.addingTimeInterval(Self.unknownCodeNegativeCacheTTLSeconds)
+            let extraCode: String? = (isDisaggCode || isTFFCode) ? nil : contractCode
+            let status = try await refreshAllTrackedContracts(extraTFFCode: extraCode)
+            let owningDatasetSucceeded: Bool
+            if isDisaggCode && !isTFFCode {
+                owningDatasetSucceeded = status.disaggSucceeded
+            } else if isTFFCode && !isDisaggCode {
+                owningDatasetSucceeded = status.tffSucceeded
             } else {
+                owningDatasetSucceeded = isDisaggCode
+                    ? (status.disaggSucceeded && status.tffSucceeded)
+                    : status.tffSucceeded
+            }
+
+            if memoryCache[contractCode] != nil {
                 unknownCodeExpiresAt.removeValue(forKey: contractCode)
+            } else if owningDatasetSucceeded {
+                // Only negative-cache when the owning dataset actually succeeded without error
+                unknownCodeExpiresAt[contractCode] = now.addingTimeInterval(Self.unknownCodeNegativeCacheTTLSeconds)
             }
         }
         return memoryCache[contractCode] ?? []
     }
 
     public func refreshAllTrackedContracts() async throws {
-        try await refreshAllTrackedContracts(extraTFFCode: nil)
+        _ = try await refreshAllTrackedContracts(extraTFFCode: nil)
     }
 
-    private func refreshAllTrackedContracts(extraTFFCode: String?) async throws {
+    @discardableResult
+    private func refreshAllTrackedContracts(extraTFFCode: String?) async throws -> (disaggSucceeded: Bool, tffSucceeded: Bool) {
         let tracked = Self.trackedContractCodes()
         let disaggCodes = tracked.disaggregated
         var tffCodes = tracked.tff
@@ -491,9 +528,12 @@ public actor CFTCCOTAdapter {
         ensureDiskCacheLoaded()
         var disagg: [CFTCCOTRecord] = []
         var tff: [CFTCCOTRecord] = []
+        var disaggSucceeded = false
+        var tffSucceeded = false
         var firstError: Error? = nil
         do {
             disagg = try await disaggTask
+            disaggSucceeded = true
         } catch is CancellationError {
             throw CancellationError()
         } catch let urlErr as URLError where urlErr.code == .cancelled {
@@ -503,6 +543,7 @@ public actor CFTCCOTAdapter {
         }
         do {
             tff = try await tffTask
+            tffSucceeded = true
         } catch is CancellationError {
             throw CancellationError()
         } catch let urlErr as URLError where urlErr.code == .cancelled {
@@ -511,9 +552,9 @@ public actor CFTCCOTAdapter {
             if firstError == nil { firstError = error }
         }
 
-        if disagg.isEmpty && tff.isEmpty {
+        if !disaggSucceeded && !tffSucceeded {
             if let firstError { throw firstError }
-            return
+            return (false, false)
         }
 
         var grouped: [String: [CFTCCOTRecord]] = memoryCache
@@ -528,8 +569,29 @@ public actor CFTCCOTAdapter {
 
         let fetchedNow = nowProvider()
         self.memoryCache = grouped
-        self.lastFetchedAt = fetchedNow
-        Self.saveDiskCache(DiskCache(fetchedAt: fetchedNow, recordsByContract: grouped), to: cacheURL)
+        if disaggSucceeded {
+            self.lastDisaggFetchedAt = fetchedNow
+        }
+        if tffSucceeded {
+            self.lastTFFFetchedAt = fetchedNow
+        }
+        let aggregateFetchedAt: Date
+        if let d = self.lastDisaggFetchedAt, let t = self.lastTFFFetchedAt {
+            aggregateFetchedAt = min(d, t)
+        } else {
+            aggregateFetchedAt = self.lastDisaggFetchedAt ?? self.lastTFFFetchedAt ?? fetchedNow
+        }
+        self.lastFetchedAt = aggregateFetchedAt
+        Self.saveDiskCache(
+            DiskCache(
+                fetchedAt: aggregateFetchedAt,
+                disaggFetchedAt: self.lastDisaggFetchedAt,
+                tffFetchedAt: self.lastTFFFetchedAt,
+                recordsByContract: grouped
+            ),
+            to: cacheURL
+        )
+        return (disaggSucceeded, tffSucceeded)
     }
 
     private func fetchBatch(dataset: CFTCDatasetKind, contractCodes: [String]) async throws -> [CFTCCOTRecord] {
@@ -620,7 +682,45 @@ public actor CFTCCOTAdapter {
 
     private struct DiskCache: Codable {
         let fetchedAt: Date
+        let disaggFetchedAt: Date?
+        let tffFetchedAt: Date?
         let recordsByContract: [String: [CFTCCOTRecord]]
+
+        enum CodingKeys: String, CodingKey {
+            case fetchedAt
+            case disaggFetchedAt
+            case tffFetchedAt
+            case recordsByContract
+        }
+
+        init(
+            fetchedAt: Date,
+            disaggFetchedAt: Date?,
+            tffFetchedAt: Date?,
+            recordsByContract: [String: [CFTCCOTRecord]]
+        ) {
+            self.fetchedAt = fetchedAt
+            self.disaggFetchedAt = disaggFetchedAt
+            self.tffFetchedAt = tffFetchedAt
+            self.recordsByContract = recordsByContract
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            let legacyFetchedAt = try c.decode(Date.self, forKey: .fetchedAt)
+            self.fetchedAt = legacyFetchedAt
+            let hasDisaggKey = c.contains(.disaggFetchedAt)
+            let hasTFFKey = c.contains(.tffFetchedAt)
+            if hasDisaggKey || hasTFFKey {
+                self.disaggFetchedAt = try c.decodeIfPresent(Date.self, forKey: .disaggFetchedAt)
+                self.tffFetchedAt = try c.decodeIfPresent(Date.self, forKey: .tffFetchedAt)
+            } else {
+                // Backward-compatible decode of legacy cache files written before per-dataset timestamps
+                self.disaggFetchedAt = legacyFetchedAt
+                self.tffFetchedAt = legacyFetchedAt
+            }
+            self.recordsByContract = try c.decode([String: [CFTCCOTRecord]].self, forKey: .recordsByContract)
+        }
     }
 
     private static func loadDiskCache(from url: URL) -> DiskCache? {

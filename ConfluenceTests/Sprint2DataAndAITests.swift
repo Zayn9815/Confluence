@@ -1331,4 +1331,572 @@ final class Sprint2DataAndAITests: XCTestCase {
         XCTAssertEqual(byID["vendor/model-paid"]?.isFree, false)
         XCTAssertEqual(byID["vendor/model-dynamic"]?.isFree, false)
     }
+
+    // MARK: - 8. Sprint 2 Iteration 2 Regression Tests (HIGH-1, MED-1, MED-3 & Polishes)
+
+    @MainActor
+    func testOrderFlowStreamProcessorPermanentShutdownAndServiceDeallocCleanup() async throws {
+        // 1. Direct OrderFlowStreamProcessor permanent shutdown rejects subsequent start() & updateConfig()
+        let transport = Sprint2MockHTTPTransport { _ in
+            throw URLError(.notConnectedToInternet)
+        }
+        let adapter = CryptoOrderFlowAdapter(http: transport)
+        let initialConfig = OrderFlowFocusConfig(
+            isEnabled: true,
+            assetClass: .crypto,
+            direction: .neutral,
+            entryPrice: nil,
+            takeProfit1: nil,
+            isLowPowerMode: false
+        )
+        let directProcessor = OrderFlowStreamProcessor(
+            adapter: adapter,
+            initialConfig: initialConfig,
+            onPublish: { _, _, _ in },
+            onVenueState: { _, _, _ in }
+        )
+
+        await directProcessor.stopImmediately()
+        let isStoppedDirect = await directProcessor.isStoppedPermanentlyForTesting
+        XCTAssertTrue(isStoppedDirect)
+
+        // Late-arriving start() with a higher generation MUST be rejected permanently
+        let updatedConfig = OrderFlowFocusConfig(
+            isEnabled: true,
+            assetClass: .crypto,
+            direction: .long,
+            entryPrice: 60_000,
+            takeProfit1: 62_000,
+            isLowPowerMode: false
+        )
+        await directProcessor.start(symbol: "BTC/USDT", config: updatedConfig, generation: 99)
+        await directProcessor.updateConfig(updatedConfig, generation: 1, reevaluateNow: true)
+
+        let hasStreamAfterStop = await directProcessor.hasActiveStreamTaskForTesting
+        let cfgAfterStop = await directProcessor.currentConfigForTesting
+        XCTAssertFalse(hasStreamAfterStop, "stopImmediately() must reject any subsequent start() call")
+        XCTAssertEqual(cfgAfterStop, initialConfig, "stopImmediately() must reject any subsequent updateConfig() call")
+
+        // 2. LiveOrderFlowService focus + queued updateConfig + immediate dealloc tears down with zero zombie stream
+        let slowTransport = Sprint2MockHTTPTransport { _ in
+            try await Task.sleep(for: .milliseconds(40))
+            throw URLError(.notConnectedToInternet)
+        }
+        let slowAdapter = CryptoOrderFlowAdapter(http: slowTransport)
+        let serviceProcessor: OrderFlowStreamProcessor
+        weak var weakService: LiveOrderFlowService?
+        do {
+            let service = LiveOrderFlowService(adapter: slowAdapter)
+            weakService = service
+            serviceProcessor = try XCTUnwrap(service.processorForTesting)
+
+            service.setForegroundActive(true)
+            service.setEnabled(true)
+            // Enqueues [stop(1), stop(2), start(3)] followed by updateConfig(3) as commandQueueTail
+            service.focus(symbol: "BTC/USDT", assetClass: .crypto)
+            service.focus(
+                symbol: "BTC/USDT",
+                assetClass: .crypto,
+                direction: .long,
+                entryPrice: 60_000,
+                takeProfit1: 62_000
+            )
+        }
+        XCTAssertNil(weakService, "LiveOrderFlowService must deallocate cleanly with zero retain cycle")
+
+        for _ in 0..<100 {
+            if await serviceProcessor.isStoppedPermanentlyForTesting {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        let stoppedAfterDealloc = await serviceProcessor.isStoppedPermanentlyForTesting
+        let hasTaskAfterDealloc = await serviceProcessor.hasActiveStreamTaskForTesting
+        XCTAssertTrue(stoppedAfterDealloc, "LiveOrderFlowService.deinit must permanently stop OrderFlowStreamProcessor")
+        XCTAssertFalse(hasTaskAfterDealloc, "LiveOrderFlowService.deinit must leave zero active zombie streamTask")
+
+        // Even a late post-dealloc start() with high generation cannot resurrect the stream
+        await serviceProcessor.start(symbol: "BTC/USDT", config: updatedConfig, generation: 500)
+        let hasTaskAfterLateStart = await serviceProcessor.hasActiveStreamTaskForTesting
+        XCTAssertFalse(hasTaskAfterLateStart)
+    }
+
+    func testCFTCCOTPartialDataset503DoesNotNegativeCacheOrFreezeWarmCacheFor7Days() async throws {
+        // Helper fixtures for Disaggregated (Gold 088691) and TFF (BTC 133741, ETH 146021)
+        let disaggPayload: @Sendable (String) -> Data = { reportDate in
+            """
+            [
+              {
+                "cftc_contract_market_code": "088691",
+                "market_and_exchange_names": "GOLD - COMMODITY EXCHANGE INC.",
+                "report_date_as_yyyy_mm_dd": "\(reportDate)T00:00:00.000",
+                "open_interest_all": "520000",
+                "m_money_positions_long_all": "210000",
+                "m_money_positions_short_all": "40000",
+                "nonrept_positions_long_all": "50000",
+                "nonrept_positions_short_all": "30000"
+              }
+            ]
+            """.data(using: .utf8)!
+        }
+        let tffPayload: @Sendable (String) -> Data = { reportDate in
+            """
+            [
+              {
+                "cftc_contract_market_code": "133741",
+                "market_and_exchange_names": "BITCOIN - CHICAGO MERCANTILE EXCHANGE",
+                "report_date_as_yyyy_mm_dd": "\(reportDate)T00:00:00.000",
+                "open_interest_all": "32000",
+                "asset_mgr_positions_long": "14000",
+                "asset_mgr_positions_short": "3000",
+                "lev_money_positions_long": "6000",
+                "lev_money_positions_short": "12000",
+                "nonrept_positions_long_all": "2000",
+                "nonrept_positions_short_all": "1500"
+              },
+              {
+                "cftc_contract_market_code": "146021",
+                "market_and_exchange_names": "ETHER - CHICAGO MERCANTILE EXCHANGE",
+                "report_date_as_yyyy_mm_dd": "\(reportDate)T00:00:00.000",
+                "open_interest_all": "18000",
+                "asset_mgr_positions_long": "8000",
+                "asset_mgr_positions_short": "2000",
+                "lev_money_positions_long": "4000",
+                "lev_money_positions_short": "1500",
+                "nonrept_positions_long_all": "1000",
+                "nonrept_positions_short_all": "1500"
+              }
+            ]
+            """.data(using: .utf8)!
+        }
+
+        // Part A: Cold cache — Disagg 200 + TFF 503 MUST NOT negative-cache BTC ("133741"), and retry recovers cleanly
+        let coldDir = FileManager.default.temporaryDirectory.appendingPathComponent("confluence_s2_cot_cold_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: coldDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: coldDir) }
+
+        let friAfterRelease = Date(timeIntervalSince1970: makeUTCEpoch(year: 2026, month: 11, day: 20, hour: 20, minute: 35))
+        let coldClock = Sprint2MutableClock(friAfterRelease)
+        let tffFailLock = OSAllocatedUnfairLock<Bool>(initialState: true)
+
+        let coldTransport = Sprint2MockHTTPTransport { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("gpe5-46if") {
+                if tffFailLock.withLock({ $0 }) {
+                    throw NetworkAdapterError.httpStatus(503, "Socrata TFF transient 503")
+                }
+                return HTTPResponseData(data: tffPayload("2026-11-17"), statusCode: 200, headers: [:], serverDate: coldClock.now, latencyMs: 10)
+            }
+            return HTTPResponseData(data: disaggPayload("2026-11-17"), statusCode: 200, headers: [:], serverDate: coldClock.now, latencyMs: 10)
+        }
+        let coldAdapter = CFTCCOTAdapter(http: coldTransport, cacheDirectory: coldDir, nowProvider: { coldClock.now })
+
+        let btcDuring503 = try await coldAdapter.records(for: "133741")
+        XCTAssertTrue(btcDuring503.isEmpty)
+        let isNegCached = await coldAdapter.isNegativelyCachedForTesting("133741")
+        XCTAssertFalse(isNegCached, "Transient TFF 503 must NEVER insert valid BTC contract 133741 into unknownCodeExpiresAt")
+        let coldTimestamps = await coldAdapter.lastFetchedTimestampsForTesting
+        XCTAssertNotNil(coldTimestamps.disagg)
+        XCTAssertNil(coldTimestamps.tff)
+
+        // TFF recovers 1 minute later -> retry returns real BTC COT records!
+        tffFailLock.withLock { $0 = false }
+        coldClock.advance(by: 60)
+        let btcRecovered = try await coldAdapter.records(for: "133741")
+        XCTAssertEqual(btcRecovered.count, 1)
+        XCTAssertEqual(btcRecovered[0].contractCode, "133741")
+
+        // A genuinely unknown contract code IS negatively cached when TFF succeeds cleanly
+        let unknownRes = try await coldAdapter.records(for: "999999")
+        XCTAssertTrue(unknownRes.isEmpty)
+        let unknownNegCached = await coldAdapter.isNegativelyCachedForTesting("999999")
+        XCTAssertTrue(unknownNegCached)
+
+        // Part B: Warm cache past Friday 20:30 UTC — Disagg 200 + TFF 503 updates Gold while keeping TFF stale (even across disk reload!)
+        let warmDir = FileManager.default.temporaryDirectory.appendingPathComponent("confluence_s2_cot_warm_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: warmDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: warmDir) }
+
+        let thuWarm = Date(timeIntervalSince1970: makeUTCEpoch(year: 2026, month: 11, day: 19, hour: 18, minute: 0))
+        let satAfterRecovery = Date(timeIntervalSince1970: makeUTCEpoch(year: 2026, month: 11, day: 21, hour: 12, minute: 0))
+        let warmClock = Sprint2MutableClock(thuWarm)
+
+        struct WarmServerMode: Sendable {
+            var weekDate: String
+            var failTFF: Bool
+        }
+        let modeLock = OSAllocatedUnfairLock<WarmServerMode>(initialState: WarmServerMode(weekDate: "2026-11-10", failTFF: false))
+
+        let warmTransport = Sprint2MockHTTPTransport { req in
+            let url = req.url?.absoluteString ?? ""
+            let mode = modeLock.withLock { $0 }
+            if url.contains("gpe5-46if") {
+                if mode.failTFF {
+                    throw NetworkAdapterError.httpStatus(503, "TFF outage at Friday release")
+                }
+                return HTTPResponseData(data: tffPayload(mode.weekDate), statusCode: 200, headers: [:], serverDate: warmClock.now, latencyMs: 10)
+            }
+            return HTTPResponseData(data: disaggPayload(mode.weekDate), statusCode: 200, headers: [:], serverDate: warmClock.now, latencyMs: 10)
+        }
+        let warmAdapter = CFTCCOTAdapter(http: warmTransport, cacheDirectory: warmDir, nowProvider: { warmClock.now })
+
+        // Warm both datasets on Thursday with Week 1 (2026-11-10)
+        let thuBTC = try await warmAdapter.records(for: "133741")
+        XCTAssertEqual(thuBTC.count, 1)
+
+        // Friday 20:35 UTC: Week 2 (2026-11-17) publishes; Disagg succeeds (Gold updates) while TFF returns 503
+        warmClock.now = friAfterRelease
+        modeLock.withLock { $0 = WarmServerMode(weekDate: "2026-11-17", failTFF: true) }
+        let friGold = try await warmAdapter.records(for: "088691")
+        XCTAssertEqual(friGold.count, 2, "Gold must receive the new Week 2 record")
+        let warmTimestamps = await warmAdapter.lastFetchedTimestampsForTesting
+        XCTAssertEqual(warmTimestamps.disagg?.timeIntervalSince1970 ?? 0, friAfterRelease.timeIntervalSince1970, accuracy: 1.0)
+        XCTAssertEqual(warmTimestamps.tff?.timeIntervalSince1970 ?? 0, thuWarm.timeIntervalSince1970, accuracy: 1.0, "Failed TFF must keep Thursday timestamp and stay stale")
+
+        // Relaunch from persisted DiskCache on Saturday after TFF recovers
+        warmClock.now = satAfterRecovery
+        modeLock.withLock { $0 = WarmServerMode(weekDate: "2026-11-17", failTFF: false) }
+        let relaunchedAdapter = CFTCCOTAdapter(http: warmTransport, cacheDirectory: warmDir, nowProvider: { warmClock.now })
+
+        let callsBeforeSatGold = await warmTransport.requestCount()
+        let satGold = try await relaunchedAdapter.records(for: "088691")
+        XCTAssertEqual(satGold.count, 2)
+        let callsAfterSatGold = await warmTransport.requestCount()
+        XCTAssertEqual(callsAfterSatGold, callsBeforeSatGold, "Gold was already fetched after Friday 20:30 UTC and must serve from disk cache")
+
+        // BTC (TFF) must recognize its persisted Thursday timestamp < Friday 20:30 UTC and refresh all TFF contracts!
+        let satBTC = try await relaunchedAdapter.records(for: "133741")
+        XCTAssertEqual(satBTC.count, 2, "TFF must NOT freeze for 7 days after a Friday partial outage")
+        let callsAfterSatBTC = await warmTransport.requestCount()
+        XCTAssertGreaterThan(callsAfterSatBTC, callsAfterSatGold)
+
+        // ETH (also TFF) is now fresh and serves from cache with zero extra HTTP calls
+        let satETH = try await relaunchedAdapter.records(for: "146021")
+        XCTAssertEqual(satETH.count, 2)
+        let callsAfterSatETH = await warmTransport.requestCount()
+        XCTAssertEqual(callsAfterSatETH, callsAfterSatBTC)
+
+        // Part C: Backward-compatible decode of legacy DiskCache JSON lacking per-dataset timestamp keys
+        let legacyDir = FileManager.default.temporaryDirectory.appendingPathComponent("confluence_s2_cot_legacy_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: legacyDir) }
+
+        struct LegacyDiskCachePayload: Encodable {
+            let fetchedAt: Date
+            let recordsByContract: [String: [CFTCCOTRecord]]
+        }
+        let parsedLegacyBTC = try CFTCCOTAdapter.parseSocrataJSON(data: tffPayload("2026-11-17"), dataset: .tradersInFinancialFutures)
+            .filter { $0.contractCode == "133741" }
+        let legacyBlob = try JSONEncoder().encode(
+            LegacyDiskCachePayload(fetchedAt: friAfterRelease, recordsByContract: ["133741": parsedLegacyBTC])
+        )
+        try legacyBlob.write(to: legacyDir.appendingPathComponent("confluence_cftc_cot_cache.json"))
+
+        let neverCalledTransport = Sprint2MockHTTPTransport { _ in
+            throw NetworkAdapterError.httpStatus(500, "Legacy cache must serve cleanly without hitting network")
+        }
+        let legacyAdapter = CFTCCOTAdapter(http: neverCalledTransport, cacheDirectory: legacyDir, nowProvider: { satAfterRecovery })
+        let legacyBTC = try await legacyAdapter.records(for: "133741")
+        XCTAssertEqual(legacyBTC.count, 1)
+        let legacyCalls = await neverCalledTransport.requestCount()
+        XCTAssertEqual(legacyCalls, 0)
+        let legacyTimestamps = await legacyAdapter.lastFetchedTimestampsForTesting
+        XCTAssertEqual(legacyTimestamps.disagg?.timeIntervalSince1970 ?? 0, friAfterRelease.timeIntervalSince1970, accuracy: 1.0)
+        XCTAssertEqual(legacyTimestamps.tff?.timeIntervalSince1970 ?? 0, friAfterRelease.timeIntervalSince1970, accuracy: 1.0)
+    }
+
+    func testYahoo1DPostCloseRegularMarketTimeNormalizationFuturesRegularPeriodGuardAndNonFiniteCursors() async throws {
+        // 1. AAPL 1D bar stamped at 16:00:00 EDT (with regularPeriod) -> normalized to (09:30 EDT, 16:00 EDT), isClosed == true at 16:05 EDT
+        let openTue = makeNYEpoch(year: 2025, month: 10, day: 14, hour: 9, minute: 30)
+        let closeTue = makeNYEpoch(year: 2025, month: 10, day: 14, hour: 16, minute: 0)
+        let serverNowAfterClose = makeNYEpoch(year: 2025, month: 10, day: 14, hour: 16, minute: 5)
+
+        let aaplPostCloseExactJSON = """
+        {
+          "chart": {
+            "result": [
+              {
+                "meta": {
+                  "symbol": "AAPL",
+                  "instrumentType": "EQUITY",
+                  "exchangeTimezoneName": "America/New_York",
+                  "currentTradingPeriod": {
+                    "regular": { "start": \(Int64(openTue)), "end": \(Int64(closeTue)) }
+                  }
+                },
+                "timestamp": [\(Int64(closeTue))],
+                "indicators": {
+                  "quote": [
+                    { "open": [220.0], "high": [225.0], "low": [219.0], "close": [224.0], "volume": [50000000] }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+        """.data(using: .utf8)!
+
+        let aaplExact = try TradFiOHLCVRouter.parseYahooChartJSON(
+            data: aaplPostCloseExactJSON,
+            timeframe: .d1,
+            marketClass: .stocks,
+            serverNowEpochSeconds: serverNowAfterClose,
+            yahooSymbol: "AAPL"
+        )
+        XCTAssertEqual(aaplExact.count, 1)
+        XCTAssertEqual(aaplExact[0].openTimeEpochSeconds, openTue, accuracy: 1.0)
+        XCTAssertEqual(aaplExact[0].closeTimeEpochSeconds, closeTue, accuracy: 1.0)
+        XCTAssertTrue(aaplExact[0].isClosed, "16:00:00 ET regularMarketTime must close immediately at 16:05 ET (not +24h)")
+
+        // 2. AAPL 1D bar stamped at 16:00:01 EDT (without regularPeriod metadata) -> still normalizes to (09:30 EDT, 16:00 EDT), isClosed == true
+        let aaplPostClosePlus1JSON = """
+        {
+          "chart": {
+            "result": [
+              {
+                "meta": {
+                  "symbol": "AAPL",
+                  "instrumentType": "EQUITY",
+                  "exchangeTimezoneName": "America/New_York"
+                },
+                "timestamp": [\(Int64(closeTue) + 1)],
+                "indicators": {
+                  "quote": [
+                    { "open": [220.0], "high": [225.0], "low": [219.0], "close": [224.0], "volume": [50000000] }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+        """.data(using: .utf8)!
+
+        let aaplPlus1 = try TradFiOHLCVRouter.parseYahooChartJSON(
+            data: aaplPostClosePlus1JSON,
+            timeframe: .d1,
+            marketClass: .stocks,
+            serverNowEpochSeconds: serverNowAfterClose,
+            yahooSymbol: "AAPL"
+        )
+        XCTAssertEqual(aaplPlus1.count, 1)
+        XCTAssertEqual(aaplPlus1[0].openTimeEpochSeconds, openTue, accuracy: 1.0)
+        XCTAssertEqual(aaplPlus1[0].closeTimeEpochSeconds, closeTue, accuracy: 1.0)
+        XCTAssertTrue(aaplPlus1[0].isClosed, "16:00:01 ET regularMarketTime must normalize to exact RTH bounds")
+
+        // 3. Black Friday (Nov 28, 2025 EST) early-close 1D bar stamped at 13:00:00 EST -> (09:30 EST, 13:00 EST), isClosed == true at 13:05 EST
+        let openBF = makeNYEpoch(year: 2025, month: 11, day: 28, hour: 9, minute: 30)
+        let closeBF = makeNYEpoch(year: 2025, month: 11, day: 28, hour: 13, minute: 0)
+        let serverNowBF = makeNYEpoch(year: 2025, month: 11, day: 28, hour: 13, minute: 5)
+
+        let spyBFPostCloseJSON = """
+        {
+          "chart": {
+            "result": [
+              {
+                "meta": {
+                  "symbol": "SPY",
+                  "instrumentType": "ETF",
+                  "exchangeTimezoneName": "America/New_York"
+                },
+                "timestamp": [\(Int64(closeBF))],
+                "indicators": {
+                  "quote": [
+                    { "open": [590.0], "high": [594.0], "low": [589.5], "close": [593.5], "volume": [22000000] }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+        """.data(using: .utf8)!
+
+        let spyBF = try TradFiOHLCVRouter.parseYahooChartJSON(
+            data: spyBFPostCloseJSON,
+            timeframe: .d1,
+            marketClass: .indices,
+            serverNowEpochSeconds: serverNowBF,
+            yahooSymbol: "SPY",
+            isCashEquityETF: true
+        )
+        XCTAssertEqual(spyBF.count, 1)
+        XCTAssertEqual(spyBF[0].openTimeEpochSeconds, openBF, accuracy: 1.0)
+        XCTAssertEqual(spyBF[0].closeTimeEpochSeconds, closeBF, accuracy: 1.0)
+        XCTAssertTrue(spyBF[0].isClosed, "Black Friday 13:00:00 EST regularMarketTime must close immediately at 13:05 EST")
+
+        // 4. CME Futures (ES=F) WITH meta.currentTradingPeriod.regular populated MUST NOT be RTH-clamped on 1D or 1H
+        let es1530 = makeNYEpoch(year: 2025, month: 10, day: 14, hour: 15, minute: 30)
+        let esWithRegular1DJSON = """
+        {
+          "chart": {
+            "result": [
+              {
+                "meta": {
+                  "symbol": "ES=F",
+                  "instrumentType": "FUTURE",
+                  "exchangeTimezoneName": "America/New_York",
+                  "currentTradingPeriod": {
+                    "regular": { "start": \(Int64(openTue)), "end": \(Int64(closeTue)) }
+                  }
+                },
+                "timestamp": [\(Int64(openTue))],
+                "indicators": {
+                  "quote": [
+                    { "open": [5800.0], "high": [5830.0], "low": [5790.0], "close": [5820.0], "volume": [1200000] }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+        """.data(using: .utf8)!
+
+        let es1D = try TradFiOHLCVRouter.parseYahooChartJSON(
+            data: esWithRegular1DJSON,
+            timeframe: .d1,
+            marketClass: .indices,
+            serverNowEpochSeconds: serverNowAfterClose,
+            yahooSymbol: "ES=F"
+        )
+        XCTAssertEqual(es1D.count, 1)
+        XCTAssertEqual(es1D[0].closeTimeEpochSeconds, openTue + 86_400, accuracy: 1.0, "Futures 1D must NEVER be clamped to cash RTH regularPeriod")
+        XCTAssertFalse(es1D[0].isClosed)
+
+        let esWithRegular1HJSON = """
+        {
+          "chart": {
+            "result": [
+              {
+                "meta": {
+                  "symbol": "ES=F",
+                  "instrumentType": "FUTURE",
+                  "exchangeTimezoneName": "America/New_York",
+                  "currentTradingPeriod": {
+                    "regular": { "start": \(Int64(openTue)), "end": \(Int64(closeTue)) }
+                  }
+                },
+                "timestamp": [\(Int64(es1530))],
+                "indicators": {
+                  "quote": [
+                    { "open": [5810.0], "high": [5825.0], "low": [5805.0], "close": [5820.0], "volume": [150000] }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+        """.data(using: .utf8)!
+
+        let es1H = try TradFiOHLCVRouter.parseYahooChartJSON(
+            data: esWithRegular1HJSON,
+            timeframe: .h1,
+            marketClass: .indices,
+            serverNowEpochSeconds: serverNowAfterClose,
+            yahooSymbol: "ES=F"
+        )
+        XCTAssertEqual(es1H.count, 1)
+        XCTAssertEqual(es1H[0].closeTimeEpochSeconds, es1530 + 3_600, accuracy: 1.0, "Futures 1H must NEVER be clamped to cash RTH 16:00 ET")
+        XCTAssertFalse(es1H[0].isClosed)
+
+        // 5. Non-finite pagination cursors (.nan / .infinity) must never trap Int64 conversion in TradFi or Crypto routers
+        let spy = try XCTUnwrap(WatchlistDefaults.descriptor(for: "SPY"))
+        let btc = try XCTUnwrap(WatchlistDefaults.descriptor(for: "BTC/USDT"))
+        let validBinance = #"[[1760011200000,"60000","60500","59800","60400","120.5",1760014799999]]"#
+        let safeTransport = Sprint2MockHTTPTransport { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("binance.vision") {
+                return HTTPResponseData(data: Data(validBinance.utf8), statusCode: 200, headers: [:], serverDate: Date(timeIntervalSince1970: 1_760_020_000), latencyMs: 10)
+            }
+            return HTTPResponseData(data: aaplPostCloseExactJSON, statusCode: 200, headers: [:], serverDate: Date(timeIntervalSince1970: serverNowAfterClose), latencyMs: 10)
+        }
+        let tradFiRouter = TradFiOHLCVRouter(http: safeTransport)
+        let cryptoRouter = CryptoOHLCVRouter(http: safeTransport)
+        _ = try await tradFiRouter.fetchCandles(asset: spy, timeframe: .d1, preference: .yahooFinance, endTimeEpochSeconds: .nan)
+        _ = try await cryptoRouter.fetchCandles(asset: btc, timeframe: .h1, endTimeEpochSeconds: .infinity, primary: .binanceVision)
+    }
+
+    func testSprint2Iter2PolishesJSONExtractorRSSInequalitiesAndBybitZeroMutationOnStaleSeq() throws {
+        // 1. AIJudgeClient.extractJSONObjectString: partial prose fragment before real ReflexJudgment
+        let partialProsePrefix = """
+        Note: {"regime":"trending"} -> {"regime":"trending","direction":"long","setup_quality":3,"confidence":0.86,"risk_state":"safe","agree":true,"catalyst_bias":"bullish","invalidation_check":"Breaks below 59000."}
+        """
+        let extractedFromPartial = OpenAICompatibleJudgeClient.extractJSONObjectString(from: partialProsePrefix)
+        let decodedPartial = try JSONDecoder().decode(ReflexJudgment.self, from: Data(extractedFromPartial.utf8))
+        XCTAssertTrue(decodedPartial.isSchemaValid())
+        XCTAssertEqual(decodedPartial.setupQuality, 3)
+
+        // 2. AIJudgeClient.extractJSONObjectString: unmatched leading `{` in prose before real JSON
+        let unmatchedBraceProse = """
+        Setup {note
+        {"regime":"mean_reverting","direction":"short","setup_quality":2,"confidence":0.82,"risk_state":"safe","agree":true,"catalyst_bias":"bearish","invalidation_check":"Close above 61500."}
+        """
+        let extractedFromUnmatched = OpenAICompatibleJudgeClient.extractJSONObjectString(from: unmatchedBraceProse)
+        let decodedUnmatched = try JSONDecoder().decode(ReflexJudgment.self, from: Data(extractedFromUnmatched.utf8))
+        XCTAssertTrue(decodedUnmatched.isSchemaValid())
+        XCTAssertEqual(decodedUnmatched.direction, .short)
+        XCTAssertEqual(decodedUnmatched.setupQuality, 2)
+
+        // 3. SimpleRSSParser: preserves decoded mathematical inequalities (< / >) and excludes raw XHTML <script>/<style>
+        let refNow = makeUTCEpoch(year: 2026, month: 5, day: 6, hour: 12, minute: 0)
+        let rssInequalityXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+          <item>
+            <title>CPI &lt; 3.0% and &gt; 2.5% today</title>
+            <link>https://example.com/cpi</link>
+            <description><p>Core CPI &lt; 3.0% and &gt; 2.5%.</p><script>window.evil=1;</script><style>.ad{display:none}</style><p>Bonds rally.</p></description>
+            <pubDate>Tue, 5 May 2026 14:30:00 GMT</pubDate>
+          </item>
+        </channel></rss>
+        """.data(using: .utf8)!
+
+        let rssItems = SimpleRSSParser(sourceName: "MacroWire", nowEpochSeconds: refNow).parse(data: rssInequalityXML)
+        XCTAssertEqual(rssItems.count, 1)
+        XCTAssertEqual(rssItems[0].title, "CPI < 3.0% and > 2.5% today")
+        XCTAssertEqual(rssItems[0].summary, "Core CPI < 3.0% and > 2.5%. Bonds rally.")
+        XCTAssertEqual(
+            SimpleRSSParser.stripHTMLAndDecodeEntities("CPI < 3.0% and > 2.5% <b>today</b> <!-- comment -->"),
+            "CPI < 3.0% and > 2.5% today"
+        )
+
+        // 4. BybitOrderBookState: out-of-order seq <= lastSeq leaves lastUpdateId & book completely unmutated
+        var book = BybitOrderBookState()
+        _ = book.apply(
+            isSnapshot: true,
+            seq: 100,
+            updateId: 10,
+            bidChanges: [.upsert(price: 100.0, quantity: 5.0)],
+            askChanges: [.upsert(price: 101.0, quantity: 5.0)]
+        )
+        let rejectedOutOfOrder = book.apply(
+            isSnapshot: false,
+            seq: 99,
+            updateId: 12,
+            bidChanges: [.upsert(price: 100.5, quantity: 9.0)],
+            askChanges: []
+        )
+        XCTAssertFalse(rejectedOutOfOrder.didUpdate)
+        XCTAssertFalse(rejectedOutOfOrder.needsResync)
+        XCTAssertEqual(book.lastUpdateId, 10, "Rejected out-of-order seq frame must NOT mutate lastUpdateId")
+        XCTAssertEqual(book.lastSeq, 100)
+        XCTAssertNil(book.bids[100.5])
+
+        // Subsequent in-order updateId=11, seq=101 must apply cleanly without false rejection!
+        let nextValid = book.apply(
+            isSnapshot: false,
+            seq: 101,
+            updateId: 11,
+            bidChanges: [.upsert(price: 100.2, quantity: 4.0)],
+            askChanges: []
+        )
+        XCTAssertTrue(nextValid.didUpdate)
+        XCTAssertFalse(nextValid.needsResync)
+        XCTAssertEqual(book.lastUpdateId, 11)
+        XCTAssertEqual(book.lastSeq, 101)
+
+        // 5. WallBucketKey guards non-finite and non-positive prices without trapping
+        for badPrice in [Double.nan, Double.infinity, -Double.infinity, 0.0, -42.5] {
+            let key = WallPersistenceTracker.WallBucketKey(isBid: true, price: badPrice)
+            XCTAssertEqual(key.logBucket, Int64.min)
+        }
+    }
 }

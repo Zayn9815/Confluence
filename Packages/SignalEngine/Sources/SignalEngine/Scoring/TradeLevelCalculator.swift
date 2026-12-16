@@ -47,7 +47,9 @@ public enum TradeLevelCalculator {
         var pullbackZoneSLAnchor: Double? = nil
 
         if mode == .fixedPercent {
-            let spreadPad = min(safeATR * 0.12, close * 0.0005)
+            let safeFixedSL = fixedStopLossPercent.isFinite ? fixedStopLossPercent : 1.0
+            let slFrac = min(max(0.05, safeFixedSL), 95.0) / 100.0
+            let spreadPad = min(safeATR * 0.12, close * min(0.0005, slFrac * 0.45))
             entryLow = close - spreadPad
             entryHigh = close + spreadPad
         } else if entryMode == .pullbackToZone {
@@ -164,6 +166,10 @@ public enum TradeLevelCalculator {
 
             let riskDistance = abs(entryMid - stopLoss)
             guard riskDistance.isFinite, riskDistance > minStopEps else { return nil }
+            let geometryValid = direction == .long
+                ? (stopLoss > 0 && stopLoss < orderedLow && orderedHigh < tp1)
+                : (tp1 > 0 && tp1 < orderedLow && orderedHigh < stopLoss)
+            guard geometryValid else { return nil }
             let exactRR1 = tp1Frac / slFrac
             let exactRR2 = enableTP2Target ? (tp2Frac / slFrac) : exactRR1
             guard exactRR1.isFinite, exactRR2.isFinite else { return nil }
@@ -272,20 +278,21 @@ public enum TradeLevelCalculator {
         let blockingFloorDist = riskDistance * 0.50
 
         if direction == .long {
+            let minTP1Price = max(entryMid + blockingFloorDist, orderedHigh + minStopEps)
             let entryIntactHighs = ict.intactSwingHighs
-                .filter { $0.isHigh && $0.price.isFinite && $0.price >= entryMid + blockingFloorDist }
+                .filter { $0.isHigh && $0.price.isFinite && $0.price >= minTP1Price }
                 .map(\.price)
             let htfIntactHighs = (htfICT?.intactSwingHighs ?? [])
-                .filter { $0.isHigh && $0.price.isFinite && $0.price >= entryMid + blockingFloorDist }
+                .filter { $0.isHigh && $0.price.isFinite && $0.price >= minTP1Price }
                 .map(\.price)
             let allOpposingHighs = (entryIntactHighs + htfIntactHighs).sorted()
             let htfTP2Highs = htfIntactHighs.filter { $0 > entryMid + minTargetDist }.sorted()
 
             // Respect real unbroken opposing liquidity (entry + HTF): anchor honestly to any intact swing >= 0.50R ahead
-            // so the R:R gate filters obstructed entries rather than projecting straight through live resistance.
-            let blockingSwing = allOpposingHighs.first(where: { $0 >= entryMid + blockingFloorDist && $0 < entryMid + minTargetDist })
-            let tp1Candidate = allOpposingHighs.first(where: { $0 >= entryMid + minTargetDist && $0 <= entryMid + maxTP1Dist })
-            tp1 = blockingSwing ?? tp1Candidate ?? (entryMid + minTargetDist)
+            // and strictly above the entry zone top so the R:R gate filters obstructed entries without inverting geometry.
+            let blockingSwing = allOpposingHighs.first(where: { $0 >= minTP1Price && $0 < entryMid + minTargetDist })
+            let tp1Candidate = allOpposingHighs.first(where: { $0 >= max(entryMid + minTargetDist, minTP1Price) && $0 <= entryMid + maxTP1Dist })
+            tp1 = max(blockingSwing ?? tp1Candidate ?? (entryMid + minTargetDist), minTP1Price)
 
             if enableTP2Target {
                 let tp2Min = tp1 + riskDistance * 0.5
@@ -298,19 +305,22 @@ public enum TradeLevelCalculator {
                 tp2 = tp1
             }
         } else {
+            let shortFloor = entryMid * 0.05
+            guard shortFloor < orderedLow - minStopEps else { return nil }
+            let maxTP1Price = min(entryMid - blockingFloorDist, orderedLow - minStopEps)
+
             let entryIntactLows = ict.intactSwingLows
-                .filter { !$0.isHigh && $0.price.isFinite && $0.price <= entryMid - blockingFloorDist }
+                .filter { !$0.isHigh && $0.price.isFinite && $0.price <= maxTP1Price && $0.price >= shortFloor }
                 .map(\.price)
             let htfIntactLows = (htfICT?.intactSwingLows ?? [])
-                .filter { !$0.isHigh && $0.price.isFinite && $0.price <= entryMid - blockingFloorDist }
+                .filter { !$0.isHigh && $0.price.isFinite && $0.price <= maxTP1Price && $0.price >= shortFloor }
                 .map(\.price)
             let allOpposingLows = (entryIntactLows + htfIntactLows).sorted(by: >)
             let htfTP2Lows = htfIntactLows.filter { $0 < entryMid - minTargetDist }.sorted(by: >)
 
-            let blockingSwing = allOpposingLows.first(where: { $0 <= entryMid - blockingFloorDist && $0 > entryMid - minTargetDist })
-            let tp1Candidate = allOpposingLows.first(where: { $0 <= entryMid - minTargetDist && $0 >= entryMid - maxTP1Dist })
-            let shortFloor = entryMid * 0.05
-            tp1 = max(blockingSwing ?? tp1Candidate ?? (entryMid - minTargetDist), shortFloor)
+            let blockingSwing = allOpposingLows.first(where: { $0 <= maxTP1Price && $0 > entryMid - minTargetDist })
+            let tp1Candidate = allOpposingLows.first(where: { $0 <= min(entryMid - minTargetDist, maxTP1Price) && $0 >= entryMid - maxTP1Dist })
+            tp1 = min(max(blockingSwing ?? tp1Candidate ?? (entryMid - minTargetDist), shortFloor), orderedLow - minStopEps)
 
             if enableTP2Target {
                 let tp2Min = max(tp1 - riskDistance * 0.5, shortFloor)
@@ -323,6 +333,11 @@ public enum TradeLevelCalculator {
                 tp2 = tp1
             }
         }
+
+        let geometryValid = direction == .long
+            ? (stopLoss > 0 && stopLoss < orderedLow && orderedHigh < tp1)
+            : (tp1 > 0 && tp1 < orderedLow && orderedHigh < stopLoss)
+        guard geometryValid else { return nil }
 
         let reward1Dist = abs(tp1 - entryMid)
         let reward2Dist = abs(tp2 - entryMid)

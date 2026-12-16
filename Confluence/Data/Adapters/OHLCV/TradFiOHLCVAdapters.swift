@@ -103,9 +103,12 @@ public struct TradFiOHLCVRouter: Sendable {
         onLog: ProviderLogHook? = nil
     ) async throws -> OHLCVFetchResult {
         // Route assets with `biquoteSymbol == nil` (e.g. SPY, QQQ) directly to Yahoo Finance (zero fallback WARN spam)
+        let validEndSec: TimeInterval? = endTimeEpochSeconds.flatMap {
+            ($0.isFinite && $0 > 0 && $0 <= Double(Int64.max / 2)) ? $0 : nil
+        }
         let hasBiquoteSymbol = (asset.biquoteSymbol != nil)
         let order: [TradFiProviderPreference]
-        if !hasBiquoteSymbol || endTimeEpochSeconds != nil {
+        if !hasBiquoteSymbol || validEndSec != nil {
             order = [.yahooFinance]
         } else {
             switch preference {
@@ -172,7 +175,7 @@ public struct TradFiOHLCVRouter: Sendable {
                     let (res, _) = try await fetchYahooFinanceWithServerNow(
                         asset: asset,
                         timeframe: timeframe,
-                        endTimeEpochSeconds: endTimeEpochSeconds
+                        endTimeEpochSeconds: validEndSec
                     )
                     let fellBack = (firstFailedProvider != nil)
                     if let prior = firstFailedProvider {
@@ -220,8 +223,12 @@ public struct TradFiOHLCVRouter: Sendable {
             throw NetworkAdapterError.invalidURL("Missing Yahoo symbol for \(asset.symbol)")
         }
 
+        let validEndSec: TimeInterval? = endTimeEpochSeconds.flatMap {
+            ($0.isFinite && $0 > 0 && $0 <= Double(Int64.max / 2)) ? $0 : nil
+        }
+
         // Fast-fail 15m/30m historical pagination past Yahoo's 60-day intraday cap to avoid wasted calls
-        if let endSec = endTimeEpochSeconds,
+        if let endSec = validEndSec,
            (timeframe == .m15 || timeframe == .m30),
            endSec < (nowProvider().timeIntervalSince1970 - 59.0 * 86_400.0) {
             throw NetworkAdapterError.httpStatus(422, "Yahoo intraday history limited to 60 days")
@@ -254,9 +261,9 @@ public struct TradFiOHLCVRouter: Sendable {
 
         for host in hosts {
             let querySuffix: String
-            if let endSec = endTimeEpochSeconds {
+            if let endSec = validEndSec {
                 let p2 = Int64(endSec)
-                let p1 = max(0, Int64(endSec - windowSeconds))
+                let p1 = max(0, Int64(max(0.0, endSec - windowSeconds)))
                 querySuffix = "interval=\(yahooInterval)&period1=\(p1)&period2=\(p2)&includePrePost=false"
             } else {
                 querySuffix = "interval=\(yahooInterval)&range=\(yahooRange)&includePrePost=false"
@@ -328,7 +335,7 @@ public struct TradFiOHLCVRouter: Sendable {
             let (m15Res, m15ServerNow) = try await fetchYahooFinanceWithServerNow(
                 asset: asset,
                 timeframe: .m15,
-                endTimeEpochSeconds: endTimeEpochSeconds
+                endTimeEpochSeconds: validEndSec
             )
             let resampled = CandleHygieneEngine.resample15MTo30M(
                 m15Candles: m15Res.candles,
@@ -348,13 +355,23 @@ public struct TradFiOHLCVRouter: Sendable {
         throw lastErr
     }
 
-    internal static func usCashSessionCloseEpoch(forBarOpenEpoch openSec: TimeInterval) -> TimeInterval? {
+    internal static func usCashSessionBounds(forEpoch epochSec: TimeInterval) -> (open: TimeInterval, close: TimeInterval)? {
         let nyCal = MarketHolidayCalendar.newYorkCalendar
-        let openDate = Date(timeIntervalSince1970: openSec)
-        let comps = nyCal.dateComponents([.year, .month, .day], from: openDate)
+        let date = Date(timeIntervalSince1970: epochSec)
+        let comps = nyCal.dateComponents([.year, .month, .day], from: date)
         guard let y = comps.year, let m = comps.month, let d = comps.day else { return nil }
         let hol = MarketHolidayCalendar.nyseHoliday(year: y, month: m, day: d)
         let closeHour = (hol?.kind == .earlyClose1300ET) ? 13 : 16
+
+        var openComps = DateComponents()
+        openComps.year = y
+        openComps.month = m
+        openComps.day = d
+        openComps.hour = 9
+        openComps.minute = 30
+        openComps.second = 0
+        openComps.timeZone = nyCal.timeZone
+
         var closeComps = DateComponents()
         closeComps.year = y
         closeComps.month = m
@@ -363,7 +380,16 @@ public struct TradFiOHLCVRouter: Sendable {
         closeComps.minute = 0
         closeComps.second = 0
         closeComps.timeZone = nyCal.timeZone
-        return nyCal.date(from: closeComps)?.timeIntervalSince1970
+
+        guard let openDate = nyCal.date(from: openComps),
+              let closeDate = nyCal.date(from: closeComps),
+              closeDate > openDate
+        else { return nil }
+        return (openDate.timeIntervalSince1970, closeDate.timeIntervalSince1970)
+    }
+
+    internal static func usCashSessionCloseEpoch(forBarOpenEpoch openSec: TimeInterval) -> TimeInterval? {
+        usCashSessionBounds(forEpoch: openSec)?.close
     }
 
     public static func parseYahooChartJSON(
@@ -442,8 +468,10 @@ public struct TradFiOHLCVRouter: Sendable {
             || (resolvedSym.hasPrefix("^") && isNYTimezone)
             || (marketClass == .indices && meta?.exchangeTimezoneName == "America/New_York")
         )
+        // Gate cash-RTH regularPeriod clamping strictly on US cash sessions (never clamp Futures/FX/Crypto)
         let regularPeriod: (start: TimeInterval, end: TimeInterval)? = {
-            guard let reg = meta?.currentTradingPeriod?.regular,
+            guard isUSCashSession,
+                  let reg = meta?.currentTradingPeriod?.regular,
                   let start = reg.start, let end = reg.end,
                   start.isFinite, end.isFinite, end > start
             else { return nil }
@@ -495,38 +523,66 @@ public struct TradFiOHLCVRouter: Sendable {
         var out: [Candle] = []
         out.reserveCapacity(rawEntries.count)
         for item in rawEntries {
+            let openSec: TimeInterval
             let closeSec: TimeInterval
             if timeframe == .d1 {
-                if let reg = regularPeriod, item.openSec >= reg.start && item.openSec < reg.end {
-                    closeSec = reg.end
-                } else if isUSCashSession,
-                          let rthClose = Self.usCashSessionCloseEpoch(forBarOpenEpoch: item.openSec),
-                          rthClose > item.openSec {
-                    closeSec = rthClose
+                if isUSCashSession {
+                    // Normalize normal 09:30 ET, intraday live, AND post-close regularMarketTime (16:00:00/16:00:01 ET
+                    // or 13:00:00 ET early-close) timestamps to the trading day's exact (rthOpen, rthClose).
+                    if let reg = regularPeriod,
+                       item.openSec >= reg.start && item.openSec <= reg.end + 600 {
+                        openSec = reg.start
+                        closeSec = reg.end
+                    } else if let bounds = Self.usCashSessionBounds(forEpoch: item.openSec) {
+                        if item.openSec >= bounds.open && item.openSec <= bounds.close + 600 {
+                            openSec = bounds.open
+                            closeSec = bounds.close
+                        } else if bounds.close > item.openSec {
+                            openSec = item.openSec
+                            closeSec = bounds.close
+                        } else {
+                            openSec = item.openSec
+                            closeSec = item.openSec + step
+                        }
+                    } else {
+                        openSec = item.openSec
+                        closeSec = item.openSec + step
+                    }
                 } else {
+                    openSec = item.openSec
                     closeSec = item.openSec + step
                 }
             } else if timeframe == .h1 {
-                if let reg = regularPeriod, item.openSec >= reg.start && item.openSec < reg.end {
-                    closeSec = min(item.openSec + step, reg.end)
-                } else if isUSCashSession,
-                          let rthClose = Self.usCashSessionCloseEpoch(forBarOpenEpoch: item.openSec),
-                          item.openSec < rthClose && (item.openSec + step) > rthClose {
-                    closeSec = rthClose
+                openSec = item.openSec
+                if isUSCashSession {
+                    if let reg = regularPeriod, item.openSec >= reg.start && item.openSec < reg.end {
+                        closeSec = min(item.openSec + step, reg.end)
+                    } else if let rthClose = Self.usCashSessionCloseEpoch(forBarOpenEpoch: item.openSec),
+                              item.openSec < rthClose && (item.openSec + step) > rthClose {
+                        closeSec = rthClose
+                    } else {
+                        closeSec = item.openSec + step
+                    }
                 } else {
                     closeSec = item.openSec + step
                 }
             } else {
+                openSec = item.openSec
                 closeSec = item.openSec + step
             }
 
-            out.append(Candle(
-                openTimeEpochSeconds: item.openSec,
+            let candle = Candle(
+                openTimeEpochSeconds: openSec,
                 closeTimeEpochSeconds: closeSec,
                 open: item.o, high: item.h, low: item.l, close: item.c,
                 volume: item.vol,
                 isClosed: closeSec <= serverNowEpochSeconds
-            ))
+            )
+            if timeframe == .d1, let last = out.last, last.openTimeEpochSeconds == openSec {
+                out[out.count - 1] = candle
+            } else {
+                out.append(candle)
+            }
         }
         return out
     }

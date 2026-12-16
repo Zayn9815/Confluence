@@ -26,6 +26,16 @@ final class Sprint2SignalEngineCoreTests: XCTestCase {
         return MarketHolidayCalendar.londonCalendar.date(from: c)!.timeIntervalSince1970
     }
 
+    private func utcEpoch(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: Int = 0) -> TimeInterval {
+        var c = DateComponents()
+        c.year = year
+        c.month = month
+        c.day = day
+        c.hour = hour
+        c.minute = minute
+        return MarketHolidayCalendar.utcCalendar.date(from: c)!.timeIntervalSince1970
+    }
+
     private func makeBar(
         openTime: TimeInterval,
         step: TimeInterval = 3_600,
@@ -1079,5 +1089,367 @@ final class Sprint2SignalEngineCoreTests: XCTestCase {
             out.signal?.overlays.traps.contains(where: { $0.triggerKind == .postNewsWhipsawTrap }) == true,
             "Post-news whipsaw trap must remain causally active via 48h decoupled trap macro history even after 2h catalyst TTL expires"
         )
+    }
+
+    // MARK: - 18. Iteration 2: US Stock 4H Non-Repainting / EST Close / Early Close & CME Rollover Preservation
+
+    func testResample1HTo4HUSStockNonRepaintingESTCloseEarlyCloseAndCMERollover() {
+        // (a) US Stock :30-offset EDT bars (Mon 2026-06-15): MUST NOT emit premature [12:00, 16:00) bucket or repaint between 16:05 and 16:35 UTC
+        let edtBars: [Candle] = [
+            makeBar(openTime: utcEpoch(2026, 6, 15, 13, 30), step: 3_600, open: 200.0, high: 201.0, low: 199.5, close: 200.5, volume: 1_000),
+            makeBar(openTime: utcEpoch(2026, 6, 15, 14, 30), step: 3_600, open: 200.5, high: 202.0, low: 200.0, close: 201.0, volume: 1_100),
+            makeBar(openTime: utcEpoch(2026, 6, 15, 15, 30), step: 3_600, open: 201.0, high: 208.0, low: 200.8, close: 207.5, volume: 1_200),
+            makeBar(openTime: utcEpoch(2026, 6, 15, 16, 30), step: 3_600, open: 207.5, high: 209.0, low: 207.0, close: 208.5, volume: 1_300),
+            makeBar(openTime: utcEpoch(2026, 6, 15, 17, 30), step: 3_600, open: 208.5, high: 210.0, low: 208.0, close: 209.5, volume: 1_400),
+            makeBar(openTime: utcEpoch(2026, 6, 15, 18, 30), step: 3_600, open: 209.5, high: 210.5, low: 209.0, close: 210.0, volume: 1_500),
+            makeBar(openTime: utcEpoch(2026, 6, 15, 19, 30), step: 1_800, open: 210.0, high: 211.5, low: 209.8, close: 211.0, volume: 900)
+        ]
+
+        let at1605 = CandleHygieneEngine.resample1HTo4H(
+            hourlyCandles: edtBars,
+            serverNowEpochSeconds: utcEpoch(2026, 6, 15, 16, 5),
+            marketClass: .stocks
+        )
+        let at1635 = CandleHygieneEngine.resample1HTo4H(
+            hourlyCandles: edtBars,
+            serverNowEpochSeconds: utcEpoch(2026, 6, 15, 16, 35),
+            marketClass: .stocks
+        )
+        XCTAssertTrue(at1605.isEmpty, "Unclosed morning RTH half must NOT emit a premature bucket at 16:05 UTC")
+        XCTAssertTrue(at1635.isEmpty, "Unclosed morning RTH half must NOT emit or repaint at 16:35 UTC")
+
+        let at1735 = CandleHygieneEngine.resample1HTo4H(
+            hourlyCandles: edtBars,
+            serverNowEpochSeconds: utcEpoch(2026, 6, 15, 17, 35),
+            marketClass: .stocks
+        )
+        XCTAssertEqual(at1735.count, 1)
+        XCTAssertEqual(at1735[0].openTimeEpochSeconds, nyEpoch(2026, 6, 15, 9, 30))
+        XCTAssertEqual(at1735[0].closeTimeEpochSeconds, nyEpoch(2026, 6, 15, 13, 30))
+        XCTAssertEqual(at1735[0].high, 209.0, accuracy: 1e-9)
+        XCTAssertEqual(at1735[0].close, 208.5, accuracy: 1e-9)
+        XCTAssertEqual(at1735[0].volume ?? 0, 4_600.0, accuracy: 1e-6)
+
+        let at2005 = CandleHygieneEngine.resample1HTo4H(
+            hourlyCandles: edtBars,
+            serverNowEpochSeconds: utcEpoch(2026, 6, 15, 20, 5),
+            marketClass: .stocks
+        )
+        XCTAssertEqual(at2005.count, 2)
+        XCTAssertEqual(at2005[0], at1735[0], "Closed morning RTH 4H bar must be 100% immutable (zero repainting)")
+        XCTAssertEqual(at2005[1].openTimeEpochSeconds, nyEpoch(2026, 6, 15, 13, 30))
+        XCTAssertEqual(at2005[1].closeTimeEpochSeconds, nyEpoch(2026, 6, 15, 16, 0))
+        XCTAssertEqual(at2005[1].close, 211.0, accuracy: 1e-9)
+
+        // (b) US Stock Winter EST (Thu 2026-01-15): final 15:30-16:00 EST (20:30-21:00 UTC) 30m closing bar MUST be preserved
+        let estBars: [Candle] = [
+            makeBar(openTime: utcEpoch(2026, 1, 15, 14, 30), step: 3_600, open: 210.0, high: 211.0, low: 209.5, close: 210.5, volume: 1_000),
+            makeBar(openTime: utcEpoch(2026, 1, 15, 15, 30), step: 3_600, open: 210.5, high: 212.0, low: 210.0, close: 211.0, volume: 1_000),
+            makeBar(openTime: utcEpoch(2026, 1, 15, 16, 30), step: 3_600, open: 211.0, high: 212.5, low: 210.5, close: 212.0, volume: 1_000),
+            makeBar(openTime: utcEpoch(2026, 1, 15, 17, 30), step: 3_600, open: 212.0, high: 213.0, low: 211.5, close: 212.5, volume: 1_000),
+            makeBar(openTime: utcEpoch(2026, 1, 15, 18, 30), step: 3_600, open: 212.5, high: 213.5, low: 212.0, close: 213.0, volume: 1_000),
+            makeBar(openTime: utcEpoch(2026, 1, 15, 19, 30), step: 3_600, open: 213.0, high: 214.5, low: 212.8, close: 214.0, volume: 1_000),
+            makeBar(openTime: utcEpoch(2026, 1, 15, 20, 30), step: 1_800, open: 214.0, high: 215.5, low: 213.8, close: 215.0, volume: 800)
+        ]
+        let est4H = CandleHygieneEngine.resample1HTo4H(
+            hourlyCandles: estBars,
+            serverNowEpochSeconds: utcEpoch(2026, 1, 15, 21, 5),
+            marketClass: .stocks
+        )
+        XCTAssertEqual(est4H.count, 2, "Winter EST session must emit both morning and afternoon RTH halves")
+        XCTAssertEqual(est4H[1].openTimeEpochSeconds, nyEpoch(2026, 1, 15, 13, 30))
+        XCTAssertEqual(est4H[1].closeTimeEpochSeconds, nyEpoch(2026, 1, 15, 16, 0))
+        XCTAssertEqual(est4H[1].close, 215.0, accuracy: 1e-9, "Winter EST final 15:30-16:00 closing bar must be preserved")
+
+        // (c) NYSE Early Close (Black Friday 2026-11-27 09:30-13:00 EST) -> 4 bars closing cleanly at 13:00 EST
+        let earlyCloseBars: [Candle] = [
+            makeBar(openTime: nyEpoch(2026, 11, 27, 9, 30), step: 3_600, open: 218.0, high: 219.5, low: 217.5, close: 219.0, volume: 900),
+            makeBar(openTime: nyEpoch(2026, 11, 27, 10, 30), step: 3_600, open: 219.0, high: 220.5, low: 218.5, close: 220.0, volume: 900),
+            makeBar(openTime: nyEpoch(2026, 11, 27, 11, 30), step: 3_600, open: 220.0, high: 221.5, low: 219.5, close: 221.0, volume: 900),
+            makeBar(openTime: nyEpoch(2026, 11, 27, 12, 30), step: 1_800, open: 221.0, high: 222.5, low: 220.8, close: 222.0, volume: 600)
+        ]
+        let early4H = CandleHygieneEngine.resample1HTo4H(
+            hourlyCandles: earlyCloseBars,
+            serverNowEpochSeconds: nyEpoch(2026, 11, 27, 13, 5),
+            marketClass: .stocks
+        )
+        XCTAssertEqual(early4H.count, 1)
+        XCTAssertEqual(early4H[0].openTimeEpochSeconds, nyEpoch(2026, 11, 27, 9, 30))
+        XCTAssertEqual(early4H[0].closeTimeEpochSeconds, nyEpoch(2026, 11, 27, 13, 0))
+        XCTAssertEqual(early4H[0].close, 222.0, accuracy: 1e-9)
+
+        // (d) CME Globex/COMEX (ES=F .indices & GC=F .metals) Mon-Thu 3-bar [20:00, 24:00) UTC rollover buckets preserved
+        var cmeEDTBars: [Candle] = []
+        for day in 15...18 { // Mon-Thu 2026-06-15..18 EDT (daily rollover 17:00-18:00 EDT = 21:00-22:00 UTC)
+            for hour in 0..<24 where hour != 21 {
+                let openTs = utcEpoch(2026, 6, day, hour, 0)
+                cmeEDTBars.append(makeBar(openTime: openTs, step: 3_600, open: 5_500, high: 5_510, low: 5_495, close: 5_505, volume: 2_000))
+            }
+        }
+        let serverAfterThu = utcEpoch(2026, 6, 19, 1, 0)
+        let indices4H = CandleHygieneEngine.resample1HTo4H(hourlyCandles: cmeEDTBars, serverNowEpochSeconds: serverAfterThu, marketClass: .indices)
+        let metals4H = CandleHygieneEngine.resample1HTo4H(hourlyCandles: cmeEDTBars, serverNowEpochSeconds: serverAfterThu, marketClass: .metals)
+        XCTAssertEqual(indices4H.count, 24, "All 24 Mon-Thu CME ES=F 4H buckets (including all 4 daily rollover buckets) must be preserved")
+        XCTAssertEqual(metals4H.count, 24, "All 24 Mon-Thu COMEX GC=F 4H buckets (including all 4 daily rollover buckets) must be preserved")
+
+        // Verify Winter EST rollover (22:00-23:00 UTC closed) is also preserved, while incomplete 2-bar rollover & 3-bar normal buckets are rejected
+        var estCME: [Candle] = []
+        for hour in 0..<24 where hour != 22 {
+            estCME.append(makeBar(openTime: utcEpoch(2026, 1, 15, hour, 0), step: 3_600, open: 2_700, high: 2_708, low: 2_695, close: 2_704, volume: 1_500))
+        }
+        let estMetals4H = CandleHygieneEngine.resample1HTo4H(
+            hourlyCandles: estCME,
+            serverNowEpochSeconds: utcEpoch(2026, 1, 16, 1, 0),
+            marketClass: .metals
+        )
+        XCTAssertEqual(estMetals4H.count, 6, "Winter EST COMEX 23-bar day must preserve all 6 4H buckets including [20:00, 24:00) UTC rollover")
+
+        let incompleteRollover = [
+            makeBar(openTime: utcEpoch(2026, 6, 15, 20, 0), step: 3_600, open: 5_500, high: 5_510, low: 5_495, close: 5_505),
+            makeBar(openTime: utcEpoch(2026, 6, 15, 22, 0), step: 3_600, open: 5_505, high: 5_515, low: 5_500, close: 5_510)
+        ]
+        let incompleteNormal3 = [
+            makeBar(openTime: utcEpoch(2026, 6, 15, 12, 0), step: 3_600, open: 5_500, high: 5_510, low: 5_495, close: 5_505),
+            makeBar(openTime: utcEpoch(2026, 6, 15, 13, 0), step: 3_600, open: 5_505, high: 5_515, low: 5_500, close: 5_510),
+            makeBar(openTime: utcEpoch(2026, 6, 15, 14, 0), step: 3_600, open: 5_510, high: 5_520, low: 5_505, close: 5_515)
+        ]
+        let rejectedIncomplete = CandleHygieneEngine.resample1HTo4H(
+            hourlyCandles: incompleteRollover + incompleteNormal3,
+            serverNowEpochSeconds: utcEpoch(2026, 6, 16, 1, 0),
+            marketClass: .indices
+        )
+        XCTAssertTrue(rejectedIncomplete.isEmpty, "Incomplete 2-bar rollover and 3-bar normal CME buckets must still be rejected")
+    }
+
+    // MARK: - 19. Iteration 2: TradeLevelCalculator Blocking Swing & Minimum Fixed % Geometry Invariants
+
+    func testTradeLevelCalculatorBlockingSwingAndMinFixedPercentGeometryInvariants() throws {
+        let base: TimeInterval = 1_760_000_000
+        let bar = makeBar(openTime: base, open: 99.8, high: 100.2, low: 99.5, close: 100.0)
+
+        // (a) LONG .structureATR + unmitigated bullish FVG [99.0, 100.15] + intact swing high at 100.12 (inside entry zone!)
+        let longFVGWithInnerSwing = ICTAnalysis(
+            swings: [SwingPivot(index: 1, confirmedAtIndex: 3, price: 100.12, isHigh: true)],
+            structureBreaks: [],
+            fvgs: [FairValueGap(direction: .long, top: 100.15, bottom: 99.0, formedAtIndex: 0, mitigatedAtIndex: nil)],
+            orderBlocks: [],
+            liquiditySweeps: [],
+            currentStructureBias: .long,
+            equilibriumPrice: nil, dealingRangeHigh: nil, dealingRangeLow: nil, dealingZone: nil,
+            contributions: [],
+            intactSwingHighs: [SwingPivot(index: 1, confirmedAtIndex: 3, price: 100.12, isHigh: true)],
+            intactSwingLows: []
+        )
+        let longLv = try XCTUnwrap(TradeLevelCalculator.calculate(
+            direction: .long, candles: [bar], ict: longFVGWithInnerSwing, htfICT: nil,
+            atr: 1.0, minimumRiskReward: 2.0, timeframe: .h1, marketClass: .stocks
+        ))
+        XCTAssertLessThan(longLv.stopLoss, longLv.entryLow, "Long SL must remain strictly below entryLow")
+        XCTAssertLessThan(longLv.entryHigh, longLv.tp1, "Long TP1 must remain strictly above entryHigh even with 0.50R swing inside FVG entry zone")
+        XCTAssertLessThanOrEqual(longLv.tp1, longLv.tp2)
+
+        // Control: intact swing strictly OUTSIDE entry zone (100.25 > 100.15) STILL anchors TP1 as blocking resistance
+        let longFVGWithOuterSwing = ICTAnalysis(
+            swings: [SwingPivot(index: 1, confirmedAtIndex: 3, price: 100.25, isHigh: true)],
+            structureBreaks: [],
+            fvgs: [FairValueGap(direction: .long, top: 100.15, bottom: 99.0, formedAtIndex: 0, mitigatedAtIndex: nil)],
+            orderBlocks: [],
+            liquiditySweeps: [],
+            currentStructureBias: .long,
+            equilibriumPrice: nil, dealingRangeHigh: nil, dealingRangeLow: nil, dealingZone: nil,
+            contributions: [],
+            intactSwingHighs: [SwingPivot(index: 1, confirmedAtIndex: 3, price: 100.25, isHigh: true)],
+            intactSwingLows: []
+        )
+        let longBlockedLv = try XCTUnwrap(TradeLevelCalculator.calculate(
+            direction: .long, candles: [bar], ict: longFVGWithOuterSwing, htfICT: nil,
+            atr: 1.0, minimumRiskReward: 2.0, timeframe: .h1, marketClass: .stocks
+        ))
+        XCTAssertEqual(longBlockedLv.tp1, 100.25, accuracy: 1e-9)
+        XCTAssertLessThan(longBlockedLv.entryHigh, longBlockedLv.tp1)
+
+        // (b) SHORT .structureATR + bearish FVG [99.85, 101.0] + intact swing low at 99.88 (inside entry zone!)
+        let shortFVGWithInnerSwing = ICTAnalysis(
+            swings: [SwingPivot(index: 1, confirmedAtIndex: 3, price: 99.88, isHigh: false)],
+            structureBreaks: [],
+            fvgs: [FairValueGap(direction: .short, top: 101.0, bottom: 99.85, formedAtIndex: 0, mitigatedAtIndex: nil)],
+            orderBlocks: [],
+            liquiditySweeps: [],
+            currentStructureBias: .short,
+            equilibriumPrice: nil, dealingRangeHigh: nil, dealingRangeLow: nil, dealingZone: nil,
+            contributions: [],
+            intactSwingHighs: [],
+            intactSwingLows: [SwingPivot(index: 1, confirmedAtIndex: 3, price: 99.88, isHigh: false)]
+        )
+        let shortLv = try XCTUnwrap(TradeLevelCalculator.calculate(
+            direction: .short, candles: [bar], ict: shortFVGWithInnerSwing, htfICT: nil,
+            atr: 1.0, minimumRiskReward: 2.0, timeframe: .h1, marketClass: .stocks
+        ))
+        XCTAssertLessThan(shortLv.tp1, shortLv.entryLow, "Short TP1 must remain strictly below entryLow even with 0.50R swing inside FVG entry zone")
+        XCTAssertLessThan(shortLv.entryHigh, shortLv.stopLoss, "Short SL must remain strictly above entryHigh")
+        XCTAssertLessThanOrEqual(shortLv.tp2, shortLv.tp1)
+
+        // (c) .fixedPercent at minimum fixedStopLossPercent = 0.05 (Long & Short): SL strictly outside entry zone!
+        let emptyICT = ICTAnalysis(
+            swings: [], structureBreaks: [], fvgs: [], orderBlocks: [], liquiditySweeps: [],
+            currentStructureBias: .neutral, equilibriumPrice: nil, dealingRangeHigh: nil,
+            dealingRangeLow: nil, dealingZone: nil, contributions: []
+        )
+        let fixedLong = try XCTUnwrap(TradeLevelCalculator.calculate(
+            direction: .long, candles: [bar], ict: emptyICT, htfICT: nil,
+            atr: 1.0, minimumRiskReward: 2.0, mode: .fixedPercent,
+            fixedStopLossPercent: 0.05, fixedTP1Percent: 0.10, fixedTP2Percent: 0.20
+        ))
+        XCTAssertLessThan(fixedLong.stopLoss, fixedLong.entryLow, "0.05% Fixed Long SL must remain strictly below entryLow")
+        XCTAssertLessThan(fixedLong.entryHigh, fixedLong.tp1, "0.05% Fixed Long TP1 must remain strictly above entryHigh")
+
+        let fixedShort = try XCTUnwrap(TradeLevelCalculator.calculate(
+            direction: .short, candles: [bar], ict: emptyICT, htfICT: nil,
+            atr: 1.0, minimumRiskReward: 2.0, mode: .fixedPercent,
+            fixedStopLossPercent: 0.05, fixedTP1Percent: 0.10, fixedTP2Percent: 0.20
+        ))
+        XCTAssertLessThan(fixedShort.tp1, fixedShort.entryLow, "0.05% Fixed Short TP1 must remain strictly below entryLow")
+        XCTAssertLessThan(fixedShort.entryHigh, fixedShort.stopLoss, "0.05% Fixed Short SL must remain strictly above entryHigh")
+    }
+
+    // MARK: - 20. Iteration 2: CorrelationAnalyzer 1D US Stock vs Crypto Same-Day Close Alignment
+
+    func testCorrelationAnalyzer1DUSStockVsCryptoSameDayCloseAlignment() throws {
+        var aaplDaily: [Candle] = []
+        var btcDaily: [Candle] = []
+        var pStock = 200.0
+        var pBTC = 60_000.0
+        let utcCal = MarketHolidayCalendar.utcCalendar
+
+        var dayDate = Date(timeIntervalSince1970: utcEpoch(2026, 6, 1, 0, 0)) // Mon 2026-06-01
+        var tradingDayCount = 0
+        for calendarStep in 0..<95 {
+            let comps = utcCal.dateComponents([.year, .month, .day, .weekday], from: dayDate)
+            let weekday = comps.weekday ?? 2
+            let dayStart = dayDate.timeIntervalSince1970
+            // Deterministic varied returns so 1-day phase shift gives ~0 correlation while same-day gives +1.0
+            let ret = sin(Double(calendarStep) * 1.37) * 0.018 + cos(Double(calendarStep) * 2.41) * 0.009
+            if calendarStep > 0 {
+                pBTC *= exp(ret)
+            }
+            btcDaily.append(Candle(
+                openTimeEpochSeconds: dayStart,
+                closeTimeEpochSeconds: dayStart + 86_400.0,
+                open: pBTC * 0.995, high: pBTC * 1.005, low: pBTC * 0.992, close: pBTC,
+                volume: 10_000, isClosed: true
+            ))
+            if weekday >= 2 && weekday <= 6 && tradingDayCount < 60 {
+                // Match AAPL close return to the exact same trading day's BTC close!
+                pStock = 200.0 * (pBTC / 60_000.0)
+                aaplDaily.append(Candle(
+                    openTimeEpochSeconds: dayStart + 13.5 * 3_600.0, // 09:30 EDT = 13:30 UTC
+                    closeTimeEpochSeconds: dayStart + 20.0 * 3_600.0, // 16:00 EDT = 20:00 UTC
+                    open: pStock * 0.996, high: pStock * 1.004, low: pStock * 0.994, close: pStock,
+                    volume: 50_000, isClosed: true
+                ))
+                tradingDayCount += 1
+            }
+            dayDate = utcCal.date(byAdding: .day, value: 1, to: dayDate)!
+        }
+
+        let rho = try XCTUnwrap(CorrelationAnalyzer.rollingPearsonCorrelation(seriesA: aaplDaily, seriesB: btcDaily))
+        XCTAssertGreaterThanOrEqual(rho, 0.999, "1D US stock (20:00 UTC close) vs 1D Crypto (24:00 UTC close) must align same-day and recover rho >= 0.999")
+    }
+
+    // MARK: - 21. Iteration 2: Friday Post-News Whipsaw Trap Survives Weekend to Monday (58h > 48h, 9 <= 16 Bars)
+
+    func testFridayPostNewsWhipsawTrapSurvivesWeekendToMondayInSignalEngine() throws {
+        let eurusd = try XCTUnwrap(WatchlistDefaults.descriptor(for: "EUR/USD"))
+        let friCPIOpen = utcEpoch(2026, 6, 12, 14, 0) // Fri 2026-06-12 14:00 UTC (10:00 EDT)
+
+        // 36 quiet 1H bars leading into Friday 14:00 UTC (gentle downward drift so htfBias aligns .short)
+        var bars: [Candle] = []
+        for idx in 0..<36 {
+            let openTs = friCPIOpen - Double(36 - idx) * 3_600.0
+            let basePrice = 1.1036 - Double(idx) * 0.0001
+            bars.append(makeBar(
+                openTime: openTs, step: 3_600,
+                open: basePrice, high: basePrice + 0.0010, low: basePrice - 0.0010, close: basePrice - 0.0001,
+                volume: nil
+            ))
+        }
+
+        // Bar 36 [Fri 14:00, 15:00 UTC]: USD CPI release at 14:05 UTC triggers sharp upper-wick bull trap whipsaw
+        let cpiRelease = friCPIOpen + 300.0
+        bars.append(makeBar(
+            openTime: friCPIOpen, step: 3_600,
+            open: 1.1000, high: 1.1055, low: 1.0994, close: 1.0996,
+            volume: nil
+        ))
+
+        // 6 Friday post-release bars: Fri 15:00-21:00 UTC (staying cleanly below trap level ~1.1015)
+        for h in 1...6 {
+            let openTs = friCPIOpen + Double(h) * 3_600.0
+            let p = 1.0996 - Double(h) * 0.00005
+            bars.append(makeBar(
+                openTime: openTs, step: 3_600,
+                open: p, high: p + 0.0006, low: p - 0.0008, close: p - 0.0001,
+                volume: nil
+            ))
+        }
+
+        let fridayPrefix = bars // Ends at Fri 21:00 UTC (6 bars after trigger)
+
+        // FX Weekend closure: Fri 21:00 UTC -> Sun 21:00 UTC (48h gap), then 3 Sunday evening bars ending Mon 00:00 UTC
+        let sunOpen = utcEpoch(2026, 6, 14, 21, 0)
+        for h in 0..<3 {
+            let openTs = sunOpen + Double(h) * 3_600.0
+            let p = 1.0992 - Double(h) * 0.00005
+            bars.append(makeBar(
+                openTime: openTs, step: 3_600,
+                open: p, high: p + 0.0006, low: p - 0.0008, close: p - 0.0001,
+                volume: nil
+            ))
+        }
+
+        let cpiEvent = EconomicEvent(
+            semanticKey: "US|cpi|fri_weekend_trap",
+            source: .biquote,
+            countryCode: "US",
+            currency: "USD",
+            name: "US CPI y/y",
+            canonicalIndicator: .cpi,
+            importance: .high,
+            timeMode: .exact,
+            scheduledEpochSeconds: cpiRelease,
+            actual: 3.6,
+            forecast: 3.1,
+            previous: 3.0
+        )
+
+        let friOut = SignalEngine.analyze(
+            asset: eurusd,
+            rawEntryCandles: Array(fridayPrefix.prefix(40)), // Fri 18:00 UTC (open FX session)
+            rawHTFCandles: [],
+            timeframe: .h1,
+            calendarEvents: [cpiEvent],
+            config: EngineConfig(enabledStrategies: StrategyID.allSet),
+            dataProvider: "Test",
+            serverNowEpochSeconds: utcEpoch(2026, 6, 12, 18, 0),
+            isLiveEvaluation: false
+        )
+        let monNow = utcEpoch(2026, 6, 15, 0, 0) // 58h > 48h wall-clock after Fri 14:00, only 9 <= 16 closed bars!
+        let monOut = SignalEngine.analyze(
+            asset: eurusd,
+            rawEntryCandles: bars,
+            rawHTFCandles: [],
+            timeframe: .h1,
+            calendarEvents: [cpiEvent],
+            config: EngineConfig(enabledStrategies: StrategyID.allSet),
+            dataProvider: "Test",
+            serverNowEpochSeconds: monNow,
+            isLiveEvaluation: false
+        )
+
+        let friTrap = try XCTUnwrap(friOut.activeTraps.first(where: { $0.triggerKind == .postNewsWhipsawTrap }))
+        let monTrap = try XCTUnwrap(monOut.activeTraps.first(where: { $0.triggerKind == .postNewsWhipsawTrap }),
+                                    "Friday post-news whipsaw trap (9 <= 16 bars, 58h > 48h wall-clock) must survive FX weekend to Monday 00:00 UTC")
+        XCTAssertEqual(monTrap.id, friTrap.id)
+        XCTAssertEqual(monTrap.level, friTrap.level, accuracy: 1e-9)
     }
 }
