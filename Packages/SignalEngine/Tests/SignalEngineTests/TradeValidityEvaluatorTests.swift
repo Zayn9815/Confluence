@@ -124,42 +124,66 @@ final class TradeValidityEvaluatorTests: XCTestCase {
     // MARK: - Timeframe Windows & Bar Close Anchoring
 
     func testTimeframeValidityWindowsAndBarCloseAnchoring() {
-        XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .m15), 2_700)
-        XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .m30), 5_400)
-        XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .h1), 10_800)
-        XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .h4), 28_800)
-        XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .d1), 86_400)
+        XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .m15), 14_400)
+        XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .m30), 21_600)
+        XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .h1), 43_200)
+        XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .h4), 86_400)
+        XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .d1), 259_200)
 
-        let barClose: TimeInterval = 1_759_993_200 // 2025-10-09 07:00:00 UTC = 08:00:00 BST (.london)
-        // Scan ran 30m after bar close; 15m window (45m) MUST anchor to barClose, NOT generatedAt
+        XCTAssertEqual(TradeValidityEvaluator.freshActionWindowSeconds(for: .m15), 2_700)
+        XCTAssertEqual(TradeValidityEvaluator.freshActionWindowSeconds(for: .m30), 5_400)
+        XCTAssertEqual(TradeValidityEvaluator.freshActionWindowSeconds(for: .h1), 10_800)
+        XCTAssertEqual(TradeValidityEvaluator.freshActionWindowSeconds(for: .h4), 28_800)
+        XCTAssertEqual(TradeValidityEvaluator.freshActionWindowSeconds(for: .d1), 86_400)
+
+        // 2025-10-09 11:00:00 UTC = 07:00:00 EDT (.newYork); +45m = 07:45 EDT (.newYork); +3h59m = 10:59 EDT (.londonClose)
+        let barClose: TimeInterval = 1_760_007_600
+        // Scan ran 30m after bar close; 15m 4h window MUST anchor to barClose, NOT generatedAt
         let signal = makeSignal(
             timeframe: .m15,
+            killzone: .newYork,
             barCloseEpochSeconds: barClose,
             generatedAtEpochSeconds: barClose + 1_800
         )
 
-        // At barClose + 44m -> still active (60s left, late timer caution)
-        let beforeExpiry = TradeValidityEvaluator.evaluate(
-            signal: signal,
-            context: TradeValidityContext(
-                nowEpochSeconds: barClose + 2_640,
-                liveQuotePrice: 100.0,
-                liveQuoteEpochSeconds: barClose + 2_635
-            )
-        )
-        XCTAssertEqual(beforeExpiry.signalAnchorEpochSeconds, barClose)
-        XCTAssertEqual(beforeExpiry.expiresAtEpochSeconds, barClose + 2_700)
-        XCTAssertEqual(beforeExpiry.remainingSeconds, 60, accuracy: 0.001)
-        XCTAssertEqual(beforeExpiry.status, .cautionRisk)
-        XCTAssertEqual(beforeExpiry.primaryReasonCode, .lateValidityTimer)
-
-        // At barClose + 45m (even though generatedAt was only 15m ago) -> EXPIRED!
-        let atExpiry = TradeValidityEvaluator.evaluate(
+        // At barClose + 45m (freshActionWindowSeconds) -> aging .cautionRisk (.lateValidityTimer), NOT prematurely expired
+        let aging = TradeValidityEvaluator.evaluate(
             signal: signal,
             context: TradeValidityContext(
                 nowEpochSeconds: barClose + 2_700,
                 liveQuotePrice: 100.0,
                 liveQuoteEpochSeconds: barClose + 2_695
+            )
+        )
+        XCTAssertEqual(aging.signalAnchorEpochSeconds, barClose)
+        XCTAssertEqual(aging.expiresAtEpochSeconds, barClose + 14_400)
+        XCTAssertEqual(aging.remainingSeconds, 11_700, accuracy: 0.001)
+        XCTAssertEqual(aging.status, .cautionRisk)
+        XCTAssertEqual(aging.primaryReasonCode, .lateValidityTimer)
+        XCTAssertFalse(aging.isExpired)
+
+        // At barClose + 3h 59m (14_340s) -> still active (60s left, late timer caution)
+        let beforeExpiry = TradeValidityEvaluator.evaluate(
+            signal: signal,
+            context: TradeValidityContext(
+                nowEpochSeconds: barClose + 14_340,
+                liveQuotePrice: 100.0,
+                liveQuoteEpochSeconds: barClose + 14_335
+            )
+        )
+        XCTAssertEqual(beforeExpiry.signalAnchorEpochSeconds, barClose)
+        XCTAssertEqual(beforeExpiry.expiresAtEpochSeconds, barClose + 14_400)
+        XCTAssertEqual(beforeExpiry.remainingSeconds, 60, accuracy: 0.001)
+        XCTAssertEqual(beforeExpiry.status, .cautionRisk)
+        XCTAssertEqual(beforeExpiry.primaryReasonCode, .lateValidityTimer)
+
+        // At barClose + 4h (14_400s, even though generatedAt was 30m later) -> EXPIRED!
+        let atExpiry = TradeValidityEvaluator.evaluate(
+            signal: signal,
+            context: TradeValidityContext(
+                nowEpochSeconds: barClose + 14_400,
+                liveQuotePrice: 100.0,
+                liveQuoteEpochSeconds: barClose + 14_395
             )
         )
         XCTAssertEqual(atExpiry.status, .invalidDoNotTrade)

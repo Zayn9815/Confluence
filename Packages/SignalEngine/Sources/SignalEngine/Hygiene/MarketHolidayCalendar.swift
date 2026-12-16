@@ -262,26 +262,51 @@ public enum MarketHolidayCalendar {
             if weekday == 7 {
                 return .closed("Weekend")
             }
-            if weekday == 1 && hour < 18 {
-                return .closed("Weekend")
+            if weekday == 1 {
+                if hour < 18 {
+                    return .closed("Weekend")
+                }
+                // No Sunday evening Globex/COMEX reopen on Christmas Eve or New Year's Eve
+                if month == 12 && day == 24 {
+                    return .closed("Holiday · Christmas Eve")
+                }
+                if month == 12 && day == 31 {
+                    return .closed("Holiday · New Year's Eve")
+                }
             }
             if weekday == 6 && hour >= 17 {
                 return .closed("Weekend")
             }
             // Major global holiday full closes: Christmas (incl. observed), New Year's Day, Good Friday
-            if (month == 12 && day == 25) {
+            if month == 12 && day == 25 {
                 return .closed("Holiday · Christmas Day")
             }
-            if (month == 1 && day == 1) {
+            if month == 1 && day == 1 {
                 return .closed("Holiday · New Year's Day")
             }
             if let hol = nyseHol {
-                if hol.kind == .fullClose && (
-                    hol.name == "Good Friday" ||
-                    hol.name.hasPrefix("Christmas") ||
-                    hol.name.hasPrefix("New Year")
-                ) {
-                    return .closed("Holiday · \(hol.name)")
+                if hol.kind == .fullClose {
+                    if hol.name == "Good Friday" ||
+                        hol.name.hasPrefix("Christmas") ||
+                        hol.name.hasPrefix("New Year") {
+                        return .closed("Holiday · \(hol.name)")
+                    }
+                    // Remaining 7 US federal holidays (MLK, Presidents, Memorial, Juneteenth,
+                    // Independence Day, Labor Day, Thanksgiving):
+                    // CME Equity Index halts at 13:00 ET; COMEX Metals halts at 14:30 ET (13:00 ET on Thanksgiving),
+                    // reopening at 18:00 ET on Mon–Thu (Friday observed holidays remain closed into the weekend).
+                    let earlyCloseMins: Int
+                    let closeLabel: String
+                    if effectiveClass == .metals && hol.name != "Thanksgiving Day" {
+                        earlyCloseMins = 14 * 60 + 30
+                        closeLabel = "14:30 ET"
+                    } else {
+                        earlyCloseMins = 13 * 60
+                        closeLabel = "13:00 ET"
+                    }
+                    if minutesOfDay >= earlyCloseMins && minutesOfDay < (18 * 60) {
+                        return .closed("Early Close · \(hol.name) (\(closeLabel))")
+                    }
                 }
                 if hol.kind == .earlyClose1300ET && minutesOfDay >= (13 * 60) {
                     return .closed("Early Close · \(hol.name) (13:00 ET)")
@@ -297,8 +322,16 @@ public enum MarketHolidayCalendar {
             if weekday == 7 {
                 return .closed("Weekend")
             }
-            if weekday == 1 && hour < 17 {
-                return .closed("Weekend")
+            if weekday == 1 {
+                if hour < 17 {
+                    return .closed("Weekend")
+                }
+                if month == 12 && day == 24 {
+                    return .closed("Holiday · Christmas Eve")
+                }
+                if month == 12 && day == 31 {
+                    return .closed("Holiday · New Year's Eve")
+                }
             }
             if weekday == 6 && hour >= 17 {
                 return .closed("Weekend")
@@ -311,5 +344,139 @@ public enum MarketHolidayCalendar {
             }
             return .open
         }
+    }
+
+    // MARK: - Cumulative Open-Session Elapsed Seconds (DST + Holiday Exact)
+
+    /// Computes exact cumulative open-market seconds between `startEpoch` and `endEpoch`
+    /// using NY calendar day intervals (100% consistent with `sessionStatus(...)`, DST-exact, O(days)).
+    public static func openSessionElapsedSeconds(
+        marketClass: MarketClass,
+        isUSCashEquityETF: Bool = false,
+        from startEpoch: TimeInterval,
+        to endEpoch: TimeInterval
+    ) -> TimeInterval {
+        guard startEpoch.isFinite, endEpoch.isFinite, endEpoch > startEpoch else { return 0.0 }
+        if marketClass == .crypto {
+            return endEpoch - startEpoch
+        }
+
+        let nyCal = newYorkCalendar
+        let effectiveClass: MarketClass = isUSCashEquityETF ? .stocks : marketClass
+
+        var cursorDayStart = nyCal.startOfDay(for: Date(timeIntervalSince1970: startEpoch))
+        let endDayStart = nyCal.startOfDay(for: Date(timeIntervalSince1970: endEpoch))
+
+        func epochOnDay(_ dayStart: Date, hour: Int, minute: Int) -> TimeInterval {
+            if hour == 0 && minute == 0 {
+                return dayStart.timeIntervalSince1970
+            }
+            if hour == 24 && minute == 0 {
+                let next = nyCal.date(byAdding: .day, value: 1, to: dayStart) ?? dayStart.addingTimeInterval(86_400.0)
+                return next.timeIntervalSince1970
+            }
+            let d = nyCal.date(bySettingHour: hour, minute: minute, second: 0, of: dayStart)
+                ?? dayStart.addingTimeInterval(Double(hour * 3_600 + minute * 60))
+            return d.timeIntervalSince1970
+        }
+
+        var totalOpenSeconds: TimeInterval = 0.0
+        var guardDays = 0
+        let maxGuardDays = 366 * 5
+
+        while cursorDayStart <= endDayStart && guardDays < maxGuardDays {
+            guardDays += 1
+            let comps = nyCal.dateComponents([.year, .month, .day, .weekday], from: cursorDayStart)
+            let year = comps.year ?? 2026
+            let month = comps.month ?? 1
+            let day = comps.day ?? 1
+            let weekday = comps.weekday ?? 2
+            let nyseHol = nyseHoliday(year: year, month: month, day: day)
+
+            var intervals: [(TimeInterval, TimeInterval)] = []
+            switch effectiveClass {
+            case .crypto:
+                intervals.append((epochOnDay(cursorDayStart, hour: 0, minute: 0), epochOnDay(cursorDayStart, hour: 24, minute: 0)))
+
+            case .stocks:
+                if weekday >= 2 && weekday <= 6 {
+                    if let hol = nyseHol {
+                        if hol.kind == .earlyClose1300ET {
+                            intervals.append((epochOnDay(cursorDayStart, hour: 9, minute: 30), epochOnDay(cursorDayStart, hour: 13, minute: 0)))
+                        }
+                    } else {
+                        intervals.append((epochOnDay(cursorDayStart, hour: 9, minute: 30), epochOnDay(cursorDayStart, hour: 16, minute: 0)))
+                    }
+                }
+
+            case .indices, .metals:
+                let isMajorGlobalFullClose = (month == 12 && day == 25) || (month == 1 && day == 1)
+                if !isMajorGlobalFullClose {
+                    if weekday == 1 {
+                        if !(month == 12 && day == 24) && !(month == 12 && day == 31) {
+                            intervals.append((epochOnDay(cursorDayStart, hour: 18, minute: 0), epochOnDay(cursorDayStart, hour: 24, minute: 0)))
+                        }
+                    } else if weekday >= 2 && weekday <= 6 {
+                        if let hol = nyseHol {
+                            if hol.kind == .fullClose {
+                                let isGlobalFull = (hol.name == "Good Friday" || hol.name.hasPrefix("Christmas") || hol.name.hasPrefix("New Year"))
+                                if !isGlobalFull {
+                                    let closeHour: Int
+                                    let closeMinute: Int
+                                    if effectiveClass == .metals && hol.name != "Thanksgiving Day" {
+                                        closeHour = 14
+                                        closeMinute = 30
+                                    } else {
+                                        closeHour = 13
+                                        closeMinute = 0
+                                    }
+                                    intervals.append((epochOnDay(cursorDayStart, hour: 0, minute: 0), epochOnDay(cursorDayStart, hour: closeHour, minute: closeMinute)))
+                                    if weekday <= 5 {
+                                        intervals.append((epochOnDay(cursorDayStart, hour: 18, minute: 0), epochOnDay(cursorDayStart, hour: 24, minute: 0)))
+                                    }
+                                }
+                            } else {
+                                // earlyClose1300ET (Black Friday, Jul 3 Mon-Thu, Dec 24 Mon-Thu)
+                                intervals.append((epochOnDay(cursorDayStart, hour: 0, minute: 0), epochOnDay(cursorDayStart, hour: 13, minute: 0)))
+                            }
+                        } else if weekday == 6 {
+                            intervals.append((epochOnDay(cursorDayStart, hour: 0, minute: 0), epochOnDay(cursorDayStart, hour: 17, minute: 0)))
+                        } else {
+                            intervals.append((epochOnDay(cursorDayStart, hour: 0, minute: 0), epochOnDay(cursorDayStart, hour: 17, minute: 0)))
+                            intervals.append((epochOnDay(cursorDayStart, hour: 18, minute: 0), epochOnDay(cursorDayStart, hour: 24, minute: 0)))
+                        }
+                    }
+                }
+
+            case .forex:
+                let isFXFullClose = (month == 12 && day == 25) || (month == 1 && day == 1)
+                if !isFXFullClose {
+                    if weekday == 1 {
+                        if !(month == 12 && day == 24) && !(month == 12 && day == 31) {
+                            intervals.append((epochOnDay(cursorDayStart, hour: 17, minute: 0), epochOnDay(cursorDayStart, hour: 24, minute: 0)))
+                        }
+                    } else if weekday == 6 {
+                        intervals.append((epochOnDay(cursorDayStart, hour: 0, minute: 0), epochOnDay(cursorDayStart, hour: 17, minute: 0)))
+                    } else if weekday >= 2 && weekday <= 5 {
+                        intervals.append((epochOnDay(cursorDayStart, hour: 0, minute: 0), epochOnDay(cursorDayStart, hour: 24, minute: 0)))
+                    }
+                }
+            }
+
+            for (ivStart, ivEnd) in intervals {
+                let lo = max(startEpoch, ivStart)
+                let hi = min(endEpoch, ivEnd)
+                if hi > lo {
+                    totalOpenSeconds += (hi - lo)
+                }
+            }
+
+            guard let nextDay = nyCal.date(byAdding: .day, value: 1, to: cursorDayStart), nextDay > cursorDayStart else {
+                break
+            }
+            cursorDayStart = nextDay
+        }
+
+        return totalOpenSeconds
     }
 }

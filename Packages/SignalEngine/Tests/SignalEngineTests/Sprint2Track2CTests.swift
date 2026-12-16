@@ -1,0 +1,1172 @@
+import Foundation
+import XCTest
+@testable import SignalEngine
+
+final class Sprint2Track2CTests: XCTestCase {
+
+    // MARK: - Helpers
+
+    private func makeBar(
+        index: Int,
+        open: Double,
+        high: Double,
+        low: Double,
+        close: Double,
+        volume: Double? = 1_000.0,
+        step: TimeInterval = 3_600.0,
+        baseEpoch: TimeInterval = 1_760_000_000
+    ) -> Candle {
+        let t = baseEpoch + Double(index) * step
+        return Candle(
+            openTimeEpochSeconds: t,
+            closeTimeEpochSeconds: t + step,
+            open: open,
+            high: high,
+            low: low,
+            close: close,
+            volume: volume,
+            isClosed: true
+        )
+    }
+
+    private func makeTradeSignal(
+        id: String = "sig-2c-test",
+        symbol: String = "BTC/USDT",
+        marketClass: MarketClass = .crypto,
+        timeframe: Timeframe = .h1,
+        category: SignalCategory = .strongSignal,
+        direction: TradeDirection = .long,
+        trapDirection: TrapDirection? = nil,
+        candles: [Candle],
+        strategies: [StrategyContribution] = [],
+        traps: [BehavioralTrap] = [],
+        zones: [PriceZoneOverlay] = [],
+        structureEvents: [StructureOverlayEvent] = [],
+        equilibriumPrice: Double? = nil,
+        postNewsCatalystBadge: String? = nil,
+        behavioralBadges: [String] = [],
+        evidence: [BehavioralEvidence] = [],
+        orderFlowStatus: String = "off",
+        orderFlowSummary: ChartOrderFlowSummary? = nil,
+        recentCandlesOverride: [Candle]? = nil
+    ) -> TradeSignal {
+        let last = candles.last!
+        let isLong = (direction != .short)
+        let lv = TradeLevels(
+            entryLow: last.close - 0.4,
+            entryHigh: last.close + 0.4,
+            entryMid: last.close,
+            stopLoss: isLong ? last.close - 2.0 : last.close + 2.0,
+            tp1: isLong ? last.close + 4.0 : last.close - 4.0,
+            tp2: isLong ? last.close + 7.0 : last.close - 7.0,
+            riskPercent: 2.0,
+            reward1Percent: 4.0,
+            reward2Percent: 7.0,
+            riskRewardRatio: 2.0,
+            tp2RiskRewardRatio: 3.5,
+            isTP2Enabled: true
+        )
+        let psych = PsychologyReport(
+            signalCategory: category,
+            proDirection: direction,
+            retailCrowdDirection: direction.opposite,
+            provenanceBadge: PositioningProvenance.structureVolumeWickProxy.rawValue,
+            whatHappened: "Test thesis.",
+            beginnerPsychology: "Retail chased.",
+            proPsychology: "Institutions positioned cleanly.",
+            behavioralBadges: behavioralBadges,
+            evidence: evidence
+        )
+        return TradeSignal(
+            id: id,
+            fingerprint: id,
+            symbol: symbol,
+            displayName: symbol,
+            marketClass: marketClass,
+            timeframe: timeframe,
+            htfTimeframe: .h4,
+            category: category,
+            direction: direction,
+            trapDirection: trapDirection,
+            tier: category == .strongSignal ? .aPlusInstitutional : (category == .trapAlert ? .trapWarning : .weakFiltered),
+            confidencePercent: 82.0,
+            regime: .trending,
+            riskState: .safe,
+            killzone: .newYork,
+            htfBias: direction,
+            generatedAtEpochSeconds: last.closeTimeEpochSeconds + 5.0,
+            barCloseEpochSeconds: last.closeTimeEpochSeconds,
+            levels: lv,
+            alignedStrategies: strategies,
+            rejectionReasons: [],
+            psychologyReport: psych,
+            postNewsCatalystBadge: postNewsCatalystBadge,
+            overlays: ChartOverlayData(
+                zones: zones,
+                traps: traps,
+                structureEvents: structureEvents,
+                equilibriumPrice: equilibriumPrice,
+                ema20: last.close * 0.995,
+                ema50: last.close * 0.985,
+                ema200: last.close * 0.96
+            ),
+            recentCandles: recentCandlesOverride ?? Array(candles.suffix(48)),
+            dataProvider: "TestFeed",
+            orderFlowStatus: orderFlowStatus,
+            orderFlowSummary: orderFlowSummary
+        )
+    }
+
+    // MARK: - 1. TrapLifecycleEngine & BehavioralTrap
+
+    func testTrapLifecyclePostNewsPrefixInvarianceAntiLookaheadAndCurrencyScope() throws {
+        let base: TimeInterval = 1_760_000_000
+        var bars: [Candle] = []
+        for i in 0..<20 {
+            bars.append(makeBar(index: i, open: 100.0, high: 101.0, low: 99.0, close: 100.2, baseEpoch: base))
+        }
+        // Bar 20: 1H bar [base+20h, base+21h] with sharp upper-wick reversal (>= 1.4x ATR, upperWick >= 45%, close < open)
+        let bar20Open = base + 20.0 * 3_600.0
+        let bar20Close = base + 21.0 * 3_600.0
+        bars.append(makeBar(index: 20, open: 100.5, high: 106.0, low: 99.5, close: 99.8, baseEpoch: base))
+
+        // (a) Strict `< bar.closeTimeEpochSeconds` anti-lookahead: release exactly AT bar20Close MUST NOT match bar 20!
+        let exactCloseEvent = EconomicEvent(
+            semanticKey: "US|cpi|exact-close",
+            source: .biquote,
+            countryCode: "US",
+            currency: "USD",
+            name: "US CPI y/y",
+            canonicalIndicator: .cpi,
+            importance: .high,
+            timeMode: .exact,
+            scheduledEpochSeconds: bar20Close,
+            actual: 3.5,
+            forecast: 3.0,
+            supportsActualRelease: true
+        )
+        let exactCloseImpulses = MacroSurpriseEngine.buildClusters(
+            events: [exactCloseEvent],
+            nowEpochSeconds: bar20Close + 60.0,
+            ttlOverrideSeconds: 48.0 * 3_600.0
+        )
+        let lookaheadTraps = TrapLifecycleEngine.evaluate(
+            symbol: "BTC/USDT",
+            roundNumberStep: 1_000.0,
+            candles: bars,
+            ict: CausalICTDetector.analyze(candles: bars),
+            recentNewsImpulses: exactCloseImpulses,
+            enabled: [.trapNewsWhipsaw]
+        )
+        XCTAssertTrue(lookaheadTraps.isEmpty, "Release at exact bar.closeTimeEpochSeconds must NEVER trigger lookahead trap on prior bar")
+
+        // (b) Currency scoping: JPY macro impulse inside bar 20 MUST NOT trigger on BTC/USDT (USD-only)
+        let jpyEvent = EconomicEvent(
+            semanticKey: "JP|cpi|1",
+            source: .biquote,
+            countryCode: "JP",
+            currency: "JPY",
+            name: "Tokyo CPI y/y",
+            canonicalIndicator: .cpi,
+            importance: .high,
+            timeMode: .exact,
+            scheduledEpochSeconds: bar20Open + 1_800.0,
+            actual: 3.1,
+            forecast: 2.5,
+            supportsActualRelease: true
+        )
+        let jpyImpulses = MacroSurpriseEngine.buildClusters(
+            events: [jpyEvent],
+            nowEpochSeconds: bar20Close + 60.0,
+            ttlOverrideSeconds: 48.0 * 3_600.0
+        )
+        let leakedTraps = TrapLifecycleEngine.evaluate(
+            symbol: "BTC/USDT",
+            roundNumberStep: 1_000.0,
+            candles: bars,
+            ict: CausalICTDetector.analyze(candles: bars),
+            recentNewsImpulses: jpyImpulses,
+            enabled: [.trapNewsWhipsaw]
+        )
+        XCTAssertTrue(leakedTraps.isEmpty, "JPY release must NEVER leak onto BTC/USDT post-news whipsaw traps")
+
+        // (c) Prefix invariance past 2h/4h directional catalyst TTL + returnedAtEpochSeconds stamping
+        let usdEvent = EconomicEvent(
+            semanticKey: "US|cpi|in-bar",
+            source: .biquote,
+            countryCode: "US",
+            currency: "USD",
+            name: "US CPI y/y",
+            canonicalIndicator: .cpi,
+            importance: .high,
+            timeMode: .exact,
+            scheduledEpochSeconds: bar20Open + 1_800.0,
+            actual: 3.5,
+            forecast: 3.0,
+            supportsActualRelease: true
+        )
+        let impulsesAt20 = TrapLifecycleEngine.buildTrapMacroImpulses(
+            events: [usdEvent],
+            exposedCurrencies: ["USD"],
+            upToEpochSeconds: bar20Close
+        )
+        let trapsAt20 = TrapLifecycleEngine.evaluate(
+            symbol: "BTC/USDT",
+            roundNumberStep: 1_000.0,
+            candles: bars,
+            ict: CausalICTDetector.analyze(candles: bars),
+            recentNewsImpulses: impulsesAt20,
+            enabled: [.trapNewsWhipsaw]
+        )
+        let triggerTrap = try XCTUnwrap(trapsAt20.first { $0.triggerBarIndex == 20 && $0.triggerKind == .postNewsWhipsawTrap })
+        XCTAssertEqual(triggerTrap.state, .trigger)
+
+        // Append 5 hours of bars (> 2h CPI TTL and > 4h default TTL), with bar 24 retesting trap level without closing through
+        bars.append(makeBar(index: 21, open: 99.8, high: 100.8, low: 98.5, close: 99.0, baseEpoch: base))
+        bars.append(makeBar(index: 22, open: 99.0, high: 100.0, low: 98.0, close: 98.8, baseEpoch: base))
+        bars.append(makeBar(index: 23, open: 98.8, high: 99.9, low: 98.2, close: 99.1, baseEpoch: base))
+        let retestBar = makeBar(index: 24, open: 99.1, high: triggerTrap.level + 0.4, low: 98.9, close: triggerTrap.level - 0.5, baseEpoch: base)
+        bars.append(retestBar)
+        bars.append(makeBar(index: 25, open: 100.0, high: 100.5, low: 98.0, close: 98.5, baseEpoch: base))
+
+        let impulsesAt25 = TrapLifecycleEngine.buildTrapMacroImpulses(
+            events: [usdEvent],
+            exposedCurrencies: ["USD"],
+            upToEpochSeconds: bars.last!.closeTimeEpochSeconds
+        )
+        let trapsAt25 = TrapLifecycleEngine.evaluate(
+            symbol: "BTC/USDT",
+            roundNumberStep: 1_000.0,
+            candles: bars,
+            ict: CausalICTDetector.analyze(candles: bars),
+            recentNewsImpulses: impulsesAt25,
+            enabled: [.trapNewsWhipsaw]
+        )
+        let persistedTrap = try XCTUnwrap(trapsAt25.first { $0.triggerBarIndex == 20 && $0.triggerKind == .postNewsWhipsawTrap })
+        XCTAssertEqual(persistedTrap.state, .returned, "Post-news trap must survive past 2h/4h catalyst TTL via 48h history window")
+        XCTAssertEqual(persistedTrap.returnedAtBarIndex, 24)
+        XCTAssertEqual(persistedTrap.returnedAtEpochSeconds, retestBar.closeTimeEpochSeconds)
+
+        // Verify exact prefix invariance at index 20 when given full 26-bar array with `upTo: 20`
+        let prefixUpTo20 = TrapLifecycleEngine.evaluate(
+            symbol: "BTC/USDT",
+            roundNumberStep: 1_000.0,
+            candles: bars,
+            ict: CausalICTDetector.analyze(candles: Array(bars[0...20])),
+            recentNewsImpulses: impulsesAt25,
+            upTo: 20,
+            enabled: [.trapNewsWhipsaw]
+        )
+        XCTAssertEqual(prefixUpTo20, trapsAt20, "TrapLifecycleEngine must remain strictly prefix-invariant")
+
+        // BehavioralTrap Codable round-trip & legacy decode missing `returnedAtEpochSeconds`
+        let encoded = try JSONEncoder().encode(persistedTrap)
+        let decoded = try JSONDecoder().decode(BehavioralTrap.self, from: encoded)
+        XCTAssertEqual(decoded.returnedAtEpochSeconds, retestBar.closeTimeEpochSeconds)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        json.removeValue(forKey: "returnedAtEpochSeconds")
+        let legacyDecoded = try JSONDecoder().decode(BehavioralTrap.self, from: try JSONSerialization.data(withJSONObject: json))
+        XCTAssertNil(legacyDecoded.returnedAtEpochSeconds)
+    }
+
+    func testTrapLifecycleWeekendSurvivalDailyBarLifetimeCoOccurrenceAndDynamicOslerStep() throws {
+        // 1. TradFi weekend survival: 64h wall-clock gap between Friday bar 25 and Monday bar 26 MUST NOT expire a 1H trap
+        let fridayBase: TimeInterval = 1_760_000_000
+        var weekendBars: [Candle] = []
+        for i in 0..<25 {
+            weekendBars.append(makeBar(index: i, open: 992, high: 996, low: 988, close: 993, baseEpoch: fridayBase))
+        }
+        weekendBars.append(makeBar(index: 25, open: 995, high: 1008, low: 994, close: 996, baseEpoch: fridayBase))
+        // Monday bar 26: 64 hours after Friday close
+        let mondayOpen = weekendBars.last!.closeTimeEpochSeconds + 64.0 * 3_600.0
+        weekendBars.append(Candle(
+            openTimeEpochSeconds: mondayOpen,
+            closeTimeEpochSeconds: mondayOpen + 3_600.0,
+            open: 995, high: 998, low: 990, close: 992, volume: 1_000, isClosed: true
+        ))
+        let weekendTraps = TrapLifecycleEngine.evaluate(
+            symbol: "US500",
+            roundNumberStep: 1_000.0,
+            candles: weekendBars,
+            ict: CausalICTDetector.analyze(candles: weekendBars),
+            enabled: [.trapOslerRoundNumber]
+        )
+        let mondayTrap = try XCTUnwrap(weekendTraps.first { $0.triggerBarIndex == 25 })
+        XCTAssertEqual(mondayTrap.state, .active, "Closed-bar-count expiry must keep Friday TradFi traps active across 64h weekend gaps")
+
+        // 2. 1D lifetime lasts 10 closed bars (not 3 bars!) and expires strictly on bar +11
+        var dailyBars: [Candle] = []
+        for i in 0..<20 {
+            dailyBars.append(makeBar(index: i, open: 992, high: 996, low: 988, close: 993, step: 86_400.0, baseEpoch: fridayBase))
+        }
+        dailyBars.append(makeBar(index: 20, open: 995, high: 1008, low: 994, close: 996, step: 86_400.0, baseEpoch: fridayBase))
+        for i in 21...30 {
+            dailyBars.append(makeBar(index: i, open: 994, high: 997, low: 989, close: 992, step: 86_400.0, baseEpoch: fridayBase))
+        }
+        let dailyAtBar30 = TrapLifecycleEngine.evaluate(
+            symbol: "BTC/USDT",
+            roundNumberStep: 1_000.0,
+            candles: dailyBars,
+            ict: CausalICTDetector.analyze(candles: dailyBars),
+            enabled: [.trapOslerRoundNumber]
+        )
+        XCTAssertEqual(dailyAtBar30.first { $0.triggerBarIndex == 20 }?.state, .active, "1D trap must remain active through 10 closed bars")
+        dailyBars.append(makeBar(index: 31, open: 994, high: 997, low: 989, close: 992, step: 86_400.0, baseEpoch: fridayBase))
+        let dailyAtBar31 = TrapLifecycleEngine.evaluate(
+            symbol: "BTC/USDT",
+            roundNumberStep: 1_000.0,
+            candles: dailyBars,
+            ict: CausalICTDetector.analyze(candles: dailyBars),
+            enabled: [.trapOslerRoundNumber]
+        )
+        XCTAssertEqual(dailyAtBar31.first { $0.triggerBarIndex == 20 }?.state, .invalid, "1D trap must expire on closed bar 11 (>10)")
+
+        // 3. Co-occurring Osler + ICT Liquidity Swing Sweep on the same bar MUST BOTH emit (no cross-kind continue!)
+        let syntheticICT = ICTAnalysis(
+            swings: [],
+            structureBreaks: [],
+            fvgs: [],
+            orderBlocks: [],
+            liquiditySweeps: [
+                LiquiditySweep(reversalDirection: .short, sweptLevel: 1000.0, sweepBarIndex: 25, extremePrice: 1008.0, pierceDepth: 8.0)
+            ],
+            currentStructureBias: .neutral,
+            equilibriumPrice: nil,
+            dealingRangeHigh: nil,
+            dealingRangeLow: nil,
+            dealingZone: nil,
+            contributions: []
+        )
+        let concurrentTraps = TrapLifecycleEngine.evaluate(
+            symbol: "BTC/USDT",
+            roundNumberStep: 1_000.0,
+            candles: Array(weekendBars[0...25]),
+            ict: syntheticICT,
+            enabled: [.trapOslerRoundNumber, .trapLiquiditySwingSweep]
+        )
+        XCTAssertTrue(concurrentTraps.contains { $0.triggerBarIndex == 25 && $0.triggerKind == .oslerRoundNumberSweep })
+        XCTAssertTrue(concurrentTraps.contains { $0.triggerBarIndex == 25 && $0.triggerKind == .liquiditySwingSweep })
+
+        // 4. Dynamic ATR-scaled Osler step: baseStep 10 on ATR 60 scales up to 50.0 (not noisy $10 hits)
+        XCTAssertEqual(TrapLifecycleEngine.effectiveOslerStep(baseStep: 10.0, atr: 60.0), 50.0, accuracy: 1e-9)
+        XCTAssertEqual(TrapLifecycleEngine.effectiveOslerStep(baseStep: 1_000.0, atr: 400.0), 1_000.0, accuracy: 1e-9)
+    }
+
+    // MARK: - 2. PositioningAnalyzer (OKX Reconciliation, 1Dutc Step-Back & CFTC COT)
+
+    func testOKXShortSqueezeOverheatedFundingReconciliationAndGenuine1DutcStepBack() {
+        let day0: TimeInterval = 1_760_000_000
+        // 38 hours of rising 1H candles (day0 00:00 -> day1 14:00)
+        let bars = (0..<38).map { i in
+            let p = 60_000.0 + Double(i) * 120.0
+            return makeBar(index: i, open: p, high: p + 80, low: p - 60, close: p + 100, step: 3_600.0, baseEpoch: day0)
+        }
+        // Genuine 86,400s-spaced 1Dutc OI points at day0 00:00 and day1 00:00 (evaluated at day1 14:00!)
+        let oiPoints = [
+            OKXOpenInterestPoint(timestampEpochSeconds: day0, openInterestContracts: 50_000, openInterestCoin: 500, openInterestUSD: 3_000_000_000, period: "1Dutc"),
+            OKXOpenInterestPoint(timestampEpochSeconds: day0 + 86_400.0, openInterestContracts: 45_000, openInterestCoin: 450, openInterestUSD: 2_700_000_000, period: "1Dutc")
+        ]
+        // Extreme positive funding (+8 bps) colliding with Short Squeeze
+        let snapConflict = OKXDerivativesSnapshot(
+            instId: "BTC-USDT-SWAP",
+            currentFundingRate: 0.0008,
+            nextFundingTimeEpochSeconds: day0 + 40 * 3_600,
+            liveOpenInterestUSD: 2_700_000_000,
+            fundingHistory: [],
+            openInterestHistory: oiPoints,
+            fetchedAtEpochSeconds: day0 + 38 * 3_600
+        )
+
+        let pos = PositioningAnalyzer.analyzeOKX(snapshot: snapConflict, candles: bars, timeframe: .h1)
+        XCTAssertNotNil(pos.oiChangePercent, "Genuine 86,400s 1Dutc OI evaluated at 14:00 UTC must step back to causalOI[count-2], not drop to nil")
+        XCTAssertEqual(pos.oiChangePercent ?? 0, -10.0, accuracy: 1e-6)
+        XCTAssertEqual(pos.priceOIDivergence, .shortSqueeze)
+        XCTAssertEqual(pos.proDirection, .neutral, "Short Squeeze + Extreme Positive Funding conflict must reconcile to .neutral")
+        XCTAssertTrue(pos.badges.contains("Short Squeeze · Funding Overheated"))
+        XCTAssertFalse(pos.badges.contains("Short Squeeze") && pos.badges.contains("Overcrowded Retail Longs"), "Must NEVER emit mutually contradictory badges")
+    }
+
+    func testCFTCCOTMultiCurrencyInversionStalenessCapRetailFallbackAndTFFLabel() throws {
+        let now: TimeInterval = 1_760_500_000
+        let freshPub = now - 3.0 * 86_400.0
+
+        // 1. CHF (092741), CAD (090741), MXN (095741) invert institutional net long -> spot USD/Foreign SHORT
+        for code in ["092741", "090741", "095741"] {
+            let rec = CFTCCOTRecord(
+                contractCode: code,
+                marketName: "CME FX \(code)",
+                dataset: .tradersInFinancialFutures,
+                reportDateEpochSeconds: freshPub - 3 * 86_400,
+                publishedAtEpochSeconds: freshPub,
+                openInterest: 100_000,
+                institutionalLong: 70_000,
+                institutionalShort: 20_000, // net long foreign currency futures
+                nonReportableLong: 5_000,
+                nonReportableShort: 20_000  // net short foreign currency futures -> inverted spot retail LONG
+            )
+            let assessed = try XCTUnwrap(PositioningAnalyzer.analyzeCFTCCOT(records: [rec], asOfEpochSeconds: now))
+            XCTAssertEqual(assessed.proDirection, .short, "Contract \(code) must invert to USD/FX SHORT")
+            XCTAssertEqual(assessed.retailCrowdDirection, .long, "<4 record fallback must invert non-reportable net short to spot LONG")
+            XCTAssertTrue(assessed.summary.contains("Leveraged Funds / Asset Managers"), "TFF dataset must NOT mislabel as Managed Money")
+            XCTAssertFalse(assessed.summary.contains("Managed Money"))
+        }
+
+        // 2. Extreme TFF institutional percentile badge must NOT say "Managed Money"
+        let tffRecords = (0..<10).map { i in
+            CFTCCOTRecord(
+                contractCode: "099741",
+                marketName: "EURO FX",
+                dataset: .tradersInFinancialFutures,
+                reportDateEpochSeconds: freshPub - Double(10 - i) * 7 * 86_400,
+                publishedAtEpochSeconds: freshPub - Double(9 - i) * 7 * 86_400,
+                openInterest: 200_000,
+                institutionalLong: 60_000 + Double(i) * 10_000,
+                institutionalShort: 40_000,
+                nonReportableLong: 20_000,
+                nonReportableShort: 25_000
+            )
+        }
+        let tffAssessed = try XCTUnwrap(PositioningAnalyzer.analyzeCFTCCOT(records: tffRecords, asOfEpochSeconds: now))
+        XCTAssertTrue(tffAssessed.badges.contains("Leveraged Funds / Asset Managers Net Long Extreme"))
+        XCTAssertFalse(tffAssessed.badges.contains { $0.contains("Managed Money") })
+
+        // 3. Stale COT record (> 21 days old) must return nil
+        let staleRecord = CFTCCOTRecord(
+            contractCode: "088691",
+            marketName: "GOLD - COMEX",
+            dataset: .disaggregatedFuturesOnly,
+            reportDateEpochSeconds: now - 35 * 86_400,
+            publishedAtEpochSeconds: now - 25 * 86_400,
+            openInterest: 500_000,
+            institutionalLong: 300_000,
+            institutionalShort: 100_000,
+            nonReportableLong: 20_000,
+            nonReportableShort: 10_000
+        )
+        XCTAssertNil(PositioningAnalyzer.analyzeCFTCCOT(records: [staleRecord], asOfEpochSeconds: now), "COT older than 21 days must be rejected as stale")
+    }
+
+    // MARK: - 3. PsychologyReportBuilder (Verified Strong-Only Audit, Per-Symbol Cadence & JPY Precision)
+
+    func testPsychologyReportBuilderAuditExcludesContaminatedRecordsAndUsesPerSymbolCadence() {
+        let base: TimeInterval = 1_760_000_000
+        let profile = ActiveStrategyProfile(enabledStrategies: StrategyID.provenWinners, isOrderFlowEnabled: true)
+
+        // Legacy immediate-fill & weakSignal outcome records must be excluded
+        let legacyOutcome = SignalOutcomeRecord(
+            signalId: "legacy-1", symbol: "BTC/USDT", marketClass: .crypto, category: .strongSignal,
+            direction: .long, predictedProbability: 0.78, status: .hitSL, netReturnPercent: -1.0,
+            rMultiple: -1.0, strategyIds: ["ict_bos"], hadMacroCatalyst: false,
+            resolvedAtEpochSeconds: base + 100, lifecycleStatus: nil, isLegacyImmediateFill: true,
+            activeStrategyProfileKey: "ict_bos", orderFlowStatus: "conflicting"
+        )
+        let weakOutcome = SignalOutcomeRecord(
+            signalId: "weak-1", symbol: "BTC/USDT", marketClass: .crypto, category: .weakSignal,
+            direction: .long, predictedProbability: 0.55, status: .hitSL, netReturnPercent: -1.0,
+            rMultiple: -1.0, strategyIds: ["ict_bos"], hadMacroCatalyst: false,
+            resolvedAtEpochSeconds: base + 200, lifecycleStatus: .resolved, isLegacyImmediateFill: false,
+            activeStrategyProfileKey: "ict_fvg", orderFlowStatus: "conflicting"
+        )
+
+        // Contaminated journal entries: weakAndFiltered, lookahead-quarantined, and live-tick resolved
+        func makeJournal(
+            id: String,
+            symbol: String = "BTC/USDT",
+            section: JournalSection = .strongSignals,
+            ofStatus: String = "conflicting",
+            quarantined: Bool = false,
+            liveTick: Bool = false,
+            tsOffset: TimeInterval
+        ) -> TrackedJournalTrade {
+            TrackedJournalTrade(
+                id: id, symbol: symbol, assetClass: .crypto, timeframe: .h1, direction: .long,
+                section: section, status: .loss, score: 80.0, signalBarTimestamp: base + tsOffset - 3_600,
+                entryZoneLow: 99, entryZoneHigh: 101, entryPrice: 100, fillPrice: 100,
+                stopLoss: 98, target1: 104, target2: 108, currentPrice: 98, realizedR: -1.0,
+                activeStrategyProfileKey: "ict_bos+\(id)", orderFlowStatus: ofStatus,
+                createdAt: base + tsOffset - 3_500, closedAt: base + tsOffset,
+                isLookaheadQuarantined: quarantined,
+                forensics: liveTick ? JournalForensicsPayload(exitTriggerType: "live_tick_sl", touchedByLiveTick: true) : nil
+            )
+        }
+
+        let contaminatedJournal = [
+            makeJournal(id: "j-weak", section: .weakAndFiltered, tsOffset: 300),
+            makeJournal(id: "j-quar", quarantined: true, tsOffset: 400),
+            makeJournal(id: "j-live", liveTick: true, tsOffset: 500)
+        ]
+
+        let cleanAudit = PsychologyReportBuilder.buildBehavioralAudit(
+            outcomes: [legacyOutcome, weakOutcome],
+            journalEntries: contaminatedJournal,
+            activeProfile: profile,
+            entryTimeframe: .h1
+        )
+        XCTAssertEqual(cleanAudit.conflictingOrderFlowTrades, 0, "Legacy, weak/filtered, quarantined, and live-tick trades must never contaminate Order Flow coaching")
+        XCTAssertFalse(cleanAudit.filterHoppingDetected)
+        XCTAssertGreaterThanOrEqual(cleanAudit.disciplineScorePercent, 90.0)
+
+        // Per-symbol cadence: 10 distinct symbols with 1 trade each in 24h (> 6 total, but 1 per symbol) -> NO overtrading alarm
+        let multiSymbolOutcomes = (0..<10).map { i in
+            SignalOutcomeRecord(
+                signalId: "sym-\(i)", symbol: "ASSET\(i)/USD", marketClass: .crypto, category: .strongSignal,
+                direction: .long, predictedProbability: 0.78, status: .hitTP1, netReturnPercent: 2.0,
+                rMultiple: 2.0, strategyIds: ["ict_bos"], hadMacroCatalyst: false,
+                resolvedAtEpochSeconds: base + Double(i) * 600, timeframe: .h1,
+                lifecycleStatus: .resolved, isLegacyImmediateFill: false,
+                activeStrategyProfileKey: "ict_bos", orderFlowStatus: "aligned"
+            )
+        }
+        let multiSymAudit = PsychologyReportBuilder.buildBehavioralAudit(
+            outcomes: multiSymbolOutcomes,
+            activeProfile: profile,
+            entryTimeframe: .h1
+        )
+        XCTAssertFalse(multiSymAudit.insights.contains { $0.id == "cadence_overtrading" }, "1 trade/day across 10 symbols must NOT trigger single-symbol cadence overtrading")
+
+        // Same symbol firing 7 resolved 1H trades in 24h (> 6/day ceiling) -> DOES trigger cadence_overtrading
+        let singleSymOutcomes = (0..<7).map { i in
+            SignalOutcomeRecord(
+                signalId: "btc-\(i)", symbol: "BTC/USDT", marketClass: .crypto, category: .strongSignal,
+                direction: .long, predictedProbability: 0.78, status: .hitTP1, netReturnPercent: 2.0,
+                rMultiple: 2.0, strategyIds: ["ict_bos"], hadMacroCatalyst: false,
+                resolvedAtEpochSeconds: base + Double(i) * 1_800, timeframe: .h1,
+                lifecycleStatus: .resolved, isLegacyImmediateFill: false,
+                activeStrategyProfileKey: "ict_bos", orderFlowStatus: "aligned"
+            )
+        }
+        let singleSymAudit = PsychologyReportBuilder.buildBehavioralAudit(
+            outcomes: singleSymOutcomes,
+            activeProfile: profile,
+            entryTimeframe: .h1
+        )
+        XCTAssertTrue(singleSymAudit.insights.contains { $0.id == "cadence_overtrading" })
+
+        // JPY 3-decimal formatting in PsychologyReportBuilder.build
+        let usdjpy = WatchlistDefaults.descriptor(for: "USD/JPY")!
+        let ict = ICTAnalysis(
+            swings: [],
+            structureBreaks: [StructureBreak(kind: .bos, direction: .long, brokenLevel: 154.325, breakBarIndex: 10, brokenSwingIndex: 5)],
+            fvgs: [], orderBlocks: [], liquiditySweeps: [],
+            currentStructureBias: .long, equilibriumPrice: nil, dealingRangeHigh: nil, dealingRangeLow: nil, dealingZone: nil, contributions: []
+        )
+        let jpyReport = PsychologyReportBuilder.build(
+            category: .strongSignal, signalDirection: .long, ict: ict, traps: [],
+            positioning: nil, macroImpulse: nil, rejectionReasons: [], rvol: nil, regime: .trending, asset: usdjpy
+        )
+        XCTAssertTrue(jpyReport.whatHappened.contains("154.325"), "USD/JPY levels must format to 3 decimal places: \(jpyReport.whatHappened)")
+    }
+
+    // MARK: - 4. MacroModels, MacroPolarityTable & MacroSurpriseEngine
+
+    func testMacroTwoChannelPolarityWholeWordMatchingAndCalibratedSurpriseRevisions() throws {
+        let now: TimeInterval = 1_760_000_000
+        let us500 = WatchlistDefaults.descriptor(for: "US500")!
+        let aapl = WatchlistDefaults.descriptor(for: "AAPL")!
+        let btc = WatchlistDefaults.descriptor(for: "BTC/USDT")!
+        let gold = WatchlistDefaults.descriptor(for: "XAU/USD")!
+        let eurusd = WatchlistDefaults.descriptor(for: "EUR/USD")!
+
+        // 1. Two-channel polarity: pro-growth USD beat (.realGrowth) is LONG equities & NEUTRAL crypto (NEVER hardcoded SHORT!)
+        XCTAssertEqual(MacroPolarityTable.transmissionChannel(for: .gdp), .realGrowth)
+        XCTAssertEqual(MacroPolarityTable.transmissionChannel(for: .retailSales), .realGrowth)
+        XCTAssertEqual(MacroPolarityTable.transmissionChannel(for: .ismPmi), .realGrowth)
+        XCTAssertEqual(MacroPolarityTable.transmissionChannel(for: .nfp), .realGrowth)
+        XCTAssertEqual(MacroPolarityTable.transmissionChannel(for: .cpi), .inflationAndRates)
+
+        XCTAssertEqual(MacroPolarityTable.impactDirection(for: us500, currency: "USD", stance: .hawkish, channel: .realGrowth), .long)
+        XCTAssertEqual(MacroPolarityTable.impactDirection(for: aapl, currency: "USD", stance: .hawkish, channel: .realGrowth), .long)
+        XCTAssertEqual(MacroPolarityTable.impactDirection(for: btc, currency: "USD", stance: .hawkish, channel: .realGrowth), .neutral)
+        XCTAssertEqual(MacroPolarityTable.impactDirection(for: gold, currency: "USD", stance: .hawkish, channel: .realGrowth), .short)
+        XCTAssertEqual(MacroPolarityTable.impactDirection(for: eurusd, currency: "USD", stance: .hawkish, channel: .realGrowth), .short)
+
+        // Inflation beat (.inflationAndRates) remains bearish equities, crypto, and Gold
+        XCTAssertEqual(MacroPolarityTable.impactDirection(for: us500, currency: "USD", stance: .hawkish, channel: .inflationAndRates), .short)
+        XCTAssertEqual(MacroPolarityTable.impactDirection(for: btc, currency: "USD", stance: .hawkish, channel: .inflationAndRates), .short)
+
+        // 2. Whole-word canonicalIndicator matching excludes "Optimism", "FOMC Minutes", "Fed Chair Speaks"
+        XCTAssertNil(MacroPolarityTable.canonicalIndicator(for: "NFIB Small Business Optimism"))
+        XCTAssertNil(MacroPolarityTable.canonicalIndicator(for: "FOMC Minutes"))
+        XCTAssertNil(MacroPolarityTable.canonicalIndicator(for: "FOMC Member Speaks"))
+        XCTAssertEqual(MacroPolarityTable.canonicalIndicator(for: "ISM Manufacturing PMI"), .ismPmi)
+        XCTAssertEqual(MacroPolarityTable.canonicalIndicator(for: "FOMC Rate Decision"), .centralBankRate)
+
+        // 3. EconomicEvent JSON decoder uppercases lowercase currency ("usd" -> "USD")
+        let lowerJSON = """
+        {
+          "semanticKey": "US|cpi|lower",
+          "source": "biquote",
+          "countryCode": "us",
+          "currency": "usd",
+          "name": "US CPI y/y",
+          "canonicalIndicator": "cpi",
+          "importance": "high",
+          "timeMode": "exact",
+          "scheduledEpochSeconds": \(now + 600),
+          "supportsActualRelease": true
+        }
+        """
+        let decodedEvent = try JSONDecoder().decode(EconomicEvent.self, from: Data(lowerJSON.utf8))
+        XCTAssertEqual(decodedEvent.currency, "USD")
+        XCTAssertEqual(decodedEvent.countryCode, "US")
+        XCTAssertNotNil(MacroSurpriseEngine.preNewsShield(for: gold, events: [decodedEvent], nowEpochSeconds: now))
+
+        // 4. Unknown indicator defaults strictly to .neutral (never hawkish)
+        let unknownEvent = EconomicEvent(
+            semanticKey: "US|crude|1", source: .biquote, countryCode: "US", currency: "USD",
+            name: "Crude Oil Inventories", canonicalIndicator: nil, importance: .medium,
+            timeMode: .exact, scheduledEpochSeconds: now - 300, actual: 5.2, forecast: 1.0
+        )
+        let unknownRes = try XCTUnwrap(MacroSurpriseEngine.evaluateSurprise(event: unknownEvent, nowEpochSeconds: now))
+        XCTAssertEqual(unknownRes.currencyStance, .neutral)
+        XCTAssertNil(unknownRes.surpriseZScore)
+
+        // 5. Calibrated materiality eliminates 1.5% noise on NFP (+3K), Jobless Claims (+4K), Retail Sales (0.01 vs 0.00), CPI (2.54 vs 2.50)
+        let nfpNoise = EconomicEvent(
+            semanticKey: "US|nfp|noise", source: .biquote, countryCode: "US", currency: "USD",
+            name: "Nonfarm Payrolls", canonicalIndicator: .nfp, importance: .high, timeMode: .exact,
+            scheduledEpochSeconds: now - 600, multiplier: "K", actual: 183, forecast: 180
+        )
+        let claimsNoise = EconomicEvent(
+            semanticKey: "US|claims|noise", source: .biquote, countryCode: "US", currency: "USD",
+            name: "Initial Jobless Claims", canonicalIndicator: .initialJoblessClaims, importance: .medium, timeMode: .exact,
+            scheduledEpochSeconds: now - 600, multiplier: "K", actual: 224, forecast: 220
+        )
+        let retailNoise = EconomicEvent(
+            semanticKey: "US|retail|noise", source: .biquote, countryCode: "US", currency: "USD",
+            name: "Retail Sales m/m", canonicalIndicator: .retailSales, importance: .high, timeMode: .exact,
+            scheduledEpochSeconds: now - 600, unit: "%", actual: 0.01, forecast: 0.0
+        )
+        let cpiNoise = EconomicEvent(
+            semanticKey: "US|cpi|noise", source: .biquote, countryCode: "US", currency: "USD",
+            name: "US CPI y/y", canonicalIndicator: .cpi, importance: .high, timeMode: .exact,
+            scheduledEpochSeconds: now - 600, unit: "%", actual: 2.54, forecast: 2.50
+        )
+        XCTAssertEqual(MacroSurpriseEngine.evaluateSurprise(event: nfpNoise, nowEpochSeconds: now)?.currencyStance, .neutral)
+        XCTAssertEqual(MacroSurpriseEngine.evaluateSurprise(event: claimsNoise, nowEpochSeconds: now)?.currencyStance, .neutral)
+        XCTAssertEqual(MacroSurpriseEngine.evaluateSurprise(event: retailNoise, nowEpochSeconds: now)?.currencyStance, .neutral)
+        XCTAssertEqual(MacroSurpriseEngine.evaluateSurprise(event: cpiNoise, nowEpochSeconds: now)?.currencyStance, .neutral)
+
+        // 6. Revision-adjusted delta: NFP headline beat (+20K) offset by -120K prior revision -> net -40K (dovish!)
+        let nfpRevised = EconomicEvent(
+            semanticKey: "US|nfp|rev", source: .biquote, countryCode: "US", currency: "USD",
+            name: "Nonfarm Payrolls", canonicalIndicator: .nfp, importance: .high, timeMode: .exact,
+            scheduledEpochSeconds: now - 600, multiplier: "K",
+            actual: 200, forecast: 180, previous: 220, revisedPrevious: 100
+        )
+        let revRes = try XCTUnwrap(MacroSurpriseEngine.evaluateSurprise(event: nfpRevised, nowEpochSeconds: now))
+        XCTAssertEqual(revRes.revisionAdjustedDelta ?? 0, -40.0, accuracy: 1e-6)
+        XCTAssertEqual(revRes.currencyStance, .dovish)
+        XCTAssertLessThan(revRes.surpriseZScore ?? 0, -1.0)
+
+        // Null-actual guard: even with revisedPrevious != nil, actual == nil MUST return nil!
+        let unpublishedWithRevision = EconomicEvent(
+            semanticKey: "US|nfp|null-actual", source: .biquote, countryCode: "US", currency: "USD",
+            name: "Nonfarm Payrolls", canonicalIndicator: .nfp, importance: .high, timeMode: .exact,
+            scheduledEpochSeconds: now - 600, actual: nil, forecast: 180, previous: 220, revisedPrevious: 100
+        )
+        XCTAssertNil(MacroSurpriseEngine.evaluateSurprise(event: unpublishedWithRevision, nowEpochSeconds: now))
+
+        // 7. 40-slot pre-news priority: earlier Medium events NEVER starve later High events, and 5m survives cap before 60m
+        var mixedEvents: [EconomicEvent] = []
+        for i in 1...20 {
+            mixedEvents.append(EconomicEvent(
+                semanticKey: "US|med|\(i)", source: .biquote, countryCode: "US", currency: "USD",
+                name: "Medium Event \(i)", importance: .medium, timeMode: .exact,
+                scheduledEpochSeconds: now + Double(i) * 3_600.0
+            ))
+        }
+        for i in 1...10 {
+            mixedEvents.append(EconomicEvent(
+                semanticKey: "US|high|\(i)", source: .biquote, countryCode: "US", currency: "USD",
+                name: "High CPI/FOMC \(i)", importance: .high, timeMode: .exact,
+                scheduledEpochSeconds: now + 48.0 * 3_600.0 + Double(i) * 3_600.0
+            ))
+        }
+        let slots = MacroSurpriseEngine.planPreNewsNotificationSlots(
+            events: mixedEvents,
+            nowEpochSeconds: now,
+            leadTimesMinutes: [60, 15, 5],
+            minimumImportance: .medium,
+            maxSlots: 40
+        )
+        XCTAssertEqual(slots.count, 40)
+        let highSlots = slots.filter { $0.event.importance == .high }
+        XCTAssertEqual(highSlots.count, 30, "All 10 later High-impact events (30 alerts) must beat earlier Medium events")
+        // For the boundary 4th Medium event (1 slot remaining out of 10 medium slots), 5m must survive before 60m!
+        let med4Slots = slots.filter { $0.event.semanticKey == "US|med|4" }
+        XCTAssertEqual(med4Slots.map(\.leadMinutes), [5], "Critical 5m alert must survive cap truncation before 60m alert")
+    }
+
+    // MARK: - 5. HeadlineSentimentClassifier & NewsTradeAnalyzer
+
+    func testHeadlineNegationSlashTokensAdditiveUSDMacroProximityCBAndFearGreedTTL() {
+        let now: TimeInterval = 1_760_000_000
+        let eurusd = WatchlistDefaults.descriptor(for: "EUR/USD")!
+        let btc = WatchlistDefaults.descriptor(for: "BTC/USDT")!
+
+        // 1. 3-token negation window
+        let rulesOut = HeadlineSentimentClassifier.classify(
+            id: "neg-1", title: "Fed rules out rate cut as inflation persists", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(rulesOut.sentiment, .bearish, "Negated 'rate cut' must flip bearish")
+        XCTAssertLessThan(rulesOut.polarityScore, -0.8)
+
+        let noCuts = HeadlineSentimentClassifier.classify(
+            id: "neg-2", title: "Powell says no rate cuts in 2026", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(noCuts.sentiment, .bearish)
+
+        let deniesETF = HeadlineSentimentClassifier.classify(
+            id: "neg-3", title: "SEC denies spot ETF approval for altcoin trust", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(deniesETF.sentiment, .bearish)
+
+        let dropsLawsuit = HeadlineSentimentClassifier.classify(
+            id: "neg-4", title: "SEC drops lawsuit against crypto exchange", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(dropsLawsuit.sentiment, .bullish)
+
+        let pausesHikes = HeadlineSentimentClassifier.classify(
+            id: "neg-5", title: "Fed pauses rate hikes following softer prints", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertEqual(pausesHikes.sentiment, .bullish)
+
+        // 2. Slash & hyphen token splitting
+        let slashBTC = HeadlineSentimentClassifier.classify(
+            id: "tok-1", title: "BTC/USDT surges 6% on bitcoin-etf record inflows", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        XCTAssertTrue(slashBTC.affectedAssets.contains("BTC/USDT"), "Slash/hyphen tokens must tag BTC/USDT")
+
+        // 3. Additive USD macro tagging (US500 must NOT starve XAU/USD, EUR/USD, NAS100, BTC/USDT!)
+        let fedCPI = HeadlineSentimentClassifier.classify(
+            id: "macro-1", title: "Fed signals hotter inflation, Powell hawkish on CPI", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        for expected in ["US500", "NAS100", "XAU/USD", "EUR/USD", "GBP/USD", "USD/JPY", "BTC/USDT"] {
+            XCTAssertTrue(fedCPI.affectedAssets.contains(expected), "Fed/CPI/Powell headline must tag \(expected)")
+        }
+
+        // 4. Proximity CB attribution ("Fed rate hike hits ECB" -> USD, NOT EUR!) + English "us" pronoun guard
+        let fedHitsECB = HeadlineSentimentClassifier.classify(
+            id: "cb-1", title: "Fed rate hike hits ECB outlook", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        let eurusdPol = HeadlineSentimentClassifier.currencyAwarePolarity(for: fedHitsECB, asset: eurusd)
+        XCTAssertLessThan(eurusdPol, 0.0, "Fed rate hike must be BEARISH EUR/USD via proximity CB attribution")
+
+        let rbaPronoun = HeadlineSentimentClassifier.classify(
+            id: "cb-2", title: "RBA warns us of hawkish rate hike ahead", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        let eurusdFromRBA = HeadlineSentimentClassifier.currencyAwarePolarity(for: rbaPronoun, asset: eurusd)
+        XCTAssertEqual(eurusdFromRBA, 0.0, accuracy: 1e-9, "English pronoun 'us' must NEVER misattribute an RBA hike to USD")
+
+        // 5. Fear & Greed 48h staleness cap
+        let staleFG = FearGreedSnapshot(value: 10, classification: "Extreme Fear", updatedEpochSeconds: now - 72.0 * 3_600.0, source: "Alt")
+        XCTAssertNil(HeadlineSentimentClassifier.analyzeNewsCatalyst(for: btc, breakingNews: [], fearGreed: staleFG, nowEpochSeconds: now))
+        let freshFG = FearGreedSnapshot(value: 10, classification: "Extreme Fear", updatedEpochSeconds: now - 12.0 * 3_600.0, source: "Alt")
+        XCTAssertNotNil(HeadlineSentimentClassifier.analyzeNewsCatalyst(for: btc, breakingNews: [], fearGreed: freshFG, nowEpochSeconds: now))
+    }
+
+    func testNewsTradeAnalyzerExpiredTTLForexFactoryPendingOrderFlowOriginAndNeutralVerdict() {
+        let now: TimeInterval = 1_760_000_000
+        let btc = WatchlistDefaults.descriptor(for: "BTC/USDT")!
+
+        // 1. Expired TTL published event with forecast MUST report expired window, NOT "without a consensus forecast"
+        let expiredCPI = EconomicEvent(
+            semanticKey: "US|cpi|exp", source: .biquote, countryCode: "US", currency: "USD",
+            name: "US CPI y/y", canonicalIndicator: .cpi, importance: .high, timeMode: .exact,
+            scheduledEpochSeconds: now - 5.0 * 3_600.0, unit: "%",
+            actual: 3.4, forecast: 3.0, previous: 2.9, supportsActualRelease: true
+        )
+        let expiredSummary = NewsTradeAnalyzer.summarize(event: expiredCPI, nowEpochSeconds: now)
+        XCTAssertTrue(expiredSummary.recap.lowercased().contains("expired"), "Expired event must mention TTL expiry: \(expiredSummary.recap)")
+        XCTAssertFalse(expiredSummary.recap.contains("without a consensus forecast"))
+
+        // 2. Forex Factory schedule-only past event MUST NOT stay locked pending for 60m after release
+        let ffPastEvent = EconomicEvent(
+            semanticKey: "US|cpi|ff-past", source: .forexFactory, countryCode: "US", currency: "USD",
+            name: "US CPI y/y", canonicalIndicator: .cpi, importance: .high, timeMode: .exact,
+            scheduledEpochSeconds: now - 1_200.0, actual: nil, forecast: 3.0, supportsActualRelease: false
+        )
+        let ffSummary = NewsTradeAnalyzer.summarize(event: ffPastEvent, nowEpochSeconds: now)
+        XCTAssertFalse(ffSummary.isPreReleasePending, "Forex Factory schedule-only past event must not hold a 60m pending lock")
+
+        // 3. Clean closed candles that score <50% floor must NOT claim "insufficient closed candles"
+        let flatCandles = (0..<60).map { i in
+            makeBar(index: i, open: 50_000, high: 50_020, low: 49_980, close: 50_000, step: 3_600, baseEpoch: now - 61 * 3_600)
+        }
+        let neutralSummary = NewsMarketSummary(
+            title: "Routine Market Update", source: "Wire", timestampEpochSeconds: now - 600,
+            url: nil, severity: .low, headlineBias: .neutral, recap: "In-line update.",
+            whyItMovesMarket: [], assetImpacts: [
+                NewsAssetImpactSummary(symbol: "BTC/USDT", displayName: "Bitcoin", direction: .neutral, rationale: "Neutral", severity: .low)
+            ],
+            isPreReleasePending: false, isWhipsawGuardActive: false
+        )
+        let strictCfg = EngineConfig(
+            minimumConfidencePercent: 95.0,
+            minimumRiskReward: 5.0,
+            minimumAlignedStrategies: 6,
+            enabledStrategies: [.ictBos]
+        )
+        let floorEval = NewsTradeAnalyzer.evaluateTrade(
+            summary: neutralSummary,
+            asset: btc,
+            rawEntryCandles: flatCandles,
+            rawHTFCandles: [],
+            timeframe: .h1,
+            config: strictCfg,
+            dataProvider: "Binance Vision",
+            serverNowEpochSeconds: now
+        )
+        XCTAssertEqual(floorEval.verdict, .waitNoTrade)
+        XCTAssertFalse(floorEval.headlineSummary.lowercased().contains("insufficient closed candles"), "Clean feed below 50% floor must not report insufficient closed candles")
+
+        // 4. Shared currency-aware polarity in NewsTradeAnalyzer.summarize(newsItem:) matches HeadlineSentimentClassifier
+        let fedItem = HeadlineSentimentClassifier.classify(
+            id: "shared-1", title: "Fed rate hike hits ECB outlook", source: "Wire", publishedEpochSeconds: now - 300
+        )
+        let newsSummary = NewsTradeAnalyzer.summarize(newsItem: fedItem)
+        let eurImpact = newsSummary.assetImpacts.first { $0.symbol == "EUR/USD" }
+        XCTAssertEqual(eurImpact?.direction, .bearish, "NewsTradeAnalyzer must delegate to shared proximity-aware currencyAwarePolarity")
+    }
+
+    // MARK: - 6. OrderFlowAnalyzer & OrderFlowNarrativeBuilder
+
+    func testOrderFlowBBOMicropriceLiquidationTTLFlowDenominatorAndMemeCoinWallTolerance() {
+        let now: TimeInterval = 1_760_000_000
+        // 1. Balanced BBO (99.99 / 100.01, equal top qty) with offset snap.midPrice (100.10) -> micropriceBias MUST be 0.0!
+        let balancedBids = [
+            OrderBookLevel(price: 99.99, quantity: 20.0),
+            OrderBookLevel(price: 99.95, quantity: 20.0),
+            OrderBookLevel(price: 99.90, quantity: 20.0)
+        ]
+        let balancedAsks = [
+            OrderBookLevel(price: 100.01, quantity: 20.0),
+            OrderBookLevel(price: 100.05, quantity: 20.0),
+            OrderBookLevel(price: 100.10, quantity: 20.0)
+        ]
+        // Include a stale liquidation (> 300s old) AND test REST snapshot (0 trades) liquidation zeroing
+        let staleLiq = OrderFlowLiquidation(price: 100.0, sizeInSameUnits: 500.0, isLongLiquidation: true, timestampEpochSeconds: now - 450.0)
+        let freshLiq = OrderFlowLiquidation(price: 100.0, sizeInSameUnits: 50.0, isLongLiquidation: true, timestampEpochSeconds: now - 30.0)
+
+        let offsetMidSnap = OrderFlowSnapshot(
+            timestampEpochSeconds: now, venue: "OKX", isLiveWebSocket: true,
+            midPrice: 100.10, bestBid: 99.99, bestAsk: 100.01, spreadBps: 2.0,
+            bids: balancedBids, asks: balancedAsks,
+            recentTrades: [], // 0 trades -> flow-vs-flow liq ratio MUST be 0 (never divided by book stock!)
+            recentLiquidations: [staleLiq, freshLiq]
+        )
+        let evalOffset = OrderFlowAnalyzer.evaluate(
+            snapshot: offsetMidSnap, marketClass: .crypto, isOrderFlowEnabled: true, isLiveEvaluation: true,
+            candidateDirection: .long, nowEpochSeconds: now
+        )
+        XCTAssertEqual(evalOffset.micropriceBias, 0.0, accuracy: 1e-9, "Balanced BBO must yield 0.0 micropriceBias even when snap.midPrice is offset")
+        XCTAssertEqual(evalOffset.longLiquidationRatio, 0.0, accuracy: 1e-9, "Zero trade volume must not divide liquidations by orderbook stock")
+
+        // With live trades, ONLY fresh (<= 300s) liquidation is counted (50 / 100 = 0.50, not 550 / 100 = 5.0!)
+        let trades = (0..<20).map { i in
+            OrderFlowTrade(price: 100.0, quantity: 5.0, isBuyerMaker: (i % 2 == 0), timestampEpochSeconds: now - Double(20 - i))
+        }
+        let liveLiqSnap = OrderFlowSnapshot(
+            timestampEpochSeconds: now, venue: "OKX", isLiveWebSocket: true,
+            midPrice: 100.0, bestBid: 99.99, bestAsk: 100.01, spreadBps: 2.0,
+            bids: balancedBids, asks: balancedAsks,
+            recentTrades: trades,
+            recentLiquidations: [staleLiq, freshLiq]
+        )
+        let evalLiq = OrderFlowAnalyzer.evaluate(
+            snapshot: liveLiqSnap, marketClass: .crypto, isOrderFlowEnabled: true, isLiveEvaluation: true,
+            candidateDirection: .long, nowEpochSeconds: now
+        )
+        XCTAssertEqual(evalLiq.longLiquidationRatio, 0.50, accuracy: 1e-6, "Stale >300s liquidations must be pruned")
+
+        // 2. Sub-cent meme coin (PEPE at 0.00000800): confirmed wall at 0.00000800 must NOT confirm unrelated wall 50 bps away (0.00000804, delta 4e-8)
+        let pepeBids = [
+            OrderBookLevel(price: 0.00000799, quantity: 1_000_000),
+            OrderBookLevel(price: 0.00000798, quantity: 1_000_000),
+            OrderBookLevel(price: 0.00000797, quantity: 1_000_000)
+        ]
+        let pepeAsks = [
+            OrderBookLevel(price: 0.00000801, quantity: 1_000_000),
+            OrderBookLevel(price: 0.00000804, quantity: 6_000_000), // 6x wall, 50 bps above 0.00000800 (delta = 4e-8)
+            OrderBookLevel(price: 0.00000808, quantity: 1_000_000)
+        ]
+        let pepeSnap = OrderFlowSnapshot(
+            timestampEpochSeconds: now, venue: "OKX", isLiveWebSocket: true,
+            midPrice: 0.00000800, bestBid: 0.00000799, bestAsk: 0.00000801, spreadBps: 25.0,
+            bids: pepeBids, asks: pepeAsks,
+            confirmedWallPrices: [0.00000800] // 50 bps away from 0.00000804!
+        )
+        let pepeEval = OrderFlowAnalyzer.evaluate(
+            snapshot: pepeSnap, marketClass: .crypto, isOrderFlowEnabled: true, isLiveEvaluation: true,
+            candidateDirection: .long, nowEpochSeconds: now
+        )
+        XCTAssertEqual(pepeEval.nearestAskWall?.price, 0.00000804)
+        XCTAssertEqual(pepeEval.nearestAskWall?.isConfirmed, false, "Scale-invariant relative wall tolerance must NOT falsely confirm sub-cent meme wall 50 bps away")
+    }
+
+    func testOrderFlowNarrativeRESTHonestyLiveWarmupLowLiquidityAndWallRelations() throws {
+        let prec = ChartPricePrecision.resolve(symbol: "BTC/USDT", marketClass: .crypto, referencePrice: 60_000.0)
+
+        // 1. High-OBI REST snapshot (aligned, 0 trades, isLiveStream == false) MUST NOT claim "Aggressive Buyers Confirming"
+        let restAligned = ChartOrderFlowSummary(
+            obiWeighted: 0.65, cvdRatio: 0.0, alignment: OrderFlowAlignment.aligned.rawValue,
+            venue: "OKX", isLiveStream: false, spreadBps: 1.5, compositeScore: 0.28,
+            tradeSampleCount: 0, divergenceRaw: OrderFlowDivergence.notEvaluated.rawValue,
+            absorptionRaw: OrderFlowAbsorptionState.notEvaluated.rawValue
+        )
+        let restNarr = OrderFlowNarrativeBuilder.build(
+            summary: restAligned, direction: .long, entry: 60_000, stopLoss: 59_000, target1: 62_000, target2: 64_000, precision: prec
+        )
+        XCTAssertFalse(restNarr.heroVerdict.contains("Aggressive Buyers Confirming"))
+        XCTAssertTrue(restNarr.heroVerdict.contains("REST Book Only"))
+        XCTAssertTrue(restNarr.actionableTakeaway.contains("REST snapshot"))
+
+        // 2. Live WebSocket warming up (< 20 trades) must show "Warming up live tape (7/20)", NEVER "batch REST scan"
+        let warmupLive = ChartOrderFlowSummary(
+            obiWeighted: 0.50, cvdRatio: 0.10, alignment: OrderFlowAlignment.aligned.rawValue,
+            venue: "Bybit", isLiveStream: true, spreadBps: 1.5, compositeScore: 0.25,
+            tradeSampleCount: 7, divergenceRaw: OrderFlowDivergence.notEvaluated.rawValue,
+            absorptionRaw: OrderFlowAbsorptionState.notEvaluated.rawValue
+        )
+        let warmupNarr = OrderFlowNarrativeBuilder.build(
+            summary: warmupLive, direction: .long, entry: 60_000, stopLoss: 59_000, target1: 62_000, target2: 64_000, precision: prec
+        )
+        XCTAssertFalse(warmupNarr.heroVerdict.contains("Aggressive Buyers Confirming"))
+        for card in warmupNarr.eventCards {
+            XCTAssertFalse(card.detail.contains("batch REST scan"), "Live WS warm-up card must NEVER say batch REST scan: \(card.detail)")
+            XCTAssertTrue(card.detail.contains("7/20"), "Live WS warm-up card must report progress: \(card.detail)")
+        }
+
+        // 3. Low-liquidity / unavailable state must be consistent across ALL narrative fields
+        let thinSummary = ChartOrderFlowSummary(
+            obiWeighted: 0.0, cvdRatio: 0.0, alignment: OrderFlowAlignment.unavailable.rawValue,
+            venue: "OKX", isLiveStream: true, spreadBps: 95.0, isLowLiquidity: true
+        )
+        let thinNarr = OrderFlowNarrativeBuilder.build(
+            summary: thinSummary, direction: .long, entry: 60_000, stopLoss: 59_000, target1: 62_000, target2: 64_000, precision: prec
+        )
+        XCTAssertFalse(thinNarr.restingBookSummary.contains("Balanced resting book"))
+        XCTAssertFalse(thinNarr.actionableTakeaway.contains("Order flow is neutral"))
+        let liqCard = try XCTUnwrap(thinNarr.eventCards.first { $0.id == "liquidations" })
+        XCTAssertFalse(liqCard.isEvaluated)
+        XCTAssertNotEqual(liqCard.statusLabel, "Calm Tape")
+
+        // 4. Non-blocking ask wall strictly below Long Entry & bid wall strictly above Short Entry
+        let askBelowEntry = ChartOrderFlowSummary(
+            obiWeighted: -0.1, cvdRatio: 0.0, alignment: OrderFlowAlignment.neutral.rawValue,
+            venue: "OKX", isLiveStream: true, askWallPrice: 60_050.0, askWallConfirmed: true,
+            tradeSampleCount: 30
+        )
+        let longWallNarr = OrderFlowNarrativeBuilder.build(
+            summary: askBelowEntry, direction: .long, entry: 60_100.0, stopLoss: 59_400.0, target1: 61_200.0, target2: 62_400.0, precision: prec
+        )
+        let askCard = try XCTUnwrap(longWallNarr.wallLevelComparisons.first { $0.side == "Ask Wall" })
+        XCTAssertFalse(askCard.levelRelation.contains("Overhead ask liquidity above targets"), "Ask wall below Long entry must not claim 'above targets'")
+        XCTAssertTrue(askCard.levelRelation.contains("below your Long Entry"))
+
+        let bidAboveEntry = ChartOrderFlowSummary(
+            obiWeighted: 0.1, cvdRatio: 0.0, alignment: OrderFlowAlignment.neutral.rawValue,
+            venue: "OKX", isLiveStream: true, bidWallPrice: 60_200.0, bidWallConfirmed: true,
+            tradeSampleCount: 30
+        )
+        let shortWallNarr = OrderFlowNarrativeBuilder.build(
+            summary: bidAboveEntry, direction: .short, entry: 60_100.0, stopLoss: 60_700.0, target1: 59_000.0, target2: 58_000.0, precision: prec
+        )
+        let bidCard = try XCTUnwrap(shortWallNarr.wallLevelComparisons.first { $0.side == "Bid Wall" })
+        XCTAssertFalse(bidCard.levelRelation.contains("Lower bid liquidity beyond targets"), "Bid wall above Short entry must not claim 'beyond targets'")
+        XCTAssertTrue(bidCard.levelRelation.contains("above your Short Entry"))
+    }
+
+    // MARK: - 7. SignalNarrativeBuilder (Catalyst Alignment, REST OF & Trap Alert Narrative)
+
+    func testSignalNarrativeBuilderCatalystAlignmentRESTOrderFlowAndTrapNarrative() {
+        let bars = [makeBar(index: 0, open: 100, high: 102, low: 99, close: 101)]
+
+        // Opposing bearish catalyst on LONG must NEVER say "backed by recent macro catalyst"
+        let opposingSig = makeTradeSignal(
+            direction: .long,
+            candles: bars,
+            postNewsCatalystBadge: "News Bearish (3)",
+            behavioralBadges: ["Macro Catalyst Opposes"],
+            orderFlowStatus: "aligned",
+            orderFlowSummary: ChartOrderFlowSummary(obiWeighted: 0.6, cvdRatio: 0.0, alignment: "aligned", venue: "OKX", isLiveStream: false)
+        )
+        let oppNarr = SignalNarrativeBuilder.build(for: opposingSig)
+        XCTAssertFalse(oppNarr.summary.contains("backed by"), "Opposing bearish catalyst must NEVER say 'backed by': \(oppNarr.summary)")
+        XCTAssertTrue(oppNarr.summary.contains("opposing recent macro catalyst"))
+        XCTAssertFalse(oppNarr.summary.contains("live exchange order flow"), "REST order flow must NOT say 'live exchange order flow'")
+
+        // Whipsaw catalyst
+        let whipsawSig = makeTradeSignal(
+            direction: .long,
+            candles: bars,
+            postNewsCatalystBadge: "Mixed USD Prints -> High Whipsaw Caution",
+            behavioralBadges: ["News Whipsaw Risk"]
+        )
+        let whipNarr = SignalNarrativeBuilder.build(for: whipsawSig)
+        XCTAssertTrue(whipNarr.summary.contains("whipsaw caution"))
+        XCTAssertFalse(whipNarr.summary.contains("backed by"))
+
+        // Aligned catalyst
+        let alignedSig = makeTradeSignal(
+            direction: .long,
+            candles: bars,
+            postNewsCatalystBadge: "Dovish US CPI -> XAU/USD ↑",
+            behavioralBadges: ["Macro Catalyst Aligned"]
+        )
+        let alignedNarr = SignalNarrativeBuilder.build(for: alignedSig)
+        XCTAssertTrue(alignedNarr.summary.contains("backed by an aligned recent macro catalyst"))
+
+        // Trap Alert narrative coverage
+        let trapSig = makeTradeSignal(
+            category: .trapAlert,
+            direction: .long,
+            trapDirection: .bearTrap,
+            candles: bars
+        )
+        let trapNarr = SignalNarrativeBuilder.build(for: trapSig)
+        XCTAssertEqual(trapNarr.title, "Why Consider This Trap Setup")
+        XCTAssertTrue(trapNarr.summary.contains("BEAR TRAP"))
+        XCTAssertNotNil(trapNarr.actionHint)
+    }
+
+    // MARK: - 8. StrategyChartEvidenceBuilder, ChartSignalOverlayModel & NativeChartViewportMath
+
+    func testStrategyChartEvidenceDirectionStrictnessExactOpenTimeTimestampRetestAndGuards() throws {
+        let base: TimeInterval = 1_760_000_000
+        let bars = (0..<60).map { i in
+            makeBar(index: i, open: 100.0, high: 101.0, low: 99.0, close: 100.2, volume: nil, step: 3_600.0, baseEpoch: base)
+        }
+
+        // 1. Exact open-time match (no -1 bar off-by-one!) + non-backwards line geometry
+        let targetBarIdx = 25
+        let targetEvent = StructureOverlayEvent(
+            id: "bos-25",
+            kind: .bos,
+            direction: .long,
+            price: 100.8,
+            timestampEpochSeconds: bars[targetBarIdx].openTimeEpochSeconds,
+            label: "BOS ↑"
+        )
+        // Also add an opposite-direction SHORT Order Block & SHORT Bull Trap to verify strict direction filtering
+        let opposingOB = PriceZoneOverlay(id: "ob-short", label: "Bear OB", kind: .orderBlock, direction: .short, top: 102.0, bottom: 101.0, startBarIndex: 20)
+        let opposingTrap = BehavioralTrap(
+            id: "bull-trap-short", symbol: "BTC/USDT", direction: .bullTrap, triggerKind: .oslerRoundNumberSweep,
+            level: 101.0, extremePrice: 101.5, triggerBarIndex: 30, triggerEpochSeconds: bars[30].closeTimeEpochSeconds,
+            state: .active, expiresAtEpochSeconds: bars[30].closeTimeEpochSeconds + 36_000,
+            pierceATRMultiple: 0.5, detail: "Opposing bull trap"
+        )
+        let alignedTrap = BehavioralTrap(
+            id: "bear-trap-long", symbol: "BTC/USDT", direction: .bearTrap, triggerKind: .oslerRoundNumberSweep,
+            level: 99.0, extremePrice: 98.5, triggerBarIndex: 185, triggerEpochSeconds: bars[40].closeTimeEpochSeconds,
+            state: .returned, returnedAtBarIndex: 189, invalidatedAtBarIndex: nil,
+            expiresAtEpochSeconds: bars[40].closeTimeEpochSeconds + 36_000,
+            pierceATRMultiple: 0.5, detail: "Aligned bear trap",
+            returnedAtEpochSeconds: bars[44].closeTimeEpochSeconds
+        )
+
+        let sig = makeTradeSignal(
+            direction: .long,
+            candles: bars,
+            strategies: [
+                StrategyContribution(id: "ict_bos", name: "ICT BOS", group: .ictSmc, direction: .long, weight: 1.0, historicalWinRate: 0.6, detail: "BOS long"),
+                StrategyContribution(id: "ict_order_block", name: "Order Block", group: .ictSmc, direction: .long, weight: 1.0, historicalWinRate: 0.6, detail: "Bull OB detail"),
+                StrategyContribution(id: "trap_osler_round-number_sweep", name: "Round Trap", group: .behavioralTrap, direction: .long, weight: 1.0, historicalWinRate: 0.6, detail: "Trap detail"),
+                StrategyContribution(id: "momentum_rvol", name: "RVOL", group: .trendMomentum, direction: .long, weight: 1.0, historicalWinRate: 0.55, detail: "RVOL detail"),
+                StrategyContribution(id: "momentum_rsi_divergence", name: "RSI Div", group: .trendMomentum, direction: .long, weight: 1.0, historicalWinRate: 0.55, detail: "RSI div detail")
+            ],
+            traps: [opposingTrap, alignedTrap],
+            zones: [opposingOB],
+            structureEvents: [targetEvent]
+        )
+
+        // (a) Persisted BOS open-time match must land on bar 25 (NOT bar 24!) and line start <= end
+        let bosChip = StrategyChipItem(id: "ict_bos", strategyID: .ictBos, shortTitle: "BOS", fullTitle: "ICT BOS", direction: .long)
+        let bosEv = try XCTUnwrap(StrategyChartEvidenceBuilder.build(chip: bosChip, signal: sig, chartCandles: bars, chartTimeframe: .h1))
+        XCTAssertEqual(bosEv.causalCandles.first?.barEpochSeconds, bars[targetBarIdx].openTimeEpochSeconds, "barMatchingOpenTime must match bar[k], never bar[k-1]")
+        if let line = bosEv.lines.first {
+            XCTAssertLessThanOrEqual(line.startEpochSeconds, line.endEpochSeconds, "Structure line must never run backwards in time")
+        }
+
+        // (b) LONG Order Block chip must NEVER highlight the opposing SHORT Bear OB
+        let obChip = StrategyChipItem(id: "ict_order_block", strategyID: .ictOrderBlock, shortTitle: "Order Block", fullTitle: "Order Block", direction: .long)
+        let obEv = try XCTUnwrap(StrategyChartEvidenceBuilder.build(chip: obChip, signal: sig, chartCandles: bars, chartTimeframe: .h1))
+        XCTAssertTrue(obEv.zones.allSatisfy { $0.direction == .long }, "LONG OB chip must never emit a SHORT zone")
+
+        // (c) Timestamp-anchored trap retest must land on exact bar 44 (even though raw returnedAtBarIndex is 189!)
+        let trapChip = StrategyChipItem(id: "trap_osler_round-number_sweep", strategyID: .trapOslerRoundNumber, shortTitle: "Round-Num Trap", fullTitle: "Round-Num Trap", direction: .long)
+        let trapEv = try XCTUnwrap(StrategyChartEvidenceBuilder.build(chip: trapChip, signal: sig, chartCandles: bars, chartTimeframe: .h1))
+        XCTAssertEqual(trapEv.indicatorAnchor.direction, .long, "Trap evidence must match LONG chip direction")
+        XCTAssertEqual(trapEv.causalCandles.count, 2)
+        XCTAssertEqual(trapEv.causalCandles[1].barEpochSeconds, bars[44].openTimeEpochSeconds, "Timestamp-anchored retest must match bar 44, not raw index 189")
+
+        // (d) RVOL nil grammar must NEVER produce "surged to elevated the 20-bar average"
+        let rvolChip = StrategyChipItem(id: "momentum_rvol", strategyID: .momentumRvol, shortTitle: "RVOL", fullTitle: "RVOL", direction: .long)
+        let rvolEv = try XCTUnwrap(StrategyChartEvidenceBuilder.build(chip: rvolChip, signal: sig, chartCandles: bars, chartTimeframe: .h1))
+        XCTAssertFalse(rvolEv.formationExplanation.contains("elevated the 20-bar"), "RVOL nil grammar bug must be fixed: \(rvolEv.formationExplanation)")
+
+        // (e) Non-divergent RSI flat series must NOT fabricate contradictory "lower low" copy
+        let rsiChip = StrategyChipItem(id: "momentum_rsi_divergence", strategyID: .momentumRsiDivergence, shortTitle: "RSI Div", fullTitle: "RSI Div", direction: .long)
+        let rsiEv = try XCTUnwrap(StrategyChartEvidenceBuilder.build(chip: rsiChip, signal: sig, chartCandles: bars, chartTimeframe: .h1))
+        XCTAssertFalse(rsiEv.formationExplanation.contains("Price pushed to a lower low"), "Non-divergent series must fall back instead of fabricating RSI divergence")
+
+        // (f) Empty recentCandles + switched timeframe must still enforce barCloseEpochSeconds cutoff
+        let sigEmptyRecent = makeTradeSignal(
+            direction: .long,
+            candles: Array(bars[0..<30]),
+            recentCandlesOverride: []
+        )
+        let futureChip = StrategyChipItem(id: "candle_displacement", strategyID: .candleDisplacement, shortTitle: "Displacement", fullTitle: "Displacement", direction: .long)
+        let cutoffEv = try XCTUnwrap(StrategyChartEvidenceBuilder.build(chip: futureChip, signal: sigEmptyRecent, chartCandles: bars, chartTimeframe: .h4))
+        XCTAssertLessThanOrEqual(cutoffEv.indicatorAnchor.epochSeconds, bars[29].openTimeEpochSeconds, "Empty recentCandles fallback must still enforce causal cutoff")
+
+        // (g) ChartSignalOverlayModel zone top>=bottom filter & directional R:R validation
+        let badZone = PriceZoneOverlay(id: "bad", label: "Inverted", kind: .orderBlock, direction: .long, top: 90.0, bottom: 100.0, startBarIndex: 1)
+        let overlayBad = ChartSignalOverlayModel(
+            symbol: "BTC/USDT", marketClass: .crypto, timeframe: .h1,
+            direction: .long, entryPrice: 100.0, stopLoss: 98.0, takeProfit1: 95.0, // inverted TP1 < entry for LONG!
+            zones: [badZone]
+        )
+        XCTAssertTrue(overlayBad.zones.isEmpty, "Inverted zone (top < bottom) must be filtered out")
+        XCTAssertNil(overlayBad.computedLiveRiskReward, "Inverted LONG TP1 < entry must yield nil R:R")
+    }
+
+    func testNativeChartViewportLeftPanInertiaFramingWideFormationPrependShiftAndNonFinitePills() {
+        let total = 200
+        let initial = NativeChartHorizontalViewport.initial(totalBars: total)
+        XCTAssertTrue(initial.isAnchoredAtLatest)
+
+        // 1. Small 120Hz left-pan inertia delta (0.25 bars) MUST move left instead of snapping back to maxRight!
+        let pannedLeft = initial.panned(byBars: 0.25, totalBars: total)
+        XCTAssertFalse(pannedLeft.isAnchoredAtLatest, "Left pan from right edge must unlock isAnchoredAtLatest")
+        XCTAssertEqual(pannedLeft.rightEdgeIndex, initial.rightEdgeIndex - 0.25, accuracy: 1e-6)
+
+        // 2. Panning right back toward latest within 0.35 bars snaps cleanly to maxRight
+        let pannedBackRight = pannedLeft.panned(byBars: -0.10, totalBars: total)
+        XCTAssertTrue(pannedBackRight.isAnchoredAtLatest)
+        XCTAssertEqual(pannedBackRight.rightEdgeIndex, initial.rightEdgeIndex, accuracy: 1e-6)
+
+        // 3. Framing a wide historical formation (span = 136 bars, > 110) must NOT clip minIdx off the left edge
+        let wideFramed = initial.framing(indices: [20, 155], totalBars: 400)
+        XCTAssertLessThanOrEqual(wideFramed.leftEdgeIndex, 20.0, "Wide historical formation must not clip minIdx")
+        XCTAssertGreaterThanOrEqual(wideFramed.rightEdgeIndex, 156.0, "Wide historical formation must include maxIdx")
+
+        // 4. Prepending older history preserves exact visible bar identity
+        let shifted = pannedLeft.shifted(byPrependedBars: 50, newTotalBars: total + 50)
+        XCTAssertEqual(shifted.rightEdgeIndex, pannedLeft.rightEdgeIndex + 50.0, accuracy: 1e-6)
+        XCTAssertFalse(shifted.isAnchoredAtLatest)
+
+        // 5. RightAxisPillLayout safely filters NaN targetY & rejects invalid pillHeight/minGap
+        let pills = RightAxisPillLayout.resolve(
+            items: [
+                RightAxisPillInput(id: "nan", targetY: .nan, priority: 100),
+                RightAxisPillInput(id: "valid", targetY: 120.0, priority: 90)
+            ],
+            plotHeight: 300.0
+        )
+        XCTAssertEqual(pills.map(\.id), ["valid"])
+        XCTAssertTrue(RightAxisPillLayout.resolve(items: [RightAxisPillInput(id: "a", targetY: 100, priority: 90)], plotHeight: 300, pillHeight: .nan).isEmpty)
+        XCTAssertTrue(RightAxisPillLayout.resolve(items: [RightAxisPillInput(id: "a", targetY: 100, priority: 90)], plotHeight: 300, minGap: -1.0).isEmpty)
+    }
+}

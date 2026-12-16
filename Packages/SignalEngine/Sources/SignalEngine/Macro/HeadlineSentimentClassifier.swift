@@ -29,6 +29,9 @@ public struct NewsCatalystAssessment: Codable, Sendable, Equatable, Hashable {
 }
 
 public enum HeadlineSentimentClassifier {
+    /// Maximum age for Fear & Greed snapshot before ignoring stale readings (48 hours).
+    public static let maxFearGreedAgeSeconds: TimeInterval = 48.0 * 3_600.0
+
     private static let bullishTerms: [(String, Double)] = [
         ("etf approved", 2.0), ("etf approval", 2.0), ("spot etf", 1.2),
         ("rate cut", 1.8), ("rate cuts", 1.8), ("dovish", 1.6), ("cooler inflation", 1.6), ("cpi cools", 1.6),
@@ -41,17 +44,39 @@ public enum HeadlineSentimentClassifier {
 
     private static let bearishTerms: [(String, Double)] = [
         ("exchange hack", -2.2), ("hack", -1.6), ("exploit", -2.0), ("drained", -1.9), ("insolvency", -2.2),
-        ("bankruptcy", -2.2), ("sec lawsuit", -1.8), ("indictment", -1.8), ("etf rejected", -2.0),
+        ("bankruptcy", -2.2), ("sec lawsuit", -1.8), ("lawsuit", -1.4), ("indictment", -1.8), ("etf rejected", -2.0),
         ("rate hike", -1.8), ("rate hikes", -1.8), ("hawkish", -1.6), ("hotter inflation", -1.6), ("cpi surges", -1.6),
         ("earnings miss", -1.5), ("misses estimates", -1.5), ("outflows", -1.3),
         ("liquidation cascade", -1.5), ("downgrade", -1.1), ("downgrades", -1.1),
         ("ban", -1.4), ("banned", -1.4), ("sanction", -1.2), ("sanctions", -1.2),
         ("plunge", -1.0), ("plunges", -1.0), ("crash", -1.3), ("crashes", -1.3),
-        ("sell-off", -1.0), ("selloff", -1.0), ("tariff", -1.0), ("tariffs", -1.0)
+        ("sell off", -1.0), ("selloff", -1.0), ("tariff", -1.0), ("tariffs", -1.0)
     ]
 
     private static let volatileTerms: [String] = [
         "emergency meeting", "fomc", "cpi", "nfp", "powell", "war", "geopolitical", "flash", "halt", "volatility"
+    ]
+
+    private static let singleWordNegators: Set<String> = [
+        "no", "not", "never", "without", "unlikely",
+        "denies", "denied", "deny",
+        "rejects", "rejected", "reject",
+        "delays", "delayed", "delay",
+        "pauses", "paused", "pause",
+        "halts", "halted", "halt",
+        "drops", "dropped", "drop",
+        "avoids", "avoided", "avoid",
+        "dismisses", "dismissed", "dismiss",
+        "cancels", "canceled", "cancelled",
+        "blocks", "blocked", "quashes", "ends"
+    ]
+
+    private static let twoWordNegators: [(String, String)] = [
+        ("rules", "out"), ("ruled", "out"), ("ruling", "out"),
+        ("walks", "back"), ("walked", "back"),
+        ("holds", "off"), ("held", "off"),
+        ("pushes", "back"), ("pushed", "back"),
+        ("backs", "off"), ("backed", "off")
     ]
 
     private static let assetMatchers: [(symbol: String, keywords: [String])] = [
@@ -59,10 +84,10 @@ public enum HeadlineSentimentClassifier {
         ("ETH/USDT", ["ethereum", "eth", "ether"]),
         ("SOL/USDT", ["solana", "sol"]),
         ("XAU/USD", ["gold", "xau", "bullion"]),
-        ("EUR/USD", ["euro", "ecb", "eur/usd", "eurusd"]),
-        ("GBP/USD", ["pound", "sterling", "boe", "gbp/usd", "gbpusd"]),
-        ("USD/JPY", ["yen", "boj", "usd/jpy", "usdjpy"]),
-        ("US500", ["s&p 500", "s&p500", "sp500", "wall street", "fed", "fomc", "cpi", "nfp", "powell"]),
+        ("EUR/USD", ["euro", "ecb", "eur usd", "eurusd"]),
+        ("GBP/USD", ["pound", "sterling", "boe", "gbp usd", "gbpusd"]),
+        ("USD/JPY", ["yen", "boj", "usd jpy", "usdjpy"]),
+        ("US500", ["s&p 500", "s&p500", "sp500", "wall street"]),
         ("NAS100", ["nasdaq", "tech stocks", "ndx", "nas100"]),
         ("SPY", ["spy", "spdr s&p", "s&p 500 etf", "s&p 500"]),
         ("QQQ", ["qqq", "invesco qqq", "nasdaq 100 etf", "nasdaq"]),
@@ -71,17 +96,56 @@ public enum HeadlineSentimentClassifier {
         ("MSFT", ["microsoft", "msft"])
     ]
 
-    /// Normalizes text to space-padded tokens so word-boundary matching prevents false hits like "ban" inside "central bank".
+    /// Macro-wide USD keywords that impact all USD-exposed assets additively (never starved by `US500`).
+    private static let usdMacroWideTerms: [String] = [
+        "fed", "fomc", "cpi", "nfp", "powell", "pce",
+        "federal reserve", "inflation", "treasury", "dollar",
+        "nonfarm payrolls", "non farm payrolls", "central bank"
+    ]
+
+    private static let usdMacroWideAssets: [String] = [
+        "US500", "NAS100", "SPY", "QQQ",
+        "XAU/USD", "EUR/USD", "GBP/USD", "USD/JPY",
+        "BTC/USDT", "ETH/USDT", "SOL/USDT",
+        "AAPL", "NVDA", "MSFT"
+    ]
+
+    private static let hawkishStancePhrases: [[String]] = [
+        ["rate", "hike"], ["rate", "hikes"], ["hawkish"],
+        ["hotter", "inflation"], ["cpi", "surges"], ["higher", "for", "longer"]
+    ]
+
+    private static let dovishStancePhrases: [[String]] = [
+        ["rate", "cut"], ["rate", "cuts"], ["dovish"],
+        ["cooler", "inflation"], ["cpi", "cools"]
+    ]
+
+    /// Central-bank & currency cue tokens for proximity attribution (strictly excludes English pronoun `"us"`).
+    private static let cbCurrencyCues: [(phrase: [String], currency: String, priority: Int)] = [
+        // Priority 2: Central Banks & Governors
+        (["federal", "reserve"], "USD", 2), (["fed"], "USD", 2), (["fomc"], "USD", 2), (["powell"], "USD", 2),
+        (["european", "central", "bank"], "EUR", 2), (["ecb"], "EUR", 2), (["lagarde"], "EUR", 2),
+        (["bank", "of", "england"], "GBP", 2), (["boe"], "GBP", 2), (["bailey"], "GBP", 2),
+        (["bank", "of", "japan"], "JPY", 2), (["boj"], "JPY", 2), (["ueda"], "JPY", 2),
+        (["reserve", "bank", "of", "australia"], "AUD", 2), (["rba"], "AUD", 2),
+        (["bank", "of", "canada"], "CAD", 2), (["boc"], "CAD", 2),
+        (["swiss", "national", "bank"], "CHF", 2), (["snb"], "CHF", 2),
+        // Priority 1: Explicit currency / country identifiers (never bare English pronoun "us")
+        (["united", "states"], "USD", 1), (["u", "s"], "USD", 1), (["usd"], "USD", 1), (["dollar"], "USD", 1), (["greenback"], "USD", 1),
+        (["eurozone"], "EUR", 1), (["euro"], "EUR", 1), (["eur"], "EUR", 1),
+        (["sterling"], "GBP", 1), (["pound"], "GBP", 1), (["gbp"], "GBP", 1),
+        (["yen"], "JPY", 1), (["jpy"], "JPY", 1)
+    ]
+
+    /// Normalizes text to space-padded tokens splitting `/` and `-` into token boundaries
+    /// so `"BTC/USDT"` matches `"btc"` and `"Central Bank"` never matches `"ban"`.
     public static func normalizedTokenString(_ text: String) -> String {
         var out = String()
         out.reserveCapacity(text.count + 2)
         out.append(" ")
         var lastWasSpace = true
         for scalar in text.lowercased().unicodeScalars {
-            let isKeep = CharacterSet.alphanumerics.contains(scalar)
-                || scalar == "&"
-                || scalar == "/"
-                || scalar == "-"
+            let isKeep = CharacterSet.alphanumerics.contains(scalar) || scalar == "&"
             if isKeep {
                 out.unicodeScalars.append(scalar)
                 lastWasSpace = false
@@ -100,6 +164,53 @@ public enum HeadlineSentimentClassifier {
         normalizedPadded.contains(" \(term) ")
     }
 
+    private static func tokenize(_ text: String) -> (normalized: String, tokens: [String]) {
+        let normalized = normalizedTokenString(text)
+        let tokens = normalized.split(separator: " ").map(String.init)
+        return (normalized, tokens)
+    }
+
+    /// True if any single-word or two-word negator occurs within the 3 tokens immediately preceding `matchStart`.
+    private static func isNegated(tokens: [String], before matchStart: Int) -> Bool {
+        guard matchStart > 0 else { return false }
+        let windowStart = max(0, matchStart - 3)
+        for idx in windowStart..<matchStart {
+            if singleWordNegators.contains(tokens[idx]) {
+                return true
+            }
+            if idx + 1 < matchStart {
+                let first = tokens[idx]
+                let second = tokens[idx + 1]
+                if twoWordNegators.contains(where: { $0.0 == first && $0.1 == second }) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Finds all non-overlapping start indices of `phrase` inside `tokens`.
+    private static func findPhraseOccurrences(_ phrase: [String], in tokens: [String]) -> [Int] {
+        guard !phrase.isEmpty, tokens.count >= phrase.count else { return [] }
+        var indices: [Int] = []
+        var i = 0
+        let maxStart = tokens.count - phrase.count
+        while i <= maxStart {
+            var matched = true
+            for j in 0..<phrase.count where tokens[i + j] != phrase[j] {
+                matched = false
+                break
+            }
+            if matched {
+                indices.append(i)
+                i += phrase.count
+            } else {
+                i += 1
+            }
+        }
+        return indices
+    }
+
     /// Deterministic on-device financial polarity classifier + asset tagger (zero ML bloat).
     public static func classify(
         id: String,
@@ -109,18 +220,43 @@ public enum HeadlineSentimentClassifier {
         url: String? = nil,
         publishedEpochSeconds: TimeInterval
     ) -> BreakingNewsItem {
-        let normalized = normalizedTokenString("\(title) \(summary ?? "")")
+        let (normalized, tokens) = tokenize("\(title) \(summary ?? "")")
         var score = 0.0
         var matched: [String] = []
+        var consumed = [Bool](repeating: false, count: tokens.count)
 
-        let combinedTerms = (bullishTerms + bearishTerms).sorted { $0.0.count > $1.0.count }
-        var working = normalized
-        for (term, weight) in combinedTerms {
-            let needle = " \(term) "
-            if working.contains(needle) {
-                score += weight
-                matched.append(term)
-                working = working.replacingOccurrences(of: needle, with: " ")
+        let combinedTerms = (bullishTerms + bearishTerms)
+            .map { (term: $0.0, tokens: $0.0.split(separator: " ").map(String.init), weight: $0.1) }
+            .sorted { lhs, rhs in
+                if lhs.tokens.count != rhs.tokens.count { return lhs.tokens.count > rhs.tokens.count }
+                return lhs.term.count > rhs.term.count
+            }
+
+        for entry in combinedTerms {
+            let len = entry.tokens.count
+            guard len > 0, tokens.count >= len else { continue }
+            for start in 0...(tokens.count - len) {
+                var overlaps = false
+                for offset in 0..<len where consumed[start + offset] {
+                    overlaps = true
+                    break
+                }
+                if overlaps { continue }
+
+                var matchesAll = true
+                for offset in 0..<len where tokens[start + offset] != entry.tokens[offset] {
+                    matchesAll = false
+                    break
+                }
+                if matchesAll {
+                    let negated = isNegated(tokens: tokens, before: start)
+                    score += negated ? -entry.weight : entry.weight
+                    matched.append(negated ? "negated:\(entry.term)" : entry.term)
+                    for offset in 0..<len {
+                        consumed[start + offset] = true
+                    }
+                    break
+                }
             }
         }
 
@@ -139,22 +275,37 @@ public enum HeadlineSentimentClassifier {
         }
 
         var affected: [String] = []
+        var seenAssets = Set<String>()
+        func appendAsset(_ symbol: String) {
+            if seenAssets.insert(symbol).inserted {
+                affected.append(symbol)
+            }
+        }
+
         for matcher in assetMatchers {
             if matcher.keywords.contains(where: { containsWholeTerm(normalized, term: $0) }) {
-                affected.append(matcher.symbol)
+                appendAsset(matcher.symbol)
+            }
+        }
+        // Dynamic ticker matching across WatchlistDefaults (covers any future added symbols too)
+        for descriptor in WatchlistDefaults.assets {
+            let symNorm = normalizedTokenString(descriptor.symbol).trimmingCharacters(in: .whitespaces)
+            let baseLower = descriptor.baseCurrency.lowercased()
+            if !symNorm.isEmpty && containsWholeTerm(normalized, term: symNorm) {
+                appendAsset(descriptor.symbol)
+            } else if baseLower.count >= 3 && containsWholeTerm(normalized, term: baseLower) {
+                appendAsset(descriptor.symbol)
             }
         }
         if affected.isEmpty && (containsWholeTerm(normalized, term: "crypto") || containsWholeTerm(normalized, term: "digital asset")) {
-            affected.append("BTC/USDT")
+            appendAsset("BTC/USDT")
         }
-        if affected.isEmpty && (
-            containsWholeTerm(normalized, term: "dollar")
-            || containsWholeTerm(normalized, term: "treasury")
-            || containsWholeTerm(normalized, term: "inflation")
-            || containsWholeTerm(normalized, term: "central bank")
-            || containsWholeTerm(normalized, term: "federal reserve")
-        ) {
-            affected.append(contentsOf: ["XAU/USD", "EUR/USD", "US500", "NAS100"])
+        // Append macro-wide USD assets ADDITIVELY whenever Fed/FOMC/CPI/NFP/Powell/Inflation headlines appear
+        // (never gated on `affected.isEmpty`, so matching `US500` never starves Gold/FX/Nasdaq/BTC!).
+        if usdMacroWideTerms.contains(where: { containsWholeTerm(normalized, term: $0) }) {
+            for sym in usdMacroWideAssets {
+                appendAsset(sym)
+            }
         }
 
         return BreakingNewsItem(
@@ -171,43 +322,102 @@ public enum HeadlineSentimentClassifier {
         )
     }
 
-    private static func currencyAwarePolarity(for item: BreakingNewsItem, asset: AssetDescriptor) -> Double {
-        let norm = normalizedTokenString("\(item.title) \(item.summary ?? "")")
-        let isHawkish = norm.contains(" rate hike ") || norm.contains(" rate hikes ") || norm.contains(" hawkish ") || norm.contains(" hotter inflation ") || norm.contains(" cpi surges ")
-        let isDovish = norm.contains(" rate cut ") || norm.contains(" rate cuts ") || norm.contains(" dovish ") || norm.contains(" cooler inflation ") || norm.contains(" cpi cools ")
-        guard isHawkish != isDovish else { return item.polarityScore }
-        let stance: MacroStance = isHawkish ? .hawkish : .dovish
-        let cbCurrency: String?
-        if norm.contains(" boj ") || norm.contains(" bank of japan ") {
-            cbCurrency = "JPY"
-        } else if norm.contains(" ecb ") || norm.contains(" lagarde ") {
-            cbCurrency = "EUR"
-        } else if norm.contains(" boe ") || norm.contains(" bank of england ") {
-            cbCurrency = "GBP"
-        } else if norm.contains(" fed ") || norm.contains(" fomc ") || norm.contains(" powell ") || norm.contains(" federal reserve ") {
-            cbCurrency = "USD"
-        } else if norm.contains(" yen ") {
-            cbCurrency = "JPY"
-        } else if norm.contains(" eurozone ") || norm.contains(" euro ") {
-            cbCurrency = "EUR"
-        } else if norm.contains(" sterling ") || norm.contains(" pound ") {
-            cbCurrency = "GBP"
-        } else if norm.contains(" usd ") || norm.contains(" dollar ") || norm.contains(" us ") {
-            cbCurrency = "USD"
-        } else {
-            cbCurrency = nil
+    /// Single shared currency-aware central-bank & macro polarity resolver used by BOTH
+    /// `HeadlineSentimentClassifier` and `NewsTradeAnalyzer`.
+    /// Applies 3-token negation scope, proximity-based central-bank attribution (avoiding fixed CB priority
+    /// and the English `" us "` pronoun bug), and preserves two-way/mixed neutral scores cleanly.
+    public static func currencyAwarePolarity(for item: BreakingNewsItem, asset: AssetDescriptor) -> Double {
+        let (_, tokens) = tokenize("\(item.title) \(item.summary ?? "")")
+        guard !tokens.isEmpty else { return item.polarityScore }
+
+        var hawkishAnchors: [Int] = []
+        var dovishAnchors: [Int] = []
+
+        for phrase in hawkishStancePhrases {
+            for idx in findPhraseOccurrences(phrase, in: tokens) {
+                if isNegated(tokens: tokens, before: idx) {
+                    dovishAnchors.append(idx)
+                } else {
+                    hawkishAnchors.append(idx)
+                }
+            }
         }
-        guard let ccy = cbCurrency else { return item.polarityScore }
-        let dir = MacroPolarityTable.impactDirection(for: asset, currency: ccy, stance: stance)
+        for phrase in dovishStancePhrases {
+            for idx in findPhraseOccurrences(phrase, in: tokens) {
+                if isNegated(tokens: tokens, before: idx) {
+                    hawkishAnchors.append(idx)
+                } else {
+                    dovishAnchors.append(idx)
+                }
+            }
+        }
+
+        let hasHawkish = !hawkishAnchors.isEmpty
+        let hasDovish = !dovishAnchors.isEmpty
+        // If both hawkish and dovish cues appear (genuine two-way whipsaw/mixed) or neither appears, preserve raw score.
+        guard hasHawkish != hasDovish else { return item.polarityScore }
+
+        let stance: MacroStance = hasHawkish ? .hawkish : .dovish
+        let anchorIndices = hasHawkish ? hawkishAnchors : dovishAnchors
+
+        // Proximity-based central-bank attribution: select the CB/currency token closest to the stance cue,
+        // preferring subjects strictly preceding the stance phrase (e.g., "Fed hike hits ECB" -> USD).
+        struct CBCandidate {
+            let currency: String
+            let tokenIndex: Int
+            let distance: Int
+            let isBeforeAnchor: Bool
+            let priority: Int
+        }
+
+        var candidates: [CBCandidate] = []
+        for cue in cbCurrencyCues {
+            for pos in findPhraseOccurrences(cue.phrase, in: tokens) {
+                var bestDist = Int.max
+                var beforeBest = false
+                for anchor in anchorIndices {
+                    let dist = abs(pos - anchor)
+                    let isBefore = pos <= anchor
+                    if dist < bestDist || (dist == bestDist && isBefore && !beforeBest) {
+                        bestDist = dist
+                        beforeBest = isBefore
+                    }
+                }
+                candidates.append(CBCandidate(
+                    currency: cue.currency,
+                    tokenIndex: pos,
+                    distance: bestDist,
+                    isBeforeAnchor: beforeBest,
+                    priority: cue.priority
+                ))
+            }
+        }
+
+        let bestCB = candidates.min { lhs, rhs in
+            if lhs.distance != rhs.distance { return lhs.distance < rhs.distance }
+            if lhs.isBeforeAnchor != rhs.isBeforeAnchor { return lhs.isBeforeAnchor }
+            if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
+            return lhs.tokenIndex < rhs.tokenIndex
+        }
+
+        guard let ccy = bestCB?.currency else { return item.polarityScore }
+        let dir = MacroPolarityTable.impactDirection(
+            for: asset,
+            currency: ccy,
+            stance: stance,
+            channel: .inflationAndRates
+        )
         let magnitude = max(abs(item.polarityScore), 1.0)
         switch dir {
         case .long: return magnitude
         case .short: return -magnitude
-        case .neutral: return item.polarityScore
+        case .neutral:
+            // If an unrelated central bank (e.g. RBA/AUD) drove the headline, do not leak its raw polarity onto USD/EUR pairs.
+            return asset.exposedMacroCurrencies.contains(ccy) ? item.polarityScore : 0.0
         }
     }
 
-    /// Aggregates recent breaking news (`<= 6h` old matching the asset) + optional crypto Fear & Greed
+    /// Aggregates recent breaking news (`<= 6h` old matching the asset) + optional crypto Fear & Greed (`<= 48h` fresh)
     /// into a disciplined, bounded `NewsCatalystAssessment` for direct SignalEngine fusion.
     public static func analyzeNewsCatalyst(
         for asset: AssetDescriptor,
@@ -234,9 +444,14 @@ public enum HeadlineSentimentClassifier {
             }
         }
 
-        // Optional contrarian sentiment nudge for Crypto extremes only
+        // Optional contrarian sentiment nudge for Crypto extremes only (strictly capped at 48h freshness)
         var fearGreedNote: String? = nil
-        if asset.marketClass == .crypto, let fg = fearGreed, fg.updatedEpochSeconds <= nowEpochSeconds {
+        if asset.marketClass == .crypto,
+           let fg = fearGreed,
+           fg.updatedEpochSeconds.isFinite,
+           nowEpochSeconds.isFinite,
+           fg.updatedEpochSeconds <= nowEpochSeconds,
+           (nowEpochSeconds - fg.updatedEpochSeconds) <= maxFearGreedAgeSeconds {
             if fg.value <= 20 {
                 weightedScore += 0.35
                 fearGreedNote = "Fear & Greed \(fg.value) (\(fg.classification))"

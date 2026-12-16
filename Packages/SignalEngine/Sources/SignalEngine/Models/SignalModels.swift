@@ -73,6 +73,8 @@ public struct StrategyContribution: Codable, Sendable, Equatable, Hashable, Iden
     public let weight: Double
     public let historicalWinRate: Double
     public let detail: String
+    /// Bounded continuous signal quality strength in `[0.5, 1.0]` (defaults to `1.0` for legacy callers/records).
+    public let strength: Double
 
     public init(
         id: String,
@@ -81,7 +83,8 @@ public struct StrategyContribution: Codable, Sendable, Equatable, Hashable, Iden
         direction: TradeDirection,
         weight: Double,
         historicalWinRate: Double,
-        detail: String
+        detail: String,
+        strength: Double = 1.0
     ) {
         self.id = id
         self.name = name
@@ -90,6 +93,24 @@ public struct StrategyContribution: Codable, Sendable, Equatable, Hashable, Iden
         self.weight = weight
         self.historicalWinRate = historicalWinRate
         self.detail = detail
+        self.strength = strength.isFinite ? min(1.0, max(0.5, strength)) : 1.0
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, group, direction, weight, historicalWinRate, detail, strength
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        group = try c.decode(StrategyGroup.self, forKey: .group)
+        direction = try c.decode(TradeDirection.self, forKey: .direction)
+        weight = try c.decode(Double.self, forKey: .weight)
+        historicalWinRate = try c.decode(Double.self, forKey: .historicalWinRate)
+        detail = try c.decode(String.self, forKey: .detail)
+        let rawStrength = (try? c.decodeIfPresent(Double.self, forKey: .strength)) ?? 1.0
+        strength = rawStrength.isFinite ? min(1.0, max(0.5, rawStrength)) : 1.0
     }
 }
 
@@ -532,6 +553,10 @@ public struct TradeSignal: Codable, Sendable, Equatable, Hashable, Identifiable 
     }
 
     public func withAIJudgment(_ judgment: ReflexJudgment, threshold: Double) -> TradeSignal {
+        guard judgment.isSchemaValid() else {
+            // Reject NaN / out-of-bounds / invalid-enum LLM payloads before attaching or persisting
+            return self
+        }
         let codeAllowsConfirmation = (category == .strongSignal)
             && (riskState == .safe)
             && (regime != .crisis)
@@ -774,9 +799,16 @@ public struct TradeSignal: Codable, Sendable, Equatable, Hashable, Identifiable 
         } else {
             header = "CONFLUENCE \(direction.rawValue.uppercased()) | \(symbol) (\(timeframe.displayLabel))"
         }
+        let roundedScore = Int((confidencePercent.isFinite ? confidencePercent : 0.0).rounded())
+        let scoreLinePrefix: String
+        if let cal = calibratedProbability, cal.isFinite, let n = calibrationSampleCount, n >= 100 {
+            scoreLinePrefix = "Score \(roundedScore)/100 (Cal. Win Prob: \(Int((cal * 100.0).rounded()))%, n=\(n))"
+        } else {
+            scoreLinePrefix = "Score \(roundedScore)/100"
+        }
         var lines: [String] = [
             header,
-            "Confidence: \(Int(confidencePercent.rounded()))% (\(tier.displayName)) | Regime: \(regime.badgeLabel) | \(killzone.displayName)"
+            "\(scoreLinePrefix) (\(tier.displayName)) | Regime: \(regime.badgeLabel) | \(killzone.displayName)"
         ]
         if let lv = levels {
             lines.append("Entry Zone: \(String(format: fmt, lv.entryLow)) - \(String(format: fmt, lv.entryHigh))")
@@ -802,6 +834,23 @@ public enum TradeLevelMode: String, Codable, Sendable, CaseIterable, Identifiabl
         switch self {
         case .structureATR: return "Structure/ATR"
         case .fixedPercent: return "Fixed %"
+        }
+    }
+}
+
+/// Deterministic entry-zone anchoring policy for `TradeLevelCalculator`:
+/// - `.marketBracket` (default): brackets `lastBar.close` (or nearby FVG up to close).
+/// - `.pullbackToZone`: anchors `[entryLow, entryHigh]` strictly to an unmitigated aligned FVG/OB `0.25–1.25 ATR` behind close.
+public enum EntryMode: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
+    case marketBracket = "market_bracket"
+    case pullbackToZone = "pullback_to_zone"
+
+    public var id: String { rawValue }
+
+    public var shortLabel: String {
+        switch self {
+        case .marketBracket: return "Market Bracket"
+        case .pullbackToZone: return "Pullback to Zone"
         }
     }
 }
@@ -924,6 +973,8 @@ public struct EngineConfig: Codable, Sendable, Equatable {
     public var enabledStrategies: Set<StrategyID>
     /// Crypto-only live Order Flow & Absorption module (automatically skipped on Forex/TradFi & historical replays).
     public var isOrderFlowEnabled: Bool
+    /// Deterministic entry-zone anchoring mode (`.marketBracket` default vs `.pullbackToZone`).
+    public var entryMode: EntryMode
 
     public init(
         htfTimeframe: Timeframe = .h4,
@@ -946,7 +997,8 @@ public struct EngineConfig: Codable, Sendable, Equatable {
         signalCooldownSeconds: TimeInterval = 3_600,
         historicalReliabilityWeights: [String: Double] = [:],
         enabledStrategies: Set<StrategyID> = StrategyID.allSet,
-        isOrderFlowEnabled: Bool = false
+        isOrderFlowEnabled: Bool = false,
+        entryMode: EntryMode = .marketBracket
     ) {
         self.htfTimeframe = htfTimeframe
         self.entryTimeframe = entryTimeframe
@@ -969,6 +1021,7 @@ public struct EngineConfig: Codable, Sendable, Equatable {
         self.historicalReliabilityWeights = historicalReliabilityWeights
         self.enabledStrategies = enabledStrategies
         self.isOrderFlowEnabled = isOrderFlowEnabled
+        self.entryMode = entryMode
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -993,6 +1046,7 @@ public struct EngineConfig: Codable, Sendable, Equatable {
         case historicalReliabilityWeights
         case enabledStrategies
         case isOrderFlowEnabled
+        case entryMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -1018,12 +1072,18 @@ public struct EngineConfig: Codable, Sendable, Equatable {
         signalCooldownSeconds = (try? c.decodeIfPresent(TimeInterval.self, forKey: .signalCooldownSeconds)) ?? defaults.signalCooldownSeconds
         historicalReliabilityWeights = (try? c.decodeIfPresent([String: Double].self, forKey: .historicalReliabilityWeights)) ?? defaults.historicalReliabilityWeights
         if let rawIDs = try? c.decodeIfPresent([String].self, forKey: .enabledStrategies) {
-            let parsed = Set(rawIDs.compactMap(StrategyID.init(rawValue:)))
-            enabledStrategies = parsed.isEmpty ? defaults.enabledStrategies : parsed
+            if rawIDs.isEmpty {
+                // Preserve explicit empty selection [] instead of resetting to all strategies
+                enabledStrategies = []
+            } else {
+                let parsed = Set(rawIDs.compactMap(StrategyID.init(rawValue:)))
+                enabledStrategies = parsed.isEmpty ? defaults.enabledStrategies : parsed
+            }
         } else {
             enabledStrategies = defaults.enabledStrategies
         }
         isOrderFlowEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .isOrderFlowEnabled)) ?? defaults.isOrderFlowEnabled
+        entryMode = (try? c.decodeIfPresent(EntryMode.self, forKey: .entryMode)) ?? defaults.entryMode
     }
 
     /// Canonical active strategy profile threaded across scoring, AI Judge, calibration & psychology.
@@ -1037,6 +1097,12 @@ public struct EngineConfig: Codable, Sendable, Equatable {
     /// `min(configured, max(1, enabled count))` so 1–2 strategy selections can still fire.
     public func effectiveMinConfluence(configured: Int) -> Int {
         min(configured, max(1, enabledStrategies.count))
+    }
+
+    /// Market-class-aware minimum confluence matching `ConfluenceScorer.score` applicability.
+    public func effectiveMinConfluence(configured: Int, marketClass: MarketClass) -> Int {
+        let applicable = activeStrategyProfile.applicableStrategies(for: marketClass).count
+        return min(max(1, configured), max(1, applicable))
     }
 
     public func maxStopLossPercent(for marketClass: MarketClass) -> Double {

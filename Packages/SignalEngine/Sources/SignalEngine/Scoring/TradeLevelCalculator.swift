@@ -16,7 +16,8 @@ public enum TradeLevelCalculator {
         fixedTP2Percent: Double = 3.5,
         enableTP2Target: Bool = true,
         timeframe: Timeframe = .h1,
-        marketClass: MarketClass = .forex
+        marketClass: MarketClass = .forex,
+        entryMode: EntryMode = .marketBracket
     ) -> TradeLevels? {
         guard direction == .long || direction == .short,
               let lastBar = candles.last,
@@ -40,13 +41,67 @@ public enum TradeLevelCalculator {
         }
 
         let lastBarIndex = max(0, candles.count - 1)
-        // Entry Zone anchored around current close or nearby fresh unmitigated FVG
+        // Entry Zone anchored via `.marketBracket` (default) or `.pullbackToZone` (unmitigated FVG/OB 0.25–1.25 ATR behind close)
         let entryLow: Double
         let entryHigh: Double
+        var pullbackZoneSLAnchor: Double? = nil
+
         if mode == .fixedPercent {
             let spreadPad = min(safeATR * 0.12, close * 0.0005)
             entryLow = close - spreadPad
             entryHigh = close + spreadPad
+        } else if entryMode == .pullbackToZone {
+            let minPullbackDist = safeATR * 0.25
+            let maxPullbackDist = safeATR * 1.25
+            if direction == .long {
+                var candidates: [(bottom: Double, top: Double, dist: Double)] = []
+                for fvg in ict.fvgs where fvg.direction == .long && fvg.isUnmitigated && (lastBarIndex - fvg.formedAtIndex) <= 24 {
+                    guard fvg.bottom.isFinite, fvg.top.isFinite, fvg.bottom > 0, fvg.top > fvg.bottom else { continue }
+                    let dist = close - fvg.top
+                    if dist >= minPullbackDist && dist <= maxPullbackDist {
+                        candidates.append((fvg.bottom, fvg.top, dist))
+                    }
+                }
+                for ob in ict.orderBlocks where ob.direction == .long && ob.isUnmitigated && (lastBarIndex - ob.validFromIndex) <= 25 {
+                    guard ob.bottom.isFinite, ob.top.isFinite, ob.bottom > 0, ob.top > ob.bottom else { continue }
+                    let dist = close - ob.top
+                    if dist >= minPullbackDist && dist <= maxPullbackDist {
+                        candidates.append((ob.bottom, ob.top, dist))
+                    }
+                }
+                if let nearest = candidates.min(by: { $0.dist < $1.dist }) {
+                    entryHigh = nearest.top
+                    entryLow = max(nearest.bottom, nearest.top - safeATR * 0.50 * entryZoneScale)
+                    pullbackZoneSLAnchor = nearest.bottom
+                } else {
+                    entryLow = close - safeATR * 0.25 * entryZoneScale
+                    entryHigh = close + safeATR * 0.10 * entryZoneScale
+                }
+            } else {
+                var candidates: [(bottom: Double, top: Double, dist: Double)] = []
+                for fvg in ict.fvgs where fvg.direction == .short && fvg.isUnmitigated && (lastBarIndex - fvg.formedAtIndex) <= 24 {
+                    guard fvg.bottom.isFinite, fvg.top.isFinite, fvg.bottom > 0, fvg.top > fvg.bottom else { continue }
+                    let dist = fvg.bottom - close
+                    if dist >= minPullbackDist && dist <= maxPullbackDist {
+                        candidates.append((fvg.bottom, fvg.top, dist))
+                    }
+                }
+                for ob in ict.orderBlocks where ob.direction == .short && ob.isUnmitigated && (lastBarIndex - ob.validFromIndex) <= 25 {
+                    guard ob.bottom.isFinite, ob.top.isFinite, ob.bottom > 0, ob.top > ob.bottom else { continue }
+                    let dist = ob.bottom - close
+                    if dist >= minPullbackDist && dist <= maxPullbackDist {
+                        candidates.append((ob.bottom, ob.top, dist))
+                    }
+                }
+                if let nearest = candidates.min(by: { $0.dist < $1.dist }) {
+                    entryLow = nearest.bottom
+                    entryHigh = min(nearest.top, nearest.bottom + safeATR * 0.50 * entryZoneScale)
+                    pullbackZoneSLAnchor = nearest.top
+                } else {
+                    entryLow = close - safeATR * 0.10 * entryZoneScale
+                    entryHigh = close + safeATR * 0.25 * entryZoneScale
+                }
+            }
         } else if direction == .long {
             if let fvg = ict.fvgs.last(where: {
                 $0.direction == .long
@@ -158,23 +213,33 @@ public enum TradeLevelCalculator {
         let atrBuffer = safeATR * atrBufferMult
         let maxAnchorDist = safeATR * 2.0
         if direction == .long {
-            let recentSwingLow = ict.swings.reversed().first(where: {
+            let recentSwingLow = ict.intactSwingLows.reversed().first(where: {
                 !$0.isHigh && $0.price.isFinite && $0.price < entryMid && (entryMid - $0.price) <= maxAnchorDist
             })?.price
             let recentOBLow = ict.orderBlocks.reversed().first(where: {
                 $0.direction == .long && $0.isUnmitigated && $0.bottom.isFinite && $0.bottom < entryMid && (entryMid - $0.bottom) <= maxAnchorDist
             })?.bottom
-            let structuralAnchor = [recentSwingLow, recentOBLow, lastBar.low].compactMap { $0 }.min() ?? lastBar.low
+            let boundedLastLow: Double? = (lastBar.low < entryMid && (entryMid - lastBar.low) <= maxAnchorDist) ? lastBar.low : nil
+            let boundedPullbackLow: Double? = pullbackZoneSLAnchor.flatMap {
+                ($0.isFinite && $0 < entryMid && (entryMid - $0) <= maxAnchorDist) ? $0 : nil
+            }
+            let fallbackAnchor = max(min(lastBar.low, entryMid), entryMid - maxAnchorDist)
+            let structuralAnchor = [recentSwingLow, recentOBLow, boundedLastLow, boundedPullbackLow].compactMap { $0 }.min() ?? fallbackAnchor
             let rawSL = structuralAnchor - atrBuffer
             stopLoss = max(min(rawSL, entryMid - minStopDist), entryMid * 0.05)
         } else {
-            let recentSwingHigh = ict.swings.reversed().first(where: {
+            let recentSwingHigh = ict.intactSwingHighs.reversed().first(where: {
                 $0.isHigh && $0.price.isFinite && $0.price > entryMid && ($0.price - entryMid) <= maxAnchorDist
             })?.price
             let recentOBHigh = ict.orderBlocks.reversed().first(where: {
                 $0.direction == .short && $0.isUnmitigated && $0.top.isFinite && $0.top > entryMid && ($0.top - entryMid) <= maxAnchorDist
             })?.top
-            let structuralAnchor = [recentSwingHigh, recentOBHigh, lastBar.high].compactMap { $0 }.max() ?? lastBar.high
+            let boundedLastHigh: Double? = (lastBar.high > entryMid && (lastBar.high - entryMid) <= maxAnchorDist) ? lastBar.high : nil
+            let boundedPullbackHigh: Double? = pullbackZoneSLAnchor.flatMap {
+                ($0.isFinite && $0 > entryMid && ($0 - entryMid) <= maxAnchorDist) ? $0 : nil
+            }
+            let fallbackAnchor = min(max(lastBar.high, entryMid), entryMid + maxAnchorDist)
+            let structuralAnchor = [recentSwingHigh, recentOBHigh, boundedLastHigh, boundedPullbackHigh].compactMap { $0 }.max() ?? fallbackAnchor
             let rawSL = structuralAnchor + atrBuffer
             stopLoss = max(rawSL, entryMid + minStopDist)
         }
@@ -203,53 +268,55 @@ public enum TradeLevelCalculator {
 
         let tp1: Double
         let tp2: Double
+        // Lower blocking-swing detection floor from 1.25R to 0.50R across BOTH entry & HTF intact swings
+        let blockingFloorDist = riskDistance * 0.50
 
         if direction == .long {
-            let opposingHighs = ict.swings
-                .filter { $0.isHigh && $0.price.isFinite && $0.price >= entryMid + riskDistance * 1.25 }
+            let entryIntactHighs = ict.intactSwingHighs
+                .filter { $0.isHigh && $0.price.isFinite && $0.price >= entryMid + blockingFloorDist }
                 .map(\.price)
-                .sorted()
-            let htfHighs = (htfICT?.swings ?? [])
-                .filter { $0.isHigh && $0.price.isFinite && $0.price > entryMid + minTargetDist }
+            let htfIntactHighs = (htfICT?.intactSwingHighs ?? [])
+                .filter { $0.isHigh && $0.price.isFinite && $0.price >= entryMid + blockingFloorDist }
                 .map(\.price)
-                .sorted()
+            let allOpposingHighs = (entryIntactHighs + htfIntactHighs).sorted()
+            let htfTP2Highs = htfIntactHighs.filter { $0 > entryMid + minTargetDist }.sorted()
 
-            // Respect real opposing liquidity: if an actual swing sits right in front of minTargetDist, anchor honestly to it
-            // so the R:R gate filters obstructed trades rather than projecting straight through major resistance.
-            let blockingSwing = opposingHighs.first(where: { $0 >= entryMid + riskDistance * 1.25 && $0 < entryMid + minTargetDist })
-            let tp1Candidate = opposingHighs.first(where: { $0 >= entryMid + minTargetDist && $0 <= entryMid + maxTP1Dist })
+            // Respect real unbroken opposing liquidity (entry + HTF): anchor honestly to any intact swing >= 0.50R ahead
+            // so the R:R gate filters obstructed entries rather than projecting straight through live resistance.
+            let blockingSwing = allOpposingHighs.first(where: { $0 >= entryMid + blockingFloorDist && $0 < entryMid + minTargetDist })
+            let tp1Candidate = allOpposingHighs.first(where: { $0 >= entryMid + minTargetDist && $0 <= entryMid + maxTP1Dist })
             tp1 = blockingSwing ?? tp1Candidate ?? (entryMid + minTargetDist)
 
             if enableTP2Target {
                 let tp2Min = tp1 + riskDistance * 0.5
                 let tp2Max = entryMid + maxTP2Dist
-                let tp2Candidate = htfHighs.first(where: { $0 >= tp2Min && $0 <= tp2Max })
-                    ?? opposingHighs.first(where: { $0 >= tp2Min && $0 <= tp2Max })
+                let tp2Candidate = htfTP2Highs.first(where: { $0 >= tp2Min && $0 <= tp2Max })
+                    ?? allOpposingHighs.first(where: { $0 >= tp2Min && $0 <= tp2Max })
                 let rawTP2 = tp2Candidate ?? max(tp2Min, entryMid + defaultTP2Dist)
                 tp2 = min(rawTP2, max(tp2Min, tp2Max))
             } else {
                 tp2 = tp1
             }
         } else {
-            let opposingLows = ict.swings
-                .filter { !$0.isHigh && $0.price.isFinite && $0.price <= entryMid - riskDistance * 1.25 }
+            let entryIntactLows = ict.intactSwingLows
+                .filter { !$0.isHigh && $0.price.isFinite && $0.price <= entryMid - blockingFloorDist }
                 .map(\.price)
-                .sorted(by: >)
-            let htfLows = (htfICT?.swings ?? [])
-                .filter { !$0.isHigh && $0.price.isFinite && $0.price < entryMid - minTargetDist }
+            let htfIntactLows = (htfICT?.intactSwingLows ?? [])
+                .filter { !$0.isHigh && $0.price.isFinite && $0.price <= entryMid - blockingFloorDist }
                 .map(\.price)
-                .sorted(by: >)
+            let allOpposingLows = (entryIntactLows + htfIntactLows).sorted(by: >)
+            let htfTP2Lows = htfIntactLows.filter { $0 < entryMid - minTargetDist }.sorted(by: >)
 
-            let blockingSwing = opposingLows.first(where: { $0 <= entryMid - riskDistance * 1.25 && $0 > entryMid - minTargetDist })
-            let tp1Candidate = opposingLows.first(where: { $0 <= entryMid - minTargetDist && $0 >= entryMid - maxTP1Dist })
+            let blockingSwing = allOpposingLows.first(where: { $0 <= entryMid - blockingFloorDist && $0 > entryMid - minTargetDist })
+            let tp1Candidate = allOpposingLows.first(where: { $0 <= entryMid - minTargetDist && $0 >= entryMid - maxTP1Dist })
             let shortFloor = entryMid * 0.05
             tp1 = max(blockingSwing ?? tp1Candidate ?? (entryMid - minTargetDist), shortFloor)
 
             if enableTP2Target {
                 let tp2Min = max(tp1 - riskDistance * 0.5, shortFloor)
                 let tp2Max = max(entryMid - maxTP2Dist, shortFloor)
-                let tp2Candidate = htfLows.first(where: { $0 <= tp2Min && $0 >= tp2Max })
-                    ?? opposingLows.first(where: { $0 <= tp2Min && $0 >= tp2Max })
+                let tp2Candidate = htfTP2Lows.first(where: { $0 <= tp2Min && $0 >= tp2Max })
+                    ?? allOpposingLows.first(where: { $0 <= tp2Min && $0 >= tp2Max })
                 let rawTP2 = tp2Candidate ?? min(tp2Min, entryMid - defaultTP2Dist)
                 tp2 = max(shortFloor, min(tp1, max(rawTP2, min(tp2Min, tp2Max))))
             } else {
@@ -291,7 +358,9 @@ public enum TradeLevelCalculator {
         candles: [Candle],
         atr: Double,
         marketClass: MarketClass,
-        timeframe: Timeframe
+        timeframe: Timeframe,
+        enableTP2Target: Bool = true,
+        maxStopLossPercent: Double? = nil
     ) -> TradeLevels? {
         guard trap.level.isFinite, trap.level > 0,
               trap.extremePrice.isFinite, trap.extremePrice > 0
@@ -346,11 +415,15 @@ public enum TradeLevelCalculator {
         let entryMid = (orderedLow + orderedHigh) * 0.5
         guard entryMid.isFinite, entryMid > 0 else { return nil }
         let minStopEps = max(Double.leastNormalMagnitude, entryMid * 1e-12)
-        let frictionStopFloor = entryMid * (marketClass.defaultRoundTripCostBps / 10_000.0) * 8.0
+        let frictionDist = entryMid * (marketClass.defaultRoundTripCostBps / 10_000.0)
+        let frictionStopFloor = frictionDist * 8.0
         let minStopDist = max(safeATR * 0.65, frictionStopFloor)
         let tightenedMinDist = max(safeATR * 0.35, frictionStopFloor)
 
-        let maxSLFraction = max(0.005, marketClass.defaultMaxStopLossPercent / 100.0)
+        let resolvedMaxSL = (maxStopLossPercent != nil && maxStopLossPercent!.isFinite && maxStopLossPercent! > 0)
+            ? maxStopLossPercent!
+            : marketClass.defaultMaxStopLossPercent
+        let maxSLFraction = max(0.005, resolvedMaxSL / 100.0)
         let stopLoss: Double
         if direction == .long {
             let rawSL = min(trap.extremePrice - atrBuffer, entryMid - minStopDist)
@@ -369,18 +442,19 @@ public enum TradeLevelCalculator {
 
         let maxTP1RR: Double = (timeframe == .m15 || timeframe == .m30) ? 2.25 : 3.5
         let maxTP2RR: Double = (timeframe == .m15 || timeframe == .m30) ? 3.25 : 4.5
-        let tp1Dist = max(riskDistance * 1.5, min(max(riskDistance * 2.0, safeATR * 1.2), min(riskDistance * maxTP1RR, safeATR * (atrTP2Multiplier * 0.7))))
+        let tp1Floor = riskDistance * 1.5 + frictionDist
+        let tp1Dist = max(tp1Floor, min(max(riskDistance * 2.0 + frictionDist, safeATR * 1.2), min(riskDistance * maxTP1RR + frictionDist, safeATR * (atrTP2Multiplier * 0.7))))
         let tp2Dist = max(tp1Dist + riskDistance * 0.5, min(max(tp1Dist + riskDistance * 0.5, riskDistance * min(3.2, maxTP2RR)), min(riskDistance * maxTP2RR, safeATR * atrTP2Multiplier)))
 
         let tp1: Double
         let tp2: Double
         if direction == .long {
             tp1 = entryMid + tp1Dist
-            tp2 = entryMid + max(tp2Dist, tp1Dist + riskDistance * 0.5)
+            tp2 = enableTP2Target ? (entryMid + max(tp2Dist, tp1Dist + riskDistance * 0.5)) : tp1
         } else {
             let floor = entryMid * 0.05
             tp1 = max(floor, entryMid - tp1Dist)
-            tp2 = max(floor, min(tp1, entryMid - max(tp2Dist, tp1Dist + riskDistance * 0.5)))
+            tp2 = enableTP2Target ? max(floor, min(tp1, entryMid - max(tp2Dist, tp1Dist + riskDistance * 0.5))) : tp1
         }
 
         let reward1Dist = abs(tp1 - entryMid)
@@ -404,7 +478,7 @@ public enum TradeLevelCalculator {
             reward2Percent: reward2Pct,
             riskRewardRatio: rr1,
             tp2RiskRewardRatio: rr2,
-            isTP2Enabled: true
+            isTP2Enabled: enableTP2Target
         )
     }
 }

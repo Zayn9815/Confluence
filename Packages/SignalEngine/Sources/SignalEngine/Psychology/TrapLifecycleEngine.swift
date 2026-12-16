@@ -1,6 +1,65 @@
 import Foundation
 
 public enum TrapLifecycleEngine {
+    /// Default 48-hour historical macro window for post-news whipsaw trap lifecycle evaluation,
+    /// decoupled from the short 2h/4h directional catalyst TTL so active whipsaw traps preserve prefix invariance.
+    public static let defaultTrapMacroHistoryWindowSeconds: TimeInterval = 48.0 * 3_600.0
+
+    /// Closed-bar lifetime per bar duration so TradFi weekend closures and daily (`1D`) bars
+    /// never suffer premature wall-clock expiry.
+    public static func maxLifetimeBars(forBarDurationSeconds duration: TimeInterval) -> Int {
+        guard duration.isFinite, duration > 0 else { return 16 }
+        if duration <= 900.0 { return 24 }       // 15m
+        if duration <= 1_800.0 { return 20 }     // 30m
+        if duration <= 3_600.0 { return 16 }     // 1H
+        if duration <= 14_400.0 { return 12 }    // 4H
+        return 10                                // 1D+
+    }
+
+    /// Computes a clean volatility-scaled Osler psychological round-number step (`>= 0.75 * atr`),
+    /// preventing high-ATR daily bars from matching trivial round numbers while preserving well-scaled steps.
+    public static func effectiveOslerStep(baseStep: Double, atr: Double) -> Double {
+        guard baseStep.isFinite, baseStep > 0 else { return 0.0 }
+        let minStep = atr * 0.75
+        guard minStep.isFinite, minStep > baseStep else { return baseStep }
+        let exponent = floor(log10(minStep))
+        let magnitude = pow(10.0, exponent)
+        for mult in [1.0, 2.0, 5.0, 10.0] {
+            let candidate = mult * magnitude
+            if candidate.isFinite && candidate >= minStep - 1e-12 {
+                return max(baseStep, candidate)
+            }
+        }
+        return max(baseStep, 10.0 * magnitude)
+    }
+
+    /// Builds causal macro impulses over a 48h history window (decoupled from the 2h/4h catalyst TTL)
+    /// filtered to the asset's exposed macro currencies.
+    public static func buildTrapMacroImpulses(
+        events: [EconomicEvent],
+        exposedCurrencies: Set<String>,
+        upToEpochSeconds: TimeInterval,
+        historyWindowSeconds: TimeInterval = defaultTrapMacroHistoryWindowSeconds,
+        whipsawWindowMinutes: Int = 5
+    ) -> [MacroClusterImpulse] {
+        guard upToEpochSeconds.isFinite, historyWindowSeconds.isFinite, historyWindowSeconds > 0 else { return [] }
+        let upperExposed = Set(exposedCurrencies.map { $0.uppercased() })
+        guard !upperExposed.isEmpty else { return [] }
+        let eligible = events.filter { ev in
+            upperExposed.contains(ev.currency.uppercased()) &&
+            ev.isPublished &&
+            ev.scheduledEpochSeconds.isFinite &&
+            ev.scheduledEpochSeconds < upToEpochSeconds &&
+            (upToEpochSeconds - ev.scheduledEpochSeconds) <= historyWindowSeconds
+        }
+        return MacroSurpriseEngine.buildClusters(
+            events: eligible,
+            nowEpochSeconds: upToEpochSeconds,
+            whipsawWindowMinutes: whipsawWindowMinutes,
+            ttlOverrideSeconds: historyWindowSeconds
+        )
+    }
+
     /// Strictly causal 4-stage Behavioral Trap state machine (`trigger` -> `active` -> `returned` -> `invalid`),
     /// inspired by BigTradeTrap's close-only invalidation + Osler Stop-Clustering + Barber-Odean Attention FOMO +
     /// Kahneman-Tversky Disposition Effect breakeven walls.
@@ -12,7 +71,9 @@ public enum TrapLifecycleEngine {
         recentNewsImpulses: [MacroClusterImpulse] = [],
         upTo endIndex: Int? = nil,
         lifetimeHours: Double = 48.0,
-        enabled: Set<StrategyID> = StrategyID.allSet
+        enabled: Set<StrategyID> = StrategyID.allSet,
+        exposedMacroCurrencies: Set<String>? = nil,
+        macroHistoryWindowSeconds: TimeInterval = defaultTrapMacroHistoryWindowSeconds
     ) -> [BehavioralTrap] {
         // Hard gate: zero computation when every trap toggle is off; each detector below is gated individually.
         let detectNews = enabled.contains(.trapNewsWhipsaw)
@@ -23,14 +84,33 @@ public enum TrapLifecycleEngine {
         let lastIdx = min(endIndex ?? (candles.count - 1), candles.count - 1)
         guard lastIdx >= 15 else { return [] }
 
+        let resolvedExposedCurrencies = resolveExposedCurrencies(
+            symbol: symbol,
+            explicit: exposedMacroCurrencies
+        )
+        let safeMacroWindow = (macroHistoryWindowSeconds.isFinite && macroHistoryWindowSeconds > 0)
+            ? macroHistoryWindowSeconds
+            : defaultTrapMacroHistoryWindowSeconds
+        // Filter macro impulses strictly by exposed currencies (prefix-invariant: no dependence on candles[lastIdx]).
+        let scopedImpulses = recentNewsImpulses.filter { imp in
+            imp.clusterEpochSeconds.isFinite &&
+            resolvedExposedCurrencies.contains(imp.currency.uppercased())
+        }
+
         let atrSeries = TrendMomentumDetector.computeATR(candles: Array(candles[0...lastIdx]), period: 14)
         let ema20Series = TrendMomentumDetector.computeEMA(values: candles[0...lastIdx].map(\.close), period: 20)
         let safeLifetimeHours = (lifetimeHours.isFinite && lifetimeHours > 0) ? lifetimeHours : 48.0
         let useDefaultScaledLifetime = (lifetimeHours == 48.0)
 
         var traps: [BehavioralTrap] = []
+        var trapMaxBars: [Int] = []
 
-        // Scan causally from bar 14 (prefix-invariant: traps only retire via close-through invalidation or expiry,
+        func appendTrap(_ trap: BehavioralTrap, maxBars: Int) {
+            traps.append(trap)
+            trapMaxBars.append(maxBars)
+        }
+
+        // Scan causally from bar 14 (prefix-invariant: traps only retire via close-through invalidation or closed-bar expiry,
         // never retroactively vanishing when `lastIdx` advances beyond an arbitrary fixed lookback window).
         let scanStart = 14
         for i in scanStart...lastIdx {
@@ -40,9 +120,12 @@ public enum TrapLifecycleEngine {
             }
             let rawBarDuration = bar.closeTimeEpochSeconds - bar.openTimeEpochSeconds
             let barDurationSeconds: TimeInterval = (rawBarDuration.isFinite && rawBarDuration >= 60.0) ? rawBarDuration : 3_600.0
-            let barLifetimeSeconds: TimeInterval = useDefaultScaledLifetime
-                ? max(12.0 * 3_600.0, min(72.0 * 3_600.0, barDurationSeconds * 16.0))
-                : (safeLifetimeHours * 3_600.0)
+            let lifetimeBars: Int = useDefaultScaledLifetime
+                ? maxLifetimeBars(forBarDurationSeconds: barDurationSeconds)
+                : max(1, Int(ceil((safeLifetimeHours * 3_600.0) / barDurationSeconds)))
+            // Display-only estimated expiry anchored strictly to bar `i`'s own duration (prefix-invariant).
+            let barLifetimeSeconds: TimeInterval = Double(lifetimeBars) * barDurationSeconds
+
             let atrIdx = max(0, i - 13)
             let rawATR = atrIdx < atrSeries.count ? atrSeries[atrIdx] : bar.rangeSize
             let atrFloor = max(bar.close * 0.0005, Double.leastNormalMagnitude)
@@ -51,7 +134,7 @@ public enum TrapLifecycleEngine {
             let emaIdx = i - 19
             let ema20 = (emaIdx >= 0 && emaIdx < ema20Series.count) ? ema20Series[emaIdx] : nil
 
-            // 1. Transition all existing traps on bar `i` (strictly close-through invalidation)
+            // 1. Transition all existing traps on bar `i` (strictly close-through invalidation + closed-bar-count expiry)
             for idx in traps.indices {
                 let t = traps[idx]
                 guard t.state != .invalid else { continue }
@@ -61,9 +144,11 @@ public enum TrapLifecycleEngine {
                 let wasAlreadyActive = (t.state == .active)
                 var nextState = (t.state == .trigger) ? TrapLifecycleState.active : t.state
                 var returnedIdx = t.returnedAtBarIndex
+                var returnedEpoch = t.returnedAtEpochSeconds
                 var invalidIdx = t.invalidatedAtBarIndex
 
-                if bar.closeTimeEpochSeconds > t.expiresAtEpochSeconds {
+                let barsElapsed = i - t.triggerBarIndex
+                if barsElapsed > trapMaxBars[idx] {
                     nextState = .invalid
                     invalidIdx = i
                 } else {
@@ -91,6 +176,7 @@ public enum TrapLifecycleEngine {
                         if touched {
                             nextState = .returned
                             returnedIdx = i
+                            returnedEpoch = bar.closeTimeEpochSeconds
                         }
                     }
                 }
@@ -110,25 +196,30 @@ public enum TrapLifecycleEngine {
                     expiresAtEpochSeconds: t.expiresAtEpochSeconds,
                     pierceATRMultiple: t.pierceATRMultiple,
                     rvolMultiple: t.rvolMultiple,
-                    detail: t.detail
+                    detail: t.detail,
+                    returnedAtEpochSeconds: returnedEpoch
                 )
             }
 
-            // 2. Detect new traps forming on bar `i` (skip flat zero-range bars to prevent division/EMA noise spikes)
+            // 2. Detect new traps forming on bar `i` (skip flat zero-range bars to prevent division/EMA noise spikes).
+            // Distinct trap kinds are evaluated independently (no cross-kind `continue`) so co-occurring traps
+            // (e.g., Osler round-number sweep coinciding with an ICT Liquidity Swing Sweep) are both captured.
             guard bar.rangeSize > 0 else { continue }
             let wickRatioUpper = bar.upperWick / bar.rangeSize
             let wickRatioLower = bar.lowerWick / bar.rangeSize
 
             // 2a. Post-News Whipsaw Trap (intraday bars <= 1H spanning within 15m of a macro release and reversing sharply)
+            // Strict causality: release timestamp MUST be strictly `< bar.closeTimeEpochSeconds` (never `<=`).
             let isIntradayBar = (bar.closeTimeEpochSeconds - bar.openTimeEpochSeconds) <= 3_600.0
-            let matchingMacro = isIntradayBar ? recentNewsImpulses.first { imp in
-                imp.clusterEpochSeconds <= bar.closeTimeEpochSeconds &&
-                (bar.openTimeEpochSeconds - imp.clusterEpochSeconds) <= 900
+            let matchingMacro = isIntradayBar ? scopedImpulses.first { imp in
+                imp.clusterEpochSeconds < bar.closeTimeEpochSeconds &&
+                (bar.openTimeEpochSeconds - imp.clusterEpochSeconds) <= 900.0 &&
+                (bar.closeTimeEpochSeconds - imp.clusterEpochSeconds) <= safeMacroWindow
             } : nil
             if detectNews, let macro = matchingMacro, bar.rangeSize >= atr * 1.4 {
                 if wickRatioUpper >= 0.45 && bar.close < bar.open {
                     let level = bar.open + bar.rangeSize * 0.25
-                    traps.append(
+                    appendTrap(
                         BehavioralTrap(
                             id: "\(symbol)-news-bulltrap-\(i)",
                             symbol: symbol,
@@ -143,12 +234,12 @@ public enum TrapLifecycleEngine {
                             pierceATRMultiple: (bar.high - level) / atr,
                             rvolMultiple: rvol,
                             detail: "Post-news spike during \(macro.headlineStrip) reversed below open, trapping breakout buyers."
-                        )
+                        ),
+                        maxBars: lifetimeBars
                     )
-                    continue
                 } else if wickRatioLower >= 0.45 && bar.close > bar.open {
                     let level = bar.open - bar.rangeSize * 0.25
-                    traps.append(
+                    appendTrap(
                         BehavioralTrap(
                             id: "\(symbol)-news-beartrap-\(i)",
                             symbol: symbol,
@@ -163,66 +254,68 @@ public enum TrapLifecycleEngine {
                             pierceATRMultiple: (level - bar.low) / atr,
                             rvolMultiple: rvol,
                             detail: "Post-news flush during \(macro.headlineStrip) reclaimed above open, trapping panic sellers."
-                        )
+                        ),
+                        maxBars: lifetimeBars
                     )
-                    continue
                 }
             }
 
-            // 2b. Osler Psychological Round-Number Stop-Cluster Sweep
+            // 2b. Osler Psychological Round-Number Stop-Cluster Sweep (volatility-scaled step >= 0.75 * ATR)
             if detectOsler, roundNumberStep.isFinite, roundNumberStep > 0 {
-                let nearestUpperRound = floor((bar.high - atr * 0.15) / roundNumberStep) * roundNumberStep
-                if nearestUpperRound.isFinite && nearestUpperRound > 0 &&
-                    bar.high > nearestUpperRound &&
-                    bar.close < nearestUpperRound &&
-                    bar.open <= nearestUpperRound &&
-                    (bar.high - nearestUpperRound) >= atr * 0.15 &&
-                    wickRatioUpper >= 0.42 {
-                    traps.append(
-                        BehavioralTrap(
-                            id: "\(symbol)-osler-bulltrap-\(i)",
-                            symbol: symbol,
-                            direction: .bullTrap,
-                            triggerKind: .oslerRoundNumberSweep,
-                            level: nearestUpperRound,
-                            extremePrice: bar.high,
-                            triggerBarIndex: i,
-                            triggerEpochSeconds: bar.closeTimeEpochSeconds,
-                            state: .trigger,
-                            expiresAtEpochSeconds: bar.closeTimeEpochSeconds + barLifetimeSeconds,
-                            pierceATRMultiple: (bar.high - nearestUpperRound) / atr,
-                            rvolMultiple: rvol,
-                            detail: "Pierced psychological round level \(formatLevel(nearestUpperRound, symbol: symbol)) by \(String(format: "%.2f", (bar.high - nearestUpperRound) / atr))x ATR and closed back below."
-                        )
-                    )
-                    continue
-                }
+                let effectiveStep = effectiveOslerStep(baseStep: roundNumberStep, atr: atr)
+                if effectiveStep.isFinite, effectiveStep > 0 {
+                    let nearestUpperRound = floor((bar.high - atr * 0.15) / effectiveStep) * effectiveStep
+                    let nearestLowerRound = ceil((bar.low + atr * 0.15) / effectiveStep) * effectiveStep
 
-                let nearestLowerRound = ceil((bar.low + atr * 0.15) / roundNumberStep) * roundNumberStep
-                if nearestLowerRound.isFinite && nearestLowerRound > 0 &&
-                    bar.low < nearestLowerRound &&
-                    bar.close > nearestLowerRound &&
-                    bar.open >= nearestLowerRound &&
-                    (nearestLowerRound - bar.low) >= atr * 0.15 &&
-                    wickRatioLower >= 0.42 {
-                    traps.append(
-                        BehavioralTrap(
-                            id: "\(symbol)-osler-beartrap-\(i)",
-                            symbol: symbol,
-                            direction: .bearTrap,
-                            triggerKind: .oslerRoundNumberSweep,
-                            level: nearestLowerRound,
-                            extremePrice: bar.low,
-                            triggerBarIndex: i,
-                            triggerEpochSeconds: bar.closeTimeEpochSeconds,
-                            state: .trigger,
-                            expiresAtEpochSeconds: bar.closeTimeEpochSeconds + barLifetimeSeconds,
-                            pierceATRMultiple: (nearestLowerRound - bar.low) / atr,
-                            rvolMultiple: rvol,
-                            detail: "Swept stop cluster below psychological round level \(formatLevel(nearestLowerRound, symbol: symbol)) by \(String(format: "%.2f", (nearestLowerRound - bar.low) / atr))x ATR and reclaimed above."
+                    if nearestUpperRound.isFinite && nearestUpperRound > 0 &&
+                        bar.high > nearestUpperRound &&
+                        bar.close < nearestUpperRound &&
+                        bar.open <= nearestUpperRound &&
+                        (bar.high - nearestUpperRound) >= atr * 0.15 &&
+                        wickRatioUpper >= 0.42 {
+                        appendTrap(
+                            BehavioralTrap(
+                                id: "\(symbol)-osler-bulltrap-\(i)",
+                                symbol: symbol,
+                                direction: .bullTrap,
+                                triggerKind: .oslerRoundNumberSweep,
+                                level: nearestUpperRound,
+                                extremePrice: bar.high,
+                                triggerBarIndex: i,
+                                triggerEpochSeconds: bar.closeTimeEpochSeconds,
+                                state: .trigger,
+                                expiresAtEpochSeconds: bar.closeTimeEpochSeconds + barLifetimeSeconds,
+                                pierceATRMultiple: (bar.high - nearestUpperRound) / atr,
+                                rvolMultiple: rvol,
+                                detail: "Pierced psychological round level \(formatLevel(nearestUpperRound, symbol: symbol)) by \(String(format: "%.2f", (bar.high - nearestUpperRound) / atr))x ATR and closed back below."
+                            ),
+                            maxBars: lifetimeBars
                         )
-                    )
-                    continue
+                    } else if nearestLowerRound.isFinite && nearestLowerRound > 0 &&
+                        bar.low < nearestLowerRound &&
+                        bar.close > nearestLowerRound &&
+                        bar.open >= nearestLowerRound &&
+                        (nearestLowerRound - bar.low) >= atr * 0.15 &&
+                        wickRatioLower >= 0.42 {
+                        appendTrap(
+                            BehavioralTrap(
+                                id: "\(symbol)-osler-beartrap-\(i)",
+                                symbol: symbol,
+                                direction: .bearTrap,
+                                triggerKind: .oslerRoundNumberSweep,
+                                level: nearestLowerRound,
+                                extremePrice: bar.low,
+                                triggerBarIndex: i,
+                                triggerEpochSeconds: bar.closeTimeEpochSeconds,
+                                state: .trigger,
+                                expiresAtEpochSeconds: bar.closeTimeEpochSeconds + barLifetimeSeconds,
+                                pierceATRMultiple: (nearestLowerRound - bar.low) / atr,
+                                rvolMultiple: rvol,
+                                detail: "Swept stop cluster below psychological round level \(formatLevel(nearestLowerRound, symbol: symbol)) by \(String(format: "%.2f", (nearestLowerRound - bar.low) / atr))x ATR and reclaimed above."
+                            ),
+                            maxBars: lifetimeBars
+                        )
+                    }
                 }
             }
 
@@ -231,7 +324,7 @@ public enum TrapLifecycleEngine {
                 let pierceATR = sweep.pierceDepth / atr
                 if pierceATR.isFinite && pierceATR >= 0.15 {
                     let trapDir: TrapDirection = (sweep.reversalDirection == .short) ? .bullTrap : .bearTrap
-                    traps.append(
+                    appendTrap(
                         BehavioralTrap(
                             id: "\(symbol)-swing-trap-\(i)",
                             symbol: symbol,
@@ -246,9 +339,9 @@ public enum TrapLifecycleEngine {
                             pierceATRMultiple: pierceATR,
                             rvolMultiple: rvol,
                             detail: "Swept prior swing liquidity at \(formatLevel(sweep.sweptLevel, symbol: symbol)) (\(String(format: "%.2f", pierceATR))x ATR) and closed back inside range."
-                        )
+                        ),
+                        maxBars: lifetimeBars
                     )
-                    continue
                 }
             }
 
@@ -261,7 +354,7 @@ public enum TrapLifecycleEngine {
 
                 if distFromEMA.isFinite && distFromEMA >= 2.0 && wickRatioUpper >= 0.45 {
                     let trapLevel = max(bar.open, bar.close) + bar.upperWick * 0.25
-                    traps.append(
+                    appendTrap(
                         BehavioralTrap(
                             id: "\(symbol)-fomo-bulltrap-\(i)",
                             symbol: symbol,
@@ -276,11 +369,12 @@ public enum TrapLifecycleEngine {
                             pierceATRMultiple: (bar.high - trapLevel) / atr,
                             rvolMultiple: rvol,
                             detail: "Attention spike (\(rvol.map { String(format: "%.1fx RVOL", $0) } ?? String(format: "%.1fx ATR", bar.rangeSize / atr))) extended \(String(format: "%.1f", distFromEMA))x ATR above EMA-20 with exhaustion upper wick."
-                        )
+                        ),
+                        maxBars: lifetimeBars
                     )
                 } else if distBelowEMA.isFinite && distBelowEMA >= 2.0 && wickRatioLower >= 0.45 {
                     let trapLevel = min(bar.open, bar.close) - bar.lowerWick * 0.25
-                    traps.append(
+                    appendTrap(
                         BehavioralTrap(
                             id: "\(symbol)-fomo-beartrap-\(i)",
                             symbol: symbol,
@@ -295,20 +389,65 @@ public enum TrapLifecycleEngine {
                             pierceATRMultiple: (trapLevel - bar.low) / atr,
                             rvolMultiple: rvol,
                             detail: "Capitulation spike (\(rvol.map { String(format: "%.1fx RVOL", $0) } ?? String(format: "%.1fx ATR", bar.rangeSize / atr))) stretched \(String(format: "%.1f", distBelowEMA))x ATR below EMA-20 with absorption lower wick."
-                        )
+                        ),
+                        maxBars: lifetimeBars
                     )
                 }
             }
         }
 
-        // Preserve actionable traps before slicing to 6 (with remaining slots filled by latest invalidated traps)
+        // Preserve actionable traps ranked by (recency, disposition retest state, pierce ATR multiple)
+        // when capping display to 6 (with remaining slots filled by latest invalidated traps).
         let actionable = traps.filter(\.isActionable)
         if actionable.count >= 6 {
-            return Array(actionable.suffix(6))
+            let ranked = actionable.sorted { lhs, rhs in
+                if lhs.triggerBarIndex != rhs.triggerBarIndex {
+                    return lhs.triggerBarIndex > rhs.triggerBarIndex
+                }
+                let lhsReturned = (lhs.state == .returned) ? 1 : 0
+                let rhsReturned = (rhs.state == .returned) ? 1 : 0
+                if lhsReturned != rhsReturned {
+                    return lhsReturned > rhsReturned
+                }
+                if abs(lhs.pierceATRMultiple - rhs.pierceATRMultiple) > 1e-6 {
+                    return lhs.pierceATRMultiple > rhs.pierceATRMultiple
+                }
+                return lhs.id < rhs.id
+            }
+            return Array(ranked.prefix(6)).sorted {
+                if $0.triggerBarIndex != $1.triggerBarIndex {
+                    return $0.triggerBarIndex < $1.triggerBarIndex
+                }
+                return $0.id < $1.id
+            }
         }
         let actionableIDs = Set(actionable.map(\.id))
         let inactiveTail = traps.filter { !actionableIDs.contains($0.id) }.suffix(6 - actionable.count)
-        return (Array(inactiveTail) + actionable).sorted { $0.triggerBarIndex < $1.triggerBarIndex }
+        return (Array(inactiveTail) + actionable).sorted {
+            if $0.triggerBarIndex != $1.triggerBarIndex {
+                return $0.triggerBarIndex < $1.triggerBarIndex
+            }
+            return $0.id < $1.id
+        }
+    }
+
+    private static func resolveExposedCurrencies(symbol: String, explicit: Set<String>?) -> Set<String> {
+        if let explicit, !explicit.isEmpty {
+            return Set(explicit.map { $0.uppercased() })
+        }
+        if let desc = WatchlistDefaults.descriptor(for: symbol) {
+            return Set(desc.exposedMacroCurrencies.map { $0.uppercased() })
+        }
+        let parts = symbol.uppercased().split(separator: "/")
+        if parts.count == 2 {
+            let base = String(parts[0])
+            let quote = String(parts[1])
+            if quote == "USDT" || quote == "USDC" || quote == "USD" {
+                return base == "XAU" ? ["USD", "XAU"] : ["USD"]
+            }
+            return [base, quote]
+        }
+        return ["USD"]
     }
 
     private static func formatLevel(_ value: Double, symbol: String) -> String {

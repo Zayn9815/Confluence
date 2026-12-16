@@ -285,22 +285,35 @@ public enum SignalNarrativeBuilder {
         clauses.append("Formed during \(signal.killzone.displayName) in \(regimeText) \(htfAligned)")
 
         if signal.marketClass == .crypto {
+            let isLiveOF = (signal.orderFlowSummary?.isLiveStream == true)
+            let ofSource = isLiveOF ? "live exchange order flow" : "resting order book snapshot (REST)"
             switch signal.orderFlowStatus.lowercased() {
             case "aligned":
-                if let of = signal.orderFlowSummary, let tag = of.absorptionTag, !tag.isEmpty {
+                if isLiveOF, let of = signal.orderFlowSummary, let tag = of.absorptionTag, !tag.isEmpty {
                     clauses.append("live exchange order flow shows passive absorption confirming the setup")
-                } else {
+                } else if isLiveOF {
                     clauses.append("live exchange order flow confirms the direction")
+                } else {
+                    clauses.append("\(ofSource) leans in the setup direction")
                 }
             case "conflicting":
-                clauses.append("live exchange order flow shows opposing pressure")
+                clauses.append("\(ofSource) shows opposing pressure")
             default:
                 break
             }
         }
 
         if let catalyst = signal.postNewsCatalystBadge, !catalyst.isEmpty {
-            clauses.append("backed by recent macro catalyst (\(catalyst))")
+            switch classifyCatalystRelation(for: signal, badge: catalyst) {
+            case .aligned:
+                clauses.append("backed by an aligned recent macro catalyst (\(catalyst))")
+            case .opposing:
+                clauses.append("forming against an opposing recent macro catalyst (\(catalyst)) — exercise extra caution")
+            case .whipsaw:
+                clauses.append("forming amid post-news whipsaw caution (\(catalyst))")
+            case .neutral:
+                clauses.append("following recent macro news (\(catalyst))")
+            }
         }
 
         guard !clauses.isEmpty else { return "" }
@@ -308,6 +321,55 @@ public enum SignalNarrativeBuilder {
             return "\(clauses[0])."
         }
         return "\(clauses[0]), and \(clauses.dropFirst().joined(separator: ", "))."
+    }
+
+    private enum CatalystRelation {
+        case aligned
+        case opposing
+        case whipsaw
+        case neutral
+    }
+
+    private static func classifyCatalystRelation(for signal: TradeSignal, badge: String) -> CatalystRelation {
+        let badges = signal.psychologyReport.behavioralBadges
+        let lower = badge.lowercased()
+
+        if badges.contains("News Whipsaw Risk")
+            || lower.contains("whipsaw")
+            || lower.contains("volatility alert")
+            || lower.contains("mixed ") {
+            return .whipsaw
+        }
+        if badges.contains("Macro Catalyst Opposes") {
+            return .opposing
+        }
+        if badges.contains("Macro Catalyst Aligned") {
+            return .aligned
+        }
+
+        let catalystEvidence = signal.psychologyReport.evidence.filter {
+            $0.badge == "Macro Release" || $0.badge == "Breaking News"
+        }
+        if !catalystEvidence.isEmpty, signal.direction != .neutral {
+            if catalystEvidence.contains(where: { $0.proBias == signal.direction.opposite }) {
+                return .opposing
+            }
+            if catalystEvidence.contains(where: { $0.proBias == signal.direction }) {
+                return .aligned
+            }
+        }
+
+        if lower.contains("news neutral") || lower.contains("in-line") {
+            return .neutral
+        }
+        if signal.direction == .long {
+            if lower.contains("news bearish") { return .opposing }
+            if lower.contains("news bullish") { return .aligned }
+        } else if signal.direction == .short {
+            if lower.contains("news bullish") { return .opposing }
+            if lower.contains("news bearish") { return .aligned }
+        }
+        return .neutral
     }
 
     private static func buildLevelsSentence(for levels: TradeLevels?) -> String? {

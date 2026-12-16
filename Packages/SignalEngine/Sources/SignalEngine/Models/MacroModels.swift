@@ -91,8 +91,8 @@ public struct EconomicEvent: Codable, Sendable, Equatable, Hashable, Identifiabl
         self.semanticKey = semanticKey
         self.source = source
         self.upstreamEventId = upstreamEventId
-        self.countryCode = countryCode
-        self.currency = currency.uppercased()
+        self.countryCode = countryCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        self.currency = currency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         self.name = name
         self.canonicalIndicator = canonicalIndicator
         self.importance = importance
@@ -105,6 +105,36 @@ public struct EconomicEvent: Codable, Sendable, Equatable, Hashable, Identifiabl
         self.previous = previous
         self.revisedPrevious = revisedPrevious
         self.supportsActualRelease = supportsActualRelease
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case semanticKey, source, upstreamEventId, countryCode, currency, name
+        case canonicalIndicator, importance, timeMode, scheduledEpochSeconds
+        case unit, multiplier, actual, forecast, previous, revisedPrevious
+        case supportsActualRelease
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            semanticKey: try c.decode(String.self, forKey: .semanticKey),
+            source: try c.decode(CalendarSource.self, forKey: .source),
+            upstreamEventId: try c.decodeIfPresent(String.self, forKey: .upstreamEventId),
+            countryCode: try c.decode(String.self, forKey: .countryCode),
+            currency: try c.decode(String.self, forKey: .currency),
+            name: try c.decode(String.self, forKey: .name),
+            canonicalIndicator: try c.decodeIfPresent(CanonicalMacroIndicator.self, forKey: .canonicalIndicator),
+            importance: try c.decode(MacroImportance.self, forKey: .importance),
+            timeMode: try c.decode(CalendarTimeMode.self, forKey: .timeMode),
+            scheduledEpochSeconds: try c.decode(TimeInterval.self, forKey: .scheduledEpochSeconds),
+            unit: try c.decodeIfPresent(String.self, forKey: .unit),
+            multiplier: try c.decodeIfPresent(String.self, forKey: .multiplier),
+            actual: try c.decodeIfPresent(Double.self, forKey: .actual),
+            forecast: try c.decodeIfPresent(Double.self, forKey: .forecast),
+            previous: try c.decodeIfPresent(Double.self, forKey: .previous),
+            revisedPrevious: try c.decodeIfPresent(Double.self, forKey: .revisedPrevious),
+            supportsActualRelease: (try? c.decodeIfPresent(Bool.self, forKey: .supportsActualRelease)) ?? true
+        )
     }
 
     public var isExactClock: Bool { timeMode == .exact }
@@ -141,6 +171,11 @@ public struct MacroSurpriseResult: Codable, Sendable, Equatable {
     public let impacts: [AssetMacroImpact]
     public let summaryLine: String
     public let isInPostNewsWhipsawWindow: Bool
+    /// Indicator-calibrated dimensionless surprise z-score (`revisionAdjustedDelta / sigma`). Nil for unknown indicators.
+    public let surpriseZScore: Double?
+    /// Net delta incorporating half-weighted prior revision (`(actual - forecast) + 0.5 * (revisedPrevious - previous)`),
+    /// strictly computed only when `event.actual != nil`.
+    public let revisionAdjustedDelta: Double?
 
     public init(
         event: EconomicEvent,
@@ -149,7 +184,9 @@ public struct MacroSurpriseResult: Codable, Sendable, Equatable {
         currencyStance: MacroStance,
         impacts: [AssetMacroImpact],
         summaryLine: String,
-        isInPostNewsWhipsawWindow: Bool
+        isInPostNewsWhipsawWindow: Bool,
+        surpriseZScore: Double? = nil,
+        revisionAdjustedDelta: Double? = nil
     ) {
         self.event = event
         self.surpriseDelta = surpriseDelta
@@ -158,6 +195,29 @@ public struct MacroSurpriseResult: Codable, Sendable, Equatable {
         self.impacts = impacts
         self.summaryLine = summaryLine
         self.isInPostNewsWhipsawWindow = isInPostNewsWhipsawWindow
+        self.surpriseZScore = (surpriseZScore?.isFinite == true) ? surpriseZScore : nil
+        self.revisionAdjustedDelta = (revisionAdjustedDelta?.isFinite == true) ? revisionAdjustedDelta : nil
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case event, surpriseDelta, surprisePercent, currencyStance, impacts
+        case summaryLine, isInPostNewsWhipsawWindow
+        case surpriseZScore, revisionAdjustedDelta
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            event: try c.decode(EconomicEvent.self, forKey: .event),
+            surpriseDelta: try c.decode(Double.self, forKey: .surpriseDelta),
+            surprisePercent: try c.decode(Double.self, forKey: .surprisePercent),
+            currencyStance: try c.decode(MacroStance.self, forKey: .currencyStance),
+            impacts: try c.decode([AssetMacroImpact].self, forKey: .impacts),
+            summaryLine: try c.decode(String.self, forKey: .summaryLine),
+            isInPostNewsWhipsawWindow: try c.decode(Bool.self, forKey: .isInPostNewsWhipsawWindow),
+            surpriseZScore: try c.decodeIfPresent(Double.self, forKey: .surpriseZScore),
+            revisionAdjustedDelta: try c.decodeIfPresent(Double.self, forKey: .revisionAdjustedDelta)
+        )
     }
 }
 
@@ -179,13 +239,30 @@ public struct MacroClusterImpulse: Codable, Sendable, Equatable {
         headlineStrip: String,
         isWhipsawCautionActive: Bool
     ) {
-        self.currency = currency
+        self.currency = currency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         self.clusterEpochSeconds = clusterEpochSeconds
         self.results = results
         self.netStance = netStance
         self.impacts = impacts
         self.headlineStrip = headlineStrip
         self.isWhipsawCautionActive = isWhipsawCautionActive
+    }
+
+    /// Weighted dominant economic transmission channel across constituent releases
+    /// (`.inflationAndRates` vs `.realGrowth`), preventing pro-growth USD surprises from hardcoding SHORT equities.
+    public var dominantChannel: MacroTransmissionChannel {
+        var inflationWeight = 0.0
+        var growthWeight = 0.0
+        for item in results {
+            let canonical = item.event.canonicalIndicator ?? MacroPolarityTable.canonicalIndicator(for: item.event.name)
+            guard let canonical else { continue }
+            let weight = MacroPolarityTable.clusterWeight(for: canonical) * (item.currencyStance == .neutral ? 0.25 : 1.0)
+            switch MacroPolarityTable.transmissionChannel(for: canonical) {
+            case .inflationAndRates: inflationWeight += weight
+            case .realGrowth: growthWeight += weight
+            }
+        }
+        return growthWeight > inflationWeight ? .realGrowth : .inflationAndRates
     }
 }
 

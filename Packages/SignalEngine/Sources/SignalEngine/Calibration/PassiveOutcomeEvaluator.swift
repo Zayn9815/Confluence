@@ -455,7 +455,7 @@ public struct TrapAccuracyStats: Sendable, Equatable {
 }
 
 public enum TrapEvaluationHelper {
-    /// Checks strictly forward closed candles (`bar.openTimeEpochSeconds > trap.triggerEpochSeconds`)
+    /// Checks strictly forward closed candles (`bar.openTimeEpochSeconds >= trap.triggerEpochSeconds`)
     /// after trap activation to verify whether price invalidated or respected the trap:
     /// - NEVER latches `.respected` on a `1.0x ATR` wick while `.active`.
     /// - Checks **invalidation FIRST** (`bar.low <= invalidationLevel || bar.close < trap.level` for bear trap;
@@ -467,10 +467,28 @@ public enum TrapEvaluationHelper {
         atrReference: Double,
         linkedTP1Hit: Bool = false
     ) -> TrapRespectOutcome {
-        let safeATR = max(atrReference, trap.level * 0.002)
+        guard trap.level.isFinite, trap.level > 0, trap.extremePrice.isFinite, trap.extremePrice > 0 else {
+            return trap.state == .invalid ? .invalidated : .pending
+        }
+        let levelFloor = max(trap.level * 0.002, Double.leastNormalMagnitude)
+        let safeATR = (atrReference.isFinite && atrReference > 0)
+            ? max(atrReference, levelFloor)
+            : levelFloor
         let invalidationLevel = trap.extremePrice
-        let future = subsequentClosedCandles
-            .filter { $0.isClosed && $0.openTimeEpochSeconds >= trap.triggerEpochSeconds }
+        var dedupByOpen: [TimeInterval: Candle] = [:]
+        for bar in subsequentClosedCandles {
+            guard bar.isClosed,
+                  bar.openTimeEpochSeconds.isFinite,
+                  bar.closeTimeEpochSeconds.isFinite,
+                  bar.openTimeEpochSeconds >= trap.triggerEpochSeconds,
+                  bar.open.isFinite, bar.high.isFinite, bar.low.isFinite, bar.close.isFinite,
+                  bar.open > 0, bar.high > 0, bar.low > 0, bar.close > 0,
+                  bar.high >= max(bar.open, bar.close),
+                  bar.low <= min(bar.open, bar.close)
+            else { continue }
+            dedupByOpen[bar.openTimeEpochSeconds] = bar
+        }
+        let future = dedupByOpen.values
             .sorted { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }
             .prefix(24)
 
@@ -530,6 +548,14 @@ public struct CalibrationSummary: Codable, Sendable, Equatable {
     public let marketStats: [MarketClass: MarketAccuracyStat]
     public let isCalibrationActive: Bool
     public let calibrationSampleCount: Int
+    /// Optional Brier score (`nil` when `resolvedSignals == 0`, preventing 0.0 from mimicking a perfect oracle).
+    public let effectiveBrierScore: Double?
+    /// Strictly causal expanding-window out-of-sample Platt Brier score (`nil` until `N > 100`).
+    public let oosBrierScore: Double?
+    /// Out-of-sample Brier Skill Score `1 - Brier_OOS / Brier_clim` (`> 0` beats constant climatology).
+    public let brierSkillScore: Double?
+    /// Out-of-sample 10-bin Expected Calibration Error (`0.0...1.0`, lower is better).
+    public let expectedCalibrationError: Double?
 
     public init(
         totalSignals: Int,
@@ -556,7 +582,11 @@ public struct CalibrationSummary: Codable, Sendable, Equatable {
         marketBreakdown: [MarketClass: Double],
         marketStats: [MarketClass: MarketAccuracyStat] = [:],
         isCalibrationActive: Bool = false,
-        calibrationSampleCount: Int = 0
+        calibrationSampleCount: Int = 0,
+        effectiveBrierScore: Double? = nil,
+        oosBrierScore: Double? = nil,
+        brierSkillScore: Double? = nil,
+        expectedCalibrationError: Double? = nil
     ) {
         self.totalSignals = totalSignals
         self.resolvedSignals = resolvedSignals
@@ -583,6 +613,10 @@ public struct CalibrationSummary: Codable, Sendable, Equatable {
         self.marketStats = marketStats
         self.isCalibrationActive = isCalibrationActive
         self.calibrationSampleCount = calibrationSampleCount
+        self.effectiveBrierScore = effectiveBrierScore ?? (resolvedSignals > 0 ? brierScore : nil)
+        self.oosBrierScore = oosBrierScore
+        self.brierSkillScore = brierSkillScore
+        self.expectedCalibrationError = expectedCalibrationError
     }
 
     enum CodingKeys: String, CodingKey {
@@ -592,6 +626,7 @@ public struct CalibrationSummary: Codable, Sendable, Equatable {
         case trapRespectedCount, trapInvalidatedCount, trapBackfilledExcludedCount
         case macroCatalystHitRate, strategyRankings, marketBreakdown, marketStats
         case isCalibrationActive, calibrationSampleCount
+        case effectiveBrierScore, oosBrierScore, brierSkillScore, expectedCalibrationError
     }
 
     public init(from decoder: Decoder) throws {
@@ -621,6 +656,10 @@ public struct CalibrationSummary: Codable, Sendable, Equatable {
         marketStats = (try? c.decodeIfPresent([MarketClass: MarketAccuracyStat].self, forKey: .marketStats)) ?? [:]
         isCalibrationActive = (try? c.decodeIfPresent(Bool.self, forKey: .isCalibrationActive)) ?? false
         calibrationSampleCount = (try? c.decodeIfPresent(Int.self, forKey: .calibrationSampleCount)) ?? resolvedSignals
+        effectiveBrierScore = (try? c.decodeIfPresent(Double.self, forKey: .effectiveBrierScore)) ?? (resolvedSignals > 0 ? brierScore : nil)
+        oosBrierScore = try c.decodeIfPresent(Double.self, forKey: .oosBrierScore)
+        brierSkillScore = try c.decodeIfPresent(Double.self, forKey: .brierSkillScore)
+        expectedCalibrationError = try c.decodeIfPresent(Double.self, forKey: .expectedCalibrationError)
     }
 }
 
@@ -654,7 +693,9 @@ public enum PassiveOutcomeEvaluator {
         let prob = min(0.99, max(0.01, signal.confidencePercent / 100.0))
         let strategyIds = signal.alignedStrategies.map(\.id)
         let hasMacro = signal.postNewsCatalystBadge != nil
-        let effectiveFillWindow = fillWindowBars ?? defaultFillWindowBars(for: signal.timeframe)
+        let effectiveFillWindow = max(1, fillWindowBars ?? defaultFillWindowBars(for: signal.timeframe))
+        let effectiveMaxLookforward = max(1, maxLookforwardBars)
+        let maxRunnerBars = 2 * effectiveFillWindow
         let canonical = CanonicalSignalKey.make(for: signal)
         let resolvedTrapKey: String? = {
             guard signal.category == .trapAlert,
@@ -707,7 +748,13 @@ public enum PassiveOutcomeEvaluator {
             )
         }
 
-        guard let lv = signal.levels, signal.direction == .long || signal.direction == .short else {
+        guard let lv = signal.levels,
+              signal.direction == .long || signal.direction == .short,
+              lv.entryLow.isFinite, lv.entryHigh.isFinite, lv.entryMid.isFinite,
+              lv.stopLoss.isFinite, lv.tp1.isFinite, lv.tp2.isFinite,
+              lv.entryLow > 0, lv.entryHigh > 0, lv.entryMid > 0,
+              lv.stopLoss > 0, lv.tp1 > 0
+        else {
             return makeRecord(
                 status: .expired,
                 lifecycle: .resolved,
@@ -720,6 +767,20 @@ public enum PassiveOutcomeEvaluator {
 
         let orderedLow = min(lv.entryLow, lv.entryHigh)
         let orderedHigh = max(lv.entryLow, lv.entryHigh)
+        let validGeometry: Bool = (signal.direction == .long)
+            ? (lv.stopLoss < orderedLow && orderedLow <= orderedHigh && orderedHigh < lv.tp1 && lv.stopLoss < lv.entryMid && lv.entryMid < lv.tp1)
+            : (lv.tp1 < orderedLow && orderedLow <= orderedHigh && orderedHigh < lv.stopLoss && lv.tp1 < lv.entryMid && lv.entryMid < lv.stopLoss)
+        guard validGeometry else {
+            return makeRecord(
+                status: .invalidated,
+                lifecycle: .invalidated,
+                netReturnPercent: 0,
+                rMultiple: 0,
+                filledAt: nil,
+                resolvedAt: nil
+            )
+        }
+
         let effectiveCostBps = roundTripCostBps ?? signal.marketClass.defaultRoundTripCostBps
         let plannedRiskPct = EntryFillPolicy.plannedRiskPercent(entryPrice: lv.entryMid, stopLoss: lv.stopLoss)
 
@@ -729,11 +790,27 @@ public enum PassiveOutcomeEvaluator {
             (signal.direction == .short && lv.tp2 < lv.tp1 - tol)
         )
 
+        // Strictly sanitize and deduplicate subsequent closed bars by open timestamp.
+        var dedupByOpen: [TimeInterval: Candle] = [:]
+        dedupByOpen.reserveCapacity(subsequentClosedCandles.count)
+        for bar in subsequentClosedCandles {
+            guard bar.isClosed,
+                  bar.openTimeEpochSeconds.isFinite,
+                  bar.closeTimeEpochSeconds.isFinite,
+                  bar.openTimeEpochSeconds > 0,
+                  bar.closeTimeEpochSeconds > bar.openTimeEpochSeconds,
+                  bar.openTimeEpochSeconds >= signal.barCloseEpochSeconds,
+                  bar.open.isFinite, bar.high.isFinite, bar.low.isFinite, bar.close.isFinite,
+                  bar.open > 0, bar.high > 0, bar.low > 0, bar.close > 0,
+                  bar.high >= max(bar.open, bar.close),
+                  bar.low <= min(bar.open, bar.close)
+            else { continue }
+            dedupByOpen[bar.openTimeEpochSeconds] = bar
+        }
         let futureBars = Array(
-            subsequentClosedCandles
-                .filter { $0.isClosed && $0.openTimeEpochSeconds >= signal.barCloseEpochSeconds }
+            dedupByOpen.values
                 .sorted { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }
-                .prefix(maxLookforwardBars)
+                .prefix(effectiveMaxLookforward)
         )
 
         var isFilled = false
@@ -742,7 +819,7 @@ public enum PassiveOutcomeEvaluator {
         var filledAt: TimeInterval? = nil
         var barsWithoutFill = 0
         var hitTP1 = false
-        var tp1Time: TimeInterval? = nil
+        var runnerBarsElapsed = 0
 
         for bar in futureBars {
             if !isFilled {
@@ -829,6 +906,7 @@ public enum PassiveOutcomeEvaluator {
             }
 
             // Strictly post-fill bars: pessimistic same-bar SL-first resolution + unified 50/50 partial-TP accounting
+            let wasAlreadyHitTP1 = hitTP1
             if signal.direction == .long {
                 let beFloor = max(fillAnchorPrice, lv.stopLoss)
                 if hitTP1 && bar.low <= beFloor {
@@ -847,7 +925,7 @@ public enum PassiveOutcomeEvaluator {
                         netReturnPercent: finalR * plannedRiskPct,
                         rMultiple: finalR,
                         filledAt: filledAt,
-                        resolvedAt: tp1Time,
+                        resolvedAt: bar.closeTimeEpochSeconds,
                         fillSlippageR: recordedSlippageR
                     )
                 }
@@ -912,7 +990,6 @@ public enum PassiveOutcomeEvaluator {
                         )
                     }
                     hitTP1 = true
-                    tp1Time = bar.closeTimeEpochSeconds
                 }
             } else {
                 let beCeiling = min(fillAnchorPrice, lv.stopLoss)
@@ -932,7 +1009,7 @@ public enum PassiveOutcomeEvaluator {
                         netReturnPercent: finalR * plannedRiskPct,
                         rMultiple: finalR,
                         filledAt: filledAt,
-                        resolvedAt: tp1Time,
+                        resolvedAt: bar.closeTimeEpochSeconds,
                         fillSlippageR: recordedSlippageR
                     )
                 }
@@ -997,13 +1074,38 @@ public enum PassiveOutcomeEvaluator {
                         )
                     }
                     hitTP1 = true
-                    tp1Time = bar.closeTimeEpochSeconds
+                }
+            }
+
+            // Align runner expiry window with SignalJournalEngine (`2 * defaultFillWindowBars(for: timeframe)`)
+            // stamping actual exit bar closeTime (never backdating resolvedAt to tp1Time).
+            if wasAlreadyHitTP1 {
+                runnerBarsElapsed += 1
+                if runnerBarsElapsed >= maxRunnerBars {
+                    let finalR = EntryFillPolicy.finalizedTP1NetR(
+                        tp1: lv.tp1,
+                        fillAnchor: fillAnchorPrice,
+                        entryPrice: lv.entryMid,
+                        stopLoss: lv.stopLoss,
+                        direction: signal.direction,
+                        roundTripCostBps: effectiveCostBps,
+                        hasDistinctTP2: hasDistinctTP2
+                    )
+                    return makeRecord(
+                        status: .hitTP1,
+                        lifecycle: .resolved,
+                        netReturnPercent: finalR * plannedRiskPct,
+                        rMultiple: finalR,
+                        filledAt: filledAt,
+                        resolvedAt: bar.closeTimeEpochSeconds,
+                        fillSlippageR: recordedSlippageR
+                    )
                 }
             }
         }
 
         if isFilled {
-            if futureBars.count >= maxLookforwardBars {
+            if futureBars.count >= effectiveMaxLookforward {
                 if hitTP1 {
                     let finalR = EntryFillPolicy.finalizedTP1NetR(
                         tp1: lv.tp1,
@@ -1020,7 +1122,7 @@ public enum PassiveOutcomeEvaluator {
                         netReturnPercent: finalR * plannedRiskPct,
                         rMultiple: finalR,
                         filledAt: filledAt,
-                        resolvedAt: tp1Time,
+                        resolvedAt: futureBars.last?.closeTimeEpochSeconds,
                         fillSlippageR: recordedSlippageR
                     )
                 }
@@ -1161,12 +1263,12 @@ public enum PassiveOutcomeEvaluator {
                 timeframe: trade.timeframe,
                 dataProvider: trade.forensics?.dataProvider,
                 riskRewardRatio: plannedRR.isFinite ? plannedRR : nil,
-                entryBarCloseEpochSeconds: trade.signalBarTimestamp + trade.timeframe.seconds,
+                entryBarCloseEpochSeconds: CanonicalSignalKey.resolvedBarCloseEpoch(for: trade),
                 lifecycleStatus: mappedLifecycle,
                 filledAtEpochSeconds: trade.filledAt,
                 fillWindowBars: defaultFillWindowBars(for: trade.timeframe),
                 isLegacyImmediateFill: false,
-                origin: .scanner,
+                origin: trade.origin,
                 activeStrategyProfileKey: trade.activeStrategyProfileKey,
                 enabledStrategyIDsCSV: trade.matchedStrategyIDs.sorted().joined(separator: ","),
                 orderFlowStatus: trade.orderFlowStatus,
@@ -1181,9 +1283,39 @@ public enum PassiveOutcomeEvaluator {
 
             if let idx = existingIdx {
                 let existing = merged[idx]
-                // Upgrade non-resolved record when journal has a resolved outcome (e.g. .winTrackingTP2)
-                if !existing.isResolved && journalRecord.isResolved {
+                // Monotonic progression check:
+                // 1. Non-resolved -> resolved, or `.pending` lifecycle advance (`.open`/`.notFilled`/`.invalidated`),
+                //    or `.open` terminal expiry/invalidation
+                // 2. Active TP1 runner (`.hitTP1`) upgrading to finalized `.hitTP2`
+                // 3. Active TP1 runner (`.winTrackingTP2` -> `.hitTP1`) finalizing to `.winTP1` with updated net R
+                //    (deducting leg-2 exit friction) or actual exit timestamp
+                let shouldUpdate: Bool = {
+                    if !existing.isResolved && journalRecord.isResolved {
+                        return true
+                    }
+                    if existing.status == .pending && journalRecord.status != .pending {
+                        return true
+                    }
+                    if existing.status == .open
+                        && (journalRecord.status == .expired || journalRecord.status == .notFilled || journalRecord.status == .invalidated) {
+                        return true
+                    }
+                    if existing.status == .hitTP1 && journalRecord.status == .hitTP2 {
+                        return true
+                    }
+                    if existing.status == .hitTP1 && journalRecord.status == .hitTP1 && trade.status == .winTP1 {
+                        let rChanged = abs(existing.rMultiple - journalRecord.rMultiple) > 1e-6
+                        let resolvedAdvanced = (journalRecord.resolvedAtEpochSeconds ?? 0) > (existing.resolvedAtEpochSeconds ?? 0) + 1e-6
+                        if rChanged || resolvedAdvanced {
+                            return true
+                        }
+                    }
+                    return false
+                }()
+
+                if shouldUpdate {
                     let combinedStrategies = existing.strategyIds.isEmpty ? journalRecord.strategyIds : existing.strategyIds
+                    let resolvedOrigin: SignalOrigin = (existing.origin != .scanner) ? existing.origin : journalRecord.origin
                     merged[idx] = SignalOutcomeRecord(
                         signalId: existing.signalId,
                         symbol: existing.symbol,
@@ -1207,7 +1339,7 @@ public enum PassiveOutcomeEvaluator {
                         filledAtEpochSeconds: existing.filledAtEpochSeconds ?? journalRecord.filledAtEpochSeconds,
                         fillWindowBars: existing.fillWindowBars ?? journalRecord.fillWindowBars,
                         isLegacyImmediateFill: false,
-                        origin: existing.origin,
+                        origin: resolvedOrigin,
                         activeStrategyProfileKey: existing.activeStrategyProfileKey.isEmpty ? journalRecord.activeStrategyProfileKey : existing.activeStrategyProfileKey,
                         enabledStrategyIDsCSV: existing.enabledStrategyIDsCSV.isEmpty ? journalRecord.enabledStrategyIDsCSV : existing.enabledStrategyIDsCSV,
                         orderFlowStatus: existing.orderFlowStatus == "off" ? journalRecord.orderFlowStatus : existing.orderFlowStatus,
@@ -1320,19 +1452,27 @@ public enum PassiveOutcomeEvaluator {
 
         let winRate = counted.isEmpty ? 0.0 : Double(wins) / Double(counted.count)
         let winRateCI = WilsonInterval.compute(wins: wins, total: counted.count)
-        let expectancyR = counted.isEmpty ? 0.0 : counted.reduce(0.0) { $0 + $1.rMultiple } / Double(counted.count)
+        // Compute expectancyR across ALL resolved filled trades (including .hitTP1 partials even under .tp2Only)
+        // so partial profits are never dropped from realized expectancy.
+        let expectancyR = allResolved.isEmpty ? 0.0 : allResolved.reduce(0.0) { $0 + $1.rMultiple } / Double(allResolved.count)
 
         let brier: Double
+        let effectiveBrier: Double?
         if counted.isEmpty {
             brier = 0.0
+            effectiveBrier = nil
         } else {
             let sumSq = counted.reduce(0.0) { acc, rec in
                 let y = filter.isCountedWin(rec.status) ? 1.0 : 0.0
                 let diff = rec.predictedProbability - y
                 return acc + diff * diff
             }
-            brier = sumSq / Double(counted.count)
+            let meanBrier = sumSq / Double(counted.count)
+            brier = meanBrier
+            effectiveBrier = meanBrier
         }
+
+        let oosMetrics = ConfidenceCalibrator.evaluateOutOfSample(records: records, filter: filter)
 
         let trapAcc: Double?
         let trapRespected: Int
@@ -1344,10 +1484,15 @@ public enum PassiveOutcomeEvaluator {
             trapInvalidated = ts.invalidatedCount
             trapBackfilledExcluded = ts.backfilledExcludedCount
         } else {
-            let trapResolved = records.filter {
-                $0.category == .trapAlert &&
-                (!filter.excludeLegacyImmediateFill || !$0.effectiveIsLegacyImmediateFill) &&
-                filter.isCountedInWinRateDenominator($0.status)
+            let trapResolved = records.filter { rec in
+                guard rec.category == .trapAlert else { return false }
+                if filter.excludeLegacyImmediateFill && rec.effectiveIsLegacyImmediateFill { return false }
+                let confPct = rec.predictedProbability * 100.0
+                if filter.minimumConfidencePercent > 0 && confPct + 1e-6 < filter.minimumConfidencePercent { return false }
+                if filter.minimumRiskReward > 0 {
+                    guard let rr = rec.riskRewardRatio, rr + 1e-6 >= filter.minimumRiskReward else { return false }
+                }
+                return filter.isCountedInWinRateDenominator(rec.status)
             }
             trapRespected = trapResolved.filter { filter.isCountedWin($0.status) }.count
             trapInvalidated = trapResolved.count - trapRespected
@@ -1358,24 +1503,31 @@ public enum PassiveOutcomeEvaluator {
         let macroResolved = counted.filter(\.hadMacroCatalyst)
         let macroHit: Double? = macroResolved.isEmpty ? nil : Double(macroResolved.filter { filter.isCountedWin($0.status) }.count) / Double(macroResolved.count)
 
-        // Per-strategy rankings with Wilson 95% CI (populated whenever resolvedSignals > 0)
-        var stratMap: [String: (wins: Int, total: Int, rSum: Double)] = [:]
-        for rec in counted {
+        // Per-strategy rankings with Wilson 95% CI (populated whenever resolvedSignals > 0).
+        // Expectancy R uses ALL resolved filled trades for each strategy (preserving .hitTP1 partials under .tp2Only).
+        var stratMap: [String: (wins: Int, total: Int, rSum: Double, rCount: Int)] = [:]
+        for rec in allResolved {
+            let isInDenom = filter.isCountedInWinRateDenominator(rec.status)
+            let isCountedWin = isInDenom && filter.isCountedWin(rec.status)
             for sid in Set(rec.strategyIds) {
-                var entry = stratMap[sid] ?? (0, 0, 0.0)
-                entry.total += 1
-                if filter.isCountedWin(rec.status) { entry.wins += 1 }
+                var entry = stratMap[sid] ?? (0, 0, 0.0, 0)
+                if isInDenom {
+                    entry.total += 1
+                    if isCountedWin { entry.wins += 1 }
+                }
                 entry.rSum += rec.rMultiple
+                entry.rCount += 1
                 stratMap[sid] = entry
             }
         }
-        let rankings = stratMap.map { key, val in
-            StrategyAccuracyStat(
+        let rankings = stratMap.compactMap { key, val -> StrategyAccuracyStat? in
+            guard val.total > 0 else { return nil }
+            return StrategyAccuracyStat(
                 strategyId: key,
                 totalResolved: val.total,
                 wins: val.wins,
                 winRate: Double(val.wins) / Double(max(val.total, 1)),
-                expectancyR: val.rSum / Double(max(val.total, 1)),
+                expectancyR: val.rSum / Double(max(val.rCount, 1)),
                 winRateCI: WilsonInterval.compute(wins: val.wins, total: val.total)
             )
         }.sorted { $0.expectancyR > $1.expectancyR }
@@ -1422,7 +1574,11 @@ public enum PassiveOutcomeEvaluator {
             marketBreakdown: marketBreakdown,
             marketStats: marketStats,
             isCalibrationActive: counted.count >= ConfidenceCalibrator.minimumSamples,
-            calibrationSampleCount: counted.count
+            calibrationSampleCount: counted.count,
+            effectiveBrierScore: effectiveBrier,
+            oosBrierScore: oosMetrics?.oosBrierScore,
+            brierSkillScore: oosMetrics?.brierSkillScore,
+            expectedCalibrationError: oosMetrics?.expectedCalibrationError
         )
     }
 }

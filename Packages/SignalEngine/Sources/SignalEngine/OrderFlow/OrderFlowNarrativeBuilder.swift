@@ -156,6 +156,12 @@ public enum OrderFlowNarrativeBuilder {
             target1: target1
         )
 
+        let isUnavailableOrThin = (summary.isLowLiquidity == true)
+            || (summary.alignment == OrderFlowAlignment.unavailable.rawValue)
+        let tradeCount = summary.tradeSampleCount
+        let hasTradeWindow = summary.isLiveStream
+            && (tradeCount ?? OrderFlowAnalyzer.minTradesForCVDAndAbsorption) >= OrderFlowAnalyzer.minTradesForCVDAndAbsorption
+
         let bidPct = Int((summary.bidPressureFraction * 100.0).rounded())
         let askPct = 100 - bidPct
         let aggressiveBuyFrac = min(0.95, max(0.05, (summary.cvdRatio + 1.0) * 0.5))
@@ -168,12 +174,15 @@ public enum OrderFlowNarrativeBuilder {
             absorption: absorption,
             wallBlocksTP1: wallBlocksTP1,
             blockingWallPrice: blockingWallPrice,
+            hasTradeWindow: hasTradeWindow,
             precision: precision
         )
 
-        // 2. Resting Book & Aggressive Flow plain-English summaries
+        // 2. Resting Book & Aggressive Flow plain-English summaries (handle low-liquidity / unavailable FIRST)
         let restingBookSummary: String
-        if summary.obiWeighted >= 0.25 {
+        if isUnavailableOrThin {
+            restingBookSummary = "Thin or unavailable order book — resting depth cannot reliably confirm this setup."
+        } else if summary.obiWeighted >= 0.25 {
             restingBookSummary = "Heavy bid support stacked below price (\(bidPct)% Bid vs \(askPct)% Ask) — passive buyers are defending downside."
         } else if summary.obiWeighted <= -0.25 {
             restingBookSummary = "Heavy ask supply stacked above price (\(askPct)% Ask vs \(bidPct)% Bid) — passive sellers are capping upside."
@@ -181,24 +190,41 @@ public enum OrderFlowNarrativeBuilder {
             restingBookSummary = "Balanced resting book around the spread (\(bidPct)% Bid vs \(askPct)% Ask) with no extreme liquidity skew."
         }
 
-        let hasTradeWindow = summary.isLiveStream && (summary.tradeSampleCount ?? OrderFlowAnalyzer.minTradesForCVDAndAbsorption) >= OrderFlowAnalyzer.minTradesForCVDAndAbsorption
         let aggressiveFlowSummary: String
-        if !summary.isLiveStream && abs(summary.cvdRatio) < 0.001 {
-            aggressiveFlowSummary = "Batch REST snapshot — \(restWindowRequiredMessage.lowercased()) for full aggressive trade delta."
+        if isUnavailableOrThin {
+            aggressiveFlowSummary = "Order flow unavailable — wait for healthy order book liquidity before reading tape delta."
+        } else if !summary.isLiveStream {
+            aggressiveFlowSummary = "Batch REST snapshot — \(restWindowRequiredMessage.lowercased()) for aggressive trade delta."
+        } else if !hasTradeWindow {
+            let n = max(0, tradeCount ?? 0)
+            aggressiveFlowSummary = "Warming up live tape (\(n)/\(OrderFlowAnalyzer.minTradesForCVDAndAbsorption) trades) — wait for a fuller live stream window for strong delta conviction."
         } else if summary.cvdRatio >= 0.25 {
             aggressiveFlowSummary = "Aggressive market buyers are lifting offers (\(String(format: "CVD %+.0f%%", summary.cvdRatio * 100))), pushing upside momentum."
         } else if summary.cvdRatio <= -0.25 {
             aggressiveFlowSummary = "Aggressive market sellers are hitting bids (\(String(format: "CVD %+.0f%%", summary.cvdRatio * 100))), driving downside pressure."
-        } else if hasTradeWindow {
-            aggressiveFlowSummary = "Two-way aggressive market orders with balanced tape delta (\(String(format: "CVD %+.0f%%", summary.cvdRatio * 100)))."
         } else {
-            aggressiveFlowSummary = "Light trade sample (\(String(format: "CVD %+.0f%%", summary.cvdRatio * 100))) — wait for a fuller live stream window for strong delta conviction."
+            aggressiveFlowSummary = "Two-way aggressive market orders with balanced tape delta (\(String(format: "CVD %+.0f%%", summary.cvdRatio * 100)))."
         }
 
         // 3. "What Happened & How" Event Cards
-        let divergenceCard = buildDivergenceCard(divergence: divergence)
-        let absorptionCard = buildAbsorptionCard(absorption: absorption, cvdRatio: summary.cvdRatio)
-        let liquidationCard = buildLiquidationCard(summary: summary)
+        let divergenceCard = buildDivergenceCard(
+            divergence: divergence,
+            isLiveStream: summary.isLiveStream,
+            tradeSampleCount: tradeCount,
+            isUnavailableOrThin: isUnavailableOrThin
+        )
+        let absorptionCard = buildAbsorptionCard(
+            absorption: absorption,
+            cvdRatio: summary.cvdRatio,
+            isLiveStream: summary.isLiveStream,
+            tradeSampleCount: tradeCount,
+            isUnavailableOrThin: isUnavailableOrThin
+        )
+        let liquidationCard = buildLiquidationCard(
+            summary: summary,
+            hasTradeWindow: hasTradeWindow,
+            isUnavailableOrThin: isUnavailableOrThin
+        )
         let eventCards = [divergenceCard, absorptionCard, liquidationCard]
 
         // 4. "Liquidity Walls vs. Your Levels" comparisons
@@ -222,6 +248,8 @@ public enum OrderFlowNarrativeBuilder {
             absorption: absorption,
             wallBlocksTP1: wallBlocksTP1,
             blockingWallPrice: blockingWallPrice,
+            hasTradeWindow: hasTradeWindow,
+            isUnavailableOrThin: isUnavailableOrThin,
             precision: precision
         )
 
@@ -398,6 +426,21 @@ public enum OrderFlowNarrativeBuilder {
         return bps.isFinite ? bps : nil
     }
 
+    private static func notEvaluatedDetail(
+        isLiveStream: Bool,
+        tradeSampleCount: Int?,
+        isUnavailableOrThin: Bool
+    ) -> String {
+        if isUnavailableOrThin {
+            return "Order book liquidity is too thin or unavailable to evaluate."
+        }
+        if isLiveStream {
+            let n = max(0, tradeSampleCount ?? 0)
+            return "Warming up live tape (\(n)/\(OrderFlowAnalyzer.minTradesForCVDAndAbsorption))"
+        }
+        return restWindowRequiredMessage
+    }
+
     private static func buildHeroVerdict(
         summary: ChartOrderFlowSummary,
         direction: TradeDirection,
@@ -405,6 +448,7 @@ public enum OrderFlowNarrativeBuilder {
         absorption: OrderFlowAbsorptionState,
         wallBlocksTP1: Bool,
         blockingWallPrice: Double?,
+        hasTradeWindow: Bool,
         precision: ChartPricePrecision
     ) -> String {
         if summary.isLowLiquidity == true || summary.alignment == OrderFlowAlignment.unavailable.rawValue {
@@ -442,32 +486,65 @@ public enum OrderFlowNarrativeBuilder {
 
         switch summary.alignment {
         case OrderFlowAlignment.aligned.rawValue:
-            if direction == .long {
-                return "Aggressive Buyers Confirming Long — Clear Path Toward TP1"
-            } else if direction == .short {
-                return "Aggressive Sellers Confirming Short — Clear Path Toward TP1"
+            if summary.isLiveStream && hasTradeWindow {
+                if direction == .long {
+                    return "Aggressive Buyers Confirming Long — Clear Path Toward TP1"
+                } else if direction == .short {
+                    return "Aggressive Sellers Confirming Short — Clear Path Toward TP1"
+                }
+                return "Order Flow Skewed in Setup Direction"
+            } else if !summary.isLiveStream {
+                if direction == .long {
+                    return "Resting Bid Depth Skewed Long (REST Book Only — Tape Not Evaluated)"
+                } else if direction == .short {
+                    return "Resting Ask Depth Skewed Short (REST Book Only — Tape Not Evaluated)"
+                }
+                return "Resting Order Book Skewed in Setup Direction (REST Book Only)"
+            } else {
+                let n = max(0, summary.tradeSampleCount ?? 0)
+                if direction == .long {
+                    return "Resting Bid Depth Skewed Long — Warming Up Live Tape (\(n)/\(OrderFlowAnalyzer.minTradesForCVDAndAbsorption))"
+                } else if direction == .short {
+                    return "Resting Ask Depth Skewed Short — Warming Up Live Tape (\(n)/\(OrderFlowAnalyzer.minTradesForCVDAndAbsorption))"
+                }
+                return "Resting Book Aligned — Warming Up Live Tape (\(n)/\(OrderFlowAnalyzer.minTradesForCVDAndAbsorption))"
             }
-            return "Order Flow Skewed in Setup Direction"
         case OrderFlowAlignment.conflicting.rawValue:
+            let scopeNote = summary.isLiveStream ? "Order Flow" : "Resting Book (REST)"
             if direction == .long {
-                return "Caution: Order Flow Leaning Bearish Against Long Setup"
+                return "Caution: \(scopeNote) Leaning Bearish Against Long Setup"
             } else if direction == .short {
-                return "Caution: Order Flow Leaning Bullish Against Short Setup"
+                return "Caution: \(scopeNote) Leaning Bullish Against Short Setup"
             }
-            return "Order Flow Conflicting With Setup Direction"
+            return "\(scopeNote) Conflicting With Setup Direction"
         default:
             return "Balanced Order Book — No Dominant Institutional Tilt Yet"
         }
     }
 
-    private static func buildDivergenceCard(divergence: OrderFlowDivergence) -> OrderFlowEventCard {
+    private static func buildDivergenceCard(
+        divergence: OrderFlowDivergence,
+        isLiveStream: Bool,
+        tradeSampleCount: Int?,
+        isUnavailableOrThin: Bool
+    ) -> OrderFlowEventCard {
+        if isUnavailableOrThin {
+            return OrderFlowEventCard(
+                id: "divergence",
+                title: "CVD Price Divergence",
+                statusLabel: "Unavailable",
+                detail: "Order book liquidity is too thin or unavailable to evaluate CVD divergence.",
+                tone: .unavailable,
+                isEvaluated: false
+            )
+        }
         switch divergence {
         case .notEvaluated:
             return OrderFlowEventCard(
                 id: "divergence",
                 title: "CVD Price Divergence",
-                statusLabel: "Not Evaluated",
-                detail: restWindowRequiredMessage,
+                statusLabel: isLiveStream ? "Warming Up" : "Not Evaluated",
+                detail: notEvaluatedDetail(isLiveStream: isLiveStream, tradeSampleCount: tradeSampleCount, isUnavailableOrThin: false),
                 tone: .unavailable,
                 isEvaluated: false
             )
@@ -503,15 +580,28 @@ public enum OrderFlowNarrativeBuilder {
 
     private static func buildAbsorptionCard(
         absorption: OrderFlowAbsorptionState,
-        cvdRatio: Double
+        cvdRatio: Double,
+        isLiveStream: Bool,
+        tradeSampleCount: Int?,
+        isUnavailableOrThin: Bool
     ) -> OrderFlowEventCard {
+        if isUnavailableOrThin {
+            return OrderFlowEventCard(
+                id: "absorption",
+                title: "Passive Absorption",
+                statusLabel: "Unavailable",
+                detail: "Order book liquidity is too thin or unavailable to evaluate passive absorption.",
+                tone: .unavailable,
+                isEvaluated: false
+            )
+        }
         switch absorption {
         case .notEvaluated:
             return OrderFlowEventCard(
                 id: "absorption",
                 title: "Passive Absorption",
-                statusLabel: "Not Evaluated",
-                detail: restWindowRequiredMessage,
+                statusLabel: isLiveStream ? "Warming Up" : "Not Evaluated",
+                detail: notEvaluatedDetail(isLiveStream: isLiveStream, tradeSampleCount: tradeSampleCount, isUnavailableOrThin: false),
                 tone: .unavailable,
                 isEvaluated: false
             )
@@ -545,7 +635,21 @@ public enum OrderFlowNarrativeBuilder {
         }
     }
 
-    private static func buildLiquidationCard(summary: ChartOrderFlowSummary) -> OrderFlowEventCard {
+    private static func buildLiquidationCard(
+        summary: ChartOrderFlowSummary,
+        hasTradeWindow: Bool,
+        isUnavailableOrThin: Bool
+    ) -> OrderFlowEventCard {
+        if isUnavailableOrThin {
+            return OrderFlowEventCard(
+                id: "liquidations",
+                title: "Liquidation Flush",
+                statusLabel: "Unavailable",
+                detail: "Order book liquidity is too thin or unavailable to evaluate liquidation pressure.",
+                tone: .unavailable,
+                isEvaluated: false
+            )
+        }
         let longRatio = summary.longLiquidationRatio ?? 0.0
         let shortRatio = summary.shortLiquidationRatio ?? 0.0
         let exhaustDir = summary.liquidationExhaustionDirectionRaw ?? TradeDirection.neutral.rawValue
@@ -556,6 +660,17 @@ public enum OrderFlowNarrativeBuilder {
                 title: "Liquidation Flush",
                 statusLabel: "Not Evaluated",
                 detail: restWindowRequiredMessage,
+                tone: .unavailable,
+                isEvaluated: false
+            )
+        }
+        if summary.isLiveStream && !hasTradeWindow && longRatio == 0 && shortRatio == 0 {
+            let n = max(0, summary.tradeSampleCount ?? 0)
+            return OrderFlowEventCard(
+                id: "liquidations",
+                title: "Liquidation Flush",
+                statusLabel: "Warming Up",
+                detail: "Warming up live tape (\(n)/\(OrderFlowAnalyzer.minTradesForCVDAndAbsorption)) — monitoring liquidation stream.",
                 tone: .unavailable,
                 isEvaluated: false
             )
@@ -611,7 +726,7 @@ public enum OrderFlowNarrativeBuilder {
         if let bidPrice = effectiveBidPrice, bidPrice.isFinite, bidPrice > 0 {
             let matchesNearestBid: Bool = {
                 guard summary.bidWallConfirmed, let nearest = summary.bidWallPrice, nearest.isFinite, nearest > 0 else { return false }
-                let tol = max(bidPrice * 0.0005, 1e-8)
+                let tol = max(bidPrice * 0.0005, Double.leastNormalMagnitude)
                 return abs(nearest - bidPrice) <= tol
             }()
             let bidConfirmed = useBlockingForBid ? true : summary.bidWallConfirmed
@@ -621,7 +736,7 @@ public enum OrderFlowNarrativeBuilder {
             let sizeMultiple: Double? = (useBlockingForBid && !matchesNearestBid) ? nil : summary.bidWallSizeMultiple
             let blocksShortTP1: Bool = {
                 if useBlockingForBid { return true }
-                guard direction == .short, let e = entry, let t1 = target1 else { return false }
+                guard direction == .short, let e = entry, let t1 = target1, e.isFinite, t1.isFinite else { return false }
                 return bidPrice < e && bidPrice > t1
             }()
             let isBlocking = blocksShortTP1 && bidConfirmed
@@ -656,7 +771,7 @@ public enum OrderFlowNarrativeBuilder {
         if let askPrice = effectiveAskPrice, askPrice.isFinite, askPrice > 0 {
             let matchesNearestAsk: Bool = {
                 guard summary.askWallConfirmed, let nearest = summary.askWallPrice, nearest.isFinite, nearest > 0 else { return false }
-                let tol = max(askPrice * 0.0005, 1e-8)
+                let tol = max(askPrice * 0.0005, Double.leastNormalMagnitude)
                 return abs(nearest - askPrice) <= tol
             }()
             let askConfirmed = useBlockingForAsk ? true : summary.askWallConfirmed
@@ -666,7 +781,7 @@ public enum OrderFlowNarrativeBuilder {
             let sizeMultiple: Double? = (useBlockingForAsk && !matchesNearestAsk) ? nil : summary.askWallSizeMultiple
             let blocksLongTP1: Bool = {
                 if useBlockingForAsk { return true }
-                guard direction == .long, let e = entry, let t1 = target1 else { return false }
+                guard direction == .long, let e = entry, let t1 = target1, e.isFinite, t1.isFinite else { return false }
                 return askPrice > e && askPrice < t1
             }()
             let isBlocking = blocksLongTP1 && askConfirmed
@@ -697,7 +812,7 @@ public enum OrderFlowNarrativeBuilder {
         }
 
         if direction == .neutral, wallBlocksTP1, let bp = blockingWallPrice, bp.isFinite, bp > 0 {
-            let tol = max(bp * 0.0005, 1e-8)
+            let tol = max(bp * 0.0005, Double.leastNormalMagnitude)
             let alreadyShown = list.contains { abs($0.price - bp) <= tol }
             if !alreadyShown {
                 let distBps = computedDistanceBps(from: entry, to: bp)
@@ -735,7 +850,7 @@ public enum OrderFlowNarrativeBuilder {
         precision: ChartPricePrecision
     ) -> String {
         let wallQuality = isConfirmed ? "persistent resting liquidity" : "unconfirmed flash liquidity"
-        guard let e = entry, let t1 = target1 else {
+        guard let e = entry, let t1 = target1, e.isFinite, e > 0, t1.isFinite, t1 > 0 else {
             if isBlockingTarget {
                 return isBidWall
                     ? "Confirmed buy wall at \(precision.format(wallPrice)) sits directly between Entry and Target 1 — may block Target 1."
@@ -753,12 +868,15 @@ public enum OrderFlowNarrativeBuilder {
                         ? "Sits directly between Entry and TP1 (\(precision.format(t1))) — heavy sell wall may block Target 1."
                         : "Appears between Entry and TP1 (\(precision.format(t1))) — watch if it persists past 6s."
                 }
-                if let t2 = target2, wallPrice >= t1 && wallPrice <= t2 {
+                if wallPrice <= e {
+                    return "Resting ask liquidity below your Long Entry (\(precision.format(e))) (\(wallQuality)) — price sits below this supply rather than blocking Target 1."
+                }
+                if let t2 = target2, t2.isFinite, wallPrice >= t1 && wallPrice <= t2 {
                     return "Sits between TP1 (\(precision.format(t1))) and TP2 (\(precision.format(t2))) — expect resistance after TP1."
                 }
                 return "Overhead ask liquidity above targets (\(wallQuality))."
             } else {
-                if let sl = stopLoss {
+                if let sl = stopLoss, sl.isFinite {
                     if wallPrice <= e && wallPrice >= sl {
                         return "Cushions between Entry and Stop Loss (\(precision.format(sl))) — supports your downside protection."
                     }
@@ -777,12 +895,15 @@ public enum OrderFlowNarrativeBuilder {
                         ? "Sits directly between Entry and TP1 (\(precision.format(t1))) — heavy buy wall may block Target 1."
                         : "Appears between Entry and TP1 (\(precision.format(t1))) — watch if it persists past 6s."
                 }
-                if let t2 = target2, wallPrice <= t1 && wallPrice >= t2 {
+                if wallPrice >= e {
+                    return "Resting bid liquidity above your Short Entry (\(precision.format(e))) (\(wallQuality)) — sits behind entry rather than blocking Target 1."
+                }
+                if let t2 = target2, t2.isFinite, wallPrice <= t1 && wallPrice >= t2 {
                     return "Sits between TP1 (\(precision.format(t1))) and TP2 (\(precision.format(t2))) — expect demand after TP1."
                 }
                 return "Lower bid liquidity beyond targets (\(wallQuality))."
             } else {
-                if let sl = stopLoss {
+                if let sl = stopLoss, sl.isFinite {
                     if wallPrice >= e && wallPrice <= sl {
                         return "Caps price between Entry and Stop Loss (\(precision.format(sl))) — reinforces your invalidation wall."
                     }
@@ -808,9 +929,14 @@ public enum OrderFlowNarrativeBuilder {
         absorption: OrderFlowAbsorptionState,
         wallBlocksTP1: Bool,
         blockingWallPrice: Double?,
+        hasTradeWindow: Bool,
+        isUnavailableOrThin: Bool,
         precision: ChartPricePrecision
     ) -> String {
         let dirLabel = direction == .neutral ? "setup" : direction.rawValue.uppercased()
+        if isUnavailableOrThin {
+            return "Order flow is unavailable due to a thin or wide-spread book.\nRely on closed-candle structure and wait for normal liquidity before acting."
+        }
         if wallBlocksTP1 {
             if let wp = blockingWallPrice {
                 return "A confirmed liquidity wall at \(precision.format(wp)) stands in front of TP1 for this \(dirLabel).\nWait for the wall to pull or absorb before expecting clean follow-through."
@@ -818,12 +944,22 @@ public enum OrderFlowNarrativeBuilder {
             return "A confirmed liquidity wall stands in front of TP1 for this \(dirLabel).\nWait for the wall to pull or absorb before expecting clean follow-through."
         }
         if summary.alignment == OrderFlowAlignment.aligned.rawValue {
+            if !summary.isLiveStream {
+                return "Resting order book depth leans with this \(dirLabel) on this REST snapshot, with live tape not yet evaluated.\nTreat chart structure as primary until a live WebSocket window confirms aggressive flow."
+            }
+            if !hasTradeWindow {
+                let n = max(0, summary.tradeSampleCount ?? 0)
+                return "Resting book depth favors this \(dirLabel), while live tape is warming up (\(n)/\(OrderFlowAnalyzer.minTradesForCVDAndAbsorption) trades).\nRespect your structural Entry zone while live delta builds conviction."
+            }
             if absorption.isDetected {
                 return "Live passive absorption backs your \(dirLabel) bias on \(summary.venue.isEmpty ? "the tape" : summary.venue).\nStructure and order flow point the same way — stick to your planned Entry and Stop Loss."
             }
             return "Resting book depth and market aggression confirm this \(dirLabel) bias.\nRespect your structural Entry zone and manage size strictly inside your stop distance."
         }
         if summary.alignment == OrderFlowAlignment.conflicting.rawValue {
+            if !summary.isLiveStream {
+                return "Resting order book skew currently leans against this \(dirLabel) on this REST snapshot (live tape not evaluated).\nLet closed-candle structure prove itself and avoid chasing into opposing resting depth."
+            }
             if divergence.isDetected || absorption.isDetected {
                 return "Live tape shows opposing absorption/divergence fighting this \(dirLabel) setup.\nConsider waiting for tape pressure to flip or reducing conviction until flow clears."
             }
@@ -831,6 +967,10 @@ public enum OrderFlowNarrativeBuilder {
         }
         if !summary.isLiveStream {
             return "Resting order book is balanced on this REST snapshot, with live tape events not yet evaluated.\nTreat chart structure as primary until a live WebSocket window confirms aggressive flow."
+        }
+        if !hasTradeWindow {
+            let n = max(0, summary.tradeSampleCount ?? 0)
+            return "Resting book is balanced while live tape is warming up (\(n)/\(OrderFlowAnalyzer.minTradesForCVDAndAbsorption) trades).\nRely on your closed-bar confluence rules and respect the defined invalidation level."
         }
         return "Order flow is neutral for this \(dirLabel) with no confirmed wall blocking your target path.\nRely on your closed-bar confluence rules and respect the defined invalidation level."
     }

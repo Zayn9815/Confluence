@@ -11,18 +11,31 @@ public struct NativeChartHorizontalViewport: Codable, Sendable, Equatable, Hasha
     public static let defaultVisibleCandles: Double = 42.0
     public static let defaultRightPaddingFraction: Double = 0.095
 
-    public var visibleBars: Double
-    public var rightEdgeIndex: Double
-    public var isAnchoredAtLatest: Bool
+    public private(set) var visibleBars: Double
+    public private(set) var rightEdgeIndex: Double
+    public private(set) var isAnchoredAtLatest: Bool
 
     public init(
         visibleBars: Double = 46.0,
         rightEdgeIndex: Double = 46.0,
         isAnchoredAtLatest: Bool = true
     ) {
-        self.visibleBars = Self.clampVisibleBars(visibleBars)
-        self.rightEdgeIndex = rightEdgeIndex.isFinite ? rightEdgeIndex : self.visibleBars
+        let clampedVis = Self.clampVisibleBars(visibleBars)
+        self.visibleBars = clampedVis
+        self.rightEdgeIndex = rightEdgeIndex.isFinite ? rightEdgeIndex : clampedVis
         self.isAnchoredAtLatest = isAnchoredAtLatest
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case visibleBars, rightEdgeIndex, isAnchoredAtLatest
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawVis = (try? c.decode(Double.self, forKey: .visibleBars)) ?? (Self.defaultVisibleCandles + 4.0)
+        let rawRight = (try? c.decode(Double.self, forKey: .rightEdgeIndex)) ?? rawVis
+        let rawAnchored = (try? c.decode(Bool.self, forKey: .isAnchoredAtLatest)) ?? true
+        self.init(visibleBars: rawVis, rightEdgeIndex: rawRight, isAnchoredAtLatest: rawAnchored)
     }
 
     public var leftEdgeIndex: Double {
@@ -111,12 +124,14 @@ public struct NativeChartHorizontalViewport: Codable, Sendable, Equatable, Hasha
     }
 
     /// Pans horizontally by `deltaBars` (positive = moving toward older bars on the left).
+    /// Snaps to `maxRight` ONLY when panning toward the right edge (`deltaBars <= 0`) or already flush,
+    /// NEVER when panning left (`deltaBars > 0`), eliminating 120Hz left-inertia deadlock.
     public func panned(byBars deltaBars: Double, totalBars: Int) -> NativeChartHorizontalViewport {
         guard deltaBars.isFinite else { return self }
         let maxRight = Self.latestRightEdge(totalBars: totalBars, visibleBars: visibleBars)
         let minRight = Self.minRightEdge(totalBars: totalBars, visibleBars: visibleBars)
         let clamped = min(maxRight, max(minRight, rightEdgeIndex - deltaBars))
-        let anchored = (maxRight - clamped) <= 0.75
+        let anchored = (deltaBars <= 0 && (maxRight - clamped) <= 0.35) || (maxRight - clamped) <= 1e-6
         return NativeChartHorizontalViewport(
             visibleBars: visibleBars,
             rightEdgeIndex: anchored ? maxRight : clamped,
@@ -148,7 +163,7 @@ public struct NativeChartHorizontalViewport: Codable, Sendable, Equatable, Hasha
         let anchorBar = leftEdgeIndex + clampedAnchor * visibleBars
         let proposedRight = anchorBar + (1.0 - clampedAnchor) * newVisible
         let clampedRight = min(maxRight, max(minRight, proposedRight))
-        let anchored = (maxRight - clampedRight) <= 0.75
+        let anchored = (maxRight - clampedRight) <= 0.35
         return NativeChartHorizontalViewport(
             visibleBars: newVisible,
             rightEdgeIndex: anchored ? maxRight : clampedRight,
@@ -170,10 +185,31 @@ public struct NativeChartHorizontalViewport: Codable, Sendable, Equatable, Hasha
         }
         let minRight = Self.minRightEdge(totalBars: newTotalBars, visibleBars: visibleBars)
         let clamped = min(maxRight, max(minRight, rightEdgeIndex))
-        let anchored = (maxRight - clamped) <= 0.75
+        let anchored = (maxRight - clamped) <= 0.35
         return NativeChartHorizontalViewport(
             visibleBars: visibleBars,
             rightEdgeIndex: anchored ? maxRight : clamped,
+            isAnchoredAtLatest: anchored
+        )
+    }
+
+    /// Preserves the exact visible candles on screen when `prependedCount` older bars are prepended to history.
+    public func shifted(byPrependedBars prependedCount: Int, newTotalBars: Int) -> NativeChartHorizontalViewport {
+        guard prependedCount > 0, newTotalBars > 0 else { return synced(forTotalBars: newTotalBars) }
+        let maxRight = Self.latestRightEdge(totalBars: newTotalBars, visibleBars: visibleBars)
+        if isAnchoredAtLatest {
+            return NativeChartHorizontalViewport(
+                visibleBars: visibleBars,
+                rightEdgeIndex: maxRight,
+                isAnchoredAtLatest: true
+            )
+        }
+        let minRight = Self.minRightEdge(totalBars: newTotalBars, visibleBars: visibleBars)
+        let shiftedRight = min(maxRight, max(minRight, rightEdgeIndex + Double(prependedCount)))
+        let anchored = (maxRight - shiftedRight) <= 1e-6
+        return NativeChartHorizontalViewport(
+            visibleBars: visibleBars,
+            rightEdgeIndex: anchored ? maxRight : shiftedRight,
             isAnchoredAtLatest: anchored
         )
     }
@@ -204,15 +240,15 @@ public struct NativeChartHorizontalViewport: Codable, Sendable, Equatable, Hasha
             )
         }
 
-        // Otherwise pan smoothly to frame the historical formation
+        // Otherwise pan smoothly to frame the full historical formation (up to maxVisibleBars without clipping wide formations)
         let span = Double(maxIdx - minIdx + 1)
-        let newVis = Self.clampVisibleBars(max(visibleBars, min(110.0, span + 14.0)))
+        let newVis = Self.clampVisibleBars(max(visibleBars, span + 14.0))
         let maxRight = Self.latestRightEdge(totalBars: totalBars, visibleBars: newVis)
         let minRight = Self.minRightEdge(totalBars: totalBars, visibleBars: newVis)
         let trailingMargin = max(6.0, (newVis - span) * 0.45)
         let proposedRight = Double(maxIdx + 1) + trailingMargin
         let clampedRight = min(maxRight, max(minRight, proposedRight))
-        let anchored = (maxRight - clampedRight) <= 0.75
+        let anchored = (maxRight - clampedRight) <= 0.35
         return NativeChartHorizontalViewport(
             visibleBars: newVis,
             rightEdgeIndex: anchored ? maxRight : clampedRight,
@@ -557,7 +593,11 @@ public enum RightAxisPillLayout {
         pillHeight: Double = defaultPillHeight,
         minGap: Double = defaultMinGap
     ) -> [RightAxisPillPlacement] {
-        guard !items.isEmpty, plotHeight.isFinite, plotHeight > pillHeight + 4.0 else { return [] }
+        guard pillHeight.isFinite, pillHeight > 0,
+              minGap.isFinite, minGap >= 0,
+              plotHeight.isFinite, plotHeight > pillHeight + 4.0 else { return [] }
+        let finiteItems = items.filter { $0.targetY.isFinite }
+        guard !finiteItems.isEmpty else { return [] }
         let step = max(1.0, pillHeight + minGap)
         let minY = pillHeight * 0.5 + 2.0
         let maxY = plotHeight - pillHeight * 0.5 - 2.0
@@ -566,14 +606,14 @@ public enum RightAxisPillLayout {
 
         // If viewport is unusually tiny, keep highest-priority pills so core trade levels never collide.
         let keptItems: [RightAxisPillInput]
-        if items.count > maxFitCount {
-            let topByPriority = items.sorted { lhs, rhs in
+        if finiteItems.count > maxFitCount {
+            let topByPriority = finiteItems.sorted { lhs, rhs in
                 if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
                 return lhs.id < rhs.id
             }
             keptItems = Array(topByPriority.prefix(maxFitCount))
         } else {
-            keptItems = items
+            keptItems = finiteItems
         }
 
         // Order top-to-bottom by clamped target Y
@@ -713,12 +753,23 @@ public enum XAxisTickLayout {
             idx += barStep
         }
 
-        // Fallback if stride skipped every bar in a narrow viewport
+        // Fallback if stride skipped every bar in a narrow viewport:
+        // prefer a visible bar whose true center lies within [minCenterX, maxCenterX] before clamping.
         if placements.isEmpty {
-            let midIdx = (visibleRange.lowerBound + visibleRange.upperBound - 1) / 2
-            let cx = viewport.xPosition(forLogicalIndex: Double(midIdx) + 0.5, plotWidth: plotWidth)
-            let clampedX = min(maxCenterX, max(minCenterX, cx))
-            placements.append(XAxisTickPlacement(barIndex: midIdx, x: clampedX))
+            let targetCenterX = plotWidth * 0.5
+            let inBoundsCandidate = visibleRange
+                .map { ($0, viewport.xPosition(forLogicalIndex: Double($0) + 0.5, plotWidth: plotWidth)) }
+                .filter { $0.1.isFinite && $0.1 >= minCenterX && $0.1 <= maxCenterX }
+                .min { abs($0.1 - targetCenterX) < abs($1.1 - targetCenterX) }
+
+            if let best = inBoundsCandidate {
+                placements.append(XAxisTickPlacement(barIndex: best.0, x: best.1))
+            } else {
+                let midIdx = (visibleRange.lowerBound + visibleRange.upperBound - 1) / 2
+                let cx = viewport.xPosition(forLogicalIndex: Double(midIdx) + 0.5, plotWidth: plotWidth)
+                let clampedX = min(maxCenterX, max(minCenterX, cx.isFinite ? cx : targetCenterX))
+                placements.append(XAxisTickPlacement(barIndex: midIdx, x: clampedX))
+            }
         }
 
         return placements

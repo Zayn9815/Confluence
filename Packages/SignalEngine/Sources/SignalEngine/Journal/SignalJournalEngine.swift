@@ -111,6 +111,8 @@ public struct JournalForensicsPayload: Codable, Sendable, Equatable, Hashable {
     public var touchedByLiveTick: Bool?
     public var runnerBarsElapsed: Int?
     public var pendingBarsElapsed: Int?
+    public var origin: SignalOrigin?
+    public var signalBarCloseEpochSeconds: TimeInterval?
 
     public init(
         schemaVersion: Int = Self.currentVersion,
@@ -141,7 +143,9 @@ public struct JournalForensicsPayload: Codable, Sendable, Equatable, Hashable {
         exitReason: String? = nil,
         touchedByLiveTick: Bool? = nil,
         runnerBarsElapsed: Int? = nil,
-        pendingBarsElapsed: Int? = nil
+        pendingBarsElapsed: Int? = nil,
+        origin: SignalOrigin? = nil,
+        signalBarCloseEpochSeconds: TimeInterval? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.quarantineReason = quarantineReason
@@ -172,6 +176,8 @@ public struct JournalForensicsPayload: Codable, Sendable, Equatable, Hashable {
         self.touchedByLiveTick = touchedByLiveTick
         self.runnerBarsElapsed = runnerBarsElapsed
         self.pendingBarsElapsed = pendingBarsElapsed
+        self.origin = origin
+        self.signalBarCloseEpochSeconds = signalBarCloseEpochSeconds
     }
 
     enum CodingKeys: String, CodingKey {
@@ -184,6 +190,7 @@ public struct JournalForensicsPayload: Codable, Sendable, Equatable, Hashable {
         case mfeR, maeR, barsHeld
         case exitTriggerType, exitCandleTimestamp, exitCandleOHLC, exitReason
         case touchedByLiveTick, runnerBarsElapsed, pendingBarsElapsed
+        case origin, signalBarCloseEpochSeconds
     }
 
     public init(from decoder: Decoder) throws {
@@ -217,6 +224,8 @@ public struct JournalForensicsPayload: Codable, Sendable, Equatable, Hashable {
         touchedByLiveTick = try c.decodeIfPresent(Bool.self, forKey: .touchedByLiveTick)
         runnerBarsElapsed = try c.decodeIfPresent(Int.self, forKey: .runnerBarsElapsed)
         pendingBarsElapsed = try c.decodeIfPresent(Int.self, forKey: .pendingBarsElapsed)
+        origin = try c.decodeIfPresent(SignalOrigin.self, forKey: .origin)
+        signalBarCloseEpochSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .signalBarCloseEpochSeconds)
     }
 }
 
@@ -262,6 +271,7 @@ public struct TrackedJournalTrade: Codable, Sendable, Equatable, Hashable, Ident
     public var trapKey: String?
     public var fillSlippageR: Double?
     public var forensics: JournalForensicsPayload?
+    public var origin: SignalOrigin
 
     public init(
         id: String = UUID().uuidString,
@@ -302,7 +312,8 @@ public struct TrackedJournalTrade: Codable, Sendable, Equatable, Hashable, Ident
         canonicalKey: String? = nil,
         trapKey: String? = nil,
         fillSlippageR: Double? = nil,
-        forensics: JournalForensicsPayload? = nil
+        forensics: JournalForensicsPayload? = nil,
+        origin: SignalOrigin? = nil
     ) {
         self.id = id
         self.symbol = symbol
@@ -343,6 +354,7 @@ public struct TrackedJournalTrade: Codable, Sendable, Equatable, Hashable, Ident
         self.trapKey = trapKey ?? forensics?.trapKey
         self.fillSlippageR = fillSlippageR ?? forensics?.fillSlippageR
         self.forensics = forensics
+        self.origin = origin ?? forensics?.origin ?? .scanner
     }
 
     enum CodingKeys: String, CodingKey {
@@ -353,7 +365,7 @@ public struct TrackedJournalTrade: Codable, Sendable, Equatable, Hashable, Ident
         case activeStrategyProfileKey, orderFlowStatus, orderFlowSummary, orderFlowCapturedAt
         case createdAt, filledAt, tp1HitAt, closedAt, lastEvaluatedAt
         case filterReason, matchedStrategyIDs
-        case isLookaheadQuarantined, quarantineReason, canonicalKey, trapKey, fillSlippageR, forensics
+        case isLookaheadQuarantined, quarantineReason, canonicalKey, trapKey, fillSlippageR, forensics, origin
     }
 
     public init(from decoder: Decoder) throws {
@@ -402,6 +414,7 @@ public struct TrackedJournalTrade: Codable, Sendable, Equatable, Hashable, Ident
         canonicalKey = (try? c.decodeIfPresent(String.self, forKey: .canonicalKey)) ?? decodedForensics?.canonicalKey
         trapKey = (try? c.decodeIfPresent(String.self, forKey: .trapKey)) ?? decodedForensics?.trapKey
         fillSlippageR = (try? c.decodeIfPresent(Double.self, forKey: .fillSlippageR)) ?? decodedForensics?.fillSlippageR
+        origin = (try? c.decodeIfPresent(SignalOrigin.self, forKey: .origin)) ?? decodedForensics?.origin ?? .scanner
     }
 
     public var anchorEntryPrice: Double {
@@ -452,6 +465,7 @@ public struct TrackedJournalTrade: Codable, Sendable, Equatable, Hashable, Ident
         payload.canonicalKey = canonicalKey ?? effectiveCanonicalKey
         payload.trapKey = trapKey ?? payload.trapKey
         payload.fillSlippageR = fillSlippageR ?? payload.fillSlippageR
+        payload.origin = origin
         if payload.frictionCostR == nil {
             payload.frictionCostR = EntryFillPolicy.roundTripCostR(
                 entryPrice: entryPrice,
@@ -482,7 +496,7 @@ public enum SignalJournalEngine {
         guard trade.createdAt.isFinite, trade.signalBarTimestamp.isFinite else {
             return "Non-finite timestamp on \(trade.id)"
         }
-        let nextBarOpen = trade.signalBarTimestamp + trade.timeframe.seconds
+        let nextBarOpen = CanonicalSignalKey.resolvedBarCloseEpoch(for: trade)
         if let filledAt = trade.filledAt {
             guard filledAt.isFinite else { return "Non-finite filledAt on \(trade.id)" }
             let withinCreatedTolerance = filledAt + 1.0 >= trade.createdAt
@@ -530,11 +544,17 @@ public enum SignalJournalEngine {
               let lv = signal.levels,
               lv.entryLow.isFinite, lv.entryHigh.isFinite, lv.entryMid.isFinite,
               lv.stopLoss.isFinite, lv.tp1.isFinite, lv.tp2.isFinite,
-              lv.entryMid > 0, lv.stopLoss > 0, lv.tp1 > 0
+              lv.entryLow > 0, lv.entryHigh > 0, lv.entryMid > 0,
+              lv.stopLoss > 0, lv.tp1 > 0
         else { return nil }
 
         let orderedLow = min(lv.entryLow, lv.entryHigh)
         let orderedHigh = max(lv.entryLow, lv.entryHigh)
+        let validGeometry: Bool = (signal.direction == .long)
+            ? (lv.stopLoss < orderedLow && orderedLow <= orderedHigh && orderedHigh < lv.tp1 && lv.stopLoss < lv.entryMid && lv.entryMid < lv.tp1)
+            : (lv.tp1 < orderedLow && orderedLow <= orderedHigh && orderedHigh < lv.stopLoss && lv.tp1 < lv.entryMid && lv.entryMid < lv.stopLoss)
+        guard validGeometry else { return nil }
+
         let riskDist = abs(lv.entryMid - lv.stopLoss)
         guard riskDist.isFinite, riskDist > max(lv.entryMid * 1e-12, Double.leastNormalMagnitude) else {
             return nil
@@ -583,7 +603,11 @@ public enum SignalJournalEngine {
             fillTriggerType = nil
         }
 
-        let closedBarEpoch = signalBarTs + signal.timeframe.seconds
+        // Anchor directly to signal.barCloseEpochSeconds to match CanonicalSignalKey.make(for: signal)
+        // even on NYSE 13:00 ET early-close bars where (close - open) != timeframe.seconds.
+        let closedBarEpoch: TimeInterval = (signal.barCloseEpochSeconds.isFinite && signal.barCloseEpochSeconds > 0)
+            ? signal.barCloseEpochSeconds
+            : (signalBarTs + signal.timeframe.seconds)
         let canonical = CanonicalSignalKey.make(
             symbol: signal.symbol,
             timeframe: signal.timeframe,
@@ -676,7 +700,9 @@ public enum SignalJournalEngine {
             suppressedReasons: suppressedList,
             trapVetoKey: trapVetoKey,
             fillTriggerType: fillTriggerType,
-            fillCandleTimestamp: filledAt
+            fillCandleTimestamp: filledAt,
+            origin: signal.origin,
+            signalBarCloseEpochSeconds: closedBarEpoch
         )
 
         return TrackedJournalTrade(
@@ -718,7 +744,8 @@ public enum SignalJournalEngine {
             canonicalKey: canonical,
             trapKey: trapKey,
             fillSlippageR: fillSlippageR,
-            forensics: forensics
+            forensics: forensics,
+            origin: signal.origin
         )
     }
 
@@ -743,7 +770,8 @@ public enum SignalJournalEngine {
         dataProvider: String? = nil,
         regime: MarketRegime? = nil,
         killzone: KillzoneSession? = nil,
-        htfBias: TradeDirection? = nil
+        htfBias: TradeDirection? = nil,
+        origin: SignalOrigin = .scanner
     ) -> TrackedJournalTrade? {
         guard trap.isActionable, score.isFinite else { return nil }
 
@@ -784,6 +812,11 @@ public enum SignalJournalEngine {
 
         let orderedLow = min(lv.entryLow, lv.entryHigh)
         let orderedHigh = max(lv.entryLow, lv.entryHigh)
+        let validGeometry: Bool = (dir == .long)
+            ? (lv.stopLoss < orderedLow && orderedLow <= orderedHigh && orderedHigh < lv.tp1 && lv.stopLoss < lv.entryMid && lv.entryMid < lv.tp1)
+            : (lv.tp1 < orderedLow && orderedLow <= orderedHigh && orderedHigh < lv.stopLoss && lv.tp1 < lv.entryMid && lv.entryMid < lv.stopLoss)
+        guard orderedLow > 0, orderedHigh > 0, validGeometry else { return nil }
+
         let safeCurrent = (currentPrice.isFinite && currentPrice > 0)
             ? currentPrice
             : (candles.last?.close ?? lv.entryMid)
@@ -820,7 +853,9 @@ public enum SignalJournalEngine {
             fillTriggerType = nil
         }
 
-        let closedBarEpoch = signalBarTs + timeframe.seconds
+        let closedBarEpoch: TimeInterval = (trap.triggerEpochSeconds.isFinite && trap.triggerEpochSeconds > 0)
+            ? trap.triggerEpochSeconds
+            : (signalBarTs + timeframe.seconds)
         let canonical = CanonicalSignalKey.make(
             symbol: asset.symbol,
             timeframe: timeframe,
@@ -866,7 +901,9 @@ public enum SignalJournalEngine {
             suppressedReasons: (section == .weakAndFiltered) ? [resolvedReason] : [],
             trapVetoKey: nil,
             fillTriggerType: fillTriggerType,
-            fillCandleTimestamp: filledAt
+            fillCandleTimestamp: filledAt,
+            origin: origin,
+            signalBarCloseEpochSeconds: closedBarEpoch
         )
 
         return TrackedJournalTrade(
@@ -908,7 +945,8 @@ public enum SignalJournalEngine {
             canonicalKey: canonical,
             trapKey: trapKey,
             fillSlippageR: fillSlippageR,
-            forensics: forensics
+            forensics: forensics,
+            origin: origin
         )
     }
 
@@ -928,7 +966,6 @@ public enum SignalJournalEngine {
         else { return entry }
 
         var updated = entry
-        let previousPrice = entry.currentPrice
         updated.currentPrice = livePrice
         // Do NOT advance `lastEvaluatedAt` on open live ticks so subsequent closed-candle
         // reconciliation cannot skip a newly-closed bar whose closeTime <= tick timestamp.
@@ -970,38 +1007,6 @@ public enum SignalJournalEngine {
                 return updated
 
             case .pending:
-                // Check if price crossed completely through the entry zone onto the TP side between ticks
-                let crossedZone: Bool = {
-                    guard previousPrice.isFinite, previousPrice > 0 else { return false }
-                    let lo = min(previousPrice, livePrice)
-                    let hi = max(previousPrice, livePrice)
-                    return lo <= updated.entryZoneHigh && hi >= updated.entryZoneLow
-                }()
-                if crossedZone {
-                    let prevDecision = EntryFillPolicy.evaluateTick(
-                        price: previousPrice,
-                        direction: updated.direction,
-                        entryZoneLow: updated.entryZoneLow,
-                        entryZoneHigh: updated.entryZoneHigh,
-                        entryPrice: updated.entryPrice,
-                        stopLoss: updated.stopLoss
-                    )
-                    if case .fill(let fillP, let slippageR) = prevDecision {
-                        updated.status = .live
-                        updated.fillPrice = fillP
-                        updated.fillSlippageR = slippageR
-                        updated.filledAt = now
-                        updateForensics(&updated) { f in
-                            f.fillSlippageR = slippageR
-                            f.fillTriggerType = "live_tick_cross_fill"
-                            f.fillCandleTimestamp = now
-                            f.touchedByLiveTick = true
-                        }
-                        applyLiveMetrics(&updated, markPrice: livePrice)
-                        return updated
-                    }
-                }
-
                 // Pre-fill miss on TP side: price hit TP1 without ever pulling back to entry -> .expired
                 if isTargetHit(price: livePrice, target: updated.target1, direction: updated.direction) {
                     expirePending(&updated, closedAt: now, reason: "Invalidated pre-entry (TP1 touched before fill)", triggerType: "live_tick_expired")
@@ -1091,9 +1096,11 @@ public enum SignalJournalEngine {
     }
 
     /// Gap-safe closed-candle reconciler executed on app foreground resume and after every scan.
-    /// - Evaluates `.pending` fills and expiry strictly on closed bars with `bar.openTimeEpochSeconds >= (signalBarTimestamp + timeframe.seconds)`.
+    /// - Evaluates `.pending` fills and expiry strictly on sanitized, deduplicated closed bars with
+    ///   `bar.openTimeEpochSeconds >= signalBarClose` and `bar.closeTimeEpochSeconds <= now`.
     /// - Evaluates `.live` / `.winTrackingTP2` exits strictly on closed bars with `bar.closeTimeEpochSeconds > filledAt`,
-    ///   preserving the fill-bar SL-only containment guard (`filledAt > bar.openTimeEpochSeconds && filledAt <= bar.closeTimeEpochSeconds`).
+    ///   using half-open `[bar.open, bar.close)` for `isFillBar` (eliminating 1s clock-jitter non-determinism)
+    ///   and protecting `.winTrackingTP2` against pre-TP1 intrabar breakeven stop-outs on the TP1 bar itself.
     /// - Non-crypto `.winTrackingTP2` runners expire strictly by strictly post-TP1 closed bar count (`2 * defaultFillWindowBars`),
     ///   never by wall-clock seconds across weekends or overnight market closures.
     public static func reconcile(
@@ -1104,21 +1111,37 @@ public enum SignalJournalEngine {
     ) -> TrackedJournalTrade {
         guard entry.status.isOpen else { return entry }
         var current = entry
-        let firstPostSignalBarOpen = current.signalBarTimestamp + current.timeframe.seconds
+        let effectiveNow = now.isFinite ? now : current.lastEvaluatedAt
+        let firstPostSignalBarOpen = CanonicalSignalKey.resolvedBarCloseEpoch(for: current)
 
-        let eligible = candles
-            .filter {
-                $0.isClosed &&
-                $0.openTimeEpochSeconds >= firstPostSignalBarOpen &&
-                $0.closeTimeEpochSeconds > current.lastEvaluatedAt &&
-                $0.high.isFinite && $0.low.isFinite && $0.close.isFinite && $0.high >= $0.low
+        // Strictly sanitize and deduplicate closed post-signal bars by close timestamp (causal: closeTime <= now).
+        var dedupByClose: [TimeInterval: Candle] = [:]
+        dedupByClose.reserveCapacity(candles.count)
+        for bar in candles {
+            guard bar.isClosed,
+                  bar.openTimeEpochSeconds.isFinite,
+                  bar.closeTimeEpochSeconds.isFinite,
+                  bar.openTimeEpochSeconds > 0,
+                  bar.closeTimeEpochSeconds > bar.openTimeEpochSeconds,
+                  bar.openTimeEpochSeconds >= firstPostSignalBarOpen,
+                  bar.closeTimeEpochSeconds <= effectiveNow,
+                  bar.open.isFinite, bar.high.isFinite, bar.low.isFinite, bar.close.isFinite,
+                  bar.open > 0, bar.high > 0, bar.low > 0, bar.close > 0,
+                  bar.high >= max(bar.open, bar.close),
+                  bar.low <= min(bar.open, bar.close)
+            else { continue }
+            dedupByClose[bar.closeTimeEpochSeconds] = bar
+        }
+        let sanitizedPostSignal = dedupByClose.values.sorted {
+            if $0.closeTimeEpochSeconds != $1.closeTimeEpochSeconds {
+                return $0.closeTimeEpochSeconds < $1.closeTimeEpochSeconds
             }
-            .sorted { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }
+            return $0.openTimeEpochSeconds < $1.openTimeEpochSeconds
+        }
+        let eligible = sanitizedPostSignal.filter { $0.closeTimeEpochSeconds > current.lastEvaluatedAt }
 
         let maxFillBars = PassiveOutcomeEvaluator.defaultFillWindowBars(for: current.timeframe)
-        let priorPostSignalClosedBars = candles.filter {
-            $0.isClosed &&
-            $0.openTimeEpochSeconds >= firstPostSignalBarOpen &&
+        let priorPostSignalClosedBars = sanitizedPostSignal.filter {
             $0.closeTimeEpochSeconds <= current.lastEvaluatedAt
         }.count
         var postSignalClosedBarsProcessed = max(priorPostSignalClosedBars, current.forensics?.pendingBarsElapsed ?? 0)
@@ -1128,10 +1151,10 @@ public enum SignalJournalEngine {
             let barClose = bar.closeTimeEpochSeconds
             current.currentPrice = bar.close
             current.lastEvaluatedAt = max(current.lastEvaluatedAt, barClose)
-            postSignalClosedBarsProcessed += 1
 
             switch current.status {
             case .pending:
+                postSignalClosedBarsProcessed += 1
                 updateForensics(&current) { $0.pendingBarsElapsed = postSignalClosedBarsProcessed }
                 let expiryCutoff = firstPostSignalBarOpen + pendingExpirySeconds(for: current.timeframe)
                 let isBarExpired: Bool = (current.assetClass == .crypto)
@@ -1208,10 +1231,19 @@ public enum SignalJournalEngine {
                     ? (bar.low <= current.stopLoss)
                     : (bar.high >= current.stopLoss)
 
-                // Fill-Bar SL-Only invariant: if filledAt lies inside this bar, check SL ONLY (never award TP on fill candle)
+                // Fill-Bar SL-Only invariant using deterministic half-open `[bar.open, bar.close)`:
+                // - For `closed_bar_zone_fill`, the fill bar already executed SL-only inline during `.pending -> .fill`.
+                // - For `immediate_zone_fill` / `live_tick_zone_fill`, `filledAt` inside `[bar.open, bar.close)`
+                //   identifies the fill candle deterministically whether `now == bar.open` or `now == bar.open + 1s`.
                 let isFillBar: Bool = {
-                    guard let filledAt = current.filledAt else { return false }
-                    return filledAt > bar.openTimeEpochSeconds && filledAt <= bar.closeTimeEpochSeconds
+                    if current.forensics?.fillTriggerType == "closed_bar_zone_fill" {
+                        if let fillOpen = current.forensics?.fillCandleTimestamp, fillOpen.isFinite {
+                            return abs(bar.openTimeEpochSeconds - fillOpen) < 1.0
+                        }
+                        return false
+                    }
+                    guard let filledAt = current.filledAt, filledAt.isFinite else { return false }
+                    return filledAt >= bar.openTimeEpochSeconds && filledAt < barClose
                 }()
                 if isFillBar {
                     if slHit {
@@ -1266,6 +1298,34 @@ public enum SignalJournalEngine {
                 if let filledAt = current.filledAt, barClose <= filledAt {
                     continue
                 }
+                // Guard against pre-TP1 intrabar breakeven stop-outs on the TP1 bar itself:
+                // skip bars closed at/before `tp1HitAt`, and when `tp1HitAt` occurred intrabar
+                // inside `[bar.open, bar.close)` (live-tick TP1 lock), do NOT run BE stop-out
+                // on that bar because a wick below entry may have happened BEFORE TP1 was touched.
+                if let tp1At = current.tp1HitAt, tp1At.isFinite {
+                    if barClose <= tp1At {
+                        continue
+                    }
+                    let isClosedBarTP1 = (current.forensics?.exitTriggerType == "closed_bar_tp1_tracking")
+                    let isLiveTickTP1 = (current.forensics?.exitTriggerType == "live_tick_tp1_tracking")
+                        || (current.forensics?.touchedByLiveTick == true)
+                    let isTP1Bar: Bool
+                    if isClosedBarTP1 {
+                        isTP1Bar = false
+                    } else if isLiveTickTP1 {
+                        isTP1Bar = tp1At >= bar.openTimeEpochSeconds && tp1At < barClose
+                    } else {
+                        isTP1Bar = tp1At > bar.openTimeEpochSeconds && tp1At < barClose
+                    }
+                    if isTP1Bar {
+                        current.isWinLocked = true
+                        updateForensics(&current) { $0.barsHeld += 1 }
+                        updateExcursion(&current, bar: bar)
+                        applyLiveMetrics(&current, markPrice: bar.close)
+                        continue
+                    }
+                }
+
                 current.isWinLocked = true
                 updateForensics(&current) { $0.barsHeld += 1 }
                 updateExcursion(&current, bar: bar)

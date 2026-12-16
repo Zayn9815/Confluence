@@ -21,6 +21,17 @@ public enum CanonicalSignalKey {
         }
     }
 
+    public static func normalizedSymbol(_ symbol: String) -> String {
+        symbol.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    }
+
+    public static func resolvedBarCloseEpoch(for trade: TrackedJournalTrade) -> TimeInterval {
+        if let close = trade.forensics?.signalBarCloseEpochSeconds, close.isFinite, close > 0 {
+            return close
+        }
+        return trade.signalBarTimestamp + trade.timeframe.seconds
+    }
+
     public static func make(
         symbol: String,
         timeframe: Timeframe,
@@ -29,7 +40,7 @@ public enum CanonicalSignalKey {
         closedBarEpochSeconds: TimeInterval
     ) -> String {
         let epoch = Int(closedBarEpochSeconds.isFinite ? closedBarEpochSeconds.rounded() : 0)
-        return "\(symbol)|\(timeframe.rawValue)|\(section.rawValue)|\(direction.rawValue)|\(epoch)"
+        return "\(normalizedSymbol(symbol))|\(timeframe.rawValue)|\(section.rawValue)|\(direction.rawValue)|\(epoch)"
     }
 
     public static func make(
@@ -67,7 +78,7 @@ public enum CanonicalSignalKey {
             timeframe: trade.timeframe,
             section: trade.section,
             direction: trade.direction,
-            closedBarEpochSeconds: trade.signalBarTimestamp + trade.timeframe.seconds
+            closedBarEpochSeconds: resolvedBarCloseEpoch(for: trade)
         )
     }
 
@@ -89,7 +100,8 @@ public enum CanonicalSignalKey {
     }
 
     /// One-time legacy fallback matcher linking pre-v2.1 `SignalOutcomeRecord` and `TrackedJournalTrade` rows
-    /// that predate `canonicalKey`.
+    /// that predate `canonicalKey`. Uses strict bar-close tolerance and explicit timeframe + score parity
+    /// when bar-close timestamps are absent so distinct setups/timeframes never false-match.
     public static func legacyMatches(outcome: SignalOutcomeRecord, trade: TrackedJournalTrade) -> Bool {
         if outcome.signalId == trade.id {
             return true
@@ -97,7 +109,7 @@ public enum CanonicalSignalKey {
         if let ocKey = make(for: outcome), ocKey == make(for: trade) {
             return true
         }
-        guard outcome.symbol == trade.symbol,
+        guard normalizedSymbol(outcome.symbol) == normalizedSymbol(trade.symbol),
               outcome.direction == trade.direction,
               outcome.category == category(for: trade.section)
         else { return false }
@@ -105,14 +117,23 @@ public enum CanonicalSignalKey {
         if let tf = outcome.timeframe, tf != trade.timeframe {
             return false
         }
-        let tradeBarClose = trade.signalBarTimestamp + trade.timeframe.seconds
-        if let outcomeClose = outcome.entryBarCloseEpochSeconds, outcomeClose.isFinite {
-            return abs(outcomeClose - tradeBarClose) <= trade.timeframe.seconds * 0.5
+        let tightTolerance = min(60.0, trade.timeframe.seconds * 0.25)
+        let tradeBarClose = resolvedBarCloseEpoch(for: trade)
+        if let outcomeClose = outcome.entryBarCloseEpochSeconds, outcomeClose.isFinite, outcomeClose > 0 {
+            return abs(outcomeClose - tradeBarClose) <= tightTolerance
+        }
+        // Without entryBarCloseEpochSeconds, require explicit timeframe + score parity before matching on exit time.
+        guard let tf = outcome.timeframe, tf == trade.timeframe else {
+            return false
+        }
+        let outcomeScore = outcome.predictedProbability * 100.0
+        guard outcomeScore.isFinite, trade.score.isFinite, abs(outcomeScore - trade.score) <= 2.0 else {
+            return false
         }
         if let outcomeResolved = outcome.resolvedAtEpochSeconds,
            let tradeClosed = trade.closedAt,
            outcomeResolved.isFinite, tradeClosed.isFinite {
-            return abs(outcomeResolved - tradeClosed) <= trade.timeframe.seconds
+            return abs(outcomeResolved - tradeClosed) <= tightTolerance
         }
         return false
     }

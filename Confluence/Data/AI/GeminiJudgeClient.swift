@@ -112,6 +112,26 @@ public actor GeminiJudgeClient: AIJudgeClient {
         return collected
     }
 
+    private static func sanitizedModelID(_ raw: String) throws -> String {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("models/") {
+            trimmed = String(trimmed.dropFirst("models/".count))
+        }
+        guard !trimmed.isEmpty,
+              !trimmed.contains("/"),
+              !trimmed.contains(".."),
+              !trimmed.contains("?"),
+              !trimmed.contains("#")
+        else {
+            throw NetworkAdapterError.invalidURL(raw)
+        }
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#"))
+        guard let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: allowed), !encoded.isEmpty else {
+            throw NetworkAdapterError.invalidURL(raw)
+        }
+        return encoded
+    }
+
     public func judgeSignal(
         _ signal: TradeSignal,
         apiKey: String,
@@ -127,13 +147,8 @@ public actor GeminiJudgeClient: AIJudgeClient {
             throw NetworkAdapterError.dailyLimitReached("AI (\(used)/\(dailyLimit))")
         }
 
-        let compactSnapshot = SignalEngine.buildCompactReflexPrompt(for: signal)
-        let prompt = """
-        You are an institutional risk reviewer evaluating a deterministic trade setup snapshot.
-        Never invent prices. Never penalize a setup for strategies the user disabled in strategy_profile or for absent Order Flow on Forex/Metals/Indices/Stocks markets.
-        Return ONLY strict JSON matching the schema: setup_quality is integer 0..3, confidence is number 0.0..1.0, and invalidation_check is a concise 1-sentence bear/invalidation check (<= 220 chars).
-        Snapshot: \(compactSnapshot)
-        """
+        let systemPrompt = AIJudgePromptBuilder.signalSystemInstruction
+        let userPrompt = AIJudgePromptBuilder.signalUserPrompt(for: signal)
 
         let schema: [String: Any] = [
             "type": "object",
@@ -150,23 +165,28 @@ public actor GeminiJudgeClient: AIJudgeClient {
             ]
         ]
 
-        func makeRequest(includeThinking: Bool) throws -> URLRequest {
+        func makeRequest(includeThinking: Bool, includeSchema: Bool) throws -> URLRequest {
             var genConfig: [String: Any] = [
                 "temperature": 0.1,
-                "maxOutputTokens": 2048,
-                "responseMimeType": "application/json",
-                "responseJsonSchema": schema
+                "maxOutputTokens": 2048
             ]
+            if includeSchema {
+                genConfig["responseMimeType"] = "application/json"
+                genConfig["responseJsonSchema"] = schema
+            }
             if includeThinking {
                 genConfig["thinkingConfig"] = ["thinkingLevel": "LOW"]
             }
             let body: [String: Any] = [
+                "systemInstruction": [
+                    "parts": [["text": systemPrompt]]
+                ],
                 "contents": [
-                    ["role": "user", "parts": [["text": prompt]]]
+                    ["role": "user", "parts": [["text": userPrompt]]]
                 ],
                 "generationConfig": genConfig
             ]
-            let encodedModel = modelID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? modelID
+            let encodedModel = try Self.sanitizedModelID(modelID)
             guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(encodedModel):generateContent") else {
                 throw NetworkAdapterError.invalidURL(modelID)
             }
@@ -179,28 +199,31 @@ public actor GeminiJudgeClient: AIJudgeClient {
             return req
         }
 
-        let res: HTTPResponseData
+        // Single unified refund-on-error guard covering transport, extraction, JSON decode, and schema bounds
         do {
+            let res: HTTPResponseData
             do {
-                res = try await sendHandling429(try makeRequest(includeThinking: true), maxRetries: 1)
+                res = try await sendHandling429(try makeRequest(includeThinking: true, includeSchema: true), maxRetries: 1)
             } catch NetworkAdapterError.httpStatus(let code, _) where code == 400 {
-                res = try await sendHandling429(try makeRequest(includeThinking: false), maxRetries: 0)
+                // Drop thinkingConfig, responseJsonSchema, AND responseMimeType for non-schema/legacy models
+                res = try await sendHandling429(try makeRequest(includeThinking: false, includeSchema: false), maxRetries: 0)
             }
+
+            let text = try extractCandidateText(from: res.data)
+            let cleaned = OpenAICompatibleJudgeClient.extractJSONObjectString(from: text)
+            guard let jsonData = cleaned.data(using: .utf8) else {
+                throw NetworkAdapterError.decodingFailed("Gemini returned non-UTF8 text")
+            }
+            let judgment = try JSONDecoder().decode(ReflexJudgment.self, from: jsonData)
+            guard judgment.isSchemaValid() else {
+                throw NetworkAdapterError.decodingFailed("Gemini judgment failed bounds validation")
+            }
+            AIDailyUsageTracker.pruneStaleKeysIfNeeded(suiteName: suiteName)
+            return judgment
         } catch {
             AIDailyUsageTracker.refundSlot(forKey: reservedKey, suiteName: suiteName)
             throw error
         }
-
-        let text = try extractCandidateText(from: res.data)
-        let cleaned = OpenAICompatibleJudgeClient.extractJSONObjectString(from: text)
-        guard let jsonData = cleaned.data(using: .utf8) else {
-            throw NetworkAdapterError.decodingFailed("Gemini returned non-UTF8 text")
-        }
-        let judgment = try JSONDecoder().decode(ReflexJudgment.self, from: jsonData)
-        guard judgment.isSchemaValid() else {
-            throw NetworkAdapterError.decodingFailed("Gemini judgment failed bounds validation")
-        }
-        return judgment
     }
 
     public func summarizeBreakingImpact(
@@ -217,7 +240,11 @@ public actor GeminiJudgeClient: AIJudgeClient {
             throw NetworkAdapterError.dailyLimitReached("AI (\(used)/\(dailyLimit))")
         }
 
-        let prompt = "In 1 crisp sentence (<=22 words), state immediate market impact and whipsaw risk for \(affectedAssets.joined(separator: ", ")): \"\(headline)\""
+        let systemPrompt = AIJudgePromptBuilder.breakingImpactSystemInstruction
+        let userPrompt = AIJudgePromptBuilder.breakingImpactUserPrompt(
+            headline: headline,
+            affectedAssets: affectedAssets
+        )
 
         func makeRequest(includeThinking: Bool) throws -> URLRequest {
             var genConfig: [String: Any] = [
@@ -228,33 +255,39 @@ public actor GeminiJudgeClient: AIJudgeClient {
                 genConfig["thinkingConfig"] = ["thinkingLevel": "LOW"]
             }
             let body: [String: Any] = [
-                "contents": [["role": "user", "parts": [["text": prompt]]]],
+                "systemInstruction": [
+                    "parts": [["text": systemPrompt]]
+                ],
+                "contents": [["role": "user", "parts": [["text": userPrompt]]]],
                 "generationConfig": genConfig
             ]
-            let encodedModel = modelID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? modelID
+            let encodedModel = try Self.sanitizedModelID(modelID)
             guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(encodedModel):generateContent") else {
                 throw NetworkAdapterError.invalidURL(modelID)
             }
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
+            req.timeoutInterval = 15.0
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue(cleanKey, forHTTPHeaderField: "x-goog-api-key")
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
             return req
         }
 
-        let res: HTTPResponseData
         do {
+            let res: HTTPResponseData
             do {
                 res = try await sendHandling429(try makeRequest(includeThinking: true), maxRetries: 1)
             } catch NetworkAdapterError.httpStatus(let code, _) where code == 400 {
                 res = try await sendHandling429(try makeRequest(includeThinking: false), maxRetries: 0)
             }
+            let summary = try extractCandidateText(from: res.data).trimmingCharacters(in: .whitespacesAndNewlines)
+            AIDailyUsageTracker.pruneStaleKeysIfNeeded(suiteName: suiteName)
+            return summary
         } catch {
             AIDailyUsageTracker.refundSlot(forKey: reservedKey, suiteName: suiteName)
             throw error
         }
-        return try extractCandidateText(from: res.data).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func sendHandling429(_ req: URLRequest, maxRetries: Int = 1) async throws -> HTTPResponseData {

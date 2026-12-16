@@ -271,7 +271,7 @@ public actor CryptoOrderFlowAdapter {
                 guard tsSec >= cutoff else { continue }
                 let posSide = (d["posSide"] as? String)?.lowercased() ?? ""
                 let side = (d["side"] as? String)?.lowercased() ?? ""
-                let isLongLiq = (posSide == "long") || (posSide.isEmpty && side == "sell")
+                let isLongLiq = (posSide == "long") || ((posSide.isEmpty || posSide == "net") && side == "sell")
                 out.append(OrderFlowLiquidation(
                     price: px,
                     sizeInSameUnits: sz,

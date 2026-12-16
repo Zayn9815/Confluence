@@ -19,7 +19,7 @@ public struct WilsonInterval: Codable, Sendable, Equatable, Hashable {
         total: Int,
         z: Double = 1.959963984540054
     ) -> WilsonInterval? {
-        guard total > 0 else { return nil }
+        guard total > 0, z.isFinite, z > 0 else { return nil }
         let clampedWins = max(0, min(wins, total))
         let n = Double(total)
         let p = Double(clampedWins) / n
@@ -47,6 +47,29 @@ public struct WilsonInterval: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+/// Strictly causal expanding-window out-of-sample (OOS) calibration quality metrics.
+public struct OutOfSampleCalibrationMetrics: Codable, Sendable, Equatable {
+    public let oosSampleCount: Int
+    public let oosBrierScore: Double
+    public let climatologyBrierScore: Double
+    public let brierSkillScore: Double?
+    public let expectedCalibrationError: Double
+
+    public init(
+        oosSampleCount: Int,
+        oosBrierScore: Double,
+        climatologyBrierScore: Double,
+        brierSkillScore: Double?,
+        expectedCalibrationError: Double
+    ) {
+        self.oosSampleCount = oosSampleCount
+        self.oosBrierScore = oosBrierScore
+        self.climatologyBrierScore = climatologyBrierScore
+        self.brierSkillScore = brierSkillScore
+        self.expectedCalibrationError = expectedCalibrationError
+    }
+}
+
 /// Pure-Swift walk-forward Platt Scaling calibrator mapping raw confluence scores (`0...100`)
 /// to empirical win probabilities.
 ///
@@ -57,17 +80,54 @@ public struct WilsonInterval: Codable, Sendable, Equatable, Hashable {
 ///   is surfaced alongside the score for honesty and Brier-score calibration only.
 public struct ConfidenceCalibrator: Codable, Sendable, Equatable {
     public static let minimumSamples: Int = 100
+    /// Effective pseudo-observation prior strength (`λ = 24`, inside `20–25`) for hierarchical
+    /// Empirical Bayes L2 profile shrinkage centered on the disjoint out-of-profile global fit.
+    public static let profilePriorPseudoSamples: Double = 24.0
 
     public let isActive: Bool
     public let sampleCount: Int
     public let slopeA: Double
     public let interceptB: Double
+    public let oosBrierScore: Double?
+    public let brierSkillScore: Double?
+    public let expectedCalibrationError: Double?
+    public let oosSampleCount: Int?
 
-    public init(isActive: Bool, sampleCount: Int, slopeA: Double, interceptB: Double) {
+    public init(
+        isActive: Bool,
+        sampleCount: Int,
+        slopeA: Double,
+        interceptB: Double,
+        oosBrierScore: Double? = nil,
+        brierSkillScore: Double? = nil,
+        expectedCalibrationError: Double? = nil,
+        oosSampleCount: Int? = nil
+    ) {
         self.isActive = isActive
         self.sampleCount = sampleCount
         self.slopeA = slopeA
         self.interceptB = interceptB
+        self.oosBrierScore = oosBrierScore
+        self.brierSkillScore = brierSkillScore
+        self.expectedCalibrationError = expectedCalibrationError
+        self.oosSampleCount = oosSampleCount
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case isActive, sampleCount, slopeA, interceptB
+        case oosBrierScore, brierSkillScore, expectedCalibrationError, oosSampleCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        isActive = try c.decode(Bool.self, forKey: .isActive)
+        sampleCount = try c.decode(Int.self, forKey: .sampleCount)
+        slopeA = try c.decode(Double.self, forKey: .slopeA)
+        interceptB = try c.decode(Double.self, forKey: .interceptB)
+        oosBrierScore = try c.decodeIfPresent(Double.self, forKey: .oosBrierScore)
+        brierSkillScore = try c.decodeIfPresent(Double.self, forKey: .brierSkillScore)
+        expectedCalibrationError = try c.decodeIfPresent(Double.self, forKey: .expectedCalibrationError)
+        oosSampleCount = try c.decodeIfPresent(Int.self, forKey: .oosSampleCount)
     }
 
     public static let inactive = ConfidenceCalibrator(
@@ -78,15 +138,14 @@ public struct ConfidenceCalibrator: Codable, Sendable, Equatable {
     )
 
     /// Fits L2-regularized Platt scaling `p(s) = sigmoid(a * x + b)` where `x = (score - 50) / 25`
-    /// using deterministic Newton-Raphson updates with Platt target smoothing.
+    /// using deterministic active-set projected Newton-Raphson updates with Platt target smoothing,
+    /// and attaches chronological expanding-window OOS metrics whenever `N > minimumSamples`.
     public static func fit(
         records: [SignalOutcomeRecord],
         filter: CalibrationFilterConfig = .headlineFixed
     ) -> ConfidenceCalibrator {
-        let eligible = records.filter {
-            filter.matchesRecord($0) && filter.isCountedInWinRateDenominator($0.status)
-        }
-        let samples: [(score: Double, isWin: Bool)] = eligible.map { rec in
+        let ordered = chronologicallySortedEligible(records: records, filter: filter)
+        let samples = ordered.map { rec -> (score: Double, isWin: Bool) in
             let prob = rec.predictedProbability.isFinite ? min(1.0, max(0.0, rec.predictedProbability)) : 0.5
             return (score: prob * 100.0, isWin: filter.isCountedWin(rec.status))
         }
@@ -103,12 +162,124 @@ public struct ConfidenceCalibrator: Codable, Sendable, Equatable {
             guard !entry.isLookaheadQuarantined, !entry.isLiveTickDrivenResolution else { return false }
             let sectionMatches = section.map { entry.section == $0 } ?? true
             return sectionMatches && (entry.status.isCountedWin || entry.status.isCountedLoss)
+        }.sorted { lhs, rhs in
+            let lt = lhs.closedAt ?? lhs.tp1HitAt ?? lhs.createdAt
+            let rt = rhs.closedAt ?? rhs.tp1HitAt ?? rhs.createdAt
+            if lt != rt { return lt < rt }
+            return lhs.id < rhs.id
         }
         let samples: [(score: Double, isWin: Bool)] = eligible.map { entry in
             let safeScore = entry.score.isFinite ? min(100.0, max(0.0, entry.score)) : 50.0
             return (score: safeScore, isWin: entry.status.isCountedWin)
         }
         return fitPlatt(samples: samples)
+    }
+
+    /// Strictly causal chronological expanding-window out-of-sample (OOS) evaluation:
+    /// sorts resolved filled records chronologically, and for each trade `k >= minimumSamples`
+    /// predicts `p_OOS(k)` using a Platt calibrator fitted strictly on `0 ..< k`.
+    /// Returns `nil` when `eligible.count <= minimumSamples`.
+    public static func evaluateOutOfSample(
+        records: [SignalOutcomeRecord],
+        filter: CalibrationFilterConfig = .headlineFixed
+    ) -> OutOfSampleCalibrationMetrics? {
+        let ordered = chronologicallySortedEligible(records: records, filter: filter)
+        let samples = ordered.map { rec -> (score: Double, isWin: Bool) in
+            let prob = rec.predictedProbability.isFinite ? min(1.0, max(0.0, rec.predictedProbability)) : 0.5
+            return (score: prob * 100.0, isWin: filter.isCountedWin(rec.status))
+        }
+        return evaluateOutOfSample(orderedSamples: samples)
+    }
+
+    private static func chronologicallySortedEligible(
+        records: [SignalOutcomeRecord],
+        filter: CalibrationFilterConfig
+    ) -> [SignalOutcomeRecord] {
+        records.filter {
+            filter.matchesRecord($0) && filter.isCountedInWinRateDenominator($0.status)
+        }.sorted { lhs, rhs in
+            let lt = lhs.resolvedAtEpochSeconds ?? lhs.entryBarCloseEpochSeconds ?? 0.0
+            let rt = rhs.resolvedAtEpochSeconds ?? rhs.entryBarCloseEpochSeconds ?? 0.0
+            if lt != rt { return lt < rt }
+            return lhs.signalId < rhs.signalId
+        }
+    }
+
+    private static func evaluateOutOfSample(
+        orderedSamples: [(score: Double, isWin: Bool)]
+    ) -> OutOfSampleCalibrationMetrics? {
+        let total = orderedSamples.count
+        guard total > minimumSamples else { return nil }
+
+        let oosCount = total - minimumSamples
+        // For N <= 300, stride == 1 (exact refit at every trade k). For very large histories,
+        // stride bounds refits at <= 200 while staying 100% strictly causal (only training on 0..<k).
+        let refitStride = max(1, oosCount / 200)
+        var currentA = 1.0
+        var currentB = 0.0
+        var hasFit = false
+
+        var brierSum = 0.0
+        var winSum = 0.0
+        // 10 equal-width probability bins over [0.0, 1.0] for Expected Calibration Error (ECE)
+        var binCounts = Array(repeating: 0, count: 10)
+        var binPredSums = Array(repeating: 0.0, count: 10)
+        var binWinSums = Array(repeating: 0.0, count: 10)
+
+        for k in minimumSamples..<total {
+            if !hasFit || ((k - minimumSamples) % refitStride == 0) {
+                let prefix = Array(orderedSamples[0..<k])
+                let params = solvePlattParameters(
+                    samples: prefix,
+                    priorA: 1.0,
+                    priorB: 0.0,
+                    priorLambda: 1e-2,
+                    useTargetSmoothing: true,
+                    initialA: hasFit ? currentA : nil,
+                    initialB: hasFit ? currentB : nil
+                )
+                currentA = params.a
+                currentB = params.b
+                hasFit = true
+            }
+
+            let sample = orderedSamples[k]
+            let x = (sample.score - 50.0) / 25.0
+            let z = max(-30.0, min(30.0, currentA * x + currentB))
+            let p = max(0.01, min(0.99, 1.0 / (1.0 + exp(-z))))
+            let y = sample.isWin ? 1.0 : 0.0
+
+            let diff = p - y
+            brierSum += diff * diff
+            winSum += y
+
+            let binIdx = min(9, max(0, Int(p * 10.0)))
+            binCounts[binIdx] += 1
+            binPredSums[binIdx] += p
+            binWinSums[binIdx] += y
+        }
+
+        let m = Double(oosCount)
+        let oosBrier = brierSum / m
+        let yBar = winSum / m
+        let climBrier = yBar * (1.0 - yBar)
+        let bss: Double? = (climBrier > 1e-12) ? (1.0 - (oosBrier / climBrier)) : nil
+
+        var ece = 0.0
+        for b in 0..<10 where binCounts[b] > 0 {
+            let nb = Double(binCounts[b])
+            let meanP = binPredSums[b] / nb
+            let meanY = binWinSums[b] / nb
+            ece += (nb / m) * abs(meanP - meanY)
+        }
+
+        return OutOfSampleCalibrationMetrics(
+            oosSampleCount: oosCount,
+            oosBrierScore: oosBrier,
+            climatologyBrierScore: climBrier,
+            brierSkillScore: bss,
+            expectedCalibrationError: max(0.0, min(1.0, ece))
+        )
     }
 
     private static func fitPlatt(samples: [(score: Double, isWin: Bool)]) -> ConfidenceCalibrator {
@@ -121,21 +292,64 @@ public struct ConfidenceCalibrator: Codable, Sendable, Equatable {
             )
         }
 
-        let nPos = Double(samples.filter(\.isWin).count)
-        let nNeg = Double(samples.count) - nPos
-        // Platt target smoothing avoids infinite weights on linearly separable subsets
-        let tPos = (nPos + 1.0) / (nPos + 2.0)
-        let tNeg = 1.0 / (nNeg + 2.0)
+        let params = solvePlattParameters(
+            samples: samples,
+            priorA: 1.0,
+            priorB: 0.0,
+            priorLambda: 1e-2,
+            useTargetSmoothing: true
+        )
+        let oos = evaluateOutOfSample(orderedSamples: samples)
+
+        return ConfidenceCalibrator(
+            isActive: true,
+            sampleCount: samples.count,
+            slopeA: params.a,
+            interceptB: params.b,
+            oosBrierScore: oos?.oosBrierScore,
+            brierSkillScore: oos?.brierSkillScore,
+            expectedCalibrationError: oos?.expectedCalibrationError,
+            oosSampleCount: oos?.oosSampleCount
+        )
+    }
+
+    /// Active-set projected Newton-Raphson solver for box-constrained L2-regularized Platt scaling:
+    /// `a in [0.05, 10.0]`, `b in [-8.0, 8.0]`, centered on Gaussian prior `(priorA, priorB)`
+    /// with curvature weight `priorLambda`. Preserves Sprint 1 P0-02 convergence on noisy/flat/inverted data.
+    private static func solvePlattParameters(
+        samples: [(score: Double, isWin: Bool)],
+        priorA: Double,
+        priorB: Double,
+        priorLambda: Double,
+        useTargetSmoothing: Bool,
+        initialA: Double? = nil,
+        initialB: Double? = nil
+    ) -> (a: Double, b: Double) {
+        let clampedPriorA = max(0.05, min(10.0, priorA.isFinite ? priorA : 1.0))
+        let clampedPriorB = max(-8.0, min(8.0, priorB.isFinite ? priorB : 0.0))
+        guard !samples.isEmpty else {
+            return (clampedPriorA, clampedPriorB)
+        }
 
         let xs: [Double] = samples.map { ($0.score - 50.0) / 25.0 }
-        let ts: [Double] = samples.map { $0.isWin ? tPos : tNeg }
+        let ts: [Double]
+        if useTargetSmoothing {
+            let nPos = Double(samples.filter(\.isWin).count)
+            let nNeg = Double(samples.count) - nPos
+            // Platt target smoothing avoids infinite weights on linearly separable subsets
+            let tPos = (nPos + 1.0) / (nPos + 2.0)
+            let tNeg = 1.0 / (nNeg + 2.0)
+            ts = samples.map { $0.isWin ? tPos : tNeg }
+        } else {
+            ts = samples.map { $0.isWin ? 1.0 : 0.0 }
+        }
 
-        var a = 1.0
-        var b = 0.0
-        let lambda = 1e-2
+        var a = max(0.05, min(10.0, initialA ?? clampedPriorA))
+        var b = max(-8.0, min(8.0, initialB ?? clampedPriorB))
+        let lambda = max(1e-6, priorLambda)
 
         func loss(_ ca: Double, _ cb: Double) -> Double {
-            var total = 0.5 * lambda * ((ca - 1.0) * (ca - 1.0) + cb * cb)
+            var total = 0.5 * lambda * ((ca - clampedPriorA) * (ca - clampedPriorA) + (cb - clampedPriorB) * (cb - clampedPriorB))
             for idx in 0..<xs.count {
                 let z = max(-30.0, min(30.0, ca * xs[idx] + cb))
                 let log1pExp = z > 0 ? (z + log1p(exp(-z))) : log1p(exp(z))
@@ -145,8 +359,8 @@ public struct ConfidenceCalibrator: Codable, Sendable, Equatable {
         }
 
         for _ in 0..<60 {
-            var gA = lambda * (a - 1.0)
-            var gB = lambda * b
+            var gA = lambda * (a - clampedPriorA)
+            var gB = lambda * (b - clampedPriorB)
             var hAA = lambda
             var hBB = lambda
             var hAB = 0.0
@@ -234,60 +448,87 @@ public struct ConfidenceCalibrator: Codable, Sendable, Equatable {
             if delta < 1e-8 { break }
         }
 
-        return ConfidenceCalibrator(
-            isActive: true,
-            sampleCount: samples.count,
-            slopeA: a,
-            interceptB: b
-        )
+        return (a, b)
     }
 
-    /// Slice-aware Platt calibrator prioritizing outcomes matching `activeProfileKey`,
-    /// applying smooth Bayesian shrinkage toward the overall baseline whenever matching
-    /// sample count `< 10` so switching to a fresh strategy combination never collapses calibration.
+    /// Slice-aware hierarchical Empirical Bayes Platt calibrator for `activeProfileKey`:
+    /// fits a strictly disjoint out-of-profile global prior `(priorA, priorB)` (eliminating baseline
+    /// self-contamination) and minimizes the profile logistic NLL with a smooth Gaussian L2 prior
+    /// (`λ_pseudo = 24`, precision `0.25 * 24 = 6.0`), eliminating the abrupt `N = 99 -> 100` cliff.
     public static func fit(
         records: [SignalOutcomeRecord],
         filter: CalibrationFilterConfig = .headlineFixed,
         activeProfileKey: String?
     ) -> ConfidenceCalibrator {
-        let baseline = fit(records: records, filter: filter)
         guard let rawKey = activeProfileKey, !rawKey.isEmpty else {
-            return baseline
+            return fit(records: records, filter: filter)
         }
+
+        let orderedEligible = chronologicallySortedEligible(records: records, filter: filter)
+        guard orderedEligible.count >= minimumSamples else {
+            return ConfidenceCalibrator(
+                isActive: false,
+                sampleCount: orderedEligible.count,
+                slopeA: 1.0,
+                interceptB: 0.0
+            )
+        }
+
         let targetKey = ActiveStrategyProfile.normalizedKey(rawKey)
-        let eligible = records.filter {
-            filter.matchesRecord($0) && filter.isCountedInWinRateDenominator($0.status)
-        }
-        let matching = eligible.filter { $0.effectiveStrategyProfileKey == targetKey }
-        guard !matching.isEmpty else {
-            return baseline
+        let matchingRecords = orderedEligible.filter { $0.effectiveStrategyProfileKey == targetKey }
+        let otherRecords = orderedEligible.filter { $0.effectiveStrategyProfileKey != targetKey }
+
+        func toSamples(_ slice: [SignalOutcomeRecord]) -> [(score: Double, isWin: Bool)] {
+            slice.map { rec in
+                let prob = rec.predictedProbability.isFinite ? min(1.0, max(0.0, rec.predictedProbability)) : 0.5
+                return (score: prob * 100.0, isWin: filter.isCountedWin(rec.status))
+            }
         }
 
-        // Full profile-specific Platt fit once matching slice reaches minimumSamples
-        if matching.count >= minimumSamples {
-            return fit(records: matching, filter: filter)
+        // If no trades match the active profile yet, fall back cleanly to the overall global fit
+        if matchingRecords.isEmpty {
+            return fitPlatt(samples: toSamples(orderedEligible))
+        }
+        // If ALL eligible trades belong to the active profile, fit directly without an empty disjoint prior
+        if otherRecords.isEmpty {
+            return fitPlatt(samples: toSamples(matchingRecords))
         }
 
-        // Smooth Bayesian shrinkage toward baseline when profile slice is small (< 10 or < minimumSamples)
-        guard baseline.isActive else {
-            return baseline
-        }
-        let matchWins = matching.filter { filter.isCountedWin($0.status) }.count
-        let matchEmpiricalRate = (Double(matchWins) + 1.0) / (Double(matching.count) + 2.0)
-        let baseWins = eligible.filter { filter.isCountedWin($0.status) }.count
-        let baseRate = (Double(baseWins) + 1.0) / (Double(eligible.count) + 2.0)
+        let otherSamples = toSamples(otherRecords)
+        let matchingSamples = toSamples(matchingRecords)
 
-        let shrinkWeight = min(1.0, Double(matching.count) / 10.0) * 0.5
-        let safeMatch = min(0.98, max(0.02, matchEmpiricalRate))
-        let safeBase = min(0.98, max(0.02, baseRate))
-        let logitDelta = log(safeMatch / (1.0 - safeMatch)) - log(safeBase / (1.0 - safeBase))
-        let shrunkIntercept = max(-8.0, min(8.0, baseline.interceptB + shrinkWeight * logitDelta))
+        // Fit strictly disjoint out-of-profile global prior (zero double-counting of `matching`)
+        let priorParams = solvePlattParameters(
+            samples: otherSamples,
+            priorA: 1.0,
+            priorB: 0.0,
+            priorLambda: otherSamples.count >= minimumSamples ? 1e-2 : 1.0,
+            useTargetSmoothing: otherSamples.count >= minimumSamples
+        )
+
+        // Smooth hierarchical Empirical Bayes MAP fit centered on `(priorA, priorB)` across all n >= 1.
+        // Because logistic Fisher information per observation is ~0.25, priorLambda = 0.25 * 24 = 6.0
+        // gives smooth shrinkage weight w(n) ≈ n / (n + 24) with zero discontinuity at n = 99 -> 100.
+        let ebPriorLambda = 0.25 * profilePriorPseudoSamples
+        let posterior = solvePlattParameters(
+            samples: matchingSamples,
+            priorA: priorParams.a,
+            priorB: priorParams.b,
+            priorLambda: ebPriorLambda,
+            useTargetSmoothing: false
+        )
+
+        let oos = evaluateOutOfSample(orderedSamples: matchingSamples.count > minimumSamples ? matchingSamples : toSamples(orderedEligible))
 
         return ConfidenceCalibrator(
             isActive: true,
-            sampleCount: baseline.sampleCount,
-            slopeA: baseline.slopeA,
-            interceptB: shrunkIntercept
+            sampleCount: orderedEligible.count,
+            slopeA: posterior.a,
+            interceptB: posterior.b,
+            oosBrierScore: oos?.oosBrierScore,
+            brierSkillScore: oos?.brierSkillScore,
+            expectedCalibrationError: oos?.expectedCalibrationError,
+            oosSampleCount: oos?.oosSampleCount
         )
     }
 

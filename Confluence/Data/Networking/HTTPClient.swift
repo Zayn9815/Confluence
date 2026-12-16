@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 public struct HTTPResponseData: Sendable {
     public let data: Data
@@ -56,18 +57,33 @@ public enum NetworkAdapterError: Error, LocalizedError, Sendable {
     case htmlRateLimitPage(String)
     case missingAPIKey(String)
     case dailyLimitReached(String)
-    case allProvidersFailed([String])
+    case transportOffline(urlErrorCode: Int, detail: String)
+    case allProvidersFailed([String], isOffline: Bool = false)
+
+    /// Locale-independent structured offline indicator.
+    public var isOfflineTransportError: Bool {
+        switch self {
+        case .transportOffline:
+            return true
+        case .allProvidersFailed(_, let isOffline):
+            return isOffline
+        default:
+            return false
+        }
+    }
 
     public var errorDescription: String? {
         switch self {
         case .invalidURL(let url): return "Invalid URL: \(url)"
         case .httpStatus(let code, let msg): return "HTTP \(code): \(msg)"
-        case .rateLimited(let after): return "Rate limited (retry after \(Int(after ?? 60))s)"
+        case .rateLimited(let after): return "Rate limited (retry after \(Int((after ?? 60).rounded()))s)"
         case .decodingFailed(let detail): return "Decode failed: \(detail)"
         case .htmlRateLimitPage(let host): return "\(host) returned HTML rate-limit page"
         case .missingAPIKey(let name): return "Missing optional API key for \(name)"
         case .dailyLimitReached(let name): return "Daily request budget reached for \(name)"
-        case .allProvidersFailed(let errs): return "All feeds failed: \(errs.joined(separator: " | "))"
+        case .transportOffline(let code, let detail):
+            return detail.isEmpty ? "Network offline (URLError(\(code)))" : "\(detail) (URLError(\(code)))"
+        case .allProvidersFailed(let errs, _): return "All feeds failed: \(errs.joined(separator: " | "))"
         }
     }
 }
@@ -75,6 +91,42 @@ public enum NetworkAdapterError: Error, LocalizedError, Sendable {
 public protocol HTTPTransport: Sendable {
     func send(_ request: URLRequest, maxRetries: Int) async throws -> HTTPResponseData
     func estimatedClockSkewSeconds() async -> TimeInterval
+}
+
+private final class HTTPDateFormatterPool: @unchecked Sendable {
+    static let shared = HTTPDateFormatterPool()
+
+    private let lock = OSAllocatedUnfairLock()
+    private let formatters: [DateFormatter]
+
+    private init() {
+        let formats = [
+            "EEE, dd MMM yyyy HH:mm:ss zzz",   // RFC 9110 IMF-fixdate
+            "EEE, d MMM yyyy HH:mm:ss zzz",    // Single-digit day IMF variant
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",    // RFC 850
+            "EEE MMM d HH:mm:ss yyyy"          // ANSI C asctime()
+        ]
+        self.formatters = formats.map { fmt in
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "en_US_POSIX")
+            df.timeZone = TimeZone(secondsFromGMT: 0)
+            df.dateFormat = fmt
+            return df
+        }
+    }
+
+    func parse(_ header: String) -> Date? {
+        let trimmed = header.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return lock.withLock {
+            for df in formatters {
+                if let date = df.date(from: trimmed) {
+                    return date
+                }
+            }
+            return nil
+        }
+    }
 }
 
 public actor URLSessionHTTPClient: HTTPTransport {
@@ -91,6 +143,9 @@ public actor URLSessionHTTPClient: HTTPTransport {
     public static let maxClockSkewLatencyMs: Double = 5_000.0
     public static let maxClockSkewAgeSeconds: Double = 10.0
     public static let clockSkewMedianWindowSize: Int = 5
+    /// Maximum inline retry sleep before surfacing rate-limit / server backoff immediately
+    /// instead of clamping long bans (e.g. 60s) to 8s and hammering the upstream endpoint.
+    public static let maxInlineRetryWaitSeconds: Double = 8.0
 
     private let session: URLSession
     private let clock = ContinuousClock()
@@ -103,6 +158,10 @@ public actor URLSessionHTTPClient: HTTPTransport {
         cfg.timeoutIntervalForResource = timeoutSeconds * 1.5
         cfg.waitsForConnectivity = false
         self.session = URLSession(configuration: cfg)
+    }
+
+    public init(session: URLSession) {
+        self.session = session
     }
 
     public func estimatedClockSkewSeconds() async -> TimeInterval {
@@ -165,6 +224,26 @@ public actor URLSessionHTTPClient: HTTPTransport {
             return nil
         }
         return parsed
+    }
+
+    /// Parses RFC 9110 `Retry-After` header values supporting both delta-seconds (e.g. `"60"`)
+    /// and HTTP-date timestamps (e.g. `"Wed, 21 Oct 2026 07:28:00 GMT"`).
+    public static func parseRetryAfterSeconds(_ raw: String?, now: Date = Date()) -> Double? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if !trimmed.hasPrefix("+"),
+           !trimmed.lowercased().hasPrefix("0x"),
+           let seconds = Double(trimmed),
+           seconds.isFinite,
+           seconds >= 0.0 {
+            return seconds
+        }
+        if let retryDate = parseHTTPDate(trimmed) {
+            let delta = retryDate.timeIntervalSince(now)
+            return delta.isFinite ? max(0.0, delta) : nil
+        }
+        return nil
     }
 
     public static func median(of values: [TimeInterval]) -> TimeInterval {
@@ -256,11 +335,22 @@ public actor URLSessionHTTPClient: HTTPTransport {
                 let serverDate = lowerHeaders["date"].flatMap(Self.parseHTTPDate)
 
                 if http.statusCode == 429 || http.statusCode == 503 {
-                    let rawRetry = lowerHeaders["retry-after"].flatMap(Double.init)
-                    let retryAfter: Double? = (rawRetry != nil && rawRetry!.isFinite && rawRetry! >= 0) ? rawRetry : nil
+                    let referenceNow = serverDate ?? receiveDate
+                    let retryAfter = Self.parseRetryAfterSeconds(lowerHeaders["retry-after"], now: referenceNow)
+                    // Respect explicit long server backoff/ban windows instead of clamping 60s bans to 8s
+                    // and hammering rate-limited endpoints mid-ban.
+                    if let retryAfter, retryAfter > Self.maxInlineRetryWaitSeconds {
+                        if http.statusCode == 429 {
+                            throw NetworkAdapterError.rateLimited(retryAfterSeconds: retryAfter)
+                        }
+                        attempt = maxRetries
+                        let snippet = SecretRedactor.redact(String(data: data.prefix(160), encoding: .utf8) ?? "")
+                        let detail = snippet.isEmpty ? "Retry-After \(Int(ceil(retryAfter)))s" : snippet
+                        throw NetworkAdapterError.httpStatus(http.statusCode, detail)
+                    }
                     if attempt < maxRetries {
                         let candidate = retryAfter ?? pow(2.0, Double(attempt))
-                        let backoff = min(max(candidate.isFinite ? candidate : 1.0, 0.1), 8.0)
+                        let backoff = min(max(candidate.isFinite ? candidate : 1.0, 0.1), Self.maxInlineRetryWaitSeconds)
                         try await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000))
                         attempt += 1
                         continue
@@ -303,8 +393,14 @@ public actor URLSessionHTTPClient: HTTPTransport {
             } catch let urlErr as URLError where urlErr.code == .cancelled {
                 throw urlErr
             } catch let netErr as NetworkAdapterError {
-                if case .httpStatus(let code, _) = netErr, (400..<500).contains(code), code != 408, code != 429 {
+                switch netErr {
+                case .rateLimited, .transportOffline, .invalidURL, .missingAPIKey,
+                     .dailyLimitReached, .decodingFailed, .htmlRateLimitPage, .allProvidersFailed:
                     throw netErr
+                case .httpStatus(let code, _):
+                    if (400..<500).contains(code), code != 408, code != 429 {
+                        throw netErr
+                    }
                 }
                 lastError = netErr
                 if attempt < maxRetries {
@@ -315,10 +411,20 @@ public actor URLSessionHTTPClient: HTTPTransport {
                 }
                 throw lastError
             } catch {
-                lastError = error
                 if NetworkReachabilityMonitor.isOfflineError(error) {
-                    throw error
+                    let code: Int
+                    if let urlErr = error as? URLError {
+                        code = urlErr.code.rawValue
+                    } else {
+                        let nsErr = error as NSError
+                        code = (nsErr.domain == NSURLErrorDomain) ? nsErr.code : NSURLErrorNotConnectedToInternet
+                    }
+                    throw NetworkAdapterError.transportOffline(
+                        urlErrorCode: code,
+                        detail: SecretRedactor.redact(error.localizedDescription)
+                    )
                 }
+                lastError = error
                 if attempt < maxRetries {
                     let backoff = min(pow(2.0, Double(attempt)) * 0.6, 5.0)
                     try await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000))
@@ -332,79 +438,6 @@ public actor URLSessionHTTPClient: HTTPTransport {
     }
 
     internal static func parseHTTPDate(_ header: String) -> Date? {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
-        return formatter.date(from: header)
-    }
-}
-
-/// Persistent per-minute and per-UTC-day token bucket pacer (e.g., Twelve Data 7/min & 760/day).
-public actor ProviderRatePacer {
-    private let providerKey: String
-    private let maxPerMinute: Int
-    private let maxPerUTCDay: Int?
-    private var minuteTimestamps: [ContinuousClock.Instant] = []
-    private let clock = ContinuousClock()
-
-    public init(providerKey: String, maxPerMinute: Int, maxPerUTCDay: Int? = nil) {
-        self.providerKey = providerKey
-        self.maxPerMinute = maxPerMinute
-        self.maxPerUTCDay = maxPerUTCDay
-    }
-
-    public func acquireSlot() async throws {
-        while true {
-            try Task.checkCancellation()
-            let now = Date()
-            let monoNow = clock.now
-            if let dailyLimit = maxPerUTCDay {
-                let count = currentDailyCount(for: now)
-                if count >= dailyLimit {
-                    throw NetworkAdapterError.dailyLimitReached(providerKey)
-                }
-            }
-
-            minuteTimestamps.removeAll { (monoNow - $0) >= .seconds(60) }
-            if minuteTimestamps.count >= maxPerMinute, let oldest = minuteTimestamps.first {
-                let elapsed = monoNow - oldest
-                let elapsedSec = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
-                let waitSec = max(0.2, 60.5 - elapsedSec)
-                if waitSec > 10.0 {
-                    throw NetworkAdapterError.rateLimited(retryAfterSeconds: waitSec)
-                }
-                try await Task.sleep(nanoseconds: UInt64(waitSec * 1_000_000_000))
-                continue
-            }
-
-            minuteTimestamps.append(monoNow)
-            if maxPerUTCDay != nil {
-                incrementDailyCount(for: now)
-            }
-            return
-        }
-    }
-
-    public func dailyUsageCount() -> Int {
-        currentDailyCount(for: Date())
-    }
-
-    private func dayBucketKey(for date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyy-MM-dd"
-        return "confluence.pacer.\(providerKey).\(formatter.string(from: date))"
-    }
-
-    private func currentDailyCount(for date: Date) -> Int {
-        UserDefaults.standard.integer(forKey: dayBucketKey(for: date))
-    }
-
-    private func incrementDailyCount(for date: Date) {
-        let key = dayBucketKey(for: date)
-        let next = UserDefaults.standard.integer(forKey: key) + 1
-        UserDefaults.standard.set(next, forKey: key)
+        HTTPDateFormatterPool.shared.parse(header)
     }
 }

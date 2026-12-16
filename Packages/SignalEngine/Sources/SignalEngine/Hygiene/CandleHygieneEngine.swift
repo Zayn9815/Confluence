@@ -27,7 +27,8 @@ public enum SessionCalendar {
     }
 
     /// Market-class-aware DST-correct killzone classifier:
-    /// - `.stocks` / `.indices`: `America/New_York` `nyOpen` (`09:30–11:30 ET`), `usLunch` (`11:30–13:30 ET`), `usRTH` (`13:30–16:00 ET`), else `.offSession`.
+    /// - `.stocks`: `America/New_York` `nyOpen` (`09:30–11:30 ET`), `usLunch` (`11:30–13:30 ET`), `usRTH` (`13:30–16:00 ET`), else `.offSession`.
+    /// - `.indices`: includes NY Macro KZ (`08:00–09:30 ET` -> `.newYork`), plus `nyOpen`, `usLunch`, `usRTH`.
     /// - `.forex` / `.metals`: London, NY, London Close, Asian.
     /// - `.crypto`: NY overlap, Asia open, and 8h funding windows (`00:00`, `08:00`, `16:00 UTC` ±1h).
     public static func killzone(for marketClass: MarketClass, at epochSeconds: TimeInterval) -> KillzoneSession {
@@ -36,11 +37,30 @@ public enum SessionCalendar {
         case .forex, .metals:
             return killzone(at: epochSeconds)
 
-        case .stocks, .indices:
+        case .stocks:
             let nyCal = MarketHolidayCalendar.newYorkCalendar
             let hour = nyCal.component(.hour, from: date)
             let minute = nyCal.component(.minute, from: date)
             let minsOfDay = hour * 60 + minute
+            if (570..<690).contains(minsOfDay) {        // 09:30..<11:30 ET
+                return .nyOpen
+            }
+            if (690..<810).contains(minsOfDay) {        // 11:30..<13:30 ET
+                return .usLunch
+            }
+            if (810..<960).contains(minsOfDay) {        // 13:30..<16:00 ET
+                return .usRTH
+            }
+            return .offSession
+
+        case .indices:
+            let nyCal = MarketHolidayCalendar.newYorkCalendar
+            let hour = nyCal.component(.hour, from: date)
+            let minute = nyCal.component(.minute, from: date)
+            let minsOfDay = hour * 60 + minute
+            if (480..<570).contains(minsOfDay) {        // 08:00..<09:30 ET (NY Macro KZ for 23/5 futures/CFDs)
+                return .newYork
+            }
             if (570..<690).contains(minsOfDay) {        // 09:30..<11:30 ET
                 return .nyOpen
             }
@@ -76,19 +96,38 @@ public enum SessionCalendar {
         }
     }
 
+    /// Asset-aware killzone classifier routing US cash equity ETFs (`isCashEquityETF == true`) through `.stocks`
+    /// while 23/5 index futures/CFDs (`US500`, `NAS100`) include the `08:00–09:30 ET` NY Macro KZ.
+    public static func killzone(for asset: AssetDescriptor, at epochSeconds: TimeInterval) -> KillzoneSession {
+        let effectiveClass: MarketClass = asset.isCashEquityETF ? .stocks : asset.marketClass
+        return killzone(for: effectiveClass, at: epochSeconds)
+    }
+
+    /// Evaluates the killzone for a closed candle at `closeTime - 1s` (clamped to `>= openTime`)
+    /// so session-closing bars (`15:00–16:00 ET`, `09:00–10:00 London`, `11:00–12:00 NY`) are never
+    /// misclassified as `.offSession` on the exclusive right interval boundary.
+    public static func killzone(for marketClass: MarketClass, candle: Candle) -> KillzoneSession {
+        let probe = max(candle.openTimeEpochSeconds, candle.closeTimeEpochSeconds - 1.0)
+        return killzone(for: marketClass, at: probe)
+    }
+
+    /// Asset-aware closed-candle killzone classifier evaluated at `closeTime - 1s`.
+    public static func killzone(for asset: AssetDescriptor, candle: Candle) -> KillzoneSession {
+        let probe = max(candle.openTimeEpochSeconds, candle.closeTimeEpochSeconds - 1.0)
+        return killzone(for: asset, at: probe)
+    }
+
     /// DST- and holiday-aware session status for a market class.
     public static func sessionStatus(marketClass: MarketClass, at epochSeconds: TimeInterval) -> MarketSessionStatus {
         MarketHolidayCalendar.sessionStatus(marketClass: marketClass, isUSCashEquityETF: false, at: epochSeconds)
     }
 
     /// Asset-aware DST + holiday session status distinguishing 23/5 futures/CFD indices (`US500`, `NAS100`)
-    /// from US cash equity ETFs (`SPY`, `QQQ`) and single stocks (`AAPL`, `NVDA`, `MSFT`).
+    /// from US cash equity ETFs (`isCashEquityETF == true`, e.g. `SPY`, `QQQ`) and single stocks.
     public static func sessionStatus(asset: AssetDescriptor, at epochSeconds: TimeInterval) -> MarketSessionStatus {
-        let upper = asset.symbol.uppercased()
-        let isETF = asset.marketClass == .indices && (upper == "SPY" || upper == "QQQ")
         return MarketHolidayCalendar.sessionStatus(
             marketClass: asset.marketClass,
-            isUSCashEquityETF: isETF,
+            isUSCashEquityETF: asset.isCashEquityETF,
             at: epochSeconds
         )
     }
@@ -127,7 +166,8 @@ public enum CandleHygieneEngine {
         var duplicates = 0
 
         for bar in rawCandles {
-            guard bar.open.isFinite, bar.high.isFinite, bar.low.isFinite, bar.close.isFinite,
+            guard bar.openTimeEpochSeconds.isFinite, bar.closeTimeEpochSeconds.isFinite,
+                  bar.open.isFinite, bar.high.isFinite, bar.low.isFinite, bar.close.isFinite,
                   bar.open > 0, bar.high > 0, bar.low > 0, bar.close > 0,
                   bar.high >= max(bar.open, bar.close),
                   bar.low <= min(bar.open, bar.close),
@@ -171,6 +211,9 @@ public enum CandleHygieneEngine {
         }
 
         let sorted = byOpenTime.values.sorted { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }
+        let resolvedAsset = asset ?? WatchlistDefaults.descriptor(for: symbol)
+        let isCashEquityETF = resolvedAsset?.isCashEquityETF ?? false
+        let isCashEquity = isCashEquityETF || (marketClass == .stocks)
 
         var gapCount = 0
         let expectedStep = timeframe.seconds
@@ -180,12 +223,20 @@ public enum CandleHygieneEngine {
                 if marketClass.is24x7 && delta > expectedStep * 1.5 {
                     gapCount += 1
                 } else if !marketClass.is24x7 && delta > expectedStep * 4.0 && delta < 48 * 3_600 {
-                    gapCount += 1
+                    // Exclude scheduled overnight/holiday closures from open-session gap counts
+                    let openGap = MarketHolidayCalendar.openSessionElapsedSeconds(
+                        marketClass: marketClass,
+                        isUSCashEquityETF: isCashEquityETF,
+                        from: sorted[idx - 1].closeTimeEpochSeconds,
+                        to: sorted[idx].openTimeEpochSeconds
+                    )
+                    if openGap > expectedStep * 1.5 {
+                        gapCount += 1
+                    }
                 }
             }
         }
 
-        let resolvedAsset = asset ?? WatchlistDefaults.descriptor(for: symbol)
         let sessionStatus: MarketSessionStatus
         if let resolvedAsset {
             sessionStatus = SessionCalendar.sessionStatus(asset: resolvedAsset, at: serverNowEpochSeconds)
@@ -194,17 +245,44 @@ public enum CandleHygieneEngine {
         }
         let isOpenNow = sessionStatus.isOpen
         let lastClose = sorted.last?.closeTimeEpochSeconds
-        let staleThreshold = max(timeframe.seconds * 2.5, 3_600)
-        let age = lastClose.map { serverNowEpochSeconds - $0 } ?? .infinity
-        let wasOpenAtThresholdStart: Bool = {
-            let probeEpoch = serverNowEpochSeconds - staleThreshold
-            if let resolvedAsset {
-                return SessionCalendar.isMarketOpen(asset: resolvedAsset, at: probeEpoch)
+
+        // Cumulative open-session staleness threshold (fixes dead 4H/1D US stock staleness checks)
+        let openStaleThreshold: TimeInterval
+        if timeframe == .d1 {
+            if isCashEquity {
+                // 1.5 NYSE RTH trading sessions (1.5 * 6.5h = 9.75 open hours)
+                openStaleThreshold = 23_400.0 * 1.5
+            } else if marketClass == .indices || marketClass == .metals {
+                // 2.5 CME Globex 23h sessions
+                openStaleThreshold = 82_800.0 * 2.5
+            } else {
+                openStaleThreshold = timeframe.seconds * 2.5
             }
-            return SessionCalendar.isMarketOpen(marketClass: marketClass, at: probeEpoch)
-        }()
-        let hardStaleCap = max(staleThreshold, 5.0 * 86_400.0)
-        let isStale = isOpenNow && ((wasOpenAtThresholdStart && age > staleThreshold) || age > hardStaleCap)
+        } else {
+            openStaleThreshold = max(timeframe.seconds * 2.5, 3_600.0)
+        }
+        let hardStaleCap = max(timeframe.seconds * 2.5, 5.0 * 86_400.0)
+        let isStale: Bool
+        if !isOpenNow {
+            isStale = false
+        } else if let lastClose {
+            let wallAge = serverNowEpochSeconds - lastClose
+            if !wallAge.isFinite || wallAge > hardStaleCap {
+                isStale = true
+            } else if wallAge > openStaleThreshold {
+                let openElapsed = MarketHolidayCalendar.openSessionElapsedSeconds(
+                    marketClass: marketClass,
+                    isUSCashEquityETF: isCashEquityETF,
+                    from: lastClose,
+                    to: serverNowEpochSeconds
+                )
+                isStale = openElapsed > openStaleThreshold
+            } else {
+                isStale = false
+            }
+        } else {
+            isStale = true
+        }
 
         var rejection: HygieneRejectionReason? = nil
         if abs(clockSkewSeconds) > maxAllowedClockSkewSeconds {
@@ -241,12 +319,19 @@ public enum CandleHygieneEngine {
     }
 
     /// Causally resamples closed 1H candles into UTC-aligned 4H candles (00:00, 04:00, 08:00, 12:00, 16:00, 20:00 UTC).
-    /// Drops any incomplete 4H bucket whose closeTime exceeds `serverNowEpochSeconds`.
+    /// Drops malformed bars, non-1H durations, incomplete constituent buckets (<4 bars for continuous sessions),
+    /// and any open bucket whose closeTime exceeds `serverNowEpochSeconds`.
     public static func resample1HTo4H(
         hourlyCandles: [Candle],
-        serverNowEpochSeconds: TimeInterval
+        serverNowEpochSeconds: TimeInterval,
+        marketClass: MarketClass? = nil,
+        minimumConstituentBars: Int? = nil
     ) -> [Candle] {
         let bucketSeconds: TimeInterval = Timeframe.h4.seconds
+        let expectedSourceStep: TimeInterval = Timeframe.h1.seconds
+        let allowStockHalfHourBar = (marketClass == .stocks)
+        let requiredConstituents = max(1, minimumConstituentBars ?? (allowStockHalfHourBar ? 2 : 4))
+
         var dedupedByOpen: [TimeInterval: Candle] = [:]
         for bar in hourlyCandles where bar.isClosed
             && bar.openTimeEpochSeconds.isFinite && bar.closeTimeEpochSeconds.isFinite
@@ -255,6 +340,10 @@ public enum CandleHygieneEngine {
             && bar.open.isFinite && bar.high.isFinite && bar.low.isFinite && bar.close.isFinite
             && bar.open > 0 && bar.high > 0 && bar.low > 0 && bar.close > 0
             && bar.high >= max(bar.open, bar.close) && bar.low <= min(bar.open, bar.close) {
+            let dur = bar.closeTimeEpochSeconds - bar.openTimeEpochSeconds
+            let isValid1H = abs(dur - expectedSourceStep) <= 60.0
+            let isValidStockFinalHalfHour = allowStockHalfHourBar && abs(dur - Timeframe.m30.seconds) <= 60.0
+            guard isValid1H || isValidStockFinalHalfHour else { continue }
             dedupedByOpen[bar.openTimeEpochSeconds] = bar
         }
         var buckets: [TimeInterval: [Candle]] = [:]
@@ -268,6 +357,7 @@ public enum CandleHygieneEngine {
             let bucketClose = bucketStart + bucketSeconds
             guard bucketClose <= serverNowEpochSeconds else { continue }
             guard let group = buckets[bucketStart]?.sorted(by: { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }),
+                  group.count >= requiredConstituents,
                   let first = group.first,
                   let last = group.last
             else { continue }
@@ -297,13 +387,17 @@ public enum CandleHygieneEngine {
     }
 
     /// Causally resamples closed 15m candles into exact UTC-aligned 30m candles (:00 / :30 UTC boundaries).
-    /// Drops any incomplete forming bucket whose `bucketClose > serverNowEpochSeconds` so forming bars
-    /// are never falsely marked closed. Preserves `nil` volume for OTC feeds when constituent bars lack volume.
+    /// Validates 15m source bar durations, requires complete constituent buckets (2 valid 15m bars by default),
+    /// drops forming buckets whose `bucketClose > serverNowEpochSeconds`, and preserves `nil` volume for OTC feeds.
     public static func resample15MTo30M(
         m15Candles: [Candle],
-        serverNowEpochSeconds: TimeInterval
+        serverNowEpochSeconds: TimeInterval,
+        minimumConstituentBars: Int = 2
     ) -> [Candle] {
         let bucketSeconds: TimeInterval = Timeframe.m30.seconds // 1_800
+        let expectedSourceStep: TimeInterval = Timeframe.m15.seconds // 900
+        let requiredConstituents = max(1, minimumConstituentBars)
+
         var dedupedByOpen: [TimeInterval: Candle] = [:]
         for bar in m15Candles where bar.isClosed
             && bar.openTimeEpochSeconds.isFinite && bar.closeTimeEpochSeconds.isFinite
@@ -312,6 +406,8 @@ public enum CandleHygieneEngine {
             && bar.open.isFinite && bar.high.isFinite && bar.low.isFinite && bar.close.isFinite
             && bar.open > 0 && bar.high > 0 && bar.low > 0 && bar.close > 0
             && bar.high >= max(bar.open, bar.close) && bar.low <= min(bar.open, bar.close) {
+            let dur = bar.closeTimeEpochSeconds - bar.openTimeEpochSeconds
+            guard abs(dur - expectedSourceStep) <= 60.0 else { continue }
             dedupedByOpen[bar.openTimeEpochSeconds] = bar
         }
 
@@ -326,6 +422,7 @@ public enum CandleHygieneEngine {
             let bucketClose = bucketStart + bucketSeconds
             let isClosed = bucketClose <= serverNowEpochSeconds
             guard let group = buckets[bucketStart]?.sorted(by: { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }),
+                  group.count >= requiredConstituents,
                   let first = group.first,
                   let last = group.last
             else { continue }

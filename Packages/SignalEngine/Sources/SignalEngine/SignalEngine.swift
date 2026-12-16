@@ -266,15 +266,41 @@ public enum SignalEngine {
     ) -> DetailedSanitizedEvaluation {
         let regime = MarketRegimeClassifier.classify(candles: entryCandles, marketClass: asset.marketClass, timeframe: timeframe)
         let enabled = config.enabledStrategies
-        let ict = CausalICTDetector.analyze(candles: entryCandles, weights: config.historicalReliabilityWeights, enabled: enabled)
+        let ict = CausalICTDetector.analyze(
+            candles: entryCandles,
+            weights: config.historicalReliabilityWeights,
+            enabled: enabled,
+            symbol: asset.symbol,
+            marketClass: asset.marketClass
+        )
         let candlestick = CandlestickPatternDetector.detect(candles: entryCandles, weights: config.historicalReliabilityWeights, enabled: enabled)
-        let momentum = TrendMomentumDetector.analyze(candles: entryCandles, weights: config.historicalReliabilityWeights, enabled: enabled)
+        let momentum = TrendMomentumDetector.analyze(
+            candles: entryCandles,
+            weights: config.historicalReliabilityWeights,
+            enabled: enabled,
+            marketClass: asset.marketClass,
+            isCashEquityETF: asset.isCashEquityETF,
+            timeframe: timeframe
+        )
 
         let htfICT: ICTAnalysis?
         let htfBias: TradeDirection
         if htfCandles.count >= 25 {
-            let hICT = CausalICTDetector.analyze(candles: htfCandles, weights: config.historicalReliabilityWeights, enabled: enabled)
-            let hMom = TrendMomentumDetector.analyze(candles: htfCandles, weights: config.historicalReliabilityWeights, enabled: enabled)
+            let hICT = CausalICTDetector.analyze(
+                candles: htfCandles,
+                weights: config.historicalReliabilityWeights,
+                enabled: enabled,
+                symbol: asset.symbol,
+                marketClass: asset.marketClass
+            )
+            let hMom = TrendMomentumDetector.analyze(
+                candles: htfCandles,
+                weights: config.historicalReliabilityWeights,
+                enabled: enabled,
+                marketClass: asset.marketClass,
+                isCashEquityETF: asset.isCashEquityETF,
+                timeframe: htfTimeframe
+            )
             htfICT = hICT
             htfBias = hICT.currentStructureBias != .neutral ? hICT.currentStructureBias : hMom.htfTrendDirection
         } else {
@@ -296,8 +322,9 @@ public enum SignalEngine {
             whipsawMinutesAfter: config.postNewsWhipsawMinutesAfter
         )
 
+        let exposedCurrencies = asset.exposedMacroCurrencies
         let recentEvents = calendarEvents.filter { ev in
-            asset.exposedMacroCurrencies.contains(ev.currency) &&
+            exposedCurrencies.contains(ev.currency.uppercased()) &&
             ev.isPublished &&
             nowEpochSeconds - ev.scheduledEpochSeconds >= 0 &&
             nowEpochSeconds - ev.scheduledEpochSeconds <= 4 * 3_600
@@ -308,6 +335,46 @@ public enum SignalEngine {
             whipsawWindowMinutes: config.postNewsWhipsawMinutesAfter
         )
         let latestMacro = macroClusters.last
+
+        // Group 3 #1: Decouple 48h causal trap macro history from the 2h/4h catalyst TTL,
+        // strictly requiring `scheduledEpochSeconds < lastBarCloseTime` (and `<= nowEpochSeconds`)
+        // and filtering by `asset.exposedMacroCurrencies` so active whipsaw traps stay prefix-invariant.
+        let lastBarCloseTime = entryCandles.last?.closeTimeEpochSeconds ?? nowEpochSeconds
+        let trapMacroCutoff = min(lastBarCloseTime, nowEpochSeconds)
+        let trapMacroEvents = calendarEvents
+            .filter { ev in
+                exposedCurrencies.contains(ev.currency.uppercased()) &&
+                ev.isPublished &&
+                ev.scheduledEpochSeconds.isFinite &&
+                ev.scheduledEpochSeconds < trapMacroCutoff &&
+                (trapMacroCutoff - ev.scheduledEpochSeconds) <= 48.0 * 3_600.0
+            }
+            .sorted { $0.scheduledEpochSeconds < $1.scheduledEpochSeconds }
+        var trapMacroClusters: [MacroClusterImpulse] = []
+        if !trapMacroEvents.isEmpty {
+            var eventGroups: [[EconomicEvent]] = []
+            for ev in trapMacroEvents {
+                if let idx = eventGroups.firstIndex(where: { grp in
+                    guard let first = grp.first else { return false }
+                    return first.currency.uppercased() == ev.currency.uppercased() &&
+                        abs(first.scheduledEpochSeconds - ev.scheduledEpochSeconds) <= 120.0
+                }) {
+                    eventGroups[idx].append(ev)
+                } else {
+                    eventGroups.append([ev])
+                }
+            }
+            for grp in eventGroups {
+                guard let maxTs = grp.map(\.scheduledEpochSeconds).max() else { continue }
+                let built = MacroSurpriseEngine.buildClusters(
+                    events: grp,
+                    nowEpochSeconds: maxTs + 1.0,
+                    whipsawWindowMinutes: config.postNewsWhipsawMinutesAfter
+                )
+                trapMacroClusters.append(contentsOf: built)
+            }
+            trapMacroClusters.sort { $0.clusterEpochSeconds < $1.clusterEpochSeconds }
+        }
 
         let newsCatalyst = HeadlineSentimentClassifier.analyzeNewsCatalyst(
             for: asset,
@@ -321,12 +388,14 @@ public enum SignalEngine {
             roundNumberStep: asset.roundNumberStep,
             candles: entryCandles,
             ict: ict,
-            recentNewsImpulses: macroClusters,
-            enabled: enabled
+            recentNewsImpulses: trapMacroClusters,
+            enabled: enabled,
+            exposedMacroCurrencies: asset.exposedMacroCurrencies
         )
 
+        // Group 1 #2: Evaluate killzone at `lastBar.closeTimeEpochSeconds - 1.0` so session-closing bars never read `.offSession`
         let killzone = entryCandles.last.map {
-            SessionCalendar.killzone(for: asset.marketClass, at: $0.closeTimeEpochSeconds)
+            SessionCalendar.killzone(for: asset, candle: $0)
         } ?? .offSession
         let traps: [BehavioralTrap] = rawTraps.map { trap in
             guard trap.isActionable else { return trap }
@@ -337,7 +406,8 @@ public enum SignalEngine {
                     isOrderFlowEnabled: config.isOrderFlowEnabled,
                     isLiveEvaluation: isLiveEvaluation,
                     candidateDirection: trap.direction.institutionalDirection,
-                    nowEpochSeconds: nowEpochSeconds
+                    nowEpochSeconds: nowEpochSeconds,
+                    symbol: asset.symbol
                 )
                 : nil
             let scored = ConfluenceScorer.scoreTrap(
@@ -349,10 +419,12 @@ public enum SignalEngine {
                 momentum: momentum,
                 regimeAssessment: regime,
                 positioning: positioning,
-                macroImpulse: latestMacro,
+                macroImpulse: enabled.contains(.macroSurpriseCatalyst) ? latestMacro : nil,
                 killzone: killzone,
                 isMarketClosed: isMarketClosed,
-                orderFlowAssessment: trapOF
+                orderFlowAssessment: trapOF,
+                timeframe: timeframe,
+                enabledStrategies: enabled
             )
             return trap.withScore(scored.score, alignedPillarCount: scored.alignedPillarCount)
         }
@@ -469,8 +541,18 @@ public enum SignalEngine {
             disabledCount = entries.filter { !$0.isActive }.count
             orderFlowOn = (signal.marketClass == .crypto && signal.orderFlowSummary != nil)
         } else {
-            enabledList = signal.matchedStrategyIDs.map(\.rawValue).sorted()
-            disabledCount = max(0, StrategyID.allCases.count - enabledList.count)
+            let parsedFromKey = signal.activeStrategyProfileKey
+                .split(separator: "+")
+                .compactMap { StrategyID(rawValue: String($0)) }
+            if !parsedFromKey.isEmpty {
+                let enabledSet = Set(parsedFromKey)
+                enabledList = enabledSet.filter { $0.isApplicable(to: signal.marketClass) }.map(\.rawValue).sorted()
+                disabledCount = max(0, StrategyID.allCases.count - enabledSet.count)
+            } else {
+                let allApplicable = StrategyID.allCases.filter { $0.isApplicable(to: signal.marketClass) }
+                enabledList = allApplicable.map(\.rawValue).sorted()
+                disabledCount = 0
+            }
             orderFlowOn = (signal.marketClass == .crypto && signal.orderFlowSummary != nil)
         }
 

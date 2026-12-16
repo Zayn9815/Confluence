@@ -317,16 +317,18 @@ final class MasterUpgrade30mAndJournalTests: XCTestCase {
         XCTAssertEqual(reconciledLoss.realizedR ?? 0, -1.175, accuracy: 1e-6)
 
         //    - Same-candle TP2 + breakeven pullback while .winTrackingTP2 -> conservative .winTP1 (never .loss)
+        //      Dedicated fillCandle occupies [barOpen+1800, barOpen+3600) under half-open [bar.open, bar.close) isFillBar (SL-only).
         guard var trackingReconcile = SignalJournalEngine.createEntry(from: longSig, section: .strongSignals, currentPrice: 100.0, now: created) else {
             return XCTFail("Expected live trade")
         }
-        let tp1Candle = makeBar(openTime: barOpen + 1_800, step: 1_800, open: 100.5, high: 104.5, low: 100.2, close: 104.2)
-        let tp2AndBEWhipsaw = makeBar(openTime: barOpen + 3_600, step: 1_800, open: 104.2, high: 108.0, low: 99.5, close: 107.2)
+        let fillCandle = makeBar(openTime: barOpen + 1_800, step: 1_800, open: 100.0, high: 101.2, low: 99.8, close: 100.5)
+        let tp1Candle = makeBar(openTime: barOpen + 3_600, step: 1_800, open: 100.5, high: 104.5, low: 100.2, close: 104.2)
+        let tp2AndBEWhipsaw = makeBar(openTime: barOpen + 5_400, step: 1_800, open: 104.2, high: 108.0, low: 99.5, close: 107.2)
         trackingReconcile = SignalJournalEngine.reconcile(
             entry: trackingReconcile,
-            againstClosedCandles: [tp1Candle, tp2AndBEWhipsaw],
+            againstClosedCandles: [fillCandle, tp1Candle, tp2AndBEWhipsaw],
             livePrice: nil,
-            now: barOpen + 5_400
+            now: barOpen + 7_200
         )
         XCTAssertEqual(trackingReconcile.status, .winTP1)
         XCTAssertTrue(trackingReconcile.isWinLocked)

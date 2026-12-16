@@ -36,17 +36,13 @@ public struct InstrumentContractSpec: Codable, Sendable, Equatable, Hashable {
     }
 
     public static func defaultSpec(for symbol: String, marketClass: MarketClass) -> InstrumentContractSpec {
-        let upper = symbol.uppercased()
         switch marketClass {
         case .metals:
             return InstrumentContractSpec(contractSize: 100.0, pointValue: 1.0) // 100 troy oz per standard gold lot
         case .forex:
             return InstrumentContractSpec(contractSize: 100_000.0, pointValue: 1.0) // 100k standard FX lot
         case .indices:
-            if upper == "SPY" || upper == "QQQ" {
-                return InstrumentContractSpec(contractSize: 1.0, pointValue: 1.0)
-            }
-            return InstrumentContractSpec(contractSize: 1.0, pointValue: 1.0) // 1 CFD contract = $1/pt default, editable
+            return InstrumentContractSpec(contractSize: 1.0, pointValue: 1.0) // 1 share (ETF) or 1 CFD contract = $1/pt default, editable
         case .crypto, .stocks:
             return InstrumentContractSpec(contractSize: 1.0, pointValue: 1.0)
         }
@@ -66,6 +62,8 @@ public struct PositionSizeInput: Codable, Sendable, Equatable {
     public let usdToAccountRate: Double
     public let quoteToUSDRate: Double?
     public let contractSpec: InstrumentContractSpec
+    /// Distinguishes US cash equity ETFs (`SPY`, `QQQ`, `IWM`, etc.) from 23/5 index CFDs (`US500`, `NAS100`).
+    public let isCashEquityETF: Bool
 
     public init(
         symbol: String,
@@ -78,7 +76,8 @@ public struct PositionSizeInput: Codable, Sendable, Equatable {
         accountCurrency: AccountCurrency = .usd,
         usdToAccountRate: Double = 1.0,
         quoteToUSDRate: Double? = nil,
-        contractSpec: InstrumentContractSpec? = nil
+        contractSpec: InstrumentContractSpec? = nil,
+        isCashEquityETF: Bool? = nil
     ) {
         self.symbol = symbol
         self.marketClass = marketClass
@@ -91,6 +90,32 @@ public struct PositionSizeInput: Codable, Sendable, Equatable {
         self.usdToAccountRate = usdToAccountRate
         self.quoteToUSDRate = quoteToUSDRate
         self.contractSpec = contractSpec ?? InstrumentContractSpec.defaultSpec(for: symbol, marketClass: marketClass)
+        self.isCashEquityETF = isCashEquityETF ?? (WatchlistDefaults.descriptor(for: symbol)?.isCashEquityETF ?? false)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case symbol, marketClass, entryPrice, stopLossPrice, tp1Price
+        case accountBalance, riskPercent, accountCurrency, usdToAccountRate
+        case quoteToUSDRate, contractSpec, isCashEquityETF
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let sym = try c.decode(String.self, forKey: .symbol)
+        let mc = try c.decode(MarketClass.self, forKey: .marketClass)
+        symbol = sym
+        marketClass = mc
+        entryPrice = try c.decode(Double.self, forKey: .entryPrice)
+        stopLossPrice = try c.decode(Double.self, forKey: .stopLossPrice)
+        tp1Price = try c.decodeIfPresent(Double.self, forKey: .tp1Price)
+        accountBalance = try c.decode(Double.self, forKey: .accountBalance)
+        riskPercent = try c.decode(Double.self, forKey: .riskPercent)
+        accountCurrency = try c.decode(AccountCurrency.self, forKey: .accountCurrency)
+        usdToAccountRate = try c.decode(Double.self, forKey: .usdToAccountRate)
+        quoteToUSDRate = try c.decodeIfPresent(Double.self, forKey: .quoteToUSDRate)
+        contractSpec = try c.decode(InstrumentContractSpec.self, forKey: .contractSpec)
+        isCashEquityETF = (try? c.decodeIfPresent(Bool.self, forKey: .isCashEquityETF))
+            ?? (WatchlistDefaults.descriptor(for: sym)?.isCashEquityETF ?? false)
     }
 }
 
@@ -107,6 +132,10 @@ public struct PositionSizeResult: Codable, Sendable, Equatable {
     public let estimatedReward1Account: Double?
     public let formulaSummary: String
     public let disclaimer: String
+    /// `true` when sizing an FX cross or non-USD crypto pair without a supplied `quoteToUSDRate`.
+    public let requiresQuoteToUSDRate: Bool
+    /// Explicit warning when a fallback quote-to-USD conversion estimate had to be used.
+    public let quoteRateWarning: String?
 
     public init(
         riskAmountAccount: Double,
@@ -120,7 +149,9 @@ public struct PositionSizeResult: Codable, Sendable, Equatable {
         estimatedNotionalUSD: Double,
         estimatedReward1Account: Double?,
         formulaSummary: String,
-        disclaimer: String
+        disclaimer: String,
+        requiresQuoteToUSDRate: Bool = false,
+        quoteRateWarning: String? = nil
     ) {
         self.riskAmountAccount = riskAmountAccount
         self.riskAmountUSD = riskAmountUSD
@@ -134,6 +165,33 @@ public struct PositionSizeResult: Codable, Sendable, Equatable {
         self.estimatedReward1Account = estimatedReward1Account
         self.formulaSummary = formulaSummary
         self.disclaimer = disclaimer
+        self.requiresQuoteToUSDRate = requiresQuoteToUSDRate
+        self.quoteRateWarning = quoteRateWarning
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case riskAmountAccount, riskAmountUSD, stopDistancePrice, stopDistancePips
+        case primaryQuantity, primaryUnitLabel, secondaryQuantity, secondaryUnitLabel
+        case estimatedNotionalUSD, estimatedReward1Account, formulaSummary, disclaimer
+        case requiresQuoteToUSDRate, quoteRateWarning
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        riskAmountAccount = try c.decode(Double.self, forKey: .riskAmountAccount)
+        riskAmountUSD = try c.decode(Double.self, forKey: .riskAmountUSD)
+        stopDistancePrice = try c.decode(Double.self, forKey: .stopDistancePrice)
+        stopDistancePips = try c.decodeIfPresent(Double.self, forKey: .stopDistancePips)
+        primaryQuantity = try c.decode(Double.self, forKey: .primaryQuantity)
+        primaryUnitLabel = try c.decode(String.self, forKey: .primaryUnitLabel)
+        secondaryQuantity = try c.decodeIfPresent(Double.self, forKey: .secondaryQuantity)
+        secondaryUnitLabel = try c.decodeIfPresent(String.self, forKey: .secondaryUnitLabel)
+        estimatedNotionalUSD = try c.decode(Double.self, forKey: .estimatedNotionalUSD)
+        estimatedReward1Account = try c.decodeIfPresent(Double.self, forKey: .estimatedReward1Account)
+        formulaSummary = try c.decode(String.self, forKey: .formulaSummary)
+        disclaimer = try c.decode(String.self, forKey: .disclaimer)
+        requiresQuoteToUSDRate = (try? c.decodeIfPresent(Bool.self, forKey: .requiresQuoteToUSDRate)) ?? false
+        quoteRateWarning = try c.decodeIfPresent(String.self, forKey: .quoteRateWarning)
     }
 }
 
@@ -178,6 +236,10 @@ public enum PositionSizeCalculator {
             let lotUnits = max(spec.contractSize, 1.0)
             let pipValueUSD: Double
             let note: String
+            var requiresQuoteRate = false
+            var quoteWarn: String? = nil
+            let providedQuoteToUSD = input.quoteToUSDRate.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+
             if upper.hasSuffix("/USD") || (upper.hasSuffix("USD") && !upper.hasPrefix("USD")) {
                 pipValueUSD = lotUnits * pipSize
                 note = "Quote USD (\(String(format: "$%.2f", pipValueUSD))/pip per lot)"
@@ -185,10 +247,22 @@ public enum PositionSizeCalculator {
                 pipValueUSD = (lotUnits * pipSize) / input.entryPrice
                 note = "Base USD (\(String(format: "$%.2f", pipValueUSD))/pip per lot @ entry)"
             } else {
-                let quoteToUSD = input.quoteToUSDRate.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
-                    ?? (upper.contains("JPY") ? (1.0 / 150.0) : 1.0)
+                let quoteToUSD: Double
+                if let supplied = providedQuoteToUSD {
+                    quoteToUSD = supplied
+                    note = "Cross pair (\(String(format: "$%.2f", (lotUnits * pipSize) * supplied))/pip per lot)"
+                } else {
+                    requiresQuoteRate = true
+                    let quoteCcy: String = {
+                        let parts = upper.split(separator: "/")
+                        if parts.count == 2 { return String(parts[1]) }
+                        return upper.count >= 6 ? String(upper.suffix(3)) : "QUOTE"
+                    }()
+                    quoteToUSD = upper.contains("JPY") ? (1.0 / 150.0) : 1.0
+                    quoteWarn = "Missing \(quoteCcy)/USD rate — enter live conversion rate for exact cross-pair lot sizing."
+                    note = "Cross pair approx. (\(String(format: "$%.2f", (lotUnits * pipSize) * quoteToUSD))/pip per lot — \(quoteCcy)/USD required)"
+                }
                 pipValueUSD = (lotUnits * pipSize) * quoteToUSD
-                note = "Cross pair approx. (\(String(format: "$%.2f", pipValueUSD))/pip per lot — verify quote/USD)"
             }
             let lots = riskUSD / max(stopPips * pipValueUSD, 1e-12)
             let units = lots * lotUnits
@@ -198,8 +272,7 @@ public enum PositionSizeCalculator {
             } else if upper.hasSuffix("/USD") || (upper.hasSuffix("USD") && !upper.hasPrefix("USD")) {
                 notionalUSD = units * input.entryPrice
             } else {
-                let quoteToUSD = input.quoteToUSDRate.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
-                    ?? (upper.contains("JPY") ? (1.0 / 150.0) : 1.0)
+                let quoteToUSD = providedQuoteToUSD ?? (upper.contains("JPY") ? (1.0 / 150.0) : 1.0)
                 notionalUSD = units * input.entryPrice * quoteToUSD
             }
             guard stopPips.isFinite, lots.isFinite, units.isFinite, notionalUSD.isFinite else { return nil }
@@ -215,7 +288,9 @@ public enum PositionSizeCalculator {
                 estimatedNotionalUSD: notionalUSD,
                 estimatedReward1Account: reward1Account,
                 formulaSummary: "\(String(format: "%.1f", stopPips)) pips · \(note)",
-                disclaimer: standardDisclaimer
+                disclaimer: standardDisclaimer,
+                requiresQuoteToUSDRate: requiresQuoteRate,
+                quoteRateWarning: quoteWarn
             )
 
         case .metals:
@@ -242,8 +317,10 @@ public enum PositionSizeCalculator {
             )
 
         case .indices:
-            if upper == "SPY" || upper == "QQQ" {
+            if input.isCashEquityETF {
                 let shares = riskUSD / stopDist
+                let notionalUSD = shares * input.entryPrice
+                guard shares.isFinite, notionalUSD.isFinite else { return nil }
                 return PositionSizeResult(
                     riskAmountAccount: riskAccount,
                     riskAmountUSD: riskUSD,
@@ -253,7 +330,7 @@ public enum PositionSizeCalculator {
                     primaryUnitLabel: "Shares",
                     secondaryQuantity: nil,
                     secondaryUnitLabel: nil,
-                    estimatedNotionalUSD: shares * input.entryPrice,
+                    estimatedNotionalUSD: notionalUSD,
                     estimatedReward1Account: reward1Account,
                     formulaSummary: "Risk $\(String(format: "%.2f", riskUSD)) ÷ $\(String(format: "%.2f", stopDist))/share",
                     disclaimer: standardDisclaimer
@@ -279,10 +356,30 @@ public enum PositionSizeCalculator {
             )
 
         case .crypto:
-            let units = riskUSD / stopDist
-            let notionalUSD = units * input.entryPrice
+            let parts = upper.split(separator: "/")
+            let baseTicker = parts.first.map(String.init) ?? upper
+            let quoteTicker = parts.count == 2 ? String(parts[1]) : "USD"
+            let usdQuotes: Set<String> = ["USD", "USDT", "USDC", "BUSD", "FDUSD", "DAI"]
+            let isUSDQuoted = usdQuotes.contains(quoteTicker)
+
+            let quoteToUSD: Double
+            var requiresQuoteRate = false
+            var quoteWarn: String? = nil
+            if isUSDQuoted {
+                quoteToUSD = 1.0
+            } else if let supplied = input.quoteToUSDRate, supplied.isFinite, supplied > 0 {
+                quoteToUSD = supplied
+            } else {
+                quoteToUSD = 1.0
+                requiresQuoteRate = true
+                quoteWarn = "Missing \(quoteTicker)/USD rate — enter live \(quoteTicker)/USD price for exact non-USD crypto sizing."
+            }
+
+            let stopDistUSD = stopDist * quoteToUSD
+            guard stopDistUSD.isFinite, stopDistUSD > 1e-12 else { return nil }
+            let units = riskUSD / stopDistUSD
+            let notionalUSD = units * input.entryPrice * quoteToUSD
             guard units.isFinite, notionalUSD.isFinite else { return nil }
-            let baseTicker = upper.split(separator: "/").first.map(String.init) ?? upper
             return PositionSizeResult(
                 riskAmountAccount: riskAccount,
                 riskAmountUSD: riskUSD,
@@ -294,8 +391,10 @@ public enum PositionSizeCalculator {
                 secondaryUnitLabel: nil,
                 estimatedNotionalUSD: notionalUSD,
                 estimatedReward1Account: reward1Account,
-                formulaSummary: "Risk $\(String(format: "%.2f", riskUSD)) ÷ $\(String(format: "%.4f", stopDist))/\(baseTicker)",
-                disclaimer: standardDisclaimer
+                formulaSummary: "Risk $\(String(format: "%.2f", riskUSD)) ÷ $\(String(format: "%.4f", stopDistUSD))/\(baseTicker)",
+                disclaimer: standardDisclaimer,
+                requiresQuoteToUSDRate: requiresQuoteRate,
+                quoteRateWarning: quoteWarn
             )
 
         case .stocks:

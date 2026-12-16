@@ -57,6 +57,9 @@ public struct BehavioralTrap: Codable, Sendable, Equatable, Hashable, Identifiab
     public let detail: String
     public let computedScore: Double?
     public let alignedPillarCount: Int?
+    /// Exact UTC close timestamp of the retest candle that transitioned this trap to `.returned`
+    /// (timestamp anchor eliminating raw scan-array index drift across 48-bar and 5,000-bar charts).
+    public let returnedAtEpochSeconds: TimeInterval?
 
     public init(
         id: String,
@@ -75,7 +78,8 @@ public struct BehavioralTrap: Codable, Sendable, Equatable, Hashable, Identifiab
         rvolMultiple: Double? = nil,
         detail: String,
         computedScore: Double? = nil,
-        alignedPillarCount: Int? = nil
+        alignedPillarCount: Int? = nil,
+        returnedAtEpochSeconds: TimeInterval? = nil
     ) {
         self.id = id
         self.symbol = symbol
@@ -94,6 +98,7 @@ public struct BehavioralTrap: Codable, Sendable, Equatable, Hashable, Identifiab
         self.detail = detail
         self.computedScore = computedScore
         self.alignedPillarCount = alignedPillarCount
+        self.returnedAtEpochSeconds = returnedAtEpochSeconds
     }
 
     enum CodingKeys: String, CodingKey {
@@ -101,7 +106,7 @@ public struct BehavioralTrap: Codable, Sendable, Equatable, Hashable, Identifiab
         case triggerBarIndex, triggerEpochSeconds, state
         case returnedAtBarIndex, invalidatedAtBarIndex, expiresAtEpochSeconds
         case pierceATRMultiple, rvolMultiple, detail
-        case computedScore, alignedPillarCount
+        case computedScore, alignedPillarCount, returnedAtEpochSeconds
     }
 
     public init(from decoder: Decoder) throws {
@@ -123,6 +128,7 @@ public struct BehavioralTrap: Codable, Sendable, Equatable, Hashable, Identifiab
         detail = try c.decode(String.self, forKey: .detail)
         computedScore = try c.decodeIfPresent(Double.self, forKey: .computedScore)
         alignedPillarCount = try c.decodeIfPresent(Int.self, forKey: .alignedPillarCount)
+        returnedAtEpochSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .returnedAtEpochSeconds)
     }
 
     public func withScore(_ score: Double, alignedPillarCount: Int) -> BehavioralTrap {
@@ -143,7 +149,8 @@ public struct BehavioralTrap: Codable, Sendable, Equatable, Hashable, Identifiab
             rvolMultiple: rvolMultiple,
             detail: detail,
             computedScore: score,
-            alignedPillarCount: alignedPillarCount
+            alignedPillarCount: alignedPillarCount,
+            returnedAtEpochSeconds: returnedAtEpochSeconds
         )
     }
 

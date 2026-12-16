@@ -66,47 +66,38 @@ public enum MarketRegimeClassifier {
             }
         }
 
-        // 14-bar Wilder RMA ATR series + scale-invariant ATR% series (prevents smooth exponential trends from faking vol expansion)
+        // Canonical 14-bar Wilder RMA ATR series + scale-invariant ATR% series (prevents smooth exponential trends from faking vol expansion)
         let atrWindow = 14
-        var atrSeries: [Double] = []
+        let prefixCandles = Array(candles[0...lastIdx])
+        let alignedATR = WilderATRHelper.atrSeries(candles: prefixCandles, period: atrWindow)
         var atrPctSeries: [Double] = []
-        atrSeries.reserveCapacity(max(0, lastIdx - atrWindow + 2))
         atrPctSeries.reserveCapacity(max(0, lastIdx - atrWindow + 2))
-        var runningATR = 0.0
-        for j in 0..<atrWindow {
-            runningATR += trs[j]
-        }
-        runningATR = max(0.0, runningATR / Double(atrWindow))
-        atrSeries.append(runningATR)
-        let firstRefClose = candles[atrWindow - 1].close
-        atrPctSeries.append(firstRefClose > 0 ? (runningATR / firstRefClose) * 100.0 : 0.0)
-        if atrWindow <= lastIdx {
-            for i in atrWindow...lastIdx {
-                runningATR = max(0.0, ((runningATR * Double(atrWindow - 1)) + trs[i]) / Double(atrWindow))
-                atrSeries.append(runningATR)
-                let c = candles[i].close
-                atrPctSeries.append(c > 0 ? (runningATR / c) * 100.0 : 0.0)
-            }
+        var currentATR = 0.0
+        for i in (atrWindow - 1)...lastIdx {
+            let val = alignedATR[i] ?? 0.0
+            currentATR = val
+            let c = candles[i].close
+            atrPctSeries.append(c > 0 ? (val / c) * 100.0 : 0.0)
         }
 
-        let currentATR = atrSeries.last ?? 0.0
         let lastClose = candles[lastIdx].close
         let relEps = max(Double.leastNormalMagnitude, lastClose * 1e-12)
         let atrPercent = lastClose > 0 ? (currentATR / lastClose) * 100.0 : 0.0
 
         // Out-of-sample baseline excludes current bar so sudden volatility spikes aren't dampened
-        let priorATRSlice = atrSeries.count > 1 ? Array(atrSeries.dropLast().suffix(60)) : atrSeries
-        let meanATR = priorATRSlice.reduce(0, +) / Double(max(priorATRSlice.count, 1))
         let priorATRPctSlice = atrPctSeries.count > 1 ? Array(atrPctSeries.dropLast().suffix(60)) : atrPctSeries
         let meanATRPct = priorATRPctSlice.reduce(0, +) / Double(max(priorATRPctSlice.count, 1))
+        let varianceDenom = Double(max(priorATRPctSlice.count - 1, 1))
         let variancePct = priorATRPctSlice.reduce(0.0) { acc, val in
             let d = val - meanATRPct
             return acc + d * d
-        } / Double(max(priorATRPctSlice.count, 1))
+        } / varianceDenom
         let stdATRPct = sqrt(max(variancePct, 0.0))
         let pctEps = max(1e-6, meanATRPct * 1e-6)
         let rawZ = stdATRPct > pctEps ? (atrPercent - meanATRPct) / stdATRPct : 0.0
         let atrZScore = rawZ.isFinite ? rawZ : 0.0
+        let rawATRPctRatio = meanATRPct > pctEps ? (atrPercent / meanATRPct) : 1.0
+        let atrPctRatio = rawATRPctRatio.isFinite ? rawATRPctRatio : 1.0
 
         // Kaufman Efficiency Ratio over 20 bars (0 = noisy mean-reverting, 1 = clean trend)
         let erLookback = min(20, lastIdx)
@@ -121,9 +112,19 @@ public enum MarketRegimeClassifier {
         }
         let efficiencyRatio = (pathLength.isFinite && pathLength > relEps) ? min(1.0, max(0.0, netMove / pathLength)) : 0.0
 
-        // Timeframe-aware shock window (~24h intraday, max 6 bars on 4H, max 3 bars on 1D)
-        let shockWindowBars = max(2, min(24, Int((24.0 * 3_600.0 / max(timeframe.seconds, 60.0)).rounded())))
-        let shockStart = max(0, lastIdx - shockWindowBars)
+        // Timeframe-aware 24h shock window (up to 96 bars on 15m, 48 on 30m, 24 on 1H, 6 on 4H, min 2 prior bars on 1D)
+        let shockWindowBars = max(2, min(96, Int((24.0 * 3_600.0 / max(timeframe.seconds, 60.0)).rounded())))
+        var shockStart = max(0, lastIdx - shockWindowBars)
+        let lastCloseTime = candles[lastIdx].closeTimeEpochSeconds
+        if lastCloseTime.isFinite {
+            let cutoffEpoch = lastCloseTime - 86_400.0
+            let minBarsStart = max(0, lastIdx - 2)
+            while shockStart < minBarsStart &&
+                  candles[shockStart].closeTimeEpochSeconds.isFinite &&
+                  candles[shockStart].closeTimeEpochSeconds < cutoffEpoch {
+                shockStart += 1
+            }
+        }
         var peakHigh: Double? = nil
         var troughLow: Double? = nil
         for i in shockStart...lastIdx {
@@ -147,7 +148,10 @@ public enum MarketRegimeClassifier {
             return val.isFinite ? max(0.0, val) : 0.0
         }()
         let drawdownPct = max(downsideDDPct, upsideRunUpPct)
-        let rawBarTRMult = meanATR > relEps ? trs[lastIdx] / meanATR : 1.0
+
+        // Scale-invariant single-bar True Range expansion multiple (`lastBarTRPct / meanATRPct`)
+        let lastBarTRPct = lastClose > 0 ? (trs[lastIdx] / lastClose) * 100.0 : 0.0
+        let rawBarTRMult = meanATRPct > pctEps ? (lastBarTRPct / meanATRPct) : 1.0
         let lastBarTRMultiple = rawBarTRMult.isFinite ? rawBarTRMult : 1.0
 
         let crisisDrawdownThreshold: Double
@@ -160,10 +164,13 @@ public enum MarketRegimeClassifier {
 
         // Orderly bull trends do not trip crisis unless accompanied by panic volatility expansion
         let isCrashShock = downsideDDPct >= crisisDrawdownThreshold
-        let isBlowoffVolatilityShock = upsideRunUpPct >= crisisDrawdownThreshold && (atrZScore >= 2.0 || lastBarTRMultiple >= 2.8)
+        let isBlowoffVolatilityShock = upsideRunUpPct >= crisisDrawdownThreshold &&
+            ((atrZScore >= 2.0 && atrPctRatio >= 1.35) || lastBarTRMultiple >= 2.8)
+        let isCrisisVolSpike = (atrZScore >= 3.0 && atrPctRatio >= 1.6)
+        let isHighVolSpike = (atrZScore >= 1.65 && atrPctRatio >= 1.25)
 
         // Hard deterministic classification
-        if atrZScore >= 3.0 || lastBarTRMultiple >= 4.2 || isCrashShock || isBlowoffVolatilityShock {
+        if isCrisisVolSpike || lastBarTRMultiple >= 4.2 || isCrashShock || isBlowoffVolatilityShock {
             return RegimeAssessment(
                 regime: .crisis,
                 riskState: .reduce,
@@ -171,11 +178,11 @@ public enum MarketRegimeClassifier {
                 atrZScore: atrZScore,
                 efficiencyRatio: efficiencyRatio,
                 rollingDrawdownPercent: drawdownPct,
-                summary: "Crisis volatility shock detected (ATR z=\(String(format: "%.2f", atrZScore)), bar=\(String(format: "%.1f", lastBarTRMultiple))x avg, shock=\(String(format: "%.1f", drawdownPct))%). Risk forced to REDUCE."
+                summary: "Crisis volatility shock detected (ATR z=\(String(format: "%.2f", atrZScore)), ratio=\(String(format: "%.2f", atrPctRatio))x, bar=\(String(format: "%.1f", lastBarTRMultiple))x avg, shock=\(String(format: "%.1f", drawdownPct))%). Risk forced to REDUCE."
             )
         }
 
-        if atrZScore >= 1.65 || lastBarTRMultiple >= 2.6 {
+        if isHighVolSpike || lastBarTRMultiple >= 2.6 {
             return RegimeAssessment(
                 regime: .highVol,
                 riskState: .nearLimit,
@@ -183,7 +190,7 @@ public enum MarketRegimeClassifier {
                 atrZScore: atrZScore,
                 efficiencyRatio: efficiencyRatio,
                 rollingDrawdownPercent: drawdownPct,
-                summary: "Elevated volatility expansion (ATR z=\(String(format: "%.2f", atrZScore))). Tighten confluence and watch stops."
+                summary: "Elevated volatility expansion (ATR z=\(String(format: "%.2f", atrZScore)), ratio=\(String(format: "%.2f", atrPctRatio))x). Tighten confluence and watch stops."
             )
         }
 

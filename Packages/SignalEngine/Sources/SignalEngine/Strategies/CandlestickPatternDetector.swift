@@ -17,25 +17,23 @@ public enum CandlestickPatternDetector {
         let prev = candles[lastIdx - 1]
         let prev2 = candles[lastIdx - 2]
 
-        // 14-bar causal ATR for scale-invariant pattern validation
-        var atrSum = 0.0
-        for i in (lastIdx - 13)...lastIdx {
-            let c = candles[i]
-            let pc = candles[i - 1].close
-            atrSum += max(c.high - c.low, max(abs(c.high - pc), abs(c.low - pc)))
-        }
-        let atr = max(atrSum / 14.0, 1e-12)
+        // Canonical 14-bar causal Wilder RMA ATR over candles[0...lastIdx] (strictly prefix-invariant)
+        let rawATR = WilderATRHelper.latestATR(candles: Array(candles[0...lastIdx]), period: 14) ?? 0.0
+        let atr = max(rawATR.isFinite ? rawATR : 0.0, 1e-12)
 
         var results: [StrategyContribution] = []
 
-        // 1. Bullish / Bearish Engulfing
+        // 1. Bullish / Bearish Engulfing (strict opposite non-doji bodies)
         if enabled.contains(.candleBullishEngulfing),
-            current.isBullish && prev.isBearish &&
+            current.isStrictlyBullish && prev.isStrictlyBearish &&
+            prev.bodySize >= atr * 0.15 &&
             current.bodySize > prev.bodySize * 1.05 &&
             current.close >= prev.open &&
             current.open <= prev.close &&
             current.bodySize >= atr * 0.45 {
             let id = "candle_bullish_engulfing"
+            let bodyATR = current.bodySize / atr
+            let strength = min(1.0, max(0.5, 0.5 + ((bodyATR - 0.45) / 1.05) * 0.5))
             results.append(
                 StrategyContribution(
                     id: id,
@@ -44,16 +42,20 @@ public enum CandlestickPatternDetector {
                     direction: .long,
                     weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .candleBullishEngulfing),
                     historicalWinRate: 0.57,
-                    detail: "Closed bullish body engulfed prior bearish candle (\(String(format: "%.2f", current.bodySize / atr))x ATR)."
+                    detail: "Closed bullish body engulfed prior bearish candle (\(String(format: "%.2f", bodyATR))x ATR).",
+                    strength: strength
                 )
             )
         } else if enabled.contains(.candleBearishEngulfing),
-                    current.isBearish && prev.isBullish &&
+                    current.isStrictlyBearish && prev.isStrictlyBullish &&
+                    prev.bodySize >= atr * 0.15 &&
                     current.bodySize > prev.bodySize * 1.05 &&
                     current.close <= prev.open &&
                     current.open >= prev.close &&
                     current.bodySize >= atr * 0.45 {
             let id = "candle_bearish_engulfing"
+            let bodyATR = current.bodySize / atr
+            let strength = min(1.0, max(0.5, 0.5 + ((bodyATR - 0.45) / 1.05) * 0.5))
             results.append(
                 StrategyContribution(
                     id: id,
@@ -62,19 +64,25 @@ public enum CandlestickPatternDetector {
                     direction: .short,
                     weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .candleBearishEngulfing),
                     historicalWinRate: 0.57,
-                    detail: "Closed bearish body engulfed prior bullish candle (\(String(format: "%.2f", current.bodySize / atr))x ATR)."
+                    detail: "Closed bearish body engulfed prior bullish candle (\(String(format: "%.2f", bodyATR))x ATR).",
+                    strength: strength
                 )
             )
         }
 
-        // 2. Pin Bar / Hammer / Shooting Star Rejection Wick
+        // 2. Pin Bar / Hammer / Shooting Star Rejection Wick (context-gated to local 5-bar extreme)
         if enabled.contains(.candleHammerPinbar) || enabled.contains(.candleShootingStar), current.rangeSize >= atr * 0.65 {
             let lowerWickRatio = current.lowerWick / current.rangeSize
             let upperWickRatio = current.upperWick / current.rangeSize
             let bodyRatio = current.bodySize / current.rangeSize
+            let prev5MinLow = candles[(lastIdx - 5)..<lastIdx].map(\.low).min() ?? current.low
+            let prev5MaxHigh = candles[(lastIdx - 5)..<lastIdx].map(\.high).max() ?? current.high
 
-            if enabled.contains(.candleHammerPinbar), lowerWickRatio >= 0.55 && upperWickRatio <= 0.22 && bodyRatio <= 0.35 {
+            if enabled.contains(.candleHammerPinbar),
+                lowerWickRatio >= 0.55 && upperWickRatio <= 0.22 && bodyRatio <= 0.35 &&
+                current.low <= prev5MinLow + 0.15 * atr {
                 let id = "candle_hammer_pinbar"
+                let strength = min(1.0, max(0.5, 0.5 + ((lowerWickRatio - 0.55) / 0.30) * 0.5))
                 results.append(
                     StrategyContribution(
                         id: id,
@@ -83,11 +91,15 @@ public enum CandlestickPatternDetector {
                         direction: .long,
                         weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .candleHammerPinbar),
                         historicalWinRate: 0.58,
-                        detail: "Strong lower rejection wick (\(Int((lowerWickRatio * 100).rounded()))% of bar range) signaling demand absorption."
+                        detail: "Strong lower rejection wick (\(Int((lowerWickRatio * 100).rounded()))% of bar range) at local low signaling demand absorption.",
+                        strength: strength
                     )
                 )
-            } else if enabled.contains(.candleShootingStar), upperWickRatio >= 0.55 && lowerWickRatio <= 0.22 && bodyRatio <= 0.35 {
+            } else if enabled.contains(.candleShootingStar),
+                        upperWickRatio >= 0.55 && lowerWickRatio <= 0.22 && bodyRatio <= 0.35 &&
+                        current.high >= prev5MaxHigh - 0.15 * atr {
                 let id = "candle_shooting_star"
+                let strength = min(1.0, max(0.5, 0.5 + ((upperWickRatio - 0.55) / 0.30) * 0.5))
                 results.append(
                     StrategyContribution(
                         id: id,
@@ -96,16 +108,22 @@ public enum CandlestickPatternDetector {
                         direction: .short,
                         weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .candleShootingStar),
                         historicalWinRate: 0.58,
-                        detail: "Strong upper rejection wick (\(Int((upperWickRatio * 100).rounded()))% of bar range) signaling supply absorption."
+                        detail: "Strong upper rejection wick (\(Int((upperWickRatio * 100).rounded()))% of bar range) at local high signaling supply absorption.",
+                        strength: strength
                     )
                 )
             }
         }
 
         // 3. Strong Displacement / Marubozu
-        if enabled.contains(.candleDisplacement), current.rangeSize >= atr * 1.25 && current.bodySize / max(current.rangeSize, 1e-12) >= 0.72 {
-            let dir: TradeDirection = current.isBullish ? .long : .short
+        if enabled.contains(.candleDisplacement),
+            !current.isDoji &&
+            current.rangeSize >= atr * 1.25 &&
+            current.bodySize / max(current.rangeSize, 1e-12) >= 0.72 {
+            let dir: TradeDirection = current.isStrictlyBullish ? .long : .short
             let id = "candle_displacement"
+            let rangeATR = current.rangeSize / atr
+            let strength = min(1.0, max(0.5, 0.5 + ((rangeATR - 1.25) / 1.25) * 0.5))
             results.append(
                 StrategyContribution(
                     id: id,
@@ -114,15 +132,20 @@ public enum CandlestickPatternDetector {
                     direction: dir,
                     weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .candleDisplacement),
                     historicalWinRate: 0.56,
-                    detail: "Institutional displacement bar (\(String(format: "%.2f", current.rangeSize / atr))x ATR, \(Int((current.bodySize / current.rangeSize * 100).rounded()))% body)."
+                    detail: "Institutional displacement bar (\(String(format: "%.2f", rangeATR))x ATR, \(Int((current.bodySize / current.rangeSize * 100).rounded()))% body).",
+                    strength: strength
                 )
             )
         }
 
-        // 4. Inside Bar Breakout (prev inside prev2, current breaks and closes outside prev2)
+        // 4. Inside Bar Breakout (prev inside prev2 with minimum ATR mother-bar range & strict breakout body)
         let prevInsidePrev2 = prev.high <= prev2.high && prev.low >= prev2.low
-        if enabled.contains(.candleInsideBreakout), prevInsidePrev2 {
-            if current.close > prev2.high {
+        if enabled.contains(.candleInsideBreakout),
+            prevInsidePrev2 &&
+            prev2.rangeSize >= atr * 0.50 &&
+            current.bodySize >= atr * 0.35 {
+            let strength = min(1.0, max(0.5, 0.5 + (((current.bodySize / atr) - 0.35) / 1.0) * 0.5))
+            if current.isStrictlyBullish && current.close > prev2.high {
                 let id = "candle_inside_breakout"
                 results.append(
                     StrategyContribution(
@@ -132,10 +155,11 @@ public enum CandlestickPatternDetector {
                         direction: .long,
                         weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .candleInsideBreakout),
                         historicalWinRate: 0.55,
-                        detail: "Closed above mother-bar high after compression inside bar."
+                        detail: "Closed above mother-bar high after compression inside bar.",
+                        strength: strength
                     )
                 )
-            } else if current.close < prev2.low {
+            } else if current.isStrictlyBearish && current.close < prev2.low {
                 let id = "candle_inside_breakout"
                 results.append(
                     StrategyContribution(
@@ -145,7 +169,8 @@ public enum CandlestickPatternDetector {
                         direction: .short,
                         weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .candleInsideBreakout),
                         historicalWinRate: 0.55,
-                        detail: "Closed below mother-bar low after compression inside bar."
+                        detail: "Closed below mother-bar low after compression inside bar.",
+                        strength: strength
                     )
                 )
             }

@@ -1,6 +1,7 @@
 import Foundation
 import Security
 import CryptoKit
+import os
 
 public enum SecretKey: String, Sendable, CaseIterable {
     case geminiAPIKey = "com.bilal.confluence.secret.gemini"
@@ -16,11 +17,19 @@ public enum SecretKey: String, Sendable, CaseIterable {
 public actor KeychainStore {
     public static let shared = KeychainStore()
     public static let tvCookieVaultAESKeyAccount = "tv_cookie_vault_aes_key"
+    private static let logger = Logger(subsystem: "com.bilal.confluence", category: "keychain")
 
     private let service: String
+    /// Records the most recent unexpected Keychain `OSStatus` error (excluding `errSecItemNotFound`)
+    /// encountered by non-throwing `read(...)` helpers so callers and diagnostics can surface lock/access failures.
+    public private(set) var lastUnexpectedReadStatus: OSStatus?
 
     public init(service: String = "com.bilal.confluence.keychain") {
         self.service = service
+    }
+
+    public func clearLastUnexpectedReadStatus() {
+        lastUnexpectedReadStatus = nil
     }
 
     public func save(_ value: String, for key: SecretKey) throws {
@@ -33,11 +42,42 @@ public actor KeychainStore {
         try saveData(data, account: key.rawValue)
     }
 
+    /// Non-throwing convenience reader preserving existing call sites while logging and recording
+    /// any unexpected Keychain `OSStatus` error (other than `errSecItemNotFound`).
     public func read(_ key: SecretKey) -> String? {
-        guard let data = try? readData(account: key.rawValue) else {
+        read(account: key.rawValue)
+    }
+
+    /// Non-throwing account reader preserving `read(account:) -> String?` ergonomics while
+    /// surfacing unexpected non-`errSecItemNotFound` `OSStatus` failures to `lastUnexpectedReadStatus` and `os.Logger`.
+    public func read(account: String) -> String? {
+        do {
+            return try readStrict(account: account)
+        } catch KeychainError.osStatus(let status) {
+            lastUnexpectedReadStatus = status
+            Self.logger.warning("Keychain read failed for service \(self.service, privacy: .public) with OSStatus \(status, privacy: .public)")
+            return nil
+        } catch {
+            Self.logger.warning("Keychain read failed for service \(self.service, privacy: .public): \(error.localizedDescription, privacy: .public)")
             return nil
         }
-        return String(data: data, encoding: .utf8)
+    }
+
+    /// Strict throwing reader that returns `nil` ONLY on `errSecItemNotFound` and propagates
+    /// all other `OSStatus` failures (e.g. `errSecInteractionNotAllowed`) or invalid UTF-8 errors.
+    public func readStrict(_ key: SecretKey) throws -> String? {
+        try readStrict(account: key.rawValue)
+    }
+
+    /// Strict throwing account reader returning `nil` ONLY on `errSecItemNotFound`.
+    public func readStrict(account: String) throws -> String? {
+        guard let data = try readData(account: account) else {
+            return nil
+        }
+        guard let decoded = String(data: data, encoding: .utf8) else {
+            throw KeychainError.invalidUTF8
+        }
+        return decoded
     }
 
     public func delete(_ key: SecretKey) throws {
@@ -49,6 +89,21 @@ public actor KeychainStore {
             return true
         }
         return false
+    }
+
+    /// Prunes stale `confluence.ai.calls.YYYY-MM-DD` daily quota counters older than `retentionDays`
+    /// from the specified `UserDefaults` suite (or `.standard`). Returns the count of removed keys.
+    @discardableResult
+    public static func pruneStaleDailyAIQuotaKeys(
+        retentionDays: Int = 7,
+        referenceDate: Date = Date(),
+        suiteName: String? = nil
+    ) -> Int {
+        AIDailyUsageTracker.pruneStaleKeys(
+            retentionDays: retentionDays,
+            referenceDate: referenceDate,
+            suiteName: suiteName
+        )
     }
 
     // MARK: - Raw Binary / Symmetric Key Material Storage (Non-Synchronizable, Device-Only)
@@ -127,13 +182,16 @@ public actor KeychainStore {
     }
 }
 
-public enum KeychainError: Error, LocalizedError, Sendable {
+public enum KeychainError: Error, LocalizedError, Sendable, Equatable {
     case osStatus(OSStatus)
+    case invalidUTF8
 
     public var errorDescription: String? {
         switch self {
         case .osStatus(let code):
             return "Keychain error (OSStatus \(code))"
+        case .invalidUTF8:
+            return "Keychain item could not be decoded as UTF-8"
         }
     }
 }

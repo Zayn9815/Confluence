@@ -1,6 +1,30 @@
 import Foundation
 import Observation
+import os
 import SignalEngine
+
+private final class LivePriceISO8601ParserPool: @unchecked Sendable {
+    static let shared = LivePriceISO8601ParserPool()
+
+    private let lock = OSAllocatedUnfairLock()
+    private let isoFrac: ISO8601DateFormatter
+    private let isoPlain: ISO8601DateFormatter
+
+    private init() {
+        let frac = ISO8601DateFormatter()
+        frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        self.isoFrac = frac
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        self.isoPlain = plain
+    }
+
+    func parse(_ raw: String) -> Date? {
+        lock.withLock {
+            isoFrac.date(from: raw) ?? isoPlain.date(from: raw)
+        }
+    }
+}
 
 // MARK: - User-Selectable Live Feed & Chart Mode Settings
 
@@ -65,6 +89,7 @@ public struct LivePriceQuote: Codable, Sendable, Equatable {
     public let sourceLabel: String
     public let isStreaming: Bool
     public let changePercent: Double?
+    public let pollIntervalSeconds: Int?
 
     public init(
         symbol: String,
@@ -72,7 +97,8 @@ public struct LivePriceQuote: Codable, Sendable, Equatable {
         asOfEpochSeconds: TimeInterval,
         sourceLabel: String,
         isStreaming: Bool,
-        changePercent: Double? = nil
+        changePercent: Double? = nil,
+        pollIntervalSeconds: Int? = nil
     ) {
         self.symbol = symbol
         self.price = price
@@ -80,6 +106,7 @@ public struct LivePriceQuote: Codable, Sendable, Equatable {
         self.sourceLabel = sourceLabel
         self.isStreaming = isStreaming
         self.changePercent = changePercent
+        self.pollIntervalSeconds = pollIntervalSeconds
     }
 
     public func freshness(nowEpochSeconds: TimeInterval = Date().timeIntervalSince1970) -> LivePriceFreshness {
@@ -93,7 +120,9 @@ public struct LivePriceQuote: Codable, Sendable, Equatable {
     public func statusBadgeText(nowEpochSeconds: TimeInterval = Date().timeIntervalSince1970) -> String {
         switch freshness(nowEpochSeconds: nowEpochSeconds) {
         case .live:
-            return isStreaming ? "Live" : "Updates every ~10s"
+            if isStreaming { return "Live" }
+            let interval = pollIntervalSeconds ?? (sourceLabel.localizedCaseInsensitiveContains("Binance") ? 3 : 10)
+            return "Updates every ~\(interval)s"
         case .delayed:
             return "Delayed"
         case .offline:
@@ -157,6 +186,19 @@ public actor LivePriceEngine {
     private let yahooStream: YahooLiveStreamAdapter
     private let onQuote: @Sendable (LivePriceQuote) async -> Void
 
+    private struct StreamingGapState: Sendable {
+        let initialReferencePrice: Double
+        var confirmCount: Int
+        var lastEpochSeconds: TimeInterval
+    }
+
+    private struct PolledTradFiSample: Sendable {
+        let asset: AssetDescriptor
+        let price: Double
+        let asOfEpochSeconds: TimeInterval
+        let sourceLabel: String
+    }
+
     private var owners: [String: [String]] = [:]
     private var ownerOrder: [String] = []
     private var activeSymbols: [String] = []
@@ -166,6 +208,8 @@ public actor LivePriceEngine {
     private var forcePollTradFiSymbols: Set<String> = []
     private var yahooBadTickCountBySymbol: [String: Int] = [:]
     private var pollGapConfirmBySymbol: [String: Double] = [:]
+    /// 3-tick clustered gap-confirmation state for streaming WebSocket moves (`<= 25%` crypto / `<= 15%` TradFi).
+    private var streamingGapBySymbol: [String: StreamingGapState] = [:]
 
     private var tradFiMode: TradFiLiveFeedMode = .autoStreamWithBackup
     private var cryptoMode: CryptoLiveFeedMode = .liveStream
@@ -200,6 +244,7 @@ public actor LivePriceEngine {
         referenceCloseBySymbol[symbol] = price
         yahooBadTickCountBySymbol.removeValue(forKey: symbol)
         pollGapConfirmBySymbol.removeValue(forKey: symbol)
+        streamingGapBySymbol.removeValue(forKey: symbol)
     }
 
     public func updateModes(tradFi: TradFiLiveFeedMode, crypto: CryptoLiveFeedMode) async {
@@ -344,10 +389,11 @@ public actor LivePriceEngine {
         else { return }
 
         let binanceToCanonical: [String: AssetDescriptor] = Dictionary(
-            uniqueKeysWithValues: assets.compactMap { asset in
+            assets.compactMap { asset -> (String, AssetDescriptor)? in
                 guard let b = asset.binanceSymbol?.uppercased() else { return nil }
                 return (b, asset)
-            }
+            },
+            uniquingKeysWith: { first, _ in first }
         )
 
         binanceWSTask?.cancel()
@@ -414,7 +460,12 @@ public actor LivePriceEngine {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(20))
                 if Task.isCancelled { return }
-                ws.sendPing { _ in }
+                ws.sendPing { error in
+                    if error != nil {
+                        // Cancel dead/half-open socket so ws.receive() fails and triggers backoff reconnect
+                        ws.cancel(with: .goingAway, reason: nil)
+                    }
+                }
             }
         }
     }
@@ -427,32 +478,39 @@ public actor LivePriceEngine {
 
     private func startCryptoPolling(assets: [AssetDescriptor], intervalSeconds: TimeInterval) {
         cryptoPollTask?.cancel()
+        let pollIntervalInt = max(1, Int(intervalSeconds.rounded()))
         cryptoPollTask = Task { [weak self] in
             while !Task.isCancelled {
-                await self?.pollCryptoOnce(assets: assets)
+                await self?.pollCryptoOnce(assets: assets, pollIntervalSeconds: pollIntervalInt)
                 try? await Task.sleep(for: .seconds(intervalSeconds))
             }
         }
     }
 
-    private func pollCryptoOnce(assets: [AssetDescriptor]) async {
+    private func pollCryptoOnce(assets: [AssetDescriptor], pollIntervalSeconds: Int = 3) async {
         for asset in assets {
             if Task.isCancelled { return }
             guard let sym = asset.binanceSymbol,
                   let url = URL(string: "https://data-api.binance.vision/api/v3/ticker/price?symbol=\(sym)")
             else { continue }
             do {
-                let res = try await http.send(URLRequest(url: url), maxRetries: 0)
+                var req = URLRequest(url: url)
+                req.timeoutInterval = 5.0
+                let res = try await http.send(req, maxRetries: 0)
                 struct TickerResp: Decodable { let price: String }
                 let decoded = try JSONDecoder().decode(TickerResp.self, from: res.data)
                 if let p = Double(decoded.price), p.isFinite, p > 0 {
+                    let rawSkew = await http.estimatedClockSkewSeconds()
+                    let safeSkew = rawSkew.isFinite ? rawSkew : 0.0
+                    let asOf = res.effectiveServerNowEpochSeconds(fallbackSkewSeconds: safeSkew)
                     await handleCandidateQuote(
                         asset: asset,
                         price: p,
-                        epochSeconds: Date().timeIntervalSince1970,
+                        epochSeconds: asOf,
                         sourceLabel: "Binance Poll",
                         isStreaming: false,
-                        changePercent: nil
+                        changePercent: nil,
+                        pollIntervalSeconds: pollIntervalSeconds
                     )
                 }
             } catch {
@@ -482,10 +540,11 @@ public actor LivePriceEngine {
         generation: UInt64
     ) async {
         let yahooToCanonical: [String: AssetDescriptor] = Dictionary(
-            uniqueKeysWithValues: assets.compactMap { asset in
+            assets.compactMap { asset -> (String, AssetDescriptor)? in
                 guard let y = asset.yahooSymbol, !y.isEmpty else { return nil }
                 return (y.uppercased(), asset)
-            }
+            },
+            uniquingKeysWith: { first, _ in first }
         )
         let yahooSymbols = assets.compactMap(\.yahooSymbol)
         guard !yahooSymbols.isEmpty else { return }
@@ -544,11 +603,13 @@ public actor LivePriceEngine {
 
     private func handleYahooTick(asset: AssetDescriptor, tick: YahooPricingTick, allowPollBackup: Bool) async {
         let ref = referenceCloseBySymbol[asset.symbol]
-        guard YahooPricingProtobufDecoder.isAcceptableTick(
+        let now = Date().timeIntervalSince1970
+        let honestEpoch = Self.sanitizeUpstreamTimestamp(tick.timestampEpochSeconds, now: now)
+        if !YahooPricingProtobufDecoder.isAcceptableTick(
             marketClass: asset.marketClass,
             price: tick.price,
             referenceClose: ref
-        ) else {
+        ) {
             // Require 2 consecutive bad/scale-mismatched ticks before forcing biquote fallback
             // so a single transient glitch tick never permanently banishes Yahoo WS.
             let badCount = (yahooBadTickCountBySymbol[asset.symbol] ?? 0) + 1
@@ -556,13 +617,23 @@ public actor LivePriceEngine {
             if allowPollBackup && badCount >= 2 {
                 forcePollTradFiSymbols.insert(asset.symbol)
             }
+            // In liveStreamOnly mode (or for Yahoo-only ETFs like SPY/QQQ with no biquote backup),
+            // route through 3-tick clustered gap confirmation so genuine <=15% moves never freeze the stream.
+            if !allowPollBackup || asset.biquoteSymbol == nil {
+                await handleCandidateQuote(
+                    asset: asset,
+                    price: tick.price,
+                    epochSeconds: honestEpoch,
+                    sourceLabel: "Yahoo Live",
+                    isStreaming: true,
+                    changePercent: tick.changePercent
+                )
+            }
             return
         }
         yahooBadTickCountBySymbol[asset.symbol] = 0
         forcePollTradFiSymbols.remove(asset.symbol)
         yahooReconnectBackoffSeconds = 3.0
-        let now = Date().timeIntervalSince1970
-        let honestEpoch = Self.sanitizeUpstreamTimestamp(tick.timestampEpochSeconds, now: now)
         await handleCandidateQuote(
             asset: asset,
             price: tick.price,
@@ -587,46 +658,108 @@ public actor LivePriceEngine {
         }
     }
 
-    private func pollTradFiOnce(assets: [AssetDescriptor], backupOnly: Bool) async {
+    internal func pollTradFiOnce(
+        assets: [AssetDescriptor],
+        backupOnly: Bool,
+        perSymbolTimeoutSeconds: TimeInterval = 5.0
+    ) async {
         let now = Date().timeIntervalSince1970
-        for asset in assets {
-            if Task.isCancelled { return }
+        let eligibleAssets: [AssetDescriptor] = assets.filter { asset in
             if backupOnly {
                 let forced = forcePollTradFiSymbols.contains(asset.symbol)
                 if !forced, let existing = lastQuoteBySymbol[asset.symbol],
                    existing.isStreaming, (now - existing.asOfEpochSeconds) < 12.0 {
-                    continue
+                    return false
                 }
             }
-            // Strictly biquote.io first, then Yahoo REST — NEVER Twelve Data for live polling
-            if let sampled = await fetchBiquoteLatestPrice(asset: asset) {
-                await handleCandidateQuote(
-                    asset: asset,
-                    price: sampled.price,
-                    epochSeconds: sampled.asOfEpochSeconds,
-                    sourceLabel: "biquote.io",
-                    isStreaming: false,
-                    changePercent: nil
-                )
-            } else if let sampled = await fetchYahooRestLatestPrice(asset: asset) {
-                await handleCandidateQuote(
-                    asset: asset,
-                    price: sampled.price,
-                    epochSeconds: sampled.asOfEpochSeconds,
-                    sourceLabel: "Yahoo Poll",
-                    isStreaming: false,
-                    changePercent: nil
-                )
+            return true
+        }
+        guard !eligibleAssets.isEmpty else { return }
+
+        let transport = self.http
+        let samples: [PolledTradFiSample] = await withTaskGroup(of: PolledTradFiSample?.self) { group in
+            for asset in eligibleAssets {
+                group.addTask {
+                    await Self.fetchTradFiSampleWithTimeout(
+                        http: transport,
+                        asset: asset,
+                        timeoutSeconds: perSymbolTimeoutSeconds
+                    )
+                }
             }
+            var collected: [PolledTradFiSample] = []
+            collected.reserveCapacity(eligibleAssets.count)
+            for await sample in group {
+                if let sample {
+                    collected.append(sample)
+                }
+            }
+            return collected
+        }
+
+        for sample in samples {
+            if Task.isCancelled { return }
+            await handleCandidateQuote(
+                asset: sample.asset,
+                price: sample.price,
+                epochSeconds: sample.asOfEpochSeconds,
+                sourceLabel: sample.sourceLabel,
+                isStreaming: false,
+                changePercent: nil,
+                pollIntervalSeconds: 10
+            )
         }
     }
 
-    private func fetchBiquoteLatestPrice(asset: AssetDescriptor) async -> (price: Double, asOfEpochSeconds: TimeInterval)? {
+    private static func fetchTradFiSampleWithTimeout(
+        http: any HTTPTransport,
+        asset: AssetDescriptor,
+        timeoutSeconds: TimeInterval
+    ) async -> PolledTradFiSample? {
+        await withTaskGroup(of: PolledTradFiSample?.self) { group in
+            group.addTask {
+                // Strictly biquote.io first, then Yahoo REST — NEVER Twelve Data for live polling
+                if let sampled = await fetchBiquoteLatestPrice(http: http, asset: asset, timeoutSeconds: timeoutSeconds) {
+                    return PolledTradFiSample(
+                        asset: asset,
+                        price: sampled.price,
+                        asOfEpochSeconds: sampled.asOfEpochSeconds,
+                        sourceLabel: "biquote.io"
+                    )
+                }
+                if Task.isCancelled { return nil }
+                if let sampled = await fetchYahooRestLatestPrice(http: http, asset: asset, timeoutSeconds: timeoutSeconds) {
+                    return PolledTradFiSample(
+                        asset: asset,
+                        price: sampled.price,
+                        asOfEpochSeconds: sampled.asOfEpochSeconds,
+                        sourceLabel: "Yahoo Poll"
+                    )
+                }
+                return nil
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(max(0.1, timeoutSeconds)))
+                return nil
+            }
+            let first: PolledTradFiSample? = (await group.next()).flatMap { $0 }
+            group.cancelAll()
+            return first
+        }
+    }
+
+    private static func fetchBiquoteLatestPrice(
+        http: any HTTPTransport,
+        asset: AssetDescriptor,
+        timeoutSeconds: TimeInterval
+    ) async -> (price: Double, asOfEpochSeconds: TimeInterval)? {
         guard let sym = asset.biquoteSymbol,
               let url = URL(string: "https://biquote.io/api/\(sym)/ohlc?interval=15m&limit=2")
         else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = timeoutSeconds
         do {
-            let res = try await http.send(URLRequest(url: url), maxRetries: 0)
+            let res = try await http.send(req, maxRetries: 0)
             let serverNow = (res.serverDate ?? Date()).timeIntervalSince1970
             struct BqResp: Decodable {
                 struct Bar: Decodable {
@@ -639,19 +772,13 @@ public actor LivePriceEngine {
             let decoded = try JSONDecoder().decode(BqResp.self, from: res.data)
             if let bar = decoded.bars.last, bar.close.isFinite, bar.close > 0 {
                 let asOf: TimeInterval
-                if let openTime = bar.openTime {
-                    let isoFrac = ISO8601DateFormatter()
-                    isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-                    let isoPlain = ISO8601DateFormatter()
-                    if let openDate = isoFrac.date(from: openTime) ?? isoPlain.date(from: openTime) {
-                        let openSec = openDate.timeIntervalSince1970
-                        if bar.isOpen == true && (serverNow - openSec) <= 1_800.0 {
-                            asOf = serverNow
-                        } else {
-                            asOf = Self.sanitizeUpstreamTimestamp(min(serverNow, openSec + 900.0), now: serverNow)
-                        }
-                    } else {
+                if let openTime = bar.openTime,
+                   let openDate = LivePriceISO8601ParserPool.shared.parse(openTime) {
+                    let openSec = openDate.timeIntervalSince1970
+                    if bar.isOpen == true && (serverNow - openSec) <= 1_800.0 {
                         asOf = serverNow
+                    } else {
+                        asOf = Self.sanitizeUpstreamTimestamp(min(serverNow, openSec + 900.0), now: serverNow)
                     }
                 } else {
                     asOf = serverNow
@@ -664,12 +791,17 @@ public actor LivePriceEngine {
         return nil
     }
 
-    private func fetchYahooRestLatestPrice(asset: AssetDescriptor) async -> (price: Double, asOfEpochSeconds: TimeInterval)? {
+    private static func fetchYahooRestLatestPrice(
+        http: any HTTPTransport,
+        asset: AssetDescriptor,
+        timeoutSeconds: TimeInterval
+    ) async -> (price: Double, asOfEpochSeconds: TimeInterval)? {
         guard let rawSym = asset.yahooSymbol,
               let encoded = rawSym.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
               let url = URL(string: "https://query1.finance.yahoo.com/v8/finance/chart/\(encoded)?interval=1m&range=1d")
         else { return nil }
         var req = URLRequest(url: url)
+        req.timeoutInterval = timeoutSeconds
         req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
         do {
             let res = try await http.send(req, maxRetries: 0)
@@ -701,43 +833,93 @@ public actor LivePriceEngine {
 
     // MARK: - Guarded Dispatch
 
-    private func handleCandidateQuote(
+    internal func handleCandidateQuote(
         asset: AssetDescriptor,
         price: Double,
         epochSeconds: TimeInterval,
         sourceLabel: String,
         isStreaming: Bool,
-        changePercent: Double?
+        changePercent: Double?,
+        pollIntervalSeconds: Int? = nil
     ) async {
+        guard price.isFinite, price > 0, epochSeconds.isFinite, epochSeconds > 0 else { return }
         let ref = referenceCloseBySymbol[asset.symbol] ?? lastQuoteBySymbol[asset.symbol]?.price
         if let ref, ref > 0 {
             let deviation = abs(price - ref) / ref
             let maxDev = LiveCandleAggregator.defaultMaxTickDeviation(for: asset.marketClass)
             if deviation > maxDev {
-                // Prevent permanent weekend/earnings gap lockout on REST polls while still rejecting
-                // single outlier spikes and >15% scale mismatches (e.g. SPY vs US500).
-                if !isStreaming && deviation <= 0.15 {
-                    if let prevGapPrice = pollGapConfirmBySymbol[asset.symbol],
-                       abs(price - prevGapPrice) / max(prevGapPrice, 1e-9) <= 0.005 {
-                        referenceCloseBySymbol[asset.symbol] = price
-                        pollGapConfirmBySymbol.removeValue(forKey: asset.symbol)
+                if isStreaming {
+                    // 3-tick clustered gap-confirmation recovery for streaming WebSocket moves
+                    // (bounded at <= 25% crypto / <= 15% TradFi so 10x scale mismatches remain blocked,
+                    // while genuine high-volatility moves never permanently freeze live streams).
+                    let streamingGapCeiling: Double = (asset.marketClass == .crypto) ? 0.25 : 0.15
+                    let clusterTolerance: Double = (asset.marketClass == .crypto) ? 0.015 : 0.0075
+                    if deviation <= streamingGapCeiling {
+                        if var state = streamingGapBySymbol[asset.symbol] {
+                            guard epochSeconds > state.lastEpochSeconds else { return }
+                            let distFromInitial = abs(price - state.initialReferencePrice) / max(state.initialReferencePrice, 1e-9)
+                            if distFromInitial <= clusterTolerance {
+                                state.confirmCount += 1
+                                state.lastEpochSeconds = epochSeconds
+                                if state.confirmCount >= 3 {
+                                    referenceCloseBySymbol[asset.symbol] = price
+                                    streamingGapBySymbol.removeValue(forKey: asset.symbol)
+                                    pollGapConfirmBySymbol.removeValue(forKey: asset.symbol)
+                                    yahooBadTickCountBySymbol[asset.symbol] = 0
+                                    forcePollTradFiSymbols.remove(asset.symbol)
+                                } else {
+                                    streamingGapBySymbol[asset.symbol] = state
+                                    return
+                                }
+                            } else {
+                                streamingGapBySymbol[asset.symbol] = StreamingGapState(
+                                    initialReferencePrice: price,
+                                    confirmCount: 1,
+                                    lastEpochSeconds: epochSeconds
+                                )
+                                return
+                            }
+                        } else {
+                            streamingGapBySymbol[asset.symbol] = StreamingGapState(
+                                initialReferencePrice: price,
+                                confirmCount: 1,
+                                lastEpochSeconds: epochSeconds
+                            )
+                            return
+                        }
                     } else {
-                        pollGapConfirmBySymbol[asset.symbol] = price
+                        streamingGapBySymbol.removeValue(forKey: asset.symbol)
                         return
                     }
                 } else {
-                    return
+                    // Prevent permanent weekend/earnings gap lockout on REST polls while still rejecting
+                    // single outlier spikes and >15% TradFi / >25% Crypto scale mismatches.
+                    let pollCeiling: Double = (asset.marketClass == .crypto) ? 0.25 : 0.15
+                    if deviation <= pollCeiling {
+                        if let prevGapPrice = pollGapConfirmBySymbol[asset.symbol],
+                           abs(price - prevGapPrice) / max(prevGapPrice, 1e-9) <= 0.005 {
+                            referenceCloseBySymbol[asset.symbol] = price
+                            pollGapConfirmBySymbol.removeValue(forKey: asset.symbol)
+                        } else {
+                            pollGapConfirmBySymbol[asset.symbol] = price
+                            return
+                        }
+                    } else {
+                        return
+                    }
                 }
             }
         }
         pollGapConfirmBySymbol.removeValue(forKey: asset.symbol)
+        streamingGapBySymbol.removeValue(forKey: asset.symbol)
         let quote = LivePriceQuote(
             symbol: asset.symbol,
             price: price,
             asOfEpochSeconds: epochSeconds,
             sourceLabel: sourceLabel,
             isStreaming: isStreaming,
-            changePercent: changePercent
+            changePercent: changePercent,
+            pollIntervalSeconds: pollIntervalSeconds
         )
         lastQuoteBySymbol[asset.symbol] = quote
         await onQuote(quote)
@@ -778,32 +960,66 @@ public final class LivePriceService {
     @ObservationIgnored private var latestQuotesCache: [String: LivePriceQuote] = [:]
     @ObservationIgnored private var engine: LivePriceEngine?
     @ObservationIgnored private var lastPublishTimeBySymbol: [String: TimeInterval] = [:]
-    @ObservationIgnored private let minimumUIQuoteIntervalSeconds: TimeInterval = 0.50
-    @ObservationIgnored private var commandQueueTail: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var trailingFlushTasksBySymbol: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private let minimumUIQuoteIntervalSeconds: TimeInterval
+    @ObservationIgnored private nonisolated(unsafe) var commandQueueTail: Task<Void, Never>?
     @ObservationIgnored private var currentTradFiMode: TradFiLiveFeedMode = .autoStreamWithBackup
     @ObservationIgnored private var currentCryptoMode: CryptoLiveFeedMode = .liveStream
     @ObservationIgnored private var currentActiveSymbolsSet: Set<String> = []
     @ObservationIgnored private var currentForegroundActive: Bool = false
 
-    public init(http: any HTTPTransport = URLSessionHTTPClient()) {
+    public init(
+        http: any HTTPTransport = URLSessionHTTPClient(),
+        minimumUIQuoteIntervalSeconds: TimeInterval = 0.50
+    ) {
+        self.minimumUIQuoteIntervalSeconds = max(0.01, minimumUIQuoteIntervalSeconds)
         for asset in WatchlistDefaults.assets {
             slotsBySymbol[asset.symbol] = LiveQuoteSlot(symbol: asset.symbol)
         }
         self.engine = LivePriceEngine(http: http) { [weak self] quote in
             await MainActor.run { [weak self] in
-                guard let self else { return }
-                let now = Date().timeIntervalSince1970
-                let prev = self.latestQuotesCache[quote.symbol]
-                let lastPub = self.lastPublishTimeBySymbol[quote.symbol] ?? 0
-                self.latestQuotesCache[quote.symbol] = quote
-                // Always run trade monitor callback; throttle per-symbol @Observable slot writes to <= 4 Hz
-                self.onQuoteReceived?(quote)
-                if prev == nil || (now - lastPub) >= self.minimumUIQuoteIntervalSeconds {
-                    self.lastPublishTimeBySymbol[quote.symbol] = now
-                    let targetSlot = self.slot(for: quote.symbol)
-                    if targetSlot.quote != quote {
-                        targetSlot.quote = quote
-                    }
+                self?.receiveEngineQuote(quote)
+            }
+        }
+    }
+
+    deinit {
+        commandQueueTail?.cancel()
+        for task in trailingFlushTasksBySymbol.values {
+            task.cancel()
+        }
+    }
+
+    /// Processes an incoming live quote with leading + trailing-edge UI slot coalescing so
+    /// SwiftUI updates stay bounded (`<= 2 Hz` default) while NEVER dropping the final tick.
+    internal func receiveEngineQuote(_ quote: LivePriceQuote) {
+        let now = Date().timeIntervalSince1970
+        let prev = latestQuotesCache[quote.symbol]
+        let lastPub = lastPublishTimeBySymbol[quote.symbol] ?? 0
+        latestQuotesCache[quote.symbol] = quote
+        // Always run trade monitor callback immediately; coalesce per-symbol @Observable slot writes
+        onQuoteReceived?(quote)
+
+        let elapsed = now - lastPub
+        if prev == nil || elapsed >= minimumUIQuoteIntervalSeconds {
+            trailingFlushTasksBySymbol.removeValue(forKey: quote.symbol)?.cancel()
+            lastPublishTimeBySymbol[quote.symbol] = now
+            let targetSlot = slot(for: quote.symbol)
+            if targetSlot.quote != quote {
+                targetSlot.quote = quote
+            }
+        } else if trailingFlushTasksBySymbol[quote.symbol] == nil {
+            let symbol = quote.symbol
+            let remaining = max(0.01, minimumUIQuoteIntervalSeconds - elapsed)
+            trailingFlushTasksBySymbol[symbol] = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(remaining))
+                guard !Task.isCancelled, let self else { return }
+                self.trailingFlushTasksBySymbol.removeValue(forKey: symbol)
+                guard let latest = self.latestQuotesCache[symbol] else { return }
+                self.lastPublishTimeBySymbol[symbol] = Date().timeIntervalSince1970
+                let targetSlot = self.slot(for: symbol)
+                if targetSlot.quote != latest {
+                    targetSlot.quote = latest
                 }
             }
         }
@@ -885,6 +1101,12 @@ public final class LivePriceService {
         currentForegroundActive = active
         if isForegroundActive != active {
             isForegroundActive = active
+        }
+        if !active {
+            for task in trailingFlushTasksBySymbol.values {
+                task.cancel()
+            }
+            trailingFlushTasksBySymbol.removeAll()
         }
         syncTrackedSlots()
         guard let engine else { return }

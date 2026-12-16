@@ -58,6 +58,7 @@ public struct NewsMarketSummary: Codable, Sendable, Equatable, Hashable {
     public let isWhipsawGuardActive: Bool
     public let eventCurrency: String?
     public let macroStance: MacroStance?
+    public let transmissionChannel: MacroTransmissionChannel?
 
     public init(
         title: String,
@@ -72,7 +73,8 @@ public struct NewsMarketSummary: Codable, Sendable, Equatable, Hashable {
         isPreReleasePending: Bool,
         isWhipsawGuardActive: Bool,
         eventCurrency: String? = nil,
-        macroStance: MacroStance? = nil
+        macroStance: MacroStance? = nil,
+        transmissionChannel: MacroTransmissionChannel? = nil
     ) {
         self.title = title
         self.source = source
@@ -87,11 +89,39 @@ public struct NewsMarketSummary: Codable, Sendable, Equatable, Hashable {
         self.isWhipsawGuardActive = isWhipsawGuardActive
         self.eventCurrency = eventCurrency
         self.macroStance = macroStance
+        self.transmissionChannel = transmissionChannel
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case title, source, timestampEpochSeconds, url, severity, headlineBias
+        case recap, whyItMovesMarket, assetImpacts, isPreReleasePending
+        case isWhipsawGuardActive, eventCurrency, macroStance, transmissionChannel
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            title: try c.decode(String.self, forKey: .title),
+            source: try c.decode(String.self, forKey: .source),
+            timestampEpochSeconds: try c.decode(TimeInterval.self, forKey: .timestampEpochSeconds),
+            url: try c.decodeIfPresent(String.self, forKey: .url),
+            severity: try c.decode(NewsCatalystSeverity.self, forKey: .severity),
+            headlineBias: try c.decode(NewsDirectionBias.self, forKey: .headlineBias),
+            recap: try c.decode(String.self, forKey: .recap),
+            whyItMovesMarket: try c.decode([String].self, forKey: .whyItMovesMarket),
+            assetImpacts: try c.decode([NewsAssetImpactSummary].self, forKey: .assetImpacts),
+            isPreReleasePending: try c.decode(Bool.self, forKey: .isPreReleasePending),
+            isWhipsawGuardActive: try c.decode(Bool.self, forKey: .isWhipsawGuardActive),
+            eventCurrency: try c.decodeIfPresent(String.self, forKey: .eventCurrency),
+            macroStance: try c.decodeIfPresent(MacroStance.self, forKey: .macroStance),
+            transmissionChannel: try c.decodeIfPresent(MacroTransmissionChannel.self, forKey: .transmissionChannel)
+        )
     }
 }
 
 public enum NewsTradeVerdict: String, Codable, Sendable, Equatable, Hashable {
     case actionableSetup = "ACTIONABLE NEWS + MATH SETUP"
+    case technicalOnlySetup = "TECHNICAL SETUP (NEUTRAL NEWS)"
     case waitNoTrade = "WAIT / NO TRADE"
 }
 
@@ -137,8 +167,9 @@ public enum NewsTradeAnalyzer {
         case .low: severity = .low
         }
 
+        let ccy = event.currency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let canonical = event.canonicalIndicator ?? MacroPolarityTable.canonicalIndicator(for: event.name)
-        let higherIsHawkish = canonical.map { MacroPolarityTable.isHigherHawkish(for: $0) } ?? true
+        let channel = MacroPolarityTable.transmissionChannel(for: canonical)
         let surprise = MacroSurpriseEngine.evaluateSurprise(
             event: event,
             nowEpochSeconds: nowEpochSeconds,
@@ -148,7 +179,9 @@ public enum NewsTradeAnalyzer {
         let secondsUntil = event.scheduledEpochSeconds - nowEpochSeconds
         let elapsedSinceRelease = nowEpochSeconds - event.scheduledEpochSeconds
         let whipsawSeconds = Double(max(0, whipsawWindowMinutes) * 60)
-        let isPending = !event.isPublished && secondsUntil > -3_600
+        // Gate post-release pending lock strictly on `event.supportsActualRelease` so Forex Factory
+        // schedule-only events never stay locked pending for 60 minutes after their release time.
+        let isPending = !event.isPublished && (secondsUntil > 0 || (event.supportsActualRelease && secondsUntil > -3_600))
         let isPreReleaseBlackout = event.isExactClock && isPending && secondsUntil > 0 && secondsUntil <= 15 * 60
         let isTimeBasedPostReleaseWhipsaw = event.isExactClock
             && event.importance >= .medium
@@ -167,29 +200,37 @@ public enum NewsTradeAnalyzer {
             switch res.currencyStance {
             case .hawkish:
                 headlineBias = isWhipsaw ? .twoWayWhipsaw : .bullish
-                recap = "\(event.currency) \(event.name) printed hawkish vs forecast (\(formatMacroNumber(event.actual, unit: event.unit)) vs \(formatMacroNumber(event.forecast, unit: event.unit)))."
-                whyBullets.append("A hawkish \(event.currency) surprise lifts \(event.currency) rate expectations and yields.")
-                if event.currency == "USD" {
-                    whyBullets.append("Stronger USD & higher real yields typically pressure Gold (XAU/USD), Nasdaq 100, S&P 500, EUR/USD, GBP/USD, and Bitcoin while lifting USD/JPY.")
+                recap = "\(ccy) \(event.name) printed hawkish vs forecast (\(formatMacroNumber(event.actual, unit: event.unit)) vs \(formatMacroNumber(event.forecast, unit: event.unit)))."
+                whyBullets.append("A hawkish \(ccy) surprise lifts \(ccy) rate expectations and yields.")
+                if ccy == "USD" {
+                    if channel == .realGrowth {
+                        whyBullets.append("Stronger US real growth supports USD & US equities (S&P 500, Nasdaq 100) while lifting real yields against Gold (XAU/USD), EUR/USD, and GBP/USD.")
+                    } else {
+                        whyBullets.append("Hotter inflation / higher real yields typically pressure Gold (XAU/USD), Nasdaq 100, S&P 500, EUR/USD, GBP/USD, and Bitcoin while lifting USD/JPY.")
+                    }
                 } else {
-                    whyBullets.append("Stronger \(event.currency) pushes \(event.currency)-base pairs higher and \(event.currency)-quote pairs lower.")
+                    whyBullets.append("Stronger \(ccy) pushes \(ccy)-base pairs higher and \(ccy)-quote pairs lower.")
                 }
             case .dovish:
                 headlineBias = isWhipsaw ? .twoWayWhipsaw : .bearish
-                recap = "\(event.currency) \(event.name) printed dovish vs forecast (\(formatMacroNumber(event.actual, unit: event.unit)) vs \(formatMacroNumber(event.forecast, unit: event.unit)))."
-                whyBullets.append("A dovish \(event.currency) surprise softens \(event.currency) yield expectations and eases financial conditions.")
-                if event.currency == "USD" {
-                    whyBullets.append("Softer USD & lower yields typically support Gold (XAU/USD), Nasdaq 100, S&P 500, EUR/USD, GBP/USD, and Bitcoin while pressuring USD/JPY.")
+                recap = "\(ccy) \(event.name) printed dovish vs forecast (\(formatMacroNumber(event.actual, unit: event.unit)) vs \(formatMacroNumber(event.forecast, unit: event.unit)))."
+                whyBullets.append("A dovish \(ccy) surprise softens \(ccy) yield expectations and eases financial conditions.")
+                if ccy == "USD" {
+                    if channel == .realGrowth {
+                        whyBullets.append("Weaker US real growth weighs on USD & US equities while supporting Gold (XAU/USD), EUR/USD, and GBP/USD.")
+                    } else {
+                        whyBullets.append("Softer inflation / lower yields typically support Gold (XAU/USD), Nasdaq 100, S&P 500, EUR/USD, GBP/USD, and Bitcoin while pressuring USD/JPY.")
+                    }
                 } else {
-                    whyBullets.append("Softer \(event.currency) weighs on \(event.currency)-base pairs and lifts \(event.currency)-quote pairs.")
+                    whyBullets.append("Softer \(ccy) weighs on \(ccy)-base pairs and lifts \(ccy)-quote pairs.")
                 }
             case .neutral:
                 headlineBias = .neutral
-                recap = "\(event.currency) \(event.name) printed broadly in-line with consensus (\(formatMacroNumber(event.actual, unit: event.unit)) vs \(formatMacroNumber(event.forecast, unit: event.unit)))."
+                recap = "\(ccy) \(event.name) printed broadly in-line with consensus (\(formatMacroNumber(event.actual, unit: event.unit)) vs \(formatMacroNumber(event.forecast, unit: event.unit)))."
                 whyBullets.append("In-line prints rarely sustain one-way institutional repricing; watch for range liquidity sweeps.")
             case .mixedWhipsaw:
                 headlineBias = .twoWayWhipsaw
-                recap = "\(event.currency) \(event.name) delivered mixed macro signals with elevated two-way whipsaw risk."
+                recap = "\(ccy) \(event.name) delivered mixed macro signals with elevated two-way whipsaw risk."
                 whyBullets.append("Conflicting components trigger stop runs on both sides before a clean closed-bar direction emerges.")
             }
             if isWhipsaw {
@@ -200,40 +241,73 @@ public enum NewsTradeAnalyzer {
             let forecastStr = formatMacroNumber(event.forecast, unit: event.unit)
             let prevStr = formatMacroNumber(event.previous, unit: event.unit)
             if isTimeBasedPostReleaseWhipsaw {
-                recap = "\(event.currency) \(event.name) release window is live (Forecast: \(forecastStr), Previous: \(prevStr)). Actual print pending — post-news whipsaw guard active."
+                recap = "\(ccy) \(event.name) release window is live (Forecast: \(forecastStr), Previous: \(prevStr)). Actual print pending — post-news whipsaw guard active."
                 whyBullets.append("Post-release \(whipsawWindowMinutes)m whipsaw guard is active even before actual figures publish — spreads and stop-hunts dominate initial candles.")
+            } else if !isPending && !event.supportsActualRelease {
+                recap = "\(ccy) \(event.name) scheduled time has passed (schedule-only feed does not publish actuals; Forecast: \(forecastStr), Previous: \(prevStr))."
+                whyBullets.append("Schedule-only calendar feeds do not publish actual figures — verify post-release reaction strictly via closed-bar market structure.")
             } else {
-                recap = "Upcoming \(event.currency) \(event.name) (Forecast: \(forecastStr), Previous: \(prevStr)). Actual is unpublished."
+                recap = "Upcoming \(ccy) \(event.name) (Forecast: \(forecastStr), Previous: \(prevStr)). Actual is unpublished."
             }
-            whyBullets.append(
-                higherIsHawkish
-                    ? "An actual print ABOVE forecast is hawkish for \(event.currency) (bearish for risk assets & Gold if USD); BELOW forecast is dovish."
-                    : "An actual print ABOVE forecast is dovish for \(event.currency) (higher joblessness/claims); BELOW forecast is hawkish."
-            )
-            whyBullets.append("Never front-run an unpublished print: wait for the official release and a closed post-news candle.")
+            if let canonical {
+                let higherIsHawkish = MacroPolarityTable.isHigherHawkish(for: canonical)
+                if higherIsHawkish {
+                    if ccy == "USD" && channel == .realGrowth {
+                        whyBullets.append("An actual print ABOVE forecast signals stronger \(ccy) growth (bullish USD & equities, headwind for Gold/EUR/GBP); BELOW forecast is softer.")
+                    } else {
+                        whyBullets.append("An actual print ABOVE forecast is hawkish for \(ccy) (bearish for risk assets & Gold if USD); BELOW forecast is dovish.")
+                    }
+                } else {
+                    whyBullets.append("An actual print ABOVE forecast is dovish for \(ccy) (higher joblessness/claims); BELOW forecast is hawkish.")
+                }
+            } else {
+                whyBullets.append("Unclassified macro event without fixed polarity mapping — verify directional reaction strictly via closed-bar market structure.")
+            }
+            if isPending {
+                whyBullets.append("Never front-run an unpublished print: wait for the official release and a closed post-news candle.")
+            }
         } else {
+            let ttlSeconds = MacroSurpriseEngine.catalystTTLSeconds(for: canonical)
+            let isExpiredTTL = (event.forecast != nil) && (elapsedSinceRelease > ttlSeconds)
             headlineBias = isTimeBasedPostReleaseWhipsaw ? .twoWayWhipsaw : .neutral
-            recap = "\(event.currency) \(event.name) published without a consensus forecast comparison."
+            if isExpiredTTL {
+                let ttlHours = Int((ttlSeconds / 3_600.0).rounded())
+                recap = "\(ccy) \(event.name) catalyst window expired (>\(ttlHours)h since release: \(formatMacroNumber(event.actual, unit: event.unit)) vs \(formatMacroNumber(event.forecast, unit: event.unit)))."
+                whyBullets.append("Initial macro repricing window (>\(ttlHours)h TTL) has elapsed — rely on fresh closed-bar structure.")
+            } else if event.forecast == nil {
+                recap = "\(ccy) \(event.name) published without a consensus forecast comparison."
+                whyBullets.append("Without a consensus benchmark, verify directional reaction strictly via closed-bar market structure.")
+            } else {
+                recap = "\(ccy) \(event.name) published (\(formatMacroNumber(event.actual, unit: event.unit)) vs \(formatMacroNumber(event.forecast, unit: event.unit))) without an active directional catalyst."
+                whyBullets.append("Verify directional reaction strictly via closed-bar market structure.")
+            }
             if isTimeBasedPostReleaseWhipsaw {
                 whyBullets.append("Post-release \(whipsawWindowMinutes)m whipsaw guard is active — spreads and stop-hunts dominate initial candles.")
             }
-            whyBullets.append("Without a consensus benchmark, verify directional reaction strictly via closed-bar market structure.")
         }
 
-        let targetSymbols = impactedSymbols(forCurrency: event.currency)
+        let targetSymbols = impactedSymbols(forCurrency: ccy, channel: channel)
+        if targetSymbols.isEmpty {
+            whyBullets.append("No directly exposed \(ccy) pairs in active default watchlist.")
+        }
         let assetImpacts: [NewsAssetImpactSummary] = targetSymbols.map { symbol in
             let desc = WatchlistDefaults.descriptor(for: symbol)
             let display = desc?.displayName ?? symbol
             let bias: NewsDirectionBias
             let rationale: String
             if let res = surprise, let desc {
-                let dir = MacroPolarityTable.impactDirection(for: desc, currency: event.currency, stance: res.currencyStance)
+                let dir = MacroPolarityTable.impactDirection(
+                    for: desc,
+                    currency: ccy,
+                    stance: res.currencyStance,
+                    channel: channel
+                )
                 if isWhipsaw {
                     bias = .twoWayWhipsaw
                     rationale = "Post-release whipsaw window active; directional lean after settlement is \(dir == .neutral ? "NEUTRAL" : dir.rawValue.uppercased())."
                 } else {
                     bias = biasFrom(direction: dir)
-                    rationale = rationaleForAsset(symbol: symbol, currency: event.currency, stance: res.currencyStance, direction: dir)
+                    rationale = rationaleForAsset(symbol: symbol, currency: ccy, stance: res.currencyStance, direction: dir)
                 }
             } else {
                 bias = (isTimeBasedPostReleaseWhipsaw || (isPending && event.importance == .high)) ? .twoWayWhipsaw : .neutral
@@ -241,7 +315,7 @@ public enum NewsTradeAnalyzer {
                     rationale = "Post-release \(whipsawWindowMinutes)m whipsaw guard active — wait for spreads to normalize and a closed candle."
                 } else {
                     rationale = isPending
-                        ? "Pending \(event.currency) release — directional bias activates once Actual prints vs Forecast."
+                        ? "Pending \(ccy) release — directional bias activates once Actual prints vs Forecast."
                         : "No decisive macro surprise — rely on closed-bar technical structure."
                 }
             }
@@ -266,8 +340,9 @@ public enum NewsTradeAnalyzer {
             assetImpacts: assetImpacts,
             isPreReleasePending: isPending,
             isWhipsawGuardActive: isWhipsaw,
-            eventCurrency: event.currency,
-            macroStance: surprise?.currencyStance
+            eventCurrency: ccy,
+            macroStance: surprise?.currencyStance,
+            transmissionChannel: channel
         )
     }
 
@@ -350,7 +425,8 @@ public enum NewsTradeAnalyzer {
     }
 
     /// Fuses a selected news item's directional bias with live/closed-candle deterministic `SignalEngine.analyze(...)`
-    /// to emit either an Actionable News+Math `TradeSignal` OR an explicit `WAIT / NO TRADE` safety verdict.
+    /// (including optional live crypto `orderFlowSnapshot`) to emit an Actionable News+Math setup,
+    /// Technical-Only setup (when news is neutral), or explicit `WAIT / NO TRADE` safety verdict.
     public static func evaluateTrade(
         summary: NewsMarketSummary,
         asset: AssetDescriptor,
@@ -365,14 +441,20 @@ public enum NewsTradeAnalyzer {
         fearGreed: FearGreedSnapshot? = nil,
         config: EngineConfig = EngineConfig(),
         dataProvider: String,
-        serverNowEpochSeconds: TimeInterval
+        serverNowEpochSeconds: TimeInterval,
+        orderFlowSnapshot: OrderFlowSnapshot? = nil
     ) -> NewsTradeEvaluation {
         let assetImpact = summary.assetImpacts.first { $0.symbol.caseInsensitiveCompare(asset.symbol) == .orderedSame }
         let newsBias: NewsDirectionBias
         if let impact = assetImpact {
             newsBias = impact.direction
         } else if let ccy = summary.eventCurrency, let stance = summary.macroStance {
-            let dir = MacroPolarityTable.impactDirection(for: asset, currency: ccy, stance: stance)
+            let dir = MacroPolarityTable.impactDirection(
+                for: asset,
+                currency: ccy,
+                stance: stance,
+                channel: summary.transmissionChannel ?? .inflationAndRates
+            )
             newsBias = summary.isWhipsawGuardActive ? .twoWayWhipsaw : biasFrom(direction: dir)
         } else {
             newsBias = summary.headlineBias
@@ -391,7 +473,8 @@ public enum NewsTradeAnalyzer {
             fearGreed: fearGreed,
             config: config,
             dataProvider: dataProvider,
-            serverNowEpochSeconds: serverNowEpochSeconds
+            serverNowEpochSeconds: serverNowEpochSeconds,
+            orderFlowSnapshot: orderFlowSnapshot
         )
 
         var notes: [String] = []
@@ -407,21 +490,38 @@ public enum NewsTradeAnalyzer {
             confirmNeeded.append("Crisis volatility regime active (risk_state=reduce) — stand aside until ATR normalizes.")
         }
 
-        guard let signal = analysis.signal else {
-            let reason = analysis.hygieneReport.rejectionReason?.rawValue ?? "insufficient closed candles"
-            confirmNeeded.append("Wait for clean closed-candle feed (\(reason)).")
-            return NewsTradeEvaluation(
-                symbol: asset.symbol,
-                newsBias: newsBias,
-                verdict: .waitNoTrade,
-                signal: nil,
-                headlineSummary: "Unable to build a closed-bar setup on \(asset.symbol) (\(reason)).",
-                alignmentNotes: notes,
-                requiredConfirmations: confirmNeeded
-            )
+        guard let rawSignal = analysis.signal else {
+            if !analysis.hygieneReport.isUsable {
+                let reason = analysis.hygieneReport.rejectionReason?.rawValue ?? "insufficient closed candles"
+                confirmNeeded.append("Wait for clean closed-candle feed (\(reason)).")
+                return NewsTradeEvaluation(
+                    symbol: asset.symbol,
+                    newsBias: newsBias,
+                    verdict: .waitNoTrade,
+                    signal: nil,
+                    headlineSummary: "Unable to build a closed-bar setup on \(asset.symbol) (\(reason)).",
+                    alignmentNotes: notes,
+                    requiredConfirmations: deduplicatePreservingOrder(confirmNeeded)
+                )
+            } else {
+                let reason = "Score below 50% minimum setup floor"
+                notes.append("Closed-candle feed passed hygiene checks, but technical alignment scored below the 50% minimum setup floor.")
+                confirmNeeded.append("Wait for stronger multi-pillar closed-bar confluence (>= 50% floor) before acting.")
+                return NewsTradeEvaluation(
+                    symbol: asset.symbol,
+                    newsBias: newsBias,
+                    verdict: .waitNoTrade,
+                    signal: nil,
+                    headlineSummary: "WAIT / NO TRADE on \(asset.symbol): Closed candles are clean, but alignment did not clear the 50% setup floor (\(reason)).",
+                    alignmentNotes: notes,
+                    requiredConfirmations: deduplicatePreservingOrder(confirmNeeded)
+                )
+            }
         }
 
-        notes.append("Technical engine direction: \(signal.direction.rawValue.uppercased()) (\(Int(signal.confidencePercent.rounded()))% · \(signal.alignedStrategies.count) aligned).")
+        let signal = rawSignal.withOrigin(.news)
+
+        notes.append("Technical engine direction: \(signal.direction.rawValue.uppercased()) (Score \(Int(signal.confidencePercent.rounded()))/100 · \(signal.alignedStrategies.count) aligned).")
         if let lv = signal.levels {
             notes.append("Calculated R:R 1:\(String(format: "%.2f", lv.riskRewardRatio)) with \(String(format: "%.2f", lv.riskPercent))% stop distance.")
         }
@@ -437,28 +537,37 @@ public enum NewsTradeAnalyzer {
             confirmNeeded.append("Wait for a closed-bar \(newsDir == .long ? "Bullish" : "Bearish") MSS/BOS or Liquidity Sweep aligning chart structure with the news catalyst.")
         } else if newsDir != .neutral && newsDir == signal.direction {
             notes.append("Alignment confirmed: Both news catalyst (\(newsBias.rawValue)) and chart math agree \(signal.direction.rawValue.uppercased()).")
+        } else if newsDir == .neutral {
+            notes.append("News catalyst is neutral — evaluation relies strictly on closed-bar technical confluence.")
         }
 
         if !signal.rejectionReasons.isEmpty {
             confirmNeeded.append(contentsOf: signal.rejectionReasons)
         }
 
-        let isActionable = (signal.category == .strongSignal)
+        let passesTechnicalAndRiskGates = (signal.category == .strongSignal)
             && !summary.isPreReleasePending
             && !summary.isWhipsawGuardActive
             && !newsOpposesMath
             && !signal.isMarketClosedSnapshot
             && analysis.regimeAssessment.regime != .crisis
 
-        let verdict: NewsTradeVerdict = isActionable ? .actionableSetup : .waitNoTrade
+        let verdict: NewsTradeVerdict
         let headlineSummary: String
-        if isActionable {
-            headlineSummary = "\(asset.symbol) \(signal.direction.rawValue.uppercased()) passes full News + Math confluence (\(Int(signal.confidencePercent.rounded()))% · \(signal.strengthBreakdown?.strengthLabel ?? signal.tier.displayName))."
+        if passesTechnicalAndRiskGates && newsDir != .neutral && newsDir == signal.direction {
+            verdict = .actionableSetup
+            headlineSummary = "\(asset.symbol) \(signal.direction.rawValue.uppercased()) passes full News + Math confluence (Score \(Int(signal.confidencePercent.rounded()))/100 · \(signal.strengthBreakdown?.strengthLabel ?? signal.tier.displayName))."
+        } else if passesTechnicalAndRiskGates && newsDir == .neutral {
+            verdict = .technicalOnlySetup
+            headlineSummary = "\(asset.symbol) \(signal.direction.rawValue.uppercased()) passes closed-bar technical gates (Score \(Int(signal.confidencePercent.rounded()))/100), with neutral news catalyst (technical-only setup)."
         } else if newsOpposesMath {
+            verdict = .waitNoTrade
             headlineSummary = "WAIT / NO TRADE on \(asset.symbol): News leans \(newsBias.rawValue) but closed-bar math opposes (\(signal.direction.rawValue.uppercased()))."
         } else if summary.isPreReleasePending {
+            verdict = .waitNoTrade
             headlineSummary = "WAIT / NO TRADE on \(asset.symbol): Catalyst is not yet published."
         } else {
+            verdict = .waitNoTrade
             headlineSummary = "WAIT / NO TRADE on \(asset.symbol): Closed-bar technical & risk gates are not yet fully confirmed."
         }
 
@@ -469,20 +578,28 @@ public enum NewsTradeAnalyzer {
             signal: signal,
             headlineSummary: headlineSummary,
             alignmentNotes: notes,
-            requiredConfirmations: Array(NSOrderedSet(array: confirmNeeded)).compactMap { $0 as? String }
+            requiredConfirmations: deduplicatePreservingOrder(confirmNeeded)
         )
     }
 
     // MARK: - Private Helpers
 
-    private static func impactedSymbols(forCurrency currency: String) -> [String] {
-        let derived = MacroPolarityTable.directionalImpacts(currency: currency, stance: .hawkish)
+    private static func impactedSymbols(
+        forCurrency currency: String,
+        channel: MacroTransmissionChannel = .inflationAndRates
+    ) -> [String] {
+        let ccy = currency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let derived = MacroPolarityTable.directionalImpacts(currency: ccy, stance: .hawkish, channel: channel)
             .map(\.assetLabel)
             .filter { WatchlistDefaults.descriptor(for: $0) != nil }
         if !derived.isEmpty {
             return derived
         }
-        return ["XAU/USD", "EUR/USD", "US500", "BTC/USDT"]
+        // Fallback to any WatchlistDefaults asset explicitly exposed to `ccy` (returns [] for non-watchlist currencies
+        // instead of fabricating 4 unrelated USD/EUR impacts).
+        return WatchlistDefaults.assets
+            .filter { $0.exposedMacroCurrencies.contains(ccy) }
+            .map(\.symbol)
     }
 
     private static func biasFrom(direction: TradeDirection) -> NewsDirectionBias {
@@ -512,38 +629,33 @@ public enum NewsTradeAnalyzer {
         asset: AssetDescriptor,
         baseBias: NewsDirectionBias
     ) -> NewsDirectionBias {
-        let norm = HeadlineSentimentClassifier.normalizedTokenString("\(newsItem.title) \(newsItem.summary ?? "")")
-        let isHawkish = norm.contains(" rate hike ") || norm.contains(" rate hikes ") || norm.contains(" hawkish ") || norm.contains(" hotter inflation ") || norm.contains(" cpi surges ")
-        let isDovish = norm.contains(" rate cut ") || norm.contains(" rate cuts ") || norm.contains(" dovish ") || norm.contains(" cooler inflation ") || norm.contains(" cpi cools ")
-        guard isHawkish != isDovish else { return baseBias }
-        let stance: MacroStance = isHawkish ? .hawkish : .dovish
-        let cbCurrency: String?
-        if norm.contains(" boj ") || norm.contains(" bank of japan ") {
-            cbCurrency = "JPY"
-        } else if norm.contains(" ecb ") || norm.contains(" lagarde ") {
-            cbCurrency = "EUR"
-        } else if norm.contains(" boe ") || norm.contains(" bank of england ") {
-            cbCurrency = "GBP"
-        } else if norm.contains(" fed ") || norm.contains(" fomc ") || norm.contains(" powell ") || norm.contains(" federal reserve ") {
-            cbCurrency = "USD"
-        } else if norm.contains(" yen ") {
-            cbCurrency = "JPY"
-        } else if norm.contains(" eurozone ") || norm.contains(" euro ") {
-            cbCurrency = "EUR"
-        } else if norm.contains(" sterling ") || norm.contains(" pound ") {
-            cbCurrency = "GBP"
-        } else if norm.contains(" usd ") || norm.contains(" dollar ") || norm.contains(" us ") {
-            cbCurrency = "USD"
-        } else {
-            cbCurrency = nil
+        // Preserve `.twoWayWhipsaw` when the headline carries conflicting/volatile-neutral polarity.
+        if baseBias == .twoWayWhipsaw && abs(newsItem.polarityScore) < 0.8 {
+            return .twoWayWhipsaw
         }
-        if let ccy = cbCurrency {
-            let dir = MacroPolarityTable.impactDirection(for: asset, currency: ccy, stance: stance)
-            if dir != .neutral {
-                return biasFrom(direction: dir)
+        let effectivePolarity = HeadlineSentimentClassifier.currencyAwarePolarity(for: newsItem, asset: asset)
+        if effectivePolarity >= 0.8 {
+            return .bullish
+        }
+        if effectivePolarity <= -0.8 {
+            return .bearish
+        }
+        if baseBias == .twoWayWhipsaw {
+            return .twoWayWhipsaw
+        }
+        return .neutral
+    }
+
+    private static func deduplicatePreservingOrder(_ items: [String]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        out.reserveCapacity(items.count)
+        for item in items where !item.isEmpty {
+            if seen.insert(item).inserted {
+                out.append(item)
             }
         }
-        return baseBias
+        return out
     }
 
     private static func formatMacroNumber(_ value: Double?, unit: String?) -> String {

@@ -184,7 +184,7 @@ final class ForensicAuditRegressionTests: XCTestCase {
             volume: .nan,
             isClosed: true
         )
-        let goodBar = Candle(
+        let orphanGoodBar = Candle(
             openTimeEpochSeconds: aligned + 900,
             closeTimeEpochSeconds: aligned + 1_800,
             open: 100,
@@ -194,13 +194,37 @@ final class ForensicAuditRegressionTests: XCTestCase {
             volume: 250,
             isClosed: true
         )
+        // Complete valid 2nd 30m bucket (:30..:00) with finite positive volumes sums cleanly to 400
+        let completeBar1 = Candle(
+            openTimeEpochSeconds: aligned + 1_800,
+            closeTimeEpochSeconds: aligned + 2_700,
+            open: 101,
+            high: 103,
+            low: 100,
+            close: 102,
+            volume: 250,
+            isClosed: true
+        )
+        let completeBar2 = Candle(
+            openTimeEpochSeconds: aligned + 2_700,
+            closeTimeEpochSeconds: aligned + 3_600,
+            open: 102,
+            high: 104,
+            low: 101,
+            close: 103,
+            volume: 150,
+            isClosed: true
+        )
+        // Incomplete bucket (after badBar is filtered out) MUST be dropped; complete 2-bar bucket emits cleanly.
         let resampled = CandleHygieneEngine.resample15MTo30M(
-            m15Candles: [badBar, goodBar],
+            m15Candles: [badBar, orphanGoodBar, completeBar1, completeBar2],
             serverNowEpochSeconds: aligned + 3_600
         )
         XCTAssertEqual(resampled.count, 1)
-        XCTAssertEqual(resampled[0].low, 99)
-        XCTAssertEqual(resampled[0].volume, 250)
+        XCTAssertEqual(resampled[0].openTimeEpochSeconds, aligned + 1_800)
+        XCTAssertEqual(resampled[0].low, 100)
+        XCTAssertEqual(resampled[0].high, 104)
+        XCTAssertEqual(resampled[0].volume, 400)
     }
 
     func testA1_11_EngineConfigDecodesMissingFieldsAndUnknownStrategyIDs() throws {

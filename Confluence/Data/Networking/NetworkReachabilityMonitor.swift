@@ -30,20 +30,49 @@ public final class NetworkReachabilityMonitor: Sendable {
         stateLock.withLock { $0 ?? true }
     }
 
-    /// True for transport-level offline / connection-lost URL errors (`-1009`, `-1005`).
+    /// True for transport-level offline / connection-lost errors (`-1009`, `-1005`, `-1020`),
+    /// detected strictly via structured `URLError` / `NSURLErrorDomain` / `NetworkAdapterError` metadata
+    /// so non-English iOS locales behave identically to English.
     public static func isOfflineError(_ error: Error) -> Bool {
+        isOfflineError(error, depth: 0)
+    }
+
+    private static func isOfflineError(_ error: Error, depth: Int) -> Bool {
+        guard depth <= 4 else { return false }
         if let urlErr = error as? URLError {
-            return urlErr.code == .notConnectedToInternet || urlErr.code == .networkConnectionLost
+            return isOfflineURLErrorCode(urlErr.code.rawValue)
+        }
+        if let netErr = error as? NetworkAdapterError {
+            switch netErr {
+            case .transportOffline:
+                return true
+            case .allProvidersFailed(let reasons, let isOffline):
+                if isOffline { return true }
+                // Structured ASCII URLError code fallback (locale-independent; never matches localized prose).
+                return !reasons.isEmpty && reasons.allSatisfy(hasStructuredOfflineCode)
+            default:
+                return false
+            }
         }
         let nsErr = error as NSError
         if nsErr.domain == NSURLErrorDomain {
-            return nsErr.code == NSURLErrorNotConnectedToInternet || nsErr.code == NSURLErrorNetworkConnectionLost
+            return isOfflineURLErrorCode(nsErr.code)
         }
-        if case NetworkAdapterError.allProvidersFailed(let reasons) = error {
-            return !reasons.isEmpty && reasons.allSatisfy {
-                $0.contains("offline") || $0.contains("not connected") || $0.contains("-1009") || $0.contains("-1005")
-            }
+        if let underlying = nsErr.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isOfflineError(underlying, depth: depth + 1)
         }
         return false
+    }
+
+    private static func isOfflineURLErrorCode(_ code: Int) -> Bool {
+        code == NSURLErrorNotConnectedToInternet
+            || code == NSURLErrorNetworkConnectionLost
+            || code == NSURLErrorDataNotAllowed
+    }
+
+    private static func hasStructuredOfflineCode(_ reason: String) -> Bool {
+        reason.contains("URLError(\(NSURLErrorNotConnectedToInternet))")
+            || reason.contains("URLError(\(NSURLErrorNetworkConnectionLost))")
+            || reason.contains("URLError(\(NSURLErrorDataNotAllowed))")
     }
 }

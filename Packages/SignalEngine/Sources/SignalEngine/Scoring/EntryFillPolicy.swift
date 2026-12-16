@@ -248,7 +248,9 @@ public enum EntryFillPolicy: Sendable {
         return hasDistinctTP2 ? (0.50 * leg1) : leg1
     }
 
-    /// Live blended R while tracking TP2 after TP1 is locked: `0.50 * leg1NetR + 0.50 * runnerLiveR`.
+    /// Live blended R while tracking TP2 after TP1 is locked: `0.50 * leg1NetR + 0.50 * leg2LiveNetR`
+    /// (deducts `0.50 * costR` leg-2 exit friction so live tracking R aligns monotonically with
+    /// `finalizedTP1NetR` at breakeven and `finalizedTP2NetR` at TP2).
     public static func blendedTrackingTP2LiveR(
         tp1: Double,
         markPrice: Double,
@@ -266,14 +268,15 @@ public enum EntryFillPolicy: Sendable {
             direction: direction,
             roundTripCostBps: roundTripCostBps
         )
-        let runnerLive = grossR(
-            markPrice: markPrice,
+        let leg2Live = legNetR(
+            targetPrice: markPrice,
             fillAnchor: fillAnchor,
             entryPrice: entryPrice,
             stopLoss: stopLoss,
-            direction: direction
+            direction: direction,
+            roundTripCostBps: roundTripCostBps
         )
-        let blended = 0.50 * leg1 + 0.50 * runnerLive
+        let blended = 0.50 * leg1 + 0.50 * leg2Live
         return blended.isFinite ? blended : 0.0
     }
 

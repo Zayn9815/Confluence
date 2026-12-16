@@ -146,7 +146,12 @@ public enum PsychologyReportBuilder {
         if let macro = macroImpulse {
             let macroPro: TradeDirection
             if let asset {
-                macroPro = MacroPolarityTable.impactDirection(for: asset, currency: macro.currency, stance: macro.netStance)
+                macroPro = MacroPolarityTable.impactDirection(
+                    for: asset,
+                    currency: macro.currency,
+                    stance: macro.netStance,
+                    channel: macro.dominantChannel
+                )
             } else {
                 macroPro = macro.impacts.first?.direction ?? .neutral
             }
@@ -206,8 +211,12 @@ public enum PsychologyReportBuilder {
             macroAligns = nil
         }
 
+        let narrativeTrap: BehavioralTrap? = (category == .strongSignal && signalDirection != .neutral)
+            ? actionableTraps.last(where: { $0.direction.institutionalDirection == signalDirection })
+            : latestTrap
+
         var proDir: TradeDirection = .neutral
-        if let trap = latestTrap {
+        if let trap = narrativeTrap {
             proDir = trap.direction.institutionalDirection
         } else if let of = activeOrderFlow, of.absorptionState.isDetected {
             proDir = of.absorptionState == .bullishAbsorption ? .long : .short
@@ -222,7 +231,7 @@ public enum PsychologyReportBuilder {
         }
 
         var retailDir: TradeDirection = .neutral
-        if let trap = latestTrap {
+        if let trap = narrativeTrap {
             retailDir = trap.direction.trappedRetailDirection
         } else if let pos = positioning, pos.retailCrowdDirection != .neutral {
             retailDir = pos.retailCrowdDirection
@@ -250,8 +259,8 @@ public enum PsychologyReportBuilder {
                 whatHappened = "\(trap.direction.rawValue) [\(trap.state.rawValue.uppercased())]: \(trap.detail)"
                 switch trap.triggerKind {
                 case .oslerRoundNumberSweep, .liquiditySwingSweep:
-                    beginnerPsych = "Retail stop orders clustered at \(formatPrice(trap.level)) were triggered on the pierce (\(String(format: "%.2f", trap.pierceATRMultiple))x ATR), while breakout chasers entered \(trap.direction.trappedRetailDirection.rawValue.uppercased()) right into institutional supply/demand."
-                    proPsych = "Smart money absorbed the clustered stop liquidity beyond \(formatPrice(trap.level)) and closed back inside range, leaning \(trap.direction.institutionalDirection.rawValue.uppercased()) while underwater breakout traders create a disposition breakeven wall."
+                    beginnerPsych = "Retail stop orders clustered at \(formatPrice(trap.level, asset: asset)) were triggered on the pierce (\(String(format: "%.2f", trap.pierceATRMultiple))x ATR), while breakout chasers entered \(trap.direction.trappedRetailDirection.rawValue.uppercased()) right into institutional supply/demand."
+                    proPsych = "Smart money absorbed the clustered stop liquidity beyond \(formatPrice(trap.level, asset: asset)) and closed back inside range, leaning \(trap.direction.institutionalDirection.rawValue.uppercased()) while underwater breakout traders create a disposition breakeven wall."
                 case .attentionFOMOSpike:
                     let volNote = rvol.map { String(format: "%.1fx RVOL", $0) } ?? "parabolic range expansion"
                     beginnerPsych = "Attention-driven retail FOMO (\(volNote)) chased extended price far from EMA-20 equilibrium, entering late into exhaustion."
@@ -268,10 +277,10 @@ public enum PsychologyReportBuilder {
 
         case .strongSignal:
             var facts: [String] = []
-            if let brk = ict.structureBreaks.last {
-                facts.append("\(brk.kind.rawValue) \(brk.direction.rawValue.uppercased()) at \(formatPrice(brk.brokenLevel))")
+            if let brk = ict.structureBreaks.last(where: { signalDirection == .neutral || $0.direction == signalDirection }) {
+                facts.append("\(brk.kind.rawValue) \(brk.direction.rawValue.uppercased()) at \(formatPrice(brk.brokenLevel, asset: asset))")
             }
-            if let trap = latestTrap, trap.direction.institutionalDirection == signalDirection {
+            if let trap = actionableTraps.last(where: { $0.direction.institutionalDirection == signalDirection }) {
                 facts.append("\(trap.direction.rawValue) (\(trap.triggerKind.rawValue))")
             }
             if let of = activeOrderFlow {
@@ -372,8 +381,10 @@ public enum PsychologyReportBuilder {
     ) -> TraderPsychologyCoachReport {
         var insights: [TraderPsychologyInsight] = []
 
-        // 1. Filter-Hopping Detection (chronological resolved records)
+        // 1. Filter-Hopping Detection (strictly verified, closed-bar, non-quarantined strongSignals only)
         struct ChronologicalTrade {
+            let symbol: String
+            let timeframe: Timeframe?
             let timestamp: TimeInterval
             let profileKey: String
             let isLoss: Bool
@@ -384,13 +395,18 @@ public enum PsychologyReportBuilder {
 
         var timeline: [ChronologicalTrade] = []
         var seenTradeKeys: Set<String> = []
-        for rec in outcomes where rec.isResolved {
+        for rec in outcomes where rec.isResolved
+            && !rec.effectiveIsLegacyImmediateFill
+            && rec.category == .strongSignal
+            && (marketClass == nil || rec.marketClass == marketClass) {
             seenTradeKeys.insert(rec.signalId)
             if let tf = rec.timeframe, let barClose = rec.entryBarCloseEpochSeconds {
                 let barOpen = Int((barClose - tf.seconds).rounded())
                 seenTradeKeys.insert("\(rec.symbol)|\(tf.rawValue)|\(barOpen)")
             }
             timeline.append(ChronologicalTrade(
+                symbol: rec.symbol,
+                timeframe: rec.timeframe,
                 timestamp: rec.resolvedAtEpochSeconds ?? rec.entryBarCloseEpochSeconds ?? 0,
                 profileKey: ActiveStrategyProfile.normalizedKey(rec.activeStrategyProfileKey),
                 isLoss: rec.status == .hitSL,
@@ -399,12 +415,18 @@ public enum PsychologyReportBuilder {
                 rMultiple: rec.rMultiple
             ))
         }
-        for entry in journalEntries where entry.status.isCountedWin || entry.status.isCountedLoss {
+        for entry in journalEntries where (entry.status.isCountedWin || entry.status.isCountedLoss)
+            && entry.section == .strongSignals
+            && !entry.isLookaheadQuarantined
+            && !entry.isLiveTickDrivenResolution
+            && (marketClass == nil || entry.assetClass == marketClass) {
             let barKey = "\(entry.symbol)|\(entry.timeframe.rawValue)|\(Int(entry.signalBarTimestamp.rounded()))"
             guard !seenTradeKeys.contains(entry.id), !seenTradeKeys.contains(barKey) else { continue }
             seenTradeKeys.insert(entry.id)
             seenTradeKeys.insert(barKey)
             timeline.append(ChronologicalTrade(
+                symbol: entry.symbol,
+                timeframe: entry.timeframe,
                 timestamp: entry.closedAt ?? entry.tp1HitAt ?? entry.createdAt,
                 profileKey: entry.effectiveStrategyProfileKey,
                 isLoss: entry.status.isCountedLoss,
@@ -477,15 +499,23 @@ public enum PsychologyReportBuilder {
             ))
         }
 
-        // 3. Timeframe-Aware Cadence Check (tuned for 15m / 30m / 1H / 4H / 1D)
+        // 3. Timeframe-Aware Per-Symbol Cadence Check (tuned for 15m / 30m / 1H / 4H / 1D — never pools all 14 symbols together)
         let cadenceLimit = healthyDailyCadenceLimit(for: entryTimeframe)
-        if let latestTs = timeline.last?.timestamp, latestTs > 0 {
-            let recent24hCount = timeline.filter { latestTs - $0.timestamp <= 86_400 }.count
-            if recent24hCount > cadenceLimit {
+        let tfTimeline = timeline.filter { $0.timeframe == nil || $0.timeframe == entryTimeframe }
+        if let latestTs = tfTimeline.last?.timestamp, latestTs > 0 {
+            let recent24h = tfTimeline.filter { latestTs - $0.timestamp <= 86_400 }
+            var countsBySymbol: [String: Int] = [:]
+            for item in recent24h {
+                countsBySymbol[item.symbol, default: 0] += 1
+            }
+            if let peak = countsBySymbol.max(by: { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value < rhs.value }
+                return lhs.key > rhs.key
+            }), peak.value > cadenceLimit {
                 insights.append(TraderPsychologyInsight(
                     id: "cadence_overtrading",
                     title: "Elevated \(entryTimeframe.displayLabel) Setup Cadence",
-                    detail: "\(recent24hCount) resolved setups in 24h exceeds the typical \(entryTimeframe.displayLabel) cadence ceiling (\(cadenceLimit)/day). Prioritize A+ killzone alignment over volume.",
+                    detail: "\(peak.value) resolved \(peak.key) setups in 24h exceeds the typical \(entryTimeframe.displayLabel) per-symbol cadence ceiling (\(cadenceLimit)/day). Prioritize A+ killzone alignment over volume.",
                     severity: .caution
                 ))
             }
@@ -545,7 +575,11 @@ public enum PsychologyReportBuilder {
         )
     }
 
-    private static func formatPrice(_ value: Double) -> String {
-        ChartPricePrecision.resolve(symbol: "", referencePrice: value).format(value)
+    private static func formatPrice(_ value: Double, asset: AssetDescriptor?) -> String {
+        ChartPricePrecision.resolve(
+            symbol: asset?.symbol ?? "",
+            marketClass: asset?.marketClass,
+            referencePrice: value
+        ).format(value)
     }
 }
