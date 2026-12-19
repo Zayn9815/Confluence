@@ -495,18 +495,18 @@ public enum CausalICTDetector {
         let freshStructureBreak: StructureBreak?
         if let recentBreak = structureBreaks.last, lastIdx - recentBreak.breakBarIndex <= 6 {
             freshStructureBreak = recentBreak
-            let id = recentBreak.kind == .mss ? "ict_mss" : "ict_bos"
-            if enabled.contains(recentBreak.kind == .mss ? .ictMss : .ictBos) {
+            let sid: StrategyID = (recentBreak.kind == .mss) ? .ictMss : .ictBos
+            if enabled.contains(sid) {
                 let age = max(0, lastIdx - recentBreak.breakBarIndex)
                 let strength = min(1.0, max(0.55, 1.0 - Double(age) * 0.075))
                 contributions.append(
                     StrategyContribution(
-                        id: id,
+                        id: sid.rawValue,
                         name: "ICT \(recentBreak.kind.rawValue)",
                         group: .ictSmc,
                         direction: recentBreak.direction,
-                        weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: recentBreak.kind == .mss ? .ictMss : .ictBos),
-                        historicalWinRate: 0.58,
+                        weight: ConfluenceScorer.resolvedWeight(for: sid, reliabilityWeights: weights),
+                        historicalWinRate: ConfluenceScorer.defaultHistoricalWinRate(for: sid),
                         detail: "\(recentBreak.kind.rawValue) \(recentBreak.direction.rawValue.uppercased()) closed past swing level \(priceFmt.format(recentBreak.brokenLevel)).",
                         strength: strength
                     )
@@ -520,18 +520,18 @@ public enum CausalICTDetector {
         let freshSweep: LiquiditySweep?
         if let recentSweep = sweeps.last, lastIdx - recentSweep.sweepBarIndex <= 3 {
             freshSweep = recentSweep
-            let id = "ict_liquidity_sweep"
-            if enabled.contains(.ictLiquiditySweep) {
+            let sid: StrategyID = .ictLiquiditySweep
+            if enabled.contains(sid) {
                 let pierceATR = recentSweep.pierceDepth / max(causalATR, 1e-12)
                 let strength = min(1.0, max(0.55, 0.55 + min(1.0, pierceATR / 0.75) * 0.45))
                 contributions.append(
                     StrategyContribution(
-                        id: id,
+                        id: sid.rawValue,
                         name: "Liquidity Sweep",
                         group: .ictSmc,
                         direction: recentSweep.reversalDirection,
-                        weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .ictLiquiditySweep),
-                        historicalWinRate: 0.61,
+                        weight: ConfluenceScorer.resolvedWeight(for: sid, reliabilityWeights: weights),
+                        historicalWinRate: ConfluenceScorer.defaultHistoricalWinRate(for: sid),
                         detail: "Swept liquidity at \(priceFmt.format(recentSweep.sweptLevel)) and reclaimed inside range.",
                         strength: strength
                     )
@@ -572,19 +572,19 @@ public enum CausalICTDetector {
                 return nil
             }
 
-            let id = "ict_fvg"
+            let sid: StrategyID = .ictFvg
             for dir in [TradeDirection.long, TradeDirection.short] {
                 if let hit = findActiveFVG(direction: dir) {
                     let distRatio = hit.distance / max(freshDistanceCap, 1e-12)
                     let strength = min(1.0, max(0.5, 1.0 - distRatio * 0.5))
                     contributions.append(
                         StrategyContribution(
-                            id: id,
+                            id: sid.rawValue,
                             name: hit.fvg.direction == .long ? "Bullish FVG" : "Bearish FVG",
                             group: .ictSmc,
                             direction: hit.fvg.direction,
-                            weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .ictFvg),
-                            historicalWinRate: 0.57,
+                            weight: ConfluenceScorer.resolvedWeight(for: sid, reliabilityWeights: weights),
+                            historicalWinRate: ConfluenceScorer.defaultHistoricalWinRate(for: sid),
                             detail: "Active \(hit.fvg.direction.rawValue) Fair Value Gap [\(priceFmt.format(hit.fvg.bottom)) - \(priceFmt.format(hit.fvg.top))].",
                             strength: strength
                         )
@@ -623,19 +623,19 @@ public enum CausalICTDetector {
                 return nil
             }
 
-            let id = "ict_order_block"
+            let sid: StrategyID = .ictOrderBlock
             for dir in [TradeDirection.long, TradeDirection.short] {
                 if let hit = findActiveOB(direction: dir) {
                     let distRatio = hit.distance / max(freshDistanceCap, 1e-12)
                     let strength = min(1.0, max(0.5, 1.0 - distRatio * 0.5))
                     contributions.append(
                         StrategyContribution(
-                            id: id,
+                            id: sid.rawValue,
                             name: hit.ob.direction == .long ? "Bullish Order Block" : "Bearish Order Block",
                             group: .ictSmc,
                             direction: hit.ob.direction,
-                            weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .ictOrderBlock),
-                            historicalWinRate: 0.59,
+                            weight: ConfluenceScorer.resolvedWeight(for: sid, reliabilityWeights: weights),
+                            historicalWinRate: ConfluenceScorer.defaultHistoricalWinRate(for: sid),
                             detail: "Institutional \(hit.ob.direction.rawValue) OB [\(priceFmt.format(hit.ob.bottom)) - \(priceFmt.format(hit.ob.top))].",
                             strength: strength
                         )
@@ -653,15 +653,15 @@ public enum CausalICTDetector {
             if zone == .discount {
                 let opposesFreshBreak = (freshStructureBreak?.direction == .short) && (freshSweep?.reversalDirection != .long)
                 if !opposesFreshBreak && enabled.contains(.ictDiscountEq) {
-                    let id = "ict_discount_eq"
+                    let sid: StrategyID = .ictDiscountEq
                     contributions.append(
                         StrategyContribution(
-                            id: id,
+                            id: sid.rawValue,
                             name: "Discount (<50% EQ)",
                             group: .ictSmc,
                             direction: .long,
-                            weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .ictDiscountEq),
-                            historicalWinRate: 0.55,
+                            weight: ConfluenceScorer.resolvedWeight(for: sid, reliabilityWeights: weights),
+                            historicalWinRate: ConfluenceScorer.defaultHistoricalWinRate(for: sid),
                             detail: "Price trading in discount below 50% equilibrium (\(priceFmt.format(eq))).",
                             strength: eqStrength
                         )
@@ -670,15 +670,15 @@ public enum CausalICTDetector {
             } else if zone == .premium {
                 let opposesFreshBreak = (freshStructureBreak?.direction == .long) && (freshSweep?.reversalDirection != .short)
                 if !opposesFreshBreak && enabled.contains(.ictPremiumEq) {
-                    let id = "ict_premium_eq"
+                    let sid: StrategyID = .ictPremiumEq
                     contributions.append(
                         StrategyContribution(
-                            id: id,
+                            id: sid.rawValue,
                             name: "Premium (>50% EQ)",
                             group: .ictSmc,
                             direction: .short,
-                            weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .ictPremiumEq),
-                            historicalWinRate: 0.55,
+                            weight: ConfluenceScorer.resolvedWeight(for: sid, reliabilityWeights: weights),
+                            historicalWinRate: ConfluenceScorer.defaultHistoricalWinRate(for: sid),
                             detail: "Price trading in premium above 50% equilibrium (\(priceFmt.format(eq))).",
                             strength: eqStrength
                         )

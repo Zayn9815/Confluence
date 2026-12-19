@@ -554,7 +554,8 @@ public final class AppSettingsStore {
             reward2Percent: lv.reward2Percent,
             riskRewardRatio: lv.riskRewardRatio,
             tp2RiskRewardRatio: lv.tp2RiskRewardRatio,
-            isTP2Enabled: lv.isTP2Enabled
+            isTP2Enabled: lv.isTP2Enabled,
+            netRiskRewardRatio: lv.netRiskRewardRatio
         )
     }
 

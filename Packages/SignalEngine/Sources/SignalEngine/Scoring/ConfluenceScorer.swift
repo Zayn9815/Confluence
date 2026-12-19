@@ -116,6 +116,53 @@ public enum ConfluenceScorer {
         }
     }
 
+    /// Strategies that can co-fire from a single large breakout/expansion candle across
+    /// Structure/ICT, Price Action, and Momentum without genuine cross-domain confirmation.
+    public static let singleBarImpulseStrategies: Set<StrategyID> = [
+        .ictBos,
+        .ictFvg,
+        .candleDisplacement,
+        .momentumRvol,
+        .momentumAtrSqueeze
+    ]
+
+    /// Empirical Bayes reliability multiplier clamped strictly to `[0.80, 1.25]` and centered at `1.0`.
+    /// Missing, non-finite, or non-positive entries safely default to `1.0`.
+    public static func reliabilityMultiplier(
+        for strategyID: StrategyID,
+        reliabilityWeights: [String: Double]
+    ) -> Double {
+        guard let raw = reliabilityWeights[strategyID.rawValue],
+              raw.isFinite,
+              raw > 0
+        else { return 1.0 }
+        return min(1.25, max(0.80, raw))
+    }
+
+    /// Resolves effective module weight multiplicatively (`defaultBaseWeight * reliabilityMultiplier`),
+    /// preventing Empirical Bayes `[0.80, 1.25]` multipliers from overwriting structural base weights.
+    public static func resolvedWeight(
+        for strategyID: StrategyID,
+        reliabilityWeights: [String: Double]
+    ) -> Double {
+        defaultBaseWeight(for: strategyID) * reliabilityMultiplier(for: strategyID, reliabilityWeights: reliabilityWeights)
+    }
+
+    /// Clean consistent deterministic baseline win-rate prior across strategy modules
+    /// (replaces scattered hardcoded literals while structural differentiation lives in `defaultBaseWeight`).
+    public static func defaultHistoricalWinRate(for strategyID: StrategyID) -> Double {
+        switch strategyID {
+        case .ictBos, .ictMss, .ictOrderBlock, .ictFvg, .ictLiquiditySweep, .ictPremiumEq, .ictDiscountEq,
+             .trapOslerRoundNumber, .trapLiquiditySwingSweep, .trapNewsWhipsaw, .trapAttentionFomo,
+             .candleBullishEngulfing, .candleBearishEngulfing, .candleHammerPinbar, .candleShootingStar,
+             .candleDisplacement, .candleInsideBreakout,
+             .momentumEmaPullback, .momentumRsiDivergence, .momentumAtrSqueeze, .momentumRvol,
+             .positioningOkx, .positioningCot,
+             .macroSurpriseCatalyst:
+            return 0.56
+        }
+    }
+
     /// Computes 100% dynamically re-normalized module weights (`effectiveWeight[i] = baseWeight[i] / sum(activeBaseWeights)`).
     /// - Active modules' `effectiveWeight` values sum strictly to `1.0` (zero dead weight from disabled/non-applicable modules).
     /// - Safely returns all-zero `effectiveWeight` entries with zero NaN/Inf when all modules are disabled.
@@ -143,10 +190,7 @@ public enum ConfluenceScorer {
         drafts.reserveCapacity(StrategyID.allCases.count + 1)
 
         for sid in StrategyID.allCases {
-            let customW = reliabilityWeights[sid.rawValue]
-            let baseW = (customW != nil && customW!.isFinite && customW! > 0)
-                ? customW!
-                : defaultBaseWeight(for: sid)
+            let baseW = resolvedWeight(for: sid, reliabilityWeights: reliabilityWeights)
 
             let isEnabled = profile.enabledStrategies.contains(sid)
             let isApplicable = sid.isApplicable(to: marketClass)
@@ -324,8 +368,8 @@ public enum ConfluenceScorer {
         if let trap = freshTrap {
             let trapSID = StrategyID.forTrapKind(trap.triggerKind)
             let trapID = trapSID?.rawValue ?? "trap_\(trap.triggerKind.rawValue.lowercased().replacingOccurrences(of: " ", with: "_"))"
-            let trapBaseWeight = trapSID.map { defaultBaseWeight(for: $0) } ?? 1.25
-            let trapWeight = trapSID.flatMap { config.historicalReliabilityWeights[$0.rawValue] } ?? trapBaseWeight
+            let trapWeight = trapSID.map { resolvedWeight(for: $0, reliabilityWeights: config.historicalReliabilityWeights) } ?? 1.25
+            let trapWinRate = trapSID.map { defaultHistoricalWinRate(for: $0) } ?? 0.56
             allContributions.append(
                 StrategyContribution(
                     id: trapID,
@@ -333,7 +377,7 @@ public enum ConfluenceScorer {
                     group: .behavioralTrap,
                     direction: trap.direction.institutionalDirection,
                     weight: trapWeight,
-                    historicalWinRate: 0.61,
+                    historicalWinRate: trapWinRate,
                     detail: trap.detail
                 )
             )
@@ -342,7 +386,7 @@ public enum ConfluenceScorer {
         // Positioning contribution (OKX Funding/OI or CFTC COT)
         if let pos = effectivePositioning, pos.proDirection != .neutral {
             let posSID: StrategyID = (pos.provenance == .okxFundingOI) ? .positioningOkx : .positioningCot
-            let posWeight = config.historicalReliabilityWeights[posSID.rawValue] ?? defaultBaseWeight(for: posSID)
+            let posWeight = resolvedWeight(for: posSID, reliabilityWeights: config.historicalReliabilityWeights)
             allContributions.append(
                 StrategyContribution(
                     id: posSID.rawValue,
@@ -350,7 +394,7 @@ public enum ConfluenceScorer {
                     group: .behavioralTrap,
                     direction: pos.proDirection,
                     weight: posWeight,
-                    historicalWinRate: 0.59,
+                    historicalWinRate: defaultHistoricalWinRate(for: posSID),
                     detail: pos.summary
                 )
             )
@@ -361,8 +405,7 @@ public enum ConfluenceScorer {
         if enabled.contains(.macroSurpriseCatalyst), let imp = macroImpulse {
             macroAlignedDir = MacroPolarityTable.impactDirection(for: asset, impulse: imp)
             if macroAlignedDir != .neutral && !imp.isWhipsawCautionActive {
-                let macroWeight = config.historicalReliabilityWeights[StrategyID.macroSurpriseCatalyst.rawValue]
-                    ?? defaultBaseWeight(for: .macroSurpriseCatalyst)
+                let macroWeight = resolvedWeight(for: .macroSurpriseCatalyst, reliabilityWeights: config.historicalReliabilityWeights)
                 allContributions.append(
                     StrategyContribution(
                         id: StrategyID.macroSurpriseCatalyst.rawValue,
@@ -370,7 +413,7 @@ public enum ConfluenceScorer {
                         group: .macroCatalyst,
                         direction: macroAlignedDir,
                         weight: macroWeight,
-                        historicalWinRate: 0.60,
+                        historicalWinRate: defaultHistoricalWinRate(for: .macroSurpriseCatalyst),
                         detail: imp.headlineStrip
                     )
                 )
@@ -412,7 +455,7 @@ public enum ConfluenceScorer {
             opposing = []
         }
 
-        // Calculate numeric levels purely in code (with timeframe-aware R:R, friction-aware SL floor & ATR ceilings)
+        // Calculate numeric levels purely in code (with regime awareness, timeframe-aware R:R, friction-aware SL floor & ATR ceilings)
         let levels = TradeLevelCalculator.calculate(
             direction: dominantDirection,
             candles: candles,
@@ -427,7 +470,8 @@ public enum ConfluenceScorer {
             enableTP2Target: config.enableTP2Target,
             timeframe: timeframe,
             marketClass: asset.marketClass,
-            entryMode: config.entryMode
+            entryMode: config.entryMode,
+            regimeAssessment: regimeAssessment
         )
 
         // Crypto-Only Live Order Flow & Institutional Absorption evaluation (strictly nil/skipped on non-crypto or historical replays)
@@ -449,12 +493,26 @@ public enum ConfluenceScorer {
             return orderFlowEval.alignment.rawValue
         }()
 
+        // Causal HTF dealing-range location & opposing HTF obstacle assessment
+        let primaryHTFLocation = evaluateHTFDealingRangeLocation(
+            direction: dominantDirection,
+            htfICT: htfICT,
+            lastClose: lastBar.close,
+            atr14: momentum.atr14,
+            htfBias: htfBias,
+            regimeAssessment: regimeAssessment,
+            aligned: aligned
+        )
+
         // Calibrated 4-Pillar + Dynamic Re-Normalized Signal Strength & Logistic Confidence (capped <= 92%, closed-market <= 72%)
         let breakdown = computeStrengthBreakdown(
             aligned: aligned,
             opposing: opposing,
             dominantDirection: dominantDirection,
             htfBias: htfBias,
+            htfICT: htfICT,
+            lastClose: lastBar.close,
+            atr14: momentum.atr14,
             killzone: killzone,
             regimeAssessment: regimeAssessment,
             positioning: effectivePositioning,
@@ -476,7 +534,16 @@ public enum ConfluenceScorer {
 
         // Hard Gate Checks (all enforced in deterministic Swift code)
         var rejectionReasons: [String] = []
-        let distinctPillars = Set(aligned.map(\.pillar))
+        let primaryPillarCheck = evaluatePillarIndependence(
+            aligned: aligned,
+            direction: dominantDirection,
+            htfBias: htfBias,
+            htfLocation: primaryHTFLocation,
+            orderFlowAssessment: orderFlowEval,
+            marketClass: asset.marketClass,
+            isLiveEvaluation: isLiveEvaluation,
+            isOrderFlowEnabled: config.isOrderFlowEnabled
+        )
         let applicableForMarket = profile.applicableStrategies(for: asset.marketClass)
         let applicableCount = max(1, applicableForMarket.count)
         let requiredAlignedCount = min(max(3, config.minimumAlignedStrategies), applicableCount)
@@ -486,15 +553,27 @@ public enum ConfluenceScorer {
             rejectionReasons.append("Only \(aligned.count)/\(requiredAlignedCount) independent strategies aligned")
         }
         let requireTwoPillars = (requiredAlignedCount >= 2 && enabledPillarCount >= 2)
-        if requireTwoPillars && distinctPillars.count < 2 && aligned.count >= requiredAlignedCount {
-            rejectionReasons.append("Lacks multi-pillar independence (only \(distinctPillars.count) orthogonal pillar)")
+        if requireTwoPillars && primaryPillarCheck.effectiveIndependentPillarCount < 2 && aligned.count >= requiredAlignedCount {
+            if primaryPillarCheck.isPureSingleBarImpulse && !primaryPillarCheck.hasContextualBacking {
+                rejectionReasons.append("Lacks multi-pillar independence (single-bar impulse requires structural, HTF location, or flow backing)")
+            } else {
+                rejectionReasons.append("Lacks multi-pillar independence (only \(primaryPillarCheck.effectiveIndependentPillarCount) orthogonal pillar)")
+            }
         }
         if confidence < config.minimumConfidencePercent {
             rejectionReasons.append("Confidence \(String(format: "%.1f", confidence)) below \(String(format: "%.0f", config.minimumConfidencePercent)) gate")
         }
+        let useNetRRForPrimary = (config.levelCalculationMode != .fixedPercent)
         if let lv = levels {
-            if lv.riskRewardRatio < config.minimumRiskReward - 1e-6 {
-                rejectionReasons.append("R:R 1:\(String(format: "%.2f", lv.riskRewardRatio)) below 1:\(String(format: "%.1f", config.minimumRiskReward)) floor")
+            let primaryRR = gatedRiskRewardRatio(for: lv, useNetRiskReward: useNetRRForPrimary)
+            if primaryRR < config.minimumRiskReward - 1e-6 {
+                rejectionReasons.append(
+                    riskRewardRejectionReason(
+                        levels: lv,
+                        minimumRiskReward: config.minimumRiskReward,
+                        useNetRiskReward: useNetRRForPrimary
+                    )
+                )
             }
             let maxSL = config.maxStopLossPercent(for: asset.marketClass)
             if lv.riskPercent > maxSL {
@@ -575,6 +654,8 @@ public enum ConfluenceScorer {
         let finalConfidence: Double
         let finalOrderFlowEval: OrderFlowAssessment
         let finalOrderFlowStatus: String
+        let finalHTFLocation: HTFLocationAssessment
+        let finalUseNetRiskReward: Bool
 
         func applyTrapConvictionFloor(
             to base: SignalStrengthBreakdown,
@@ -629,6 +710,15 @@ public enum ConfluenceScorer {
         if category == .trapAlert, let td = trapDir, td.institutionalDirection != dominantDirection {
             finalDirection = td.institutionalDirection
             finalAligned = opposing
+            finalHTFLocation = evaluateHTFDealingRangeLocation(
+                direction: finalDirection,
+                htfICT: htfICT,
+                lastClose: lastBar.close,
+                atr14: momentum.atr14,
+                htfBias: htfBias,
+                regimeAssessment: regimeAssessment,
+                aligned: finalAligned
+            )
             let calculatedLevels = TradeLevelCalculator.calculate(
                 direction: finalDirection,
                 candles: candles,
@@ -643,10 +733,12 @@ public enum ConfluenceScorer {
                 enableTP2Target: config.enableTP2Target,
                 timeframe: timeframe,
                 marketClass: asset.marketClass,
-                entryMode: config.entryMode
+                entryMode: config.entryMode,
+                regimeAssessment: regimeAssessment
             )
             if let calculatedLevels {
                 finalLevels = calculatedLevels
+                finalUseNetRiskReward = (config.levelCalculationMode != .fixedPercent)
             } else if let trap = freshTrap {
                 finalLevels = TradeLevelCalculator.synthesizeTrapLevels(
                     trap: trap,
@@ -657,8 +749,10 @@ public enum ConfluenceScorer {
                     enableTP2Target: config.enableTP2Target,
                     maxStopLossPercent: config.maxStopLossPercent(for: asset.marketClass)
                 )
+                finalUseNetRiskReward = true
             } else {
                 finalLevels = nil
+                finalUseNetRiskReward = (config.levelCalculationMode != .fixedPercent)
             }
             finalOrderFlowEval = OrderFlowAnalyzer.evaluate(
                 snapshot: isLiveEvaluation ? orderFlowSnapshot : nil,
@@ -684,8 +778,15 @@ public enum ConfluenceScorer {
                 rejectionReasons.append("Counter-HTF structure (\(htfTimeframe.rawValue) bias is \(htfBias.rawValue))")
             }
             if let lv = finalLevels {
-                if lv.riskRewardRatio < config.minimumRiskReward - 1e-6 {
-                    rejectionReasons.append("R:R 1:\(String(format: "%.2f", lv.riskRewardRatio)) below 1:\(String(format: "%.1f", config.minimumRiskReward)) floor")
+                let flipRR = gatedRiskRewardRatio(for: lv, useNetRiskReward: finalUseNetRiskReward)
+                if flipRR < config.minimumRiskReward - 1e-6 {
+                    rejectionReasons.append(
+                        riskRewardRejectionReason(
+                            levels: lv,
+                            minimumRiskReward: config.minimumRiskReward,
+                            useNetRiskReward: finalUseNetRiskReward
+                        )
+                    )
                 }
                 let maxSL = config.maxStopLossPercent(for: asset.marketClass)
                 if lv.riskPercent > maxSL {
@@ -722,6 +823,9 @@ public enum ConfluenceScorer {
                 opposing: aligned,
                 dominantDirection: finalDirection,
                 htfBias: htfBias,
+                htfICT: htfICT,
+                lastClose: lastBar.close,
+                atr14: momentum.atr14,
                 killzone: killzone,
                 regimeAssessment: regimeAssessment,
                 positioning: effectivePositioning,
@@ -744,9 +848,11 @@ public enum ConfluenceScorer {
             finalConfidence = resolved.confidence
         } else {
             finalDirection = dominantDirection
+            finalHTFLocation = primaryHTFLocation
             var didSynthesizeTrapLevels = false
             if let levels {
                 finalLevels = levels
+                finalUseNetRiskReward = useNetRRForPrimary
             } else if category == .trapAlert, let trap = freshTrap {
                 let synthesized = TradeLevelCalculator.synthesizeTrapLevels(
                     trap: trap,
@@ -760,17 +866,28 @@ public enum ConfluenceScorer {
                 finalLevels = synthesized
                 if let lv = synthesized {
                     didSynthesizeTrapLevels = true
+                    finalUseNetRiskReward = true
                     rejectionReasons.removeAll { $0 == "Could not anchor structural invalidation levels" }
-                    if lv.riskRewardRatio < config.minimumRiskReward - 1e-6 {
-                        rejectionReasons.append("R:R 1:\(String(format: "%.2f", lv.riskRewardRatio)) below 1:\(String(format: "%.1f", config.minimumRiskReward)) floor")
+                    let synthRR = gatedRiskRewardRatio(for: lv, useNetRiskReward: true)
+                    if synthRR < config.minimumRiskReward - 1e-6 {
+                        rejectionReasons.append(
+                            riskRewardRejectionReason(
+                                levels: lv,
+                                minimumRiskReward: config.minimumRiskReward,
+                                useNetRiskReward: true
+                            )
+                        )
                     }
                     let maxSL = config.maxStopLossPercent(for: asset.marketClass)
                     if lv.riskPercent > maxSL {
                         rejectionReasons.append("Stop-loss \(String(format: "%.2f", lv.riskPercent))% exceeds \(String(format: "%.1f", maxSL))% cap")
                     }
+                } else {
+                    finalUseNetRiskReward = useNetRRForPrimary
                 }
             } else {
                 finalLevels = nil
+                finalUseNetRiskReward = useNetRRForPrimary
             }
             finalAligned = aligned
 
@@ -802,6 +919,9 @@ public enum ConfluenceScorer {
                     opposing: opposing,
                     dominantDirection: finalDirection,
                     htfBias: htfBias,
+                    htfICT: htfICT,
+                    lastClose: lastBar.close,
+                    atr14: momentum.atr14,
                     killzone: killzone,
                     regimeAssessment: regimeAssessment,
                     positioning: effectivePositioning,
@@ -838,9 +958,20 @@ public enum ConfluenceScorer {
         }
 
         // Attach deterministic pre-trade hard-gate proximity telemetry for both normal & post-flip paths
-        let finalDistinctPillars = Set(finalAligned.map(\.pillar)).count
+        let finalPillarCheck = evaluatePillarIndependence(
+            aligned: finalAligned,
+            direction: finalDirection,
+            htfBias: htfBias,
+            htfLocation: finalHTFLocation,
+            orderFlowAssessment: finalOrderFlowEval,
+            marketClass: asset.marketClass,
+            isLiveEvaluation: isLiveEvaluation,
+            isOrderFlowEnabled: config.isOrderFlowEnabled
+        )
+        let finalDistinctPillars = finalPillarCheck.effectiveIndependentPillarCount
         let requiredPillars = requireTwoPillars ? 2 : 1
         let maxSL = config.maxStopLossPercent(for: asset.marketClass)
+        let showNetRRInGate = finalUseNetRiskReward && (finalLevels.map(hasMaterialFrictionDrag) == true)
         let computedGateMargins: [GateMarginItem] = [
             GateMarginItem(
                 id: "strategies",
@@ -853,7 +984,9 @@ public enum ConfluenceScorer {
             GateMarginItem(
                 id: "pillars",
                 label: "Pillars",
-                actualDisplay: "\(finalDistinctPillars)",
+                actualDisplay: (finalPillarCheck.isPureSingleBarImpulse && !finalPillarCheck.hasContextualBacking && finalPillarCheck.rawDistinctPillarCount >= 2)
+                    ? "1 (impulse)"
+                    : "\(finalDistinctPillars)",
                 requiredDisplay: "\(requiredPillars)",
                 passed: !requireTwoPillars || finalDistinctPillars >= 2,
                 marginRatio: Double(finalDistinctPillars) / Double(max(1, requiredPillars))
@@ -870,12 +1003,18 @@ public enum ConfluenceScorer {
             ),
             GateMarginItem(
                 id: "risk_reward",
-                label: "R:R",
-                actualDisplay: finalLevels.map { String(format: "%.2f", $0.riskRewardRatio) } ?? "N/A",
+                label: showNetRRInGate ? "Net R:R" : "R:R",
+                actualDisplay: finalLevels.map {
+                    String(format: "%.2f", gatedRiskRewardRatio(for: $0, useNetRiskReward: finalUseNetRiskReward))
+                } ?? "N/A",
                 requiredDisplay: String(format: "%.2f", config.minimumRiskReward),
-                passed: finalLevels.map { $0.riskRewardRatio >= config.minimumRiskReward - 1e-6 } ?? false,
+                passed: finalLevels.map {
+                    gatedRiskRewardRatio(for: $0, useNetRiskReward: finalUseNetRiskReward) >= config.minimumRiskReward - 1e-6
+                } ?? false,
                 marginRatio: finalLevels.map {
-                    config.minimumRiskReward > 1e-9 ? ($0.riskRewardRatio / config.minimumRiskReward) : 1.0
+                    config.minimumRiskReward > 1e-9
+                        ? (gatedRiskRewardRatio(for: $0, useNetRiskReward: finalUseNetRiskReward) / config.minimumRiskReward)
+                        : 1.0
                 } ?? 0.0
             ),
             GateMarginItem(
@@ -1095,11 +1234,345 @@ public enum ConfluenceScorer {
         }
     }
 
+    private struct HTFLocationAssessment: Sendable {
+        let scoreAdjustment: Double
+        let note: String?
+        let isDeepChasing: Bool
+        let isBlockedByHTFZone: Bool
+        let hasBreakoutExemption: Bool
+        let isNonExtremeHTFLocation: Bool
+        let rangePosition: Double?
+        let hasValidHTFContext: Bool
+
+        static let none = HTFLocationAssessment(
+            scoreAdjustment: 0.0,
+            note: nil,
+            isDeepChasing: false,
+            isBlockedByHTFZone: false,
+            hasBreakoutExemption: false,
+            isNonExtremeHTFLocation: false,
+            rangePosition: nil,
+            hasValidHTFContext: false
+        )
+    }
+
+    private struct PillarIndependenceAssessment: Sendable {
+        let rawDistinctPillarCount: Int
+        let effectiveIndependentPillarCount: Int
+        let isPureSingleBarImpulse: Bool
+        let hasContextualBacking: Bool
+    }
+
+    private static func hasMaterialFrictionDrag(_ levels: TradeLevels) -> Bool {
+        guard let netRR = levels.netRiskRewardRatio,
+              netRR.isFinite,
+              levels.riskRewardRatio.isFinite
+        else { return false }
+        return (levels.riskRewardRatio - netRR) > 0.02
+    }
+
+    private static func gatedRiskRewardRatio(
+        for levels: TradeLevels,
+        useNetRiskReward: Bool
+    ) -> Double {
+        let rr = useNetRiskReward ? levels.effectiveRiskRewardRatio : levels.riskRewardRatio
+        return rr.isFinite ? rr : 0.0
+    }
+
+    private static func riskRewardRejectionReason(
+        levels: TradeLevels,
+        minimumRiskReward: Double,
+        useNetRiskReward: Bool
+    ) -> String {
+        let rr = gatedRiskRewardRatio(for: levels, useNetRiskReward: useNetRiskReward)
+        if useNetRiskReward && hasMaterialFrictionDrag(levels) {
+            return "Net R:R 1:\(String(format: "%.2f", rr)) (gross 1:\(String(format: "%.2f", levels.riskRewardRatio))) below 1:\(String(format: "%.1f", minimumRiskReward)) floor"
+        }
+        return "R:R 1:\(String(format: "%.2f", rr)) below 1:\(String(format: "%.1f", minimumRiskReward)) floor"
+    }
+
+    /// Evaluates causal HTF dealing-range position and proximity to unmitigated HTF opposing OB/FVG
+    /// and intact HTF opposing liquidity pools/swings, penalizing extreme chasing unless backed by
+    /// high-efficiency aligned breakout structure.
+    private static func evaluateHTFDealingRangeLocation(
+        direction: TradeDirection,
+        htfICT: ICTAnalysis?,
+        lastClose: Double,
+        atr14: Double,
+        htfBias: TradeDirection,
+        regimeAssessment: RegimeAssessment,
+        aligned: [StrategyContribution]
+    ) -> HTFLocationAssessment {
+        guard direction == .long || direction == .short,
+              let htf = htfICT,
+              lastClose.isFinite, lastClose > 0
+        else { return .none }
+
+        let safeATR = (atr14.isFinite && atr14 > 0)
+            ? atr14
+            : max(lastClose * 0.002, Double.leastNormalMagnitude)
+        let zoneProximity = safeATR * 1.0
+        let liquidityProximity = safeATR * 0.85
+
+        let rangePos = MTFConfluenceAnalyzer.dealingRangePosition(
+            close: lastClose,
+            low: htf.dealingRangeLow,
+            high: htf.dealingRangeHigh
+        )
+
+        let resolvedZone: DealingRangeZone? = {
+            if let pos = rangePos {
+                if pos > 0.54 { return .premium }
+                if pos < 0.46 { return .discount }
+                return .equilibrium
+            }
+            if let eq = htf.equilibriumPrice, eq.isFinite, eq > 0 {
+                let band = safeATR * 0.25
+                if lastClose > eq + band { return .premium }
+                if lastClose < eq - band { return .discount }
+                return .equilibrium
+            }
+            return htf.dealingZone
+        }()
+
+        var opposingObstacleLabel: String? = nil
+        if direction == .long {
+            if htf.orderBlocks.contains(where: { ob in
+                ob.direction == .short && ob.isUnmitigated &&
+                ob.bottom.isFinite && ob.top.isFinite && ob.top > ob.bottom &&
+                lastClose <= ob.top && (ob.bottom - lastClose) <= zoneProximity
+            }) {
+                opposingObstacleLabel = "HTF Bearish OB"
+            } else if htf.fvgs.contains(where: { fvg in
+                fvg.direction == .short && fvg.isUnmitigated &&
+                fvg.bottom.isFinite && fvg.top.isFinite && fvg.top > fvg.bottom &&
+                lastClose <= fvg.top && (fvg.bottom - lastClose) <= zoneProximity
+            }) {
+                opposingObstacleLabel = "HTF Bearish FVG"
+            } else if let pool = htf.liquidityPools.first(where: { pool in
+                pool.isIntact && pool.kind.isBuySide &&
+                pool.price.isFinite && pool.bandLow.isFinite && pool.bandHigh.isFinite &&
+                lastClose <= pool.bandHigh && (pool.bandLow - lastClose) <= liquidityProximity
+            }) {
+                opposingObstacleLabel = "HTF \(pool.kind.shortLabel) liquidity"
+            } else if htf.intactSwingHighs.contains(where: { sw in
+                sw.isHigh && sw.price.isFinite &&
+                sw.price > lastClose && (sw.price - lastClose) <= liquidityProximity
+            }) {
+                opposingObstacleLabel = "HTF swing high"
+            }
+        } else {
+            if htf.orderBlocks.contains(where: { ob in
+                ob.direction == .long && ob.isUnmitigated &&
+                ob.bottom.isFinite && ob.top.isFinite && ob.top > ob.bottom &&
+                lastClose >= ob.bottom && (lastClose - ob.top) <= zoneProximity
+            }) {
+                opposingObstacleLabel = "HTF Bullish OB"
+            } else if htf.fvgs.contains(where: { fvg in
+                fvg.direction == .long && fvg.isUnmitigated &&
+                fvg.bottom.isFinite && fvg.top.isFinite && fvg.top > fvg.bottom &&
+                lastClose >= fvg.bottom && (lastClose - fvg.top) <= zoneProximity
+            }) {
+                opposingObstacleLabel = "HTF Bullish FVG"
+            } else if let pool = htf.liquidityPools.first(where: { pool in
+                pool.isIntact && !pool.kind.isBuySide &&
+                pool.price.isFinite && pool.bandLow.isFinite && pool.bandHigh.isFinite &&
+                lastClose >= pool.bandLow && (lastClose - pool.bandHigh) <= liquidityProximity
+            }) {
+                opposingObstacleLabel = "HTF \(pool.kind.shortLabel) liquidity"
+            } else if htf.intactSwingLows.contains(where: { sw in
+                !sw.isHigh && sw.price.isFinite &&
+                sw.price < lastClose && (lastClose - sw.price) <= liquidityProximity
+            }) {
+                opposingObstacleLabel = "HTF swing low"
+            }
+        }
+
+        let hasActiveEntryBreakout = aligned.contains { contrib in
+            guard let sid = contrib.strategyID else { return false }
+            return sid == .ictBos || sid == .ictMss || sid == .momentumAtrSqueeze || sid == .candleInsideBreakout
+        }
+        let hasActiveHTFBreakout = htf.contributions.contains { contrib in
+            contrib.direction == direction && (contrib.strategyID == .ictBos || contrib.strategyID == .ictMss)
+        }
+        let hasBreakoutExemption = (regimeAssessment.regime == .trending)
+            && regimeAssessment.efficiencyRatio.isFinite
+            && regimeAssessment.efficiencyRatio >= 0.50
+            && (htfBias == direction)
+            && (hasActiveEntryBreakout || hasActiveHTFBreakout)
+
+        let isDeepChasing: Bool
+        var rangePenalty = 0.0
+        var supportiveBonus = 0.0
+
+        if let pos = rangePos {
+            if direction == .long {
+                if pos >= 0.72 {
+                    isDeepChasing = true
+                    let depthFrac = min(1.0, max(0.0, (pos - 0.72) / 0.28))
+                    rangePenalty = 4.0 + depthFrac * 2.5
+                } else {
+                    isDeepChasing = false
+                    if pos <= 0.42 && opposingObstacleLabel == nil {
+                        supportiveBonus = 2.5
+                    }
+                }
+            } else {
+                if pos <= 0.28 {
+                    isDeepChasing = true
+                    let depthFrac = min(1.0, max(0.0, (0.28 - pos) / 0.28))
+                    rangePenalty = 4.0 + depthFrac * 2.5
+                } else {
+                    isDeepChasing = false
+                    if pos >= 0.58 && opposingObstacleLabel == nil {
+                        supportiveBonus = 2.5
+                    }
+                }
+            }
+        } else {
+            isDeepChasing = false
+            if let zone = resolvedZone {
+                if (direction == .long && zone == .premium) || (direction == .short && zone == .discount) {
+                    rangePenalty = 2.5
+                } else if ((direction == .long && zone == .discount) || (direction == .short && zone == .premium)) && opposingObstacleLabel == nil {
+                    supportiveBonus = 2.0
+                }
+            }
+        }
+
+        let isBlockedByHTFZone = (opposingObstacleLabel != nil)
+        let hasValidHTFContext = (rangePos != nil || resolvedZone != nil || htf.currentStructureBias != .neutral)
+        let isNonExtremeHTFLocation: Bool = {
+            guard hasValidHTFContext, !isBlockedByHTFZone else { return false }
+            if rangePos != nil {
+                return !isDeepChasing
+            }
+            return rangePenalty <= 0.0
+        }()
+
+        var totalAdj = 0.0
+        var note: String? = nil
+
+        if isDeepChasing || isBlockedByHTFZone || rangePenalty > 0 {
+            if hasBreakoutExemption {
+                totalAdj = 0.0
+                let zoneTag = (direction == .long) ? "HTF Premium" : "HTF Discount"
+                if let obstacle = opposingObstacleLabel {
+                    note = "Breakout into \(obstacle) backed by high-efficiency trend (ER=\(String(format: "%.2f", regimeAssessment.efficiencyRatio)))"
+                } else {
+                    note = "\(zoneTag) breakout backed by high-efficiency trend (ER=\(String(format: "%.2f", regimeAssessment.efficiencyRatio)))"
+                }
+            } else {
+                let obstaclePenalty: Double
+                if isBlockedByHTFZone {
+                    obstaclePenalty = (rangePenalty > 0) ? 2.5 : 4.0
+                } else {
+                    obstaclePenalty = 0.0
+                }
+                let totalPenalty = min(8.5, rangePenalty + obstaclePenalty)
+                totalAdj = -totalPenalty
+
+                let dirWord = (direction == .long) ? "Long" : "Short"
+                if isDeepChasing, let pos = rangePos {
+                    let pct = Int((pos * 100.0).rounded())
+                    let region = (direction == .long) ? "deep HTF Premium" : "deep HTF Discount"
+                    let obsSuffix = opposingObstacleLabel.map { " near \($0)" } ?? ""
+                    note = "Chasing \(dirWord) in \(region) (\(pct)% of range\(obsSuffix)) (-\(String(format: "%.1f", totalPenalty)))"
+                } else if let obstacle = opposingObstacleLabel {
+                    let sideWord = (direction == .long) ? "below" : "above"
+                    note = "\(dirWord) directly \(sideWord) \(obstacle) (-\(String(format: "%.1f", totalPenalty)))"
+                } else {
+                    let region = (direction == .long) ? "HTF Premium" : "HTF Discount"
+                    note = "\(dirWord) in \(region) (-\(String(format: "%.1f", totalPenalty)))"
+                }
+            }
+        } else if supportiveBonus > 0 {
+            totalAdj = supportiveBonus
+            let region = (direction == .long) ? "HTF Discount" : "HTF Premium"
+            if let pos = rangePos {
+                let pct = Int((pos * 100.0).rounded())
+                note = "Favorable \(region) location (\(pct)% of range, +\(String(format: "%.1f", supportiveBonus)))"
+            } else {
+                note = "Favorable \(region) location (+\(String(format: "%.1f", supportiveBonus)))"
+            }
+        }
+
+        return HTFLocationAssessment(
+            scoreAdjustment: totalAdj.isFinite ? totalAdj : 0.0,
+            note: note,
+            isDeepChasing: isDeepChasing,
+            isBlockedByHTFZone: isBlockedByHTFZone,
+            hasBreakoutExemption: hasBreakoutExemption,
+            isNonExtremeHTFLocation: isNonExtremeHTFLocation,
+            rangePosition: rangePos,
+            hasValidHTFContext: hasValidHTFContext
+        )
+    }
+
+    /// Evaluates true cross-domain pillar independence so single-bar impulse derivatives
+    /// (`ict_bos`, `ict_fvg`, `candle_displacement`, `momentum_rvol`, `momentum_atr_squeeze`)
+    /// cannot alone satisfy multi-pillar independence without structural or contextual backing.
+    private static func evaluatePillarIndependence(
+        aligned: [StrategyContribution],
+        direction: TradeDirection,
+        htfBias: TradeDirection,
+        htfLocation: HTFLocationAssessment,
+        orderFlowAssessment: OrderFlowAssessment,
+        marketClass: MarketClass,
+        isLiveEvaluation: Bool,
+        isOrderFlowEnabled: Bool
+    ) -> PillarIndependenceAssessment {
+        let rawCount = Set(aligned.map(\.pillar)).count
+        guard !aligned.isEmpty else {
+            return PillarIndependenceAssessment(
+                rawDistinctPillarCount: 0,
+                effectiveIndependentPillarCount: 0,
+                isPureSingleBarImpulse: false,
+                hasContextualBacking: false
+            )
+        }
+
+        let isPureSingleBarImpulse = aligned.allSatisfy { contrib in
+            guard let sid = contrib.strategyID else { return false }
+            return singleBarImpulseStrategies.contains(sid)
+        }
+
+        guard isPureSingleBarImpulse else {
+            return PillarIndependenceAssessment(
+                rawDistinctPillarCount: rawCount,
+                effectiveIndependentPillarCount: rawCount,
+                isPureSingleBarImpulse: false,
+                hasContextualBacking: true
+            )
+        }
+
+        let hasAlignedNonExtremeHTF = (direction != .neutral)
+            && (htfBias == direction)
+            && htfLocation.hasValidHTFContext
+            && htfLocation.isNonExtremeHTFLocation
+        let hasAlignedLiveOrderFlow = isOrderFlowEnabled
+            && marketClass == .crypto
+            && isLiveEvaluation
+            && orderFlowAssessment.alignment == .aligned
+        let hasContextualBacking = hasAlignedNonExtremeHTF || hasAlignedLiveOrderFlow
+
+        let effectiveCount = hasContextualBacking ? min(rawCount, 2) : min(rawCount, 1)
+        return PillarIndependenceAssessment(
+            rawDistinctPillarCount: rawCount,
+            effectiveIndependentPillarCount: effectiveCount,
+            isPureSingleBarImpulse: true,
+            hasContextualBacking: hasContextualBacking
+        )
+    }
+
     private static func computeStrengthBreakdown(
         aligned: [StrategyContribution],
         opposing: [StrategyContribution],
         dominantDirection: TradeDirection,
         htfBias: TradeDirection,
+        htfICT: ICTAnalysis?,
+        lastClose: Double,
+        atr14: Double,
         killzone: KillzoneSession,
         regimeAssessment: RegimeAssessment,
         positioning: PositioningAssessment?,
@@ -1163,7 +1636,7 @@ public enum ConfluenceScorer {
 
         var notes: [String] = []
 
-        // Pillar 1: Technical Math (ICT/SMC + Candlesticks + Trend/Momentum + HTF + Killzone)
+        // Pillar 1: Technical Math (ICT/SMC + Candlesticks + Trend/Momentum + HTF + HTF Location + Killzone)
         // Filter strictly to technical pillars so Trap/Positioning/Macro are NOT double-counted across Pillar 1 and Pillars 2-3.
         // Modulate causally by continuous strength [0.5, 1.0] and market regime, capped per orthogonal pillar.
         let technicalPillars: Set<StrategyPillar> = [.structureICT, .priceAction, .momentum]
@@ -1186,6 +1659,11 @@ public enum ConfluenceScorer {
         let weightedSum = cappedICTSum + cappedPriceActionSum + cappedMomentumSum
         let opposingPenalty = techOpposing.reduce(0.0) { $0 + ($1.weight * $1.strength * 4.5) }
         let distinctTechPillars = Set(techAligned.map(\.pillar)).count
+        let isTechPureSingleBarImpulse = !techAligned.isEmpty && techAligned.allSatisfy { contrib in
+            guard let sid = contrib.strategyID else { return false }
+            return singleBarImpulseStrategies.contains(sid)
+        }
+        let effectiveTechPillars = isTechPureSingleBarImpulse ? min(distinctTechPillars, 1) : distinctTechPillars
 
         // Collapse mutually exclusive directional strategy pairs (`max(pair)`) in `techWeightDenom`
         // so full directional setups aren't penalized by impossible-to-co-fire opposite pairs.
@@ -1230,7 +1708,10 @@ public enum ConfluenceScorer {
         // When user narrows enabled profile (e.g. 1–4 strategies), re-normalized weight prevents dead-weight drag
         let normalizedTechFloor = min(22.0, normalizedAlignedShare * 24.0)
         var techScore = min(28.0, max(rawTech, (rawTech * 0.65) + (normalizedTechFloor * 0.55)))
-        techScore += Double(max(0, distinctTechPillars - 1)) * 4.0
+        techScore += Double(max(0, effectiveTechPillars - 1)) * 4.0
+        if isTechPureSingleBarImpulse && distinctTechPillars >= 2 {
+            notes.append("Single-bar impulse signals collapsed to 1 technical pillar")
+        }
         techScore -= opposingPenalty
         if htfBias == dominantDirection {
             techScore += 7.0
@@ -1239,6 +1720,23 @@ public enum ConfluenceScorer {
             techScore -= 9.0
             notes.append("Counter-HTF structure (-9)")
         }
+
+        let htfLocation = evaluateHTFDealingRangeLocation(
+            direction: dominantDirection,
+            htfICT: htfICT,
+            lastClose: lastClose,
+            atr14: atr14,
+            htfBias: htfBias,
+            regimeAssessment: regimeAssessment,
+            aligned: aligned
+        )
+        if htfLocation.scoreAdjustment.isFinite && abs(htfLocation.scoreAdjustment) > 1e-9 {
+            techScore += htfLocation.scoreAdjustment
+        }
+        if let htfLocationNote = htfLocation.note {
+            notes.append(htfLocationNote)
+        }
+
         if killzone.isPrimeLiquidity {
             techScore += 3.0
             notes.append("\(killzone.displayName) liquidity (+3)")
@@ -1265,19 +1763,21 @@ public enum ConfluenceScorer {
         let p3DynamicScale = min(1.85, max(1.0, p3ActiveWeight / 0.08))
 
         func reliabilityRatio(for sid: StrategyID) -> Double {
-            guard let custom = reliabilityWeights[sid.rawValue], custom.isFinite, custom > 0 else { return 1.0 }
-            let base = max(defaultBaseWeight(for: sid), 1e-6)
-            return min(1.35, max(0.75, custom / base))
+            reliabilityMultiplier(for: sid, reliabilityWeights: reliabilityWeights)
         }
 
         // Pillar 2: Psychology, Positioning & Live Crypto-Only Order Flow
+        // Smoothly dampen stacked bonuses when aligned trap, OKX funding/OI extreme/squeeze, and
+        // live crypto liquidation exhaustion / passive absorption co-fire on the same liquidity-flush wick.
         var psychScore = 0.0
+        var correlatedFlushComponents: [(label: String, bonus: Double)] = []
+
         if let trap = freshTrap {
             let trapRel = StrategyID.forTrapKind(trap.triggerKind).map(reliabilityRatio(for:)) ?? 1.0
             let trapRegimeMult: Double = (regime == .meanReverting) ? 1.20 : 1.0
             if trap.direction.institutionalDirection == dominantDirection {
                 let trapBonus = 5.0 * p2DynamicScale * trapRel * trapRegimeMult
-                psychScore += trapBonus
+                correlatedFlushComponents.append((label: "trap", bonus: trapBonus))
                 notes.append("\(trap.direction.rawValue) aligned (+\(String(format: "%.1f", trapBonus)))")
             } else {
                 psychScore -= 10.0
@@ -1288,9 +1788,22 @@ public enum ConfluenceScorer {
             if pos.provenance == .okxFundingOI {
                 let posScale = p2DynamicScale * reliabilityRatio(for: .positioningOkx)
                 if pos.proDirection == dominantDirection {
-                    psychScore += 5.0 * posScale
+                    var okxBonus = 5.0 * posScale
                     if pos.retailCrowdDirection == dominantDirection.opposite {
-                        psychScore += 3.0 * posScale
+                        okxBonus += 3.0 * posScale
+                    }
+                    let finiteFundingRate = (pos.fundingRate?.isFinite == true) ? pos.fundingRate : nil
+                    let finiteFundingPct = (pos.fundingPercentile?.isFinite == true) ? pos.fundingPercentile : nil
+                    let isSqueezeOrFlush = (pos.priceOIDivergence == .shortSqueeze || pos.priceOIDivergence == .longLiquidation)
+                    let isExtremePosFunding = (finiteFundingRate.map { $0 >= 0.0005 } ?? false)
+                        || ((finiteFundingRate ?? 0.0) > 0.0 && (finiteFundingPct ?? 50.0) >= 90.0)
+                    let isExtremeNegFunding = (finiteFundingRate.map { $0 <= -0.0003 } ?? false)
+                        || ((finiteFundingRate ?? 0.0) < 0.0 && (finiteFundingPct ?? 50.0) <= 10.0)
+
+                    if isSqueezeOrFlush || isExtremePosFunding || isExtremeNegFunding {
+                        correlatedFlushComponents.append((label: "okx_flush", bonus: okxBonus))
+                    } else {
+                        psychScore += okxBonus
                     }
                     notes.append("OKX Funding/OI flow aligned")
                 } else if pos.proDirection == dominantDirection.opposite {
@@ -1321,7 +1834,14 @@ public enum ConfluenceScorer {
             switch orderFlowAssessment.alignment {
             case .aligned:
                 let boost = min(9.0 * p2DynamicScale, max(2.0, abs(orderFlowAssessment.compositeScore) * 7.5) * tfWeight * p2DynamicScale)
-                psychScore += boost
+                let hasAlignedLiquidationExhaustion = (orderFlowAssessment.liquidationExhaustionDirection == dominantDirection)
+                let hasAlignedAbsorption = (dominantDirection == .long && orderFlowAssessment.absorptionState == .bullishAbsorption)
+                    || (dominantDirection == .short && orderFlowAssessment.absorptionState == .bearishAbsorption)
+                if hasAlignedLiquidationExhaustion || hasAlignedAbsorption {
+                    correlatedFlushComponents.append((label: "order_flow_flush", bonus: boost))
+                } else {
+                    psychScore += boost
+                }
                 if orderFlowAssessment.absorptionState.isDetected {
                     notes.append("Crypto \(orderFlowAssessment.venue) passive absorption aligned (+\(String(format: "%.1f", boost)))")
                 } else {
@@ -1336,6 +1856,32 @@ public enum ConfluenceScorer {
                 notes.append("⚠︎ \(warn) (-\(String(format: "%.1f", damper)))")
             case .neutral, .unavailable:
                 break
+            }
+        }
+
+        if correlatedFlushComponents.count == 1 {
+            psychScore += correlatedFlushComponents[0].bonus
+        } else if correlatedFlushComponents.count >= 2 {
+            // Preserve the strongest flush component at 100%, smoothly dampen correlated secondary/tertiary
+            // same-wick bonuses (0.55x, 0.30x) so Pillar 2 does not saturate the logistic curve.
+            let sortedFlush = correlatedFlushComponents.sorted { lhs, rhs in
+                if abs(lhs.bonus - rhs.bonus) > 1e-12 {
+                    return lhs.bonus > rhs.bonus
+                }
+                return lhs.label < rhs.label
+            }
+            let decayFactors = [1.0, 0.55, 0.30]
+            var rawFlushSum = 0.0
+            var dampenedFlushSum = 0.0
+            for (idx, comp) in sortedFlush.enumerated() {
+                let mult = idx < decayFactors.count ? decayFactors[idx] : 0.25
+                rawFlushSum += comp.bonus
+                dampenedFlushSum += comp.bonus * mult
+            }
+            psychScore += dampenedFlushSum
+            let reduction = rawFlushSum - dampenedFlushSum
+            if reduction.isFinite && reduction > 1e-6 {
+                notes.append("Same-wick flush correlation dampened (-\(String(format: "%.1f", reduction)) across \(sortedFlush.count) Pillar 2 signals)")
             }
         }
 

@@ -13,6 +13,8 @@ public struct TradeLevels: Codable, Sendable, Equatable, Hashable {
     public let riskRewardRatio: Double
     public let tp2RiskRewardRatio: Double
     public let isTP2Enabled: Bool
+    /// Net TP1 risk-reward ratio after round-trip trading friction (additive optional; nil on legacy records).
+    public let netRiskRewardRatio: Double?
 
     public init(
         entryLow: Double,
@@ -26,7 +28,8 @@ public struct TradeLevels: Codable, Sendable, Equatable, Hashable {
         reward2Percent: Double,
         riskRewardRatio: Double,
         tp2RiskRewardRatio: Double,
-        isTP2Enabled: Bool = true
+        isTP2Enabled: Bool = true,
+        netRiskRewardRatio: Double? = nil
     ) {
         self.entryLow = entryLow
         self.entryHigh = entryHigh
@@ -40,12 +43,16 @@ public struct TradeLevels: Codable, Sendable, Equatable, Hashable {
         self.riskRewardRatio = riskRewardRatio
         self.tp2RiskRewardRatio = tp2RiskRewardRatio
         self.isTP2Enabled = isTP2Enabled
+        self.netRiskRewardRatio = (netRiskRewardRatio?.isFinite == true && netRiskRewardRatio! >= 0)
+            ? netRiskRewardRatio
+            : nil
     }
 
     enum CodingKeys: String, CodingKey {
         case entryLow, entryHigh, entryMid, stopLoss, tp1, tp2
         case riskPercent, reward1Percent, reward2Percent
         case riskRewardRatio, tp2RiskRewardRatio, isTP2Enabled
+        case netRiskRewardRatio
     }
 
     public init(from decoder: Decoder) throws {
@@ -62,6 +69,13 @@ public struct TradeLevels: Codable, Sendable, Equatable, Hashable {
         riskRewardRatio = try c.decode(Double.self, forKey: .riskRewardRatio)
         tp2RiskRewardRatio = try c.decode(Double.self, forKey: .tp2RiskRewardRatio)
         isTP2Enabled = (try? c.decodeIfPresent(Bool.self, forKey: .isTP2Enabled)) ?? true
+        let decodedNetRR = try c.decodeIfPresent(Double.self, forKey: .netRiskRewardRatio)
+        netRiskRewardRatio = (decodedNetRR?.isFinite == true && decodedNetRR! >= 0) ? decodedNetRR : nil
+    }
+
+    /// Net-of-friction TP1 R:R when computed, falling back to planned `riskRewardRatio` on legacy records.
+    public var effectiveRiskRewardRatio: Double {
+        netRiskRewardRatio ?? riskRewardRatio
     }
 }
 

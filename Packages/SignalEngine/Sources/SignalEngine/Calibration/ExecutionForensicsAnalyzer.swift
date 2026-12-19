@@ -6,6 +6,7 @@ public enum StopTightnessCategory: String, Codable, Sendable, Equatable, Hashabl
     case cleanExecution = "clean_execution"
     case tightStopWhipsaw = "tight_stop_whipsaw"
     case gaveBackOneR = "gave_back_one_r"
+    case immediateAdverseStop = "immediate_adverse_stop"
     case deepDrawdownRecovery = "deep_drawdown_recovery"
     case noExcursionData = "no_excursion_data"
 
@@ -14,6 +15,7 @@ public enum StopTightnessCategory: String, Codable, Sendable, Equatable, Hashabl
         case .cleanExecution: return "Clean Execution"
         case .tightStopWhipsaw: return "Tight Stop Whipsaw"
         case .gaveBackOneR: return "Gave Back ≥1R"
+        case .immediateAdverseStop: return "Immediate Adverse Stop"
         case .deepDrawdownRecovery: return "Deep Drawdown Recovery"
         case .noExcursionData: return "No Excursion Data"
         }
@@ -39,6 +41,8 @@ public struct TradeExecutionForensics: Codable, Sendable, Equatable, Hashable, I
     public let hitOneRBeforeLoss: Bool
     public let stopTightnessFlag: StopTightnessCategory
     public let barsHeld: Int
+    /// True when a resolved loss had excursion data and stopped out without ever reaching `+0.25R` MFE.
+    public let immediateAdverseStopBeforeQuarterR: Bool
 
     public init(
         id: String,
@@ -52,20 +56,47 @@ public struct TradeExecutionForensics: Codable, Sendable, Equatable, Hashable, I
         hitHalfRBeforeLoss: Bool,
         hitOneRBeforeLoss: Bool,
         stopTightnessFlag: StopTightnessCategory,
-        barsHeld: Int
+        barsHeld: Int,
+        immediateAdverseStopBeforeQuarterR: Bool = false
     ) {
         self.id = id
-        self.mfeR = (mfeR?.isFinite == true) ? mfeR : nil
-        self.maeR = (maeR?.isFinite == true) ? maeR : nil
-        self.adverseDepthR = (adverseDepthR?.isFinite == true) ? max(0.0, adverseDepthR!) : nil
-        self.realizedR = (realizedR?.isFinite == true) ? realizedR : nil
-        self.frictionCostR = (frictionCostR?.isFinite == true) ? max(0.0, frictionCostR!) : nil
-        self.fillSlippageR = (fillSlippageR?.isFinite == true) ? fillSlippageR : nil
-        self.captureEfficiency = (captureEfficiency?.isFinite == true) ? min(1.0, max(0.0, captureEfficiency!)) : nil
+        self.mfeR = mfeR.flatMap { $0.isFinite ? $0 : nil }
+        self.maeR = maeR.flatMap { $0.isFinite ? $0 : nil }
+        self.adverseDepthR = adverseDepthR.flatMap { $0.isFinite ? max(0.0, $0) : nil }
+        self.realizedR = realizedR.flatMap { $0.isFinite ? $0 : nil }
+        self.frictionCostR = frictionCostR.flatMap { $0.isFinite ? max(0.0, $0) : nil }
+        self.fillSlippageR = fillSlippageR.flatMap { $0.isFinite ? $0 : nil }
+        self.captureEfficiency = captureEfficiency.flatMap { $0.isFinite ? min(1.0, max(0.0, $0)) : nil }
         self.hitHalfRBeforeLoss = hitHalfRBeforeLoss
         self.hitOneRBeforeLoss = hitOneRBeforeLoss
         self.stopTightnessFlag = stopTightnessFlag
         self.barsHeld = max(0, barsHeld)
+        self.immediateAdverseStopBeforeQuarterR = immediateAdverseStopBeforeQuarterR
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, mfeR, maeR, adverseDepthR, realizedR, frictionCostR, fillSlippageR
+        case captureEfficiency, hitHalfRBeforeLoss, hitOneRBeforeLoss
+        case stopTightnessFlag, barsHeld, immediateAdverseStopBeforeQuarterR
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try c.decode(String.self, forKey: .id),
+            mfeR: try c.decodeIfPresent(Double.self, forKey: .mfeR),
+            maeR: try c.decodeIfPresent(Double.self, forKey: .maeR),
+            adverseDepthR: try c.decodeIfPresent(Double.self, forKey: .adverseDepthR),
+            realizedR: try c.decodeIfPresent(Double.self, forKey: .realizedR),
+            frictionCostR: try c.decodeIfPresent(Double.self, forKey: .frictionCostR),
+            fillSlippageR: try c.decodeIfPresent(Double.self, forKey: .fillSlippageR),
+            captureEfficiency: try c.decodeIfPresent(Double.self, forKey: .captureEfficiency),
+            hitHalfRBeforeLoss: try c.decode(Bool.self, forKey: .hitHalfRBeforeLoss),
+            hitOneRBeforeLoss: try c.decode(Bool.self, forKey: .hitOneRBeforeLoss),
+            stopTightnessFlag: try c.decode(StopTightnessCategory.self, forKey: .stopTightnessFlag),
+            barsHeld: try c.decode(Int.self, forKey: .barsHeld),
+            immediateAdverseStopBeforeQuarterR: (try? c.decodeIfPresent(Bool.self, forKey: .immediateAdverseStopBeforeQuarterR)) ?? false
+        )
     }
 }
 
@@ -141,7 +172,9 @@ public struct ExecutionForensicsReport: Codable, Sendable, Equatable, Hashable {
     public let winnerAdverseDepth: ExcursionDistributionSummary
     public let loserMFE: ExcursionDistributionSummary
     public let loserAdverseDepth: ExcursionDistributionSummary
+    /// Cumulative count of resolved losses reaching `mfeR >= +0.50R` (inclusive of `>= +1.00R`).
     public let lossesReachingHalfRCount: Int
+    /// Resolved losses reaching `mfeR >= +1.00R` before reversing (profit givebacks).
     public let lossesReachingOneRCount: Int
     public let lossesReachingHalfRPercent: Double
     public let lossesReachingOneRPercent: Double
@@ -151,6 +184,12 @@ public struct ExecutionForensicsReport: Codable, Sendable, Equatable, Hashable {
     public let averageFrictionCostR: Double?
     public let averageFillSlippageR: Double?
     public let averageBarsHeld: Double?
+    /// Resolved losses reaching `+0.50R <= mfeR < +1.00R` before stopping out (tight-stop whipsaws).
+    public let tightStopWhipsawCount: Int
+    public let tightStopWhipsawPercent: Double
+    /// Resolved losses with excursion data that never reached `+0.25R` MFE before stopping out.
+    public let immediateAdverseStopCount: Int
+    public let immediateAdverseStopPercent: Double
 
     public init(
         totalEvaluated: Int,
@@ -174,7 +213,11 @@ public struct ExecutionForensicsReport: Codable, Sendable, Equatable, Hashable {
         averageCaptureEfficiency: Double?,
         averageFrictionCostR: Double?,
         averageFillSlippageR: Double?,
-        averageBarsHeld: Double?
+        averageBarsHeld: Double?,
+        tightStopWhipsawCount: Int = 0,
+        tightStopWhipsawPercent: Double = 0.0,
+        immediateAdverseStopCount: Int = 0,
+        immediateAdverseStopPercent: Double = 0.0
     ) {
         self.totalEvaluated = max(0, totalEvaluated)
         self.winCount = max(0, winCount)
@@ -194,13 +237,64 @@ public struct ExecutionForensicsReport: Codable, Sendable, Equatable, Hashable {
         self.lossesReachingOneRPercent = lossesReachingOneRPercent.isFinite ? min(100.0, max(0.0, lossesReachingOneRPercent)) : 0.0
         self.deepDrawdownRecoveryCount = max(0, deepDrawdownRecoveryCount)
         self.deepDrawdownRecoveryPercent = deepDrawdownRecoveryPercent.isFinite ? min(100.0, max(0.0, deepDrawdownRecoveryPercent)) : 0.0
-        self.averageCaptureEfficiency = (averageCaptureEfficiency?.isFinite == true) ? min(1.0, max(0.0, averageCaptureEfficiency!)) : nil
-        self.averageFrictionCostR = (averageFrictionCostR?.isFinite == true) ? max(0.0, averageFrictionCostR!) : nil
-        self.averageFillSlippageR = (averageFillSlippageR?.isFinite == true) ? averageFillSlippageR : nil
-        self.averageBarsHeld = (averageBarsHeld?.isFinite == true) ? max(0.0, averageBarsHeld!) : nil
+        self.averageCaptureEfficiency = averageCaptureEfficiency.flatMap { $0.isFinite ? min(1.0, max(0.0, $0)) : nil }
+        self.averageFrictionCostR = averageFrictionCostR.flatMap { $0.isFinite ? max(0.0, $0) : nil }
+        self.averageFillSlippageR = averageFillSlippageR.flatMap { $0.isFinite ? $0 : nil }
+        self.averageBarsHeld = averageBarsHeld.flatMap { $0.isFinite ? max(0.0, $0) : nil }
+        self.tightStopWhipsawCount = max(0, tightStopWhipsawCount)
+        self.tightStopWhipsawPercent = tightStopWhipsawPercent.isFinite ? min(100.0, max(0.0, tightStopWhipsawPercent)) : 0.0
+        self.immediateAdverseStopCount = max(0, immediateAdverseStopCount)
+        self.immediateAdverseStopPercent = immediateAdverseStopPercent.isFinite ? min(100.0, max(0.0, immediateAdverseStopPercent)) : 0.0
     }
 
-    /// Plain-English stop-tightness and excursion takeaway for `TradeJournalView`.
+    enum CodingKeys: String, CodingKey {
+        case totalEvaluated, winCount, lossCount, withExcursionCount
+        case excludedLiveTickCount, excludedQuarantinedCount
+        case overallMFE, overallAdverseDepth, winnerMFE, winnerAdverseDepth
+        case loserMFE, loserAdverseDepth
+        case lossesReachingHalfRCount, lossesReachingOneRCount
+        case lossesReachingHalfRPercent, lossesReachingOneRPercent
+        case deepDrawdownRecoveryCount, deepDrawdownRecoveryPercent
+        case averageCaptureEfficiency, averageFrictionCostR, averageFillSlippageR, averageBarsHeld
+        case tightStopWhipsawCount, tightStopWhipsawPercent
+        case immediateAdverseStopCount, immediateAdverseStopPercent
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            totalEvaluated: try c.decode(Int.self, forKey: .totalEvaluated),
+            winCount: try c.decode(Int.self, forKey: .winCount),
+            lossCount: try c.decode(Int.self, forKey: .lossCount),
+            withExcursionCount: try c.decode(Int.self, forKey: .withExcursionCount),
+            excludedLiveTickCount: try c.decode(Int.self, forKey: .excludedLiveTickCount),
+            excludedQuarantinedCount: try c.decode(Int.self, forKey: .excludedQuarantinedCount),
+            overallMFE: try c.decode(ExcursionDistributionSummary.self, forKey: .overallMFE),
+            overallAdverseDepth: try c.decode(ExcursionDistributionSummary.self, forKey: .overallAdverseDepth),
+            winnerMFE: try c.decode(ExcursionDistributionSummary.self, forKey: .winnerMFE),
+            winnerAdverseDepth: try c.decode(ExcursionDistributionSummary.self, forKey: .winnerAdverseDepth),
+            loserMFE: try c.decode(ExcursionDistributionSummary.self, forKey: .loserMFE),
+            loserAdverseDepth: try c.decode(ExcursionDistributionSummary.self, forKey: .loserAdverseDepth),
+            lossesReachingHalfRCount: try c.decode(Int.self, forKey: .lossesReachingHalfRCount),
+            lossesReachingOneRCount: try c.decode(Int.self, forKey: .lossesReachingOneRCount),
+            lossesReachingHalfRPercent: try c.decode(Double.self, forKey: .lossesReachingHalfRPercent),
+            lossesReachingOneRPercent: try c.decode(Double.self, forKey: .lossesReachingOneRPercent),
+            deepDrawdownRecoveryCount: try c.decode(Int.self, forKey: .deepDrawdownRecoveryCount),
+            deepDrawdownRecoveryPercent: try c.decode(Double.self, forKey: .deepDrawdownRecoveryPercent),
+            averageCaptureEfficiency: try c.decodeIfPresent(Double.self, forKey: .averageCaptureEfficiency),
+            averageFrictionCostR: try c.decodeIfPresent(Double.self, forKey: .averageFrictionCostR),
+            averageFillSlippageR: try c.decodeIfPresent(Double.self, forKey: .averageFillSlippageR),
+            averageBarsHeld: try c.decodeIfPresent(Double.self, forKey: .averageBarsHeld),
+            tightStopWhipsawCount: (try? c.decodeIfPresent(Int.self, forKey: .tightStopWhipsawCount)) ?? 0,
+            tightStopWhipsawPercent: (try? c.decodeIfPresent(Double.self, forKey: .tightStopWhipsawPercent)) ?? 0.0,
+            immediateAdverseStopCount: (try? c.decodeIfPresent(Int.self, forKey: .immediateAdverseStopCount)) ?? 0,
+            immediateAdverseStopPercent: (try? c.decodeIfPresent(Double.self, forKey: .immediateAdverseStopPercent)) ?? 0.0
+        )
+    }
+
+    /// Plain-English stop-tightness and excursion takeaway for `TradeJournalView`,
+    /// distinguishing profit givebacks (`≥1.0R`), tight-stop whipsaws (`0.50–1.00R`),
+    /// and immediate adverse stop-outs (`<0.25R`).
     public var stopTightnessSummary: String {
         guard totalEvaluated > 0 else {
             return "No resolved closed-bar trades yet — execution telemetry updates automatically as trades close."
@@ -212,21 +306,57 @@ public struct ExecutionForensicsReport: Codable, Sendable, Equatable, Hashable {
             return "All \(winCount) resolved trade\(winCount == 1 ? "" : "s") won · Median winner MFE +\(String(format: "%.2f", winnerMFE.median))R, MAE -\(String(format: "%.2f", winnerAdverseDepth.median))R."
         }
         if lossesReachingOneRPercent >= 35.0 {
-            return "\(Int(lossesReachingOneRPercent.rounded()))% of losses (\(lossesReachingOneRCount)/\(lossCount)) reached +1.0R before reversing — consider tighter breakeven protection."
+            return "\(Int(lossesReachingOneRPercent.rounded()))% of losses (\(lossesReachingOneRCount)/\(lossCount)) gave back ≥+1.0R before stopping out — review profit-taking or breakeven protection."
         }
-        if lossesReachingHalfRPercent >= 40.0 {
-            return "\(Int(lossesReachingHalfRPercent.rounded()))% of losses (\(lossesReachingHalfRCount)/\(lossCount)) reached +0.5R before stopping out — review stop buffer placement."
+        if tightStopWhipsawPercent >= 35.0 {
+            return "\(Int(tightStopWhipsawPercent.rounded()))% of losses (\(tightStopWhipsawCount)/\(lossCount)) whipsawed after reaching +0.50–1.00R — review stop buffer placement."
+        }
+        if immediateAdverseStopPercent >= 45.0 {
+            return "\(Int(immediateAdverseStopPercent.rounded()))% of losses (\(immediateAdverseStopCount)/\(lossCount)) stopped out immediately (<+0.25R MFE) — review entry timing or directional filter."
+        }
+        if lossesReachingHalfRPercent >= 45.0 {
+            return "\(Int(lossesReachingHalfRPercent.rounded()))% of losses (\(lossesReachingHalfRCount)/\(lossCount)) reached ≥+0.50R (\(tightStopWhipsawCount) whipsaw 0.50–1.00R, \(lossesReachingOneRCount) gave back ≥1.00R) — review stop & breakeven rules."
         }
         if deepDrawdownRecoveryPercent >= 35.0 && winCount > 0 {
             return "\(Int(deepDrawdownRecoveryPercent.rounded()))% of winners (\(deepDrawdownRecoveryCount)/\(winCount)) recovered from ≥0.70R drawdown — stops are giving setups room to work."
         }
-        return "Balanced stop placement: \(lossesReachingOneRCount)/\(lossCount) losses gave back +1.0R · Median MFE +\(String(format: "%.2f", overallMFE.median))R."
+        return "Loss split (\(lossCount)): \(lossesReachingOneRCount) gave back ≥1R · \(tightStopWhipsawCount) whipsaw 0.5–1R · \(immediateAdverseStopCount) immediate <0.25R · Median MFE +\(String(format: "%.2f", overallMFE.median))R."
     }
 }
 
 /// Deterministic, strictly read-only MAE/MFE, slippage, friction, and stop-tightness analyzer.
 /// Enforces sticky live-tick and lookahead quarantine exclusion by default.
 public enum ExecutionForensicsAnalyzer {
+    /// Classifies a resolved loss (or breakeven/non-positive closed trade) from its excursion telemetry:
+    /// - `mfeR == nil && maeR == nil` -> `.noExcursionData`
+    /// - `mfeR >= 1.00` -> `.gaveBackOneR` (profit giveback after reaching ≥ +1.0R)
+    /// - `0.50 <= mfeR < 1.00` -> `.tightStopWhipsaw` (reached +0.50R..<+1.00R before stopping out)
+    /// - `mfeR < 0.25` -> `.immediateAdverseStop` (stopped out without ever reaching +0.25R)
+    /// - `0.25 <= mfeR < 0.50` (or missing `mfeR` with `maeR != nil`) -> `.cleanExecution`
+    public static func classifyLossExcursion(
+        mfeR: Double?,
+        maeR: Double? = nil
+    ) -> StopTightnessCategory {
+        let finiteMFE = mfeR.flatMap { $0.isFinite ? $0 : nil }
+        let finiteMAE = maeR.flatMap { $0.isFinite ? $0 : nil }
+        if finiteMFE == nil && finiteMAE == nil {
+            return .noExcursionData
+        }
+        guard let mfe = finiteMFE else {
+            return .cleanExecution
+        }
+        if mfe >= 1.00 {
+            return .gaveBackOneR
+        }
+        if mfe >= 0.50 {
+            return .tightStopWhipsaw
+        }
+        if mfe < 0.25 {
+            return .immediateAdverseStop
+        }
+        return .cleanExecution
+    }
+
     /// Evaluates per-trade execution forensics from a single `TrackedJournalTrade`.
     public static func evaluate(trade: TrackedJournalTrade) -> TradeExecutionForensics {
         let rawMFE = trade.forensics?.mfeR.flatMap { $0.isFinite ? $0 : nil }
@@ -269,20 +399,20 @@ public enum ExecutionForensicsAnalyzer {
 
         let isLoss = trade.status.isCountedLoss
         let isWin = trade.status.isCountedWin
-        let hitHalfRBeforeLoss = isLoss && (rawMFE ?? -Double.infinity) >= 0.50
-        let hitOneRBeforeLoss = isLoss && (rawMFE ?? -Double.infinity) >= 1.00
+        let isBreakevenClose = !isWin && !isLoss && !trade.status.isOpen
+            && trade.filledAt != nil
+            && (resolvedR.map { $0 <= 0.05 } ?? false)
+        let hitHalfRBeforeLoss = isLoss && (rawMFE.map { $0 >= 0.50 } ?? false)
+        let hitOneRBeforeLoss = isLoss && (rawMFE.map { $0 >= 1.00 } ?? false)
+        let immediateAdverseBeforeQuarterR = isLoss && (rawMFE.map { $0 < 0.25 } ?? false)
 
         let flag: StopTightnessCategory
         if rawMFE == nil && rawMAE == nil {
             flag = .noExcursionData
         } else if isLoss {
-            if hitOneRBeforeLoss {
-                flag = .gaveBackOneR
-            } else if hitHalfRBeforeLoss {
-                flag = .tightStopWhipsaw
-            } else {
-                flag = .cleanExecution
-            }
+            flag = classifyLossExcursion(mfeR: rawMFE, maeR: rawMAE)
+        } else if isBreakevenClose, let mfe = rawMFE, mfe >= 1.00 {
+            flag = .gaveBackOneR
         } else if isWin {
             if (adverseDepth ?? 0.0) >= 0.70 {
                 flag = .deepDrawdownRecovery
@@ -305,7 +435,8 @@ public enum ExecutionForensicsAnalyzer {
             hitHalfRBeforeLoss: hitHalfRBeforeLoss,
             hitOneRBeforeLoss: hitOneRBeforeLoss,
             stopTightnessFlag: flag,
-            barsHeld: max(0, trade.forensics?.barsHeld ?? 0)
+            barsHeld: max(0, trade.forensics?.barsHeld ?? 0),
+            immediateAdverseStopBeforeQuarterR: immediateAdverseBeforeQuarterR
         )
     }
 
@@ -352,10 +483,14 @@ public enum ExecutionForensicsAnalyzer {
         let withExcursion = evaluatedPairs.filter { $0.forensics.mfeR != nil || $0.forensics.maeR != nil }.count
         let halfRCount = losers.filter(\.forensics.hitHalfRBeforeLoss).count
         let oneRCount = losers.filter(\.forensics.hitOneRBeforeLoss).count
+        let tightWhipsawCount = losers.filter { $0.forensics.stopTightnessFlag == .tightStopWhipsaw }.count
+        let immediateAdverseCount = losers.filter(\.forensics.immediateAdverseStopBeforeQuarterR).count
         let deepRecoveryCount = winners.filter { $0.forensics.stopTightnessFlag == .deepDrawdownRecovery }.count
 
         let halfRPct = losers.isEmpty ? 0.0 : (Double(halfRCount) / Double(losers.count)) * 100.0
         let oneRPct = losers.isEmpty ? 0.0 : (Double(oneRCount) / Double(losers.count)) * 100.0
+        let tightWhipsawPct = losers.isEmpty ? 0.0 : (Double(tightWhipsawCount) / Double(losers.count)) * 100.0
+        let immediateAdversePct = losers.isEmpty ? 0.0 : (Double(immediateAdverseCount) / Double(losers.count)) * 100.0
         let deepRecPct = winners.isEmpty ? 0.0 : (Double(deepRecoveryCount) / Double(winners.count)) * 100.0
 
         let winnerCaptures = winners.compactMap(\.forensics.captureEfficiency)
@@ -400,7 +535,11 @@ public enum ExecutionForensicsAnalyzer {
             averageCaptureEfficiency: avgCapture,
             averageFrictionCostR: avgFriction,
             averageFillSlippageR: avgSlippage,
-            averageBarsHeld: avgBars
+            averageBarsHeld: avgBars,
+            tightStopWhipsawCount: tightWhipsawCount,
+            tightStopWhipsawPercent: tightWhipsawPct,
+            immediateAdverseStopCount: immediateAdverseCount,
+            immediateAdverseStopPercent: immediateAdversePct
         )
     }
 }

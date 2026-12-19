@@ -591,6 +591,11 @@ public struct TradeJournalView: View {
                 }
             }
 
+            if report.lossCount > 0 {
+                Divider().overlay(theme.hairline)
+                lossDiagnosticsSplit(report: report)
+            }
+
             Divider().overlay(theme.hairline)
 
             Text(report.stopTightnessSummary)
@@ -602,6 +607,104 @@ public struct TradeJournalView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
         .accessibilityElement(children: .combine)
+    }
+
+    private func lossDiagnosticsSplit(report: ExecutionForensicsReport) -> some View {
+        let hasLossExcursion = report.loserMFE.sampleCount > 0
+        let whipsawPct = Int(report.tightStopWhipsawPercent.rounded())
+        let givebackPct = Int(report.lossesReachingOneRPercent.rounded())
+        let adversePct = Int(report.immediateAdverseStopPercent.rounded())
+
+        let whipsawValue = hasLossExcursion ? "\(whipsawPct)% (\(report.tightStopWhipsawCount)/\(report.lossCount))" : "—"
+        let givebackValue = hasLossExcursion ? "\(givebackPct)% (\(report.lossesReachingOneRCount)/\(report.lossCount))" : "—"
+        let adverseValue = hasLossExcursion ? "\(adversePct)% (\(report.immediateAdverseStopCount)/\(report.lossCount))" : "—"
+
+        let whipsawColor = (hasLossExcursion && report.tightStopWhipsawCount > 0) ? theme.warning : theme.textSecondary
+        let givebackColor = (hasLossExcursion && report.lossesReachingOneRCount > 0) ? theme.warning : theme.textSecondary
+        let adverseColor = (hasLossExcursion && report.immediateAdverseStopCount > 0) ? theme.negative : theme.textSecondary
+
+        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+            Text("Loss Diagnostics (\(report.lossCount) \(report.lossCount == 1 ? "loss" : "losses"))")
+                .font(DesignTokens.Typography.caption.weight(.semibold))
+                .foregroundStyle(theme.textSecondary)
+
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                    lossDiagnosticCell(
+                        title: "Tight-Stop Whipsaws (0.5–1R)",
+                        icon: "exclamationmark.triangle.fill",
+                        value: whipsawValue,
+                        tint: whipsawColor
+                    )
+                    lossDiagnosticCell(
+                        title: "Profit Givebacks (≥1R)",
+                        icon: "arrow.uturn.down.circle.fill",
+                        value: givebackValue,
+                        tint: givebackColor
+                    )
+                    lossDiagnosticCell(
+                        title: "Immediate Adverse (<0.25R)",
+                        icon: "xmark.octagon.fill",
+                        value: adverseValue,
+                        tint: adverseColor
+                    )
+                }
+            } else {
+                HStack(alignment: .top, spacing: DesignTokens.Spacing.xs) {
+                    lossDiagnosticCell(
+                        title: "Whipsaws 0.5–1R",
+                        icon: "exclamationmark.triangle.fill",
+                        value: whipsawValue,
+                        tint: whipsawColor
+                    )
+                    lossDiagnosticCell(
+                        title: "Givebacks ≥1R",
+                        icon: "arrow.uturn.down.circle.fill",
+                        value: givebackValue,
+                        tint: givebackColor
+                    )
+                    lossDiagnosticCell(
+                        title: "Adverse <0.25R",
+                        icon: "xmark.octagon.fill",
+                        value: adverseValue,
+                        tint: adverseColor
+                    )
+                }
+            }
+        }
+        .padding(DesignTokens.Spacing.sm)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            theme.surfaceElevated,
+            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
+        )
+    }
+
+    private func lossDiagnosticCell(
+        title: String,
+        icon: String,
+        value: String,
+        tint: Color
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(DesignTokens.Typography.caption)
+                .foregroundStyle(theme.textSecondary)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                .minimumScaleFactor(0.85)
+            HStack(spacing: DesignTokens.Spacing.xxs) {
+                Image(systemName: icon)
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(tint)
+                    .accessibilityHidden(true)
+                Text(value)
+                    .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                    .foregroundStyle(tint)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: - Decluttered Journal Card (<= 3 Data Points + Sibling 1-Tap Chart Launch)
@@ -998,6 +1101,7 @@ private struct JournalExcursionBarView: View {
         switch forensics.stopTightnessFlag {
         case .cleanExecution: return ("checkmark.circle.fill", theme.positive)
         case .tightStopWhipsaw, .gaveBackOneR: return ("exclamationmark.triangle.fill", theme.warning)
+        case .immediateAdverseStop: return ("xmark.octagon.fill", theme.negative)
         case .deepDrawdownRecovery: return ("arrow.uturn.up.circle.fill", theme.neutralAccent)
         case .noExcursionData: return ("minus.circle", theme.textTertiary)
         }

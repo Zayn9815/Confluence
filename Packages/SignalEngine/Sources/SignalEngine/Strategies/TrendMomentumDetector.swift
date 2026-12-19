@@ -106,39 +106,38 @@ public enum TrendMomentumDetector {
 
         // 1. EMA Stack Pullback / Trend Continuation
         if enabled.contains(.momentumEmaPullback), let v20 = e20, let v50 = e50, atr > 0 {
+            let sid: StrategyID = .momentumEmaPullback
             let bullishStack = (e200 == nil) ? (v20 > v50) : (v20 > v50 && v50 > e200!)
             let bearishStack = (e200 == nil) ? (v20 < v50) : (v20 < v50 && v50 < e200!)
 
             if bullishStack && lastBar.low <= v20 + atr * 0.35 && lastBar.close > v20 && lastBar.close > v50 {
-                let id = "momentum_ema_pullback"
                 let distToEma = max(0.0, lastBar.low - v20) / atr
                 let stackBonus = (e200 != nil) ? 0.15 : 0.0
                 let strength = min(1.0, max(0.5, 0.85 + stackBonus - distToEma * 0.85))
                 contributions.append(
                     StrategyContribution(
-                        id: id,
+                        id: sid.rawValue,
                         name: "EMA Stack Pullback",
                         group: .trendMomentum,
                         direction: .long,
-                        weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .momentumEmaPullback),
-                        historicalWinRate: 0.58,
+                        weight: ConfluenceScorer.resolvedWeight(for: sid, reliabilityWeights: weights),
+                        historicalWinRate: ConfluenceScorer.defaultHistoricalWinRate(for: sid),
                         detail: "Bullish EMA(20/50\(e200 != nil ? "/200" : "")) alignment with pullback bounce off EMA-20.",
                         strength: strength
                     )
                 )
             } else if bearishStack && lastBar.high >= v20 - atr * 0.35 && lastBar.close < v20 && lastBar.close < v50 {
-                let id = "momentum_ema_pullback"
                 let distToEma = max(0.0, v20 - lastBar.high) / atr
                 let stackBonus = (e200 != nil) ? 0.15 : 0.0
                 let strength = min(1.0, max(0.5, 0.85 + stackBonus - distToEma * 0.85))
                 contributions.append(
                     StrategyContribution(
-                        id: id,
+                        id: sid.rawValue,
                         name: "EMA Stack Pullback",
                         group: .trendMomentum,
                         direction: .short,
-                        weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .momentumEmaPullback),
-                        historicalWinRate: 0.58,
+                        weight: ConfluenceScorer.resolvedWeight(for: sid, reliabilityWeights: weights),
+                        historicalWinRate: ConfluenceScorer.defaultHistoricalWinRate(for: sid),
                         detail: "Bearish EMA(20/50\(e200 != nil ? "/200" : "")) alignment with rejection at EMA-20.",
                         strength: strength
                     )
@@ -221,32 +220,31 @@ public enum TrendMomentumDetector {
                 chosenDir = nil
             }
 
+            let sid: StrategyID = .momentumRsiDivergence
             if chosenDir == .long, let cand = bullCandidate {
-                let id = "momentum_rsi_divergence"
                 let strength = min(1.0, max(0.5, 0.5 + ((cand.delta - 3.5) / 11.5) * 0.5))
                 contributions.append(
                     StrategyContribution(
-                        id: id,
+                        id: sid.rawValue,
                         name: "Bullish RSI Divergence",
                         group: .trendMomentum,
                         direction: .long,
-                        weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .momentumRsiDivergence),
-                        historicalWinRate: 0.56,
+                        weight: ConfluenceScorer.resolvedWeight(for: sid, reliabilityWeights: weights),
+                        historicalWinRate: ConfluenceScorer.defaultHistoricalWinRate(for: sid),
                         detail: "Lower price low with higher RSI(14) (\(String(format: "%.1f", cand.priorRSI)) -> \(String(format: "%.1f", currentRSI))).",
                         strength: strength
                     )
                 )
             } else if chosenDir == .short, let cand = bearCandidate {
-                let id = "momentum_rsi_divergence"
                 let strength = min(1.0, max(0.5, 0.5 + ((cand.delta - 3.5) / 11.5) * 0.5))
                 contributions.append(
                     StrategyContribution(
-                        id: id,
+                        id: sid.rawValue,
                         name: "Bearish RSI Divergence",
                         group: .trendMomentum,
                         direction: .short,
-                        weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .momentumRsiDivergence),
-                        historicalWinRate: 0.56,
+                        weight: ConfluenceScorer.resolvedWeight(for: sid, reliabilityWeights: weights),
+                        historicalWinRate: ConfluenceScorer.defaultHistoricalWinRate(for: sid),
                         detail: "Higher price high with lower RSI(14) (\(String(format: "%.1f", cand.priorRSI)) -> \(String(format: "%.1f", currentRSI))).",
                         strength: strength
                     )
@@ -262,34 +260,33 @@ public enum TrendMomentumDetector {
             let isSustainedSqueeze = priorCompressedWindow.count == 4 &&
                 priorCompressedWindow.allSatisfy { $0.isFinite && $0 < avgATR * 0.85 }
             if avgATR > 0 && isSustainedSqueeze && atr > 0 && lastBar.rangeSize > atr * 1.25 {
+                let sid: StrategyID = .momentumAtrSqueeze
                 let rangeHigh = candles[(lastIdx - 8)..<lastIdx].map(\.high).max() ?? lastBar.high
                 let rangeLow = candles[(lastIdx - 8)..<lastIdx].map(\.low).min() ?? lastBar.low
                 let expMult = lastBar.rangeSize / atr
                 let strength = min(1.0, max(0.5, 0.5 + ((expMult - 1.25) / 1.25) * 0.5))
                 if lastBar.isStrictlyBullish && lastBar.close > rangeHigh {
-                    let id = "momentum_atr_squeeze"
                     contributions.append(
                         StrategyContribution(
-                            id: id,
+                            id: sid.rawValue,
                             name: "ATR Squeeze Breakout",
                             group: .trendMomentum,
                             direction: .long,
-                            weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .momentumAtrSqueeze),
-                            historicalWinRate: 0.56,
+                            weight: ConfluenceScorer.resolvedWeight(for: sid, reliabilityWeights: weights),
+                            historicalWinRate: ConfluenceScorer.defaultHistoricalWinRate(for: sid),
                             detail: "Volatility compression broke upward (\(String(format: "%.2f", expMult))x ATR bar).",
                             strength: strength
                         )
                     )
                 } else if lastBar.isStrictlyBearish && lastBar.close < rangeLow {
-                    let id = "momentum_atr_squeeze"
                     contributions.append(
                         StrategyContribution(
-                            id: id,
+                            id: sid.rawValue,
                             name: "ATR Squeeze Breakdown",
                             group: .trendMomentum,
                             direction: .short,
-                            weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .momentumAtrSqueeze),
-                            historicalWinRate: 0.56,
+                            weight: ConfluenceScorer.resolvedWeight(for: sid, reliabilityWeights: weights),
+                            historicalWinRate: ConfluenceScorer.defaultHistoricalWinRate(for: sid),
                             detail: "Volatility compression broke downward (\(String(format: "%.2f", expMult))x ATR bar).",
                             strength: strength
                         )
@@ -304,17 +301,17 @@ public enum TrendMomentumDetector {
            lastBar.rangeSize > 0,
            lastBar.bodySize >= lastBar.rangeSize * 0.15,
            (lastBar.isStrictlyBullish || lastBar.isStrictlyBearish) {
+            let sid: StrategyID = .momentumRvol
             let dir: TradeDirection = lastBar.isStrictlyBullish ? .long : .short
-            let id = "momentum_rvol"
             let strength = min(1.0, max(0.5, 0.5 + (log(rv / 1.5) / log(4.0 / 1.5)) * 0.5))
             contributions.append(
                 StrategyContribution(
-                    id: id,
+                    id: sid.rawValue,
                     name: "RVOL Confirmation",
                     group: .trendMomentum,
                     direction: dir,
-                    weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .momentumRvol),
-                    historicalWinRate: 0.55,
+                    weight: ConfluenceScorer.resolvedWeight(for: sid, reliabilityWeights: weights),
+                    historicalWinRate: ConfluenceScorer.defaultHistoricalWinRate(for: sid),
                     detail: "Relative volume expanded to \(String(format: "%.2f", rv))x \(usedToDRVOLBasis ? "same-time-of-day" : "20-bar") average.",
                     strength: strength
                 )

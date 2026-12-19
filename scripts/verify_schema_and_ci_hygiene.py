@@ -27,6 +27,7 @@ SCHEMA_FILES = (
 )
 
 FORBIDDEN_SIGNAL_ENGINE_IMPORTS = {
+    "Accelerate",
     "SwiftUI",
     "UIKit",
     "Combine",

@@ -774,4 +774,165 @@ final class PrefixInvarianceFullSuiteTests: XCTestCase {
         XCTAssertNotNil(evalPrefix)
         XCTAssertEqual(evalFuture, evalPrefix, "SignalEngine.evaluateSanitized must ignore future calendar events and future breaking news")
     }
+
+    // MARK: - 8. v3.1 Every-Bar Regime Hysteresis & Causal HTF Cutoff Prefix Invariance
+
+    func testMarketRegimeClassifierHysteresisEveryBarPrefixInvariance() {
+        // Build a 110-bar series that transitions across calm mean-reversion, boundary-oscillating trend ramps,
+        // a temporary elevated-volatility pocket, cooling mean-reversion, and a final single-bar crisis shock.
+        var series: [Candle] = []
+        series.reserveCapacity(110)
+        var price = 100.0
+        for i in 0..<110 {
+            let openTs = Self.mondayBaseUTC + Double(i) * 3_600.0
+            let open = price
+            let close: Double
+            let rangePad: Double
+            if i < 28 {
+                // Choppy mean-reverting range
+                close = 100.0 + ((i % 2 == 0) ? 0.65 : -0.60)
+                rangePad = 0.35
+            } else if i < 55 {
+                // Smooth directional trend ramp crossing ER hysteresis bands
+                close = open + ((i % 5 == 0) ? -0.30 : 0.95)
+                rangePad = 0.40
+            } else if i < 72 {
+                // Elevated volatility pocket (wider ranges without crashing)
+                let swing: Double = (i % 2 == 0) ? 3.2 : -2.9
+                close = open + swing
+                rangePad = 1.6
+            } else if i < 108 {
+                // Cooled rotational mean reversion
+                close = open + ((i % 2 == 0) ? 0.55 : -0.52)
+                rangePad = 0.30
+            } else {
+                // Terminal crisis shock bar (-15% crash on final bar 109)
+                close = (i == 108) ? (open - 0.25) : (open * 0.85)
+                rangePad = (i == 109) ? 1.5 : 0.30
+            }
+            let hi = max(open, close) + rangePad
+            let lo = max(1.0, min(open, close) - rangePad)
+            series.append(makeBar(openTime: openTs, step: 3_600.0, open: open, high: hi, low: lo, close: close, volume: 600.0))
+            price = close
+        }
+
+        var observedRegimes = Set<MarketRegime>()
+        for t in 20..<series.count {
+            let prefixOnly = Array(series[0...t])
+            let mutatedFuture = mutateFutureBars(series, after: t)
+
+            let regPrefix = MarketRegimeClassifier.classify(candles: prefixOnly, marketClass: .crypto, timeframe: .h1)
+            let regUpTo = MarketRegimeClassifier.classify(candles: series, upTo: t, marketClass: .crypto, timeframe: .h1)
+            let regMutated = MarketRegimeClassifier.classify(candles: mutatedFuture, upTo: t, marketClass: .crypto, timeframe: .h1)
+
+            XCTAssertEqual(regUpTo, regPrefix, "MarketRegimeClassifier hysteresis must be bit-for-bit prefix-invariant at every bar t=\(t)")
+            XCTAssertEqual(regMutated, regPrefix, "Mutating bars strictly after t=\(t) must never alter MarketRegimeClassifier state at t=\(t)")
+            observedRegimes.insert(regPrefix.regime)
+        }
+
+        XCTAssertTrue(observedRegimes.contains(.meanReverting), "Series must exercise .meanReverting")
+        XCTAssertTrue(observedRegimes.contains(.trending), "Series must exercise .trending")
+        XCTAssertTrue(observedRegimes.contains(.highVol), "Series must exercise .highVol")
+        XCTAssertTrue(observedRegimes.contains(.crisis), "Series must exercise .crisis fast trip")
+    }
+
+    func testSignalEngineCausalHTFCutoffAndLocationPrefixInvariance() throws {
+        let btc = WatchlistDefaults.descriptor(for: "BTC/USDT")!
+        let fullEntry = makeRichMultiPhaseSeries(startPrice: 60_250.0, stepPrice: 110.0, stepSeconds: 3_600, withVolume: true)
+        let cut = 56
+        let prefixEntry = Array(fullEntry[0...cut])
+        let tClose = prefixEntry[cut].closeTimeEpochSeconds
+
+        // Build 32 closed causal 4H HTF bars ending strictly <= tClose, plus 10 extreme future 4H bars > tClose
+        let htfStep: TimeInterval = 14_400.0
+        let htfStart = tClose - Double(32) * htfStep
+        var causalHTF: [Candle] = []
+        for i in 0..<32 {
+            let openTs = htfStart + Double(i) * htfStep
+            let base = 58_500.0 + Double(i) * 140.0 + ((i % 4 == 2) ? -180.0 : 90.0)
+            causalHTF.append(makeBar(
+                openTime: openTs,
+                step: htfStep,
+                open: base,
+                high: base + 420.0,
+                low: base - 260.0,
+                close: base + 220.0,
+                volume: 2_500.0
+            ))
+        }
+        var futureHTF: [Candle] = []
+        for j in 0..<10 {
+            let openTs = tClose + Double(j) * htfStep
+            // Massive opposite crash & extreme range strictly in the future
+            let base = 35_000.0 - Double(j) * 1_500.0
+            futureHTF.append(makeBar(
+                openTime: openTs,
+                step: htfStep,
+                open: base + 2_000.0,
+                high: base + 4_500.0,
+                low: base - 3_000.0,
+                close: base - 2_000.0,
+                volume: 18_000.0
+            ))
+        }
+
+        let cfg = EngineConfig(minimumConfidencePercent: 55.0, minimumRiskReward: 1.2)
+        let outPrefix = SignalEngine.analyze(
+            asset: btc,
+            rawEntryCandles: prefixEntry,
+            rawHTFCandles: causalHTF,
+            timeframe: .h1,
+            htfTimeframe: .h4,
+            config: cfg,
+            dataProvider: "Fixture",
+            serverNowEpochSeconds: tClose,
+            isLiveEvaluation: false
+        )
+        let outWithFutureHTF = SignalEngine.analyze(
+            asset: btc,
+            rawEntryCandles: mutateFutureBars(fullEntry, after: cut),
+            rawHTFCandles: causalHTF + futureHTF,
+            timeframe: .h1,
+            htfTimeframe: .h4,
+            config: cfg,
+            dataProvider: "Fixture",
+            serverNowEpochSeconds: tClose,
+            isLiveEvaluation: false
+        )
+
+        let sigPrefix = try XCTUnwrap(outPrefix.signal, "Expected signal at breakout bar t=\(cut) with HTF context")
+        XCTAssertEqual(outWithFutureHTF.signal, sigPrefix, "Future HTF bars strictly after last entry bar close must never leak into HTF dealing-range location or levels")
+
+        // Also test direct evaluateSanitized with future HTF candles included even when nowEpochSeconds is far in the future
+        let evalPrefix = SignalEngine.evaluateSanitized(
+            asset: btc,
+            entryCandles: prefixEntry,
+            htfCandles: causalHTF,
+            timeframe: .h1,
+            htfTimeframe: .h4,
+            positioning: nil,
+            calendarEvents: [],
+            config: cfg,
+            dataProvider: "Fixture",
+            isMarketClosed: false,
+            nowEpochSeconds: tClose + 86_400.0,
+            isLiveEvaluation: false
+        )
+        let evalWithFutureHTF = SignalEngine.evaluateSanitized(
+            asset: btc,
+            entryCandles: prefixEntry,
+            htfCandles: causalHTF + futureHTF,
+            timeframe: .h1,
+            htfTimeframe: .h4,
+            positioning: nil,
+            calendarEvents: [],
+            config: cfg,
+            dataProvider: "Fixture",
+            isMarketClosed: false,
+            nowEpochSeconds: tClose + 86_400.0,
+            isLiveEvaluation: false
+        )
+        XCTAssertNotNil(evalPrefix)
+        XCTAssertEqual(evalWithFutureHTF, evalPrefix, "evaluateSanitized must clamp HTF bars strictly to <= min(lastBarCloseTime, nowEpochSeconds)")
+    }
 }

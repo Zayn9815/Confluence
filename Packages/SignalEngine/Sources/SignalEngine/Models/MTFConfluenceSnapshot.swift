@@ -14,6 +14,9 @@ public struct TimeframeBiasSnapshot: Codable, Sendable, Equatable, Hashable, Ide
     public let barCount: Int
     public let lastBarCloseEpochSeconds: TimeInterval?
     public let isAvailable: Bool
+    /// Normalized causal position in `[0.0, 1.0]` within `[dealingRangeLow, dealingRangeHigh]`
+    /// (`0.0` = deepest discount / range low, `0.5` = equilibrium, `1.0` = deepest premium / range high).
+    public let dealingRangePosition: Double?
 
     public init(
         timeframe: Timeframe,
@@ -25,7 +28,8 @@ public struct TimeframeBiasSnapshot: Codable, Sendable, Equatable, Hashable, Ide
         rsi14: Double? = nil,
         barCount: Int = 0,
         lastBarCloseEpochSeconds: TimeInterval? = nil,
-        isAvailable: Bool
+        isAvailable: Bool,
+        dealingRangePosition: Double? = nil
     ) {
         self.timeframe = timeframe
         self.direction = direction
@@ -39,6 +43,35 @@ public struct TimeframeBiasSnapshot: Codable, Sendable, Equatable, Hashable, Ide
             ? lastBarCloseEpochSeconds
             : nil
         self.isAvailable = isAvailable
+        self.dealingRangePosition = (dealingRangePosition?.isFinite == true)
+            ? min(1.0, max(0.0, dealingRangePosition!))
+            : nil
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case timeframe, direction, structureBias, emaTrendDirection
+        case dealingZone, regime, rsi14, barCount
+        case lastBarCloseEpochSeconds, isAvailable, dealingRangePosition
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedRSI = try c.decodeIfPresent(Double.self, forKey: .rsi14)
+        let decodedClose = try c.decodeIfPresent(TimeInterval.self, forKey: .lastBarCloseEpochSeconds)
+        let decodedPos = try c.decodeIfPresent(Double.self, forKey: .dealingRangePosition)
+        self.init(
+            timeframe: try c.decode(Timeframe.self, forKey: .timeframe),
+            direction: try c.decode(TradeDirection.self, forKey: .direction),
+            structureBias: try c.decode(TradeDirection.self, forKey: .structureBias),
+            emaTrendDirection: try c.decode(TradeDirection.self, forKey: .emaTrendDirection),
+            dealingZone: try c.decodeIfPresent(DealingRangeZone.self, forKey: .dealingZone),
+            regime: try c.decodeIfPresent(MarketRegime.self, forKey: .regime),
+            rsi14: decodedRSI,
+            barCount: try c.decodeIfPresent(Int.self, forKey: .barCount) ?? 0,
+            lastBarCloseEpochSeconds: decodedClose,
+            isAvailable: try c.decode(Bool.self, forKey: .isAvailable),
+            dealingRangePosition: decodedPos
+        )
     }
 }
 
@@ -96,6 +129,19 @@ public enum MTFConfluenceAnalyzer {
         }
     }
 
+    /// Computes normalized causal price location in `[0.0, 1.0]` within `[low, high]`
+    /// (`0.0` = range low / deep discount, `0.5` = equilibrium, `1.0` = range high / deep premium).
+    public static func dealingRangePosition(close: Double, low: Double?, high: Double?) -> Double? {
+        guard let l = low, let h = high,
+              close.isFinite, l.isFinite, h.isFinite,
+              h > l
+        else { return nil }
+        let span = h - l
+        guard span > 1e-12 else { return nil }
+        let raw = (close - l) / span
+        return raw.isFinite ? min(1.0, max(0.0, raw)) : nil
+    }
+
     public static func analyze(
         symbol: String,
         marketClass: MarketClass,
@@ -139,7 +185,8 @@ public enum MTFConfluenceAnalyzer {
                     rsi14: nil,
                     barCount: causal.count,
                     lastBarCloseEpochSeconds: causal.last?.closeTimeEpochSeconds,
-                    isAvailable: false
+                    isAvailable: false,
+                    dealingRangePosition: nil
                 ))
                 continue
             }
@@ -163,6 +210,11 @@ public enum MTFConfluenceAnalyzer {
             let resolvedDir: TradeDirection = (ict.currentStructureBias != .neutral)
                 ? ict.currentStructureBias
                 : momentum.htfTrendDirection
+            let rangePos = dealingRangePosition(
+                close: lastBar.close,
+                low: ict.dealingRangeLow,
+                high: ict.dealingRangeHigh
+            )
 
             snapshots.append(TimeframeBiasSnapshot(
                 timeframe: tf,
@@ -174,7 +226,8 @@ public enum MTFConfluenceAnalyzer {
                 rsi14: momentum.rsi14,
                 barCount: causal.count,
                 lastBarCloseEpochSeconds: lastBar.closeTimeEpochSeconds,
-                isAvailable: true
+                isAvailable: true,
+                dealingRangePosition: rangePos
             ))
         }
 
