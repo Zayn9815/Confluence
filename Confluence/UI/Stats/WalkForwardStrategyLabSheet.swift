@@ -273,20 +273,71 @@ public struct WalkForwardStrategyLabSheet: View {
     private func resultsSection(report: WalkForwardReplayReport) -> some View {
         let wins = report.calibration.tp1Hits + report.calibration.tp2Hits
         let totalResolved = report.calibration.resolvedSignals
+        let validExposurePercent: Int? = report.exposureFraction.flatMap { frac in
+            frac.isFinite ? Int((min(1.0, max(0.0, frac)) * 100.0).rounded()) : nil
+        }
+        let validTStat: Double? = report.expectancyTStat.flatMap { $0.isFinite ? $0 : nil }
+        let sampleConfidenceText: String? = report.sampleConfidenceLabel.flatMap { text in
+            text.isEmpty ? nil : text
+        }
+        let drawdownSubtitle: String = {
+            guard totalResolved > 0 else { return "No closed trades" }
+            if let tStat = validTStat {
+                return String(format: "Avg %+.2fR · t=%.2f", report.calibration.expectancyR, tStat)
+            }
+            return String(format: "Avg %+.2fR / trade", report.calibration.expectancyR)
+        }()
 
         // 1. Win Rate & Coverage Card
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("\(report.symbol) · \(report.timeframe.displayLabel) Replay")
-                    .font(DesignTokens.Typography.sectionTitle)
-                    .foregroundStyle(theme.textPrimary)
-                Spacer(minLength: DesignTokens.Spacing.xs)
-                Text("\(report.barsEvaluated) bars · \(String(format: "%.1f bps", report.roundTripCostBps))")
-                    .font(DesignTokens.Typography.compactValue)
-                    .foregroundStyle(theme.textSecondary)
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(report.symbol) · \(report.timeframe.displayLabel) Replay")
+                        .font(DesignTokens.Typography.sectionTitle)
+                        .foregroundStyle(theme.textPrimary)
+                    Text("\(report.barsEvaluated) bars · \(String(format: "%.1f bps", report.roundTripCostBps))")
+                        .font(DesignTokens.Typography.compactValue)
+                        .foregroundStyle(theme.textSecondary)
+                }
+            } else {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("\(report.symbol) · \(report.timeframe.displayLabel) Replay")
+                        .font(DesignTokens.Typography.sectionTitle)
+                        .foregroundStyle(theme.textPrimary)
+                    Spacer(minLength: DesignTokens.Spacing.xs)
+                    Text("\(report.barsEvaluated) bars · \(String(format: "%.1f bps", report.roundTripCostBps))")
+                        .font(DesignTokens.Typography.compactValue)
+                        .foregroundStyle(theme.textSecondary)
+                }
             }
 
             WinRateBadgeView(wins: wins, totalResolved: totalResolved, compact: false)
+
+            if sampleConfidenceText != nil || validExposurePercent != nil {
+                ConfluenceFlowLayout(horizontalSpacing: DesignTokens.Spacing.xs, verticalSpacing: DesignTokens.Spacing.xs) {
+                    if let confidenceLabel = sampleConfidenceText {
+                        let style = sampleConfidenceVisual(
+                            totalResolved: totalResolved,
+                            expectancyTStat: validTStat
+                        )
+                        replayTelemetryBadge(
+                            text: confidenceLabel,
+                            icon: style.icon,
+                            foreground: style.foreground,
+                            fill: style.fill
+                        )
+                    }
+
+                    if let exposurePct = validExposurePercent {
+                        replayTelemetryBadge(
+                            text: "Exposure \(exposurePct)%",
+                            icon: "timer",
+                            foreground: theme.textSecondary,
+                            fill: theme.surfaceElevated
+                        )
+                    }
+                }
+            }
 
             Text("\(report.strongSignalsEmitted) strong signal\(report.strongSignalsEmitted == 1 ? "" : "s") · \(report.trapsDetected) trap\(report.trapsDetected == 1 ? "" : "s") · \(report.calibration.notFilledCount) unfilled · \(report.calibration.invalidatedCount) invalidated")
                 .font(DesignTokens.Typography.caption)
@@ -308,7 +359,7 @@ public struct WalkForwardStrategyLabSheet: View {
             kpiCard(
                 title: "Max Drawdown",
                 value: String(format: "-%.2f%%", report.maxDrawdownPercent),
-                subtitle: totalResolved > 0 ? String(format: "Avg %+.2fR / trade", report.calibration.expectancyR) : "No closed trades",
+                subtitle: drawdownSubtitle,
                 tint: report.maxDrawdownPercent <= 5.0 ? theme.positive : (report.maxDrawdownPercent <= 12.0 ? theme.warning : theme.negative)
             )
             kpiCard(
@@ -320,7 +371,7 @@ public struct WalkForwardStrategyLabSheet: View {
             kpiCard(
                 title: "Sharpe / Sortino",
                 value: "\(report.sharpeRatio.map { String(format: "%.2f", $0) } ?? "—") / \(report.sortinoRatio.map { String(format: "%.2f", $0) } ?? "—")",
-                subtitle: "Per-trade return ratios",
+                subtitle: "Exposure-adjusted",
                 tint: theme.accent
             )
         }
@@ -362,6 +413,35 @@ public struct WalkForwardStrategyLabSheet: View {
         .contentCardSurface()
     }
 
+    private func sampleConfidenceVisual(
+        totalResolved: Int,
+        expectancyTStat: Double?
+    ) -> (icon: String, foreground: Color, fill: Color) {
+        if totalResolved >= 30, let tStat = expectancyTStat, tStat >= 2.0 {
+            return ("checkmark.seal.fill", theme.positive, theme.positive.opacity(0.14))
+        }
+        if totalResolved < 15 {
+            return ("exclamationmark.triangle.fill", theme.warning, theme.warning.opacity(0.14))
+        }
+        return ("chart.bar.doc.horizontal", theme.textSecondary, theme.surfaceElevated)
+    }
+
+    private func replayTelemetryBadge(
+        text: String,
+        icon: String,
+        foreground: Color,
+        fill: Color
+    ) -> some View {
+        Label(text, systemImage: icon)
+            .font(DesignTokens.Typography.compactValue.weight(.semibold))
+            .foregroundStyle(foreground)
+            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, DesignTokens.Spacing.xs)
+            .padding(.vertical, DesignTokens.Spacing.xxs)
+            .background(fill, in: Capsule())
+    }
+
     private func kpiCard(
         title: String,
         value: String,
@@ -372,7 +452,7 @@ public struct WalkForwardStrategyLabSheet: View {
             Text(title)
                 .font(DesignTokens.Typography.caption)
                 .foregroundStyle(theme.textSecondary)
-                .lineLimit(1)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
             Text(value)
                 .font(DesignTokens.Typography.heroTitle.monospacedDigit())
                 .foregroundStyle(tint)
@@ -381,8 +461,9 @@ public struct WalkForwardStrategyLabSheet: View {
             Text(subtitle)
                 .font(DesignTokens.Typography.compactValue)
                 .foregroundStyle(theme.textTertiary)
-                .lineLimit(1)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
                 .minimumScaleFactor(0.85)
+                .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
         }
         .padding(DesignTokens.Spacing.md)
         .frame(maxWidth: .infinity, alignment: .leading)

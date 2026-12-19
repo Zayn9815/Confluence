@@ -61,7 +61,11 @@ final class ZeroCoverageEngineUnitTests: XCTestCase {
         )
     }
 
-    private func makeLevels(direction: TradeDirection = .long, anchor: Double = 100.0) -> TradeLevels {
+    private func makeLevels(
+        direction: TradeDirection = .long,
+        anchor: Double = 100.0,
+        netRiskRewardRatio: Double? = nil
+    ) -> TradeLevels {
         if direction == .short {
             return TradeLevels(
                 entryLow: anchor - 0.10,
@@ -75,7 +79,8 @@ final class ZeroCoverageEngineUnitTests: XCTestCase {
                 reward2Percent: 7.0,
                 riskRewardRatio: 2.0,
                 tp2RiskRewardRatio: 3.5,
-                isTP2Enabled: true
+                isTP2Enabled: true,
+                netRiskRewardRatio: netRiskRewardRatio
             )
         }
         return TradeLevels(
@@ -90,7 +95,8 @@ final class ZeroCoverageEngineUnitTests: XCTestCase {
             reward2Percent: 7.0,
             riskRewardRatio: 2.0,
             tp2RiskRewardRatio: 3.5,
-            isTP2Enabled: true
+            isTP2Enabled: true,
+            netRiskRewardRatio: netRiskRewardRatio
         )
     }
 
@@ -1313,7 +1319,7 @@ final class ZeroCoverageEngineUnitTests: XCTestCase {
             htfBias: .long,
             generatedAtEpochSeconds: base + 48 * 3_600 + 5.0,
             barCloseEpochSeconds: base + 48 * 3_600,
-            levels: makeLevels(direction: .long, anchor: 61_400.0),
+            levels: makeLevels(direction: .long, anchor: 61_400.0, netRiskRewardRatio: 1.88),
             alignedStrategies: [
                 StrategyContribution(id: "ict_bos", name: "ICT BOS", group: .ictSmc, direction: .long, weight: 1.2, historicalWinRate: 0.62, detail: "Closed above swing high 61,380.", strength: 0.92),
                 StrategyContribution(id: "candle_bullish_engulfing", name: "Bullish Engulfing", group: .candlestick, direction: .long, weight: 1.05, historicalWinRate: 0.58, detail: "Engulfed prior red bar.", strength: 0.85),

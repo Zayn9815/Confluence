@@ -805,17 +805,56 @@ public struct SignalCardView: View {
         let slText = PriceFormatHelper.format(levels.stopLoss, decimals: decimals)
         let tp1Text = PriceFormatHelper.format(levels.tp1, decimals: decimals)
         let rrText = "1:\(String(format: "%.1f", levels.riskRewardRatio))"
+        let plannedRRText = "1:\(String(format: "%.2f", levels.riskRewardRatio))"
+        let netRR = meaningfulNetRiskReward(for: levels)
+        let netRRText = netRR.map { "Net 1:\(String(format: "%.2f", $0))" }
+        let a11yRR = netRRText.map { "planned risk reward \(plannedRRText), \($0) after trading costs" }
+            ?? "risk reward \(rrText)"
 
-        return HStack(spacing: DesignTokens.Spacing.xs) {
-            levelMetricColumn(label: "Entry", value: entryText, valueColor: theme.textPrimary)
-            Divider()
-                .frame(height: 24)
-                .overlay(theme.hairline)
-            levelMetricColumn(label: "Stop", value: slText, valueColor: theme.negative)
-            Divider()
-                .frame(height: 24)
-                .overlay(theme.hairline)
-            levelMetricColumn(label: "TP1 · \(rrText)", value: tp1Text, valueColor: theme.positive)
+        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                levelMetricColumn(label: "Entry", value: entryText, valueColor: theme.textPrimary)
+                Divider()
+                    .frame(height: 24)
+                    .overlay(theme.hairline)
+                levelMetricColumn(label: "Stop", value: slText, valueColor: theme.negative)
+                Divider()
+                    .frame(height: 24)
+                    .overlay(theme.hairline)
+                levelMetricColumn(
+                    label: netRRText == nil ? "TP1 · \(rrText)" : "TP1",
+                    value: tp1Text,
+                    valueColor: theme.positive
+                )
+            }
+
+            if let netRR, let netRRText {
+                let meetsMinRR = netRR >= configuredMinimumRiskReward - 1e-6
+                let netColor = meetsMinRR ? theme.accent : theme.warning
+
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: DesignTokens.Spacing.xxs) {
+                        Text("R:R \(plannedRRText)")
+                            .font(DesignTokens.Typography.compactValue)
+                            .foregroundStyle(theme.textSecondary)
+                            .lineLimit(1)
+                        Text("·")
+                            .font(DesignTokens.Typography.caption)
+                            .foregroundStyle(theme.textTertiary)
+                            .accessibilityHidden(true)
+                        netRiskRewardLabel(text: netRRText, meetsMinRR: meetsMinRR, color: netColor)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("R:R \(plannedRRText)")
+                            .font(DesignTokens.Typography.compactValue)
+                            .foregroundStyle(theme.textSecondary)
+                        netRiskRewardLabel(text: netRRText, meetsMinRR: meetsMinRR, color: netColor)
+                    }
+                }
+            }
         }
         .padding(.horizontal, DesignTokens.Spacing.sm)
         .padding(.vertical, density == .compact ? DesignTokens.Spacing.xxs : DesignTokens.Spacing.sm)
@@ -824,7 +863,25 @@ public struct SignalCardView: View {
             in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
         )
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Entry \(entryText), Stop loss \(slText), Target 1 \(tp1Text), risk reward \(rrText)")
+        .accessibilityLabel("Entry \(entryText), Stop loss \(slText), Target 1 \(tp1Text), \(a11yRR)")
+    }
+
+    @ViewBuilder
+    private func netRiskRewardLabel(text: String, meetsMinRR: Bool, color: Color) -> some View {
+        if meetsMinRR {
+            Text(text)
+                .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                .foregroundStyle(color)
+        } else {
+            HStack(spacing: DesignTokens.Spacing.xxs) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(DesignTokens.Typography.caption)
+                    .accessibilityHidden(true)
+                Text(text)
+                    .font(DesignTokens.Typography.compactValue.weight(.semibold))
+            }
+            .foregroundStyle(color)
+        }
     }
 
     private func levelMetricColumn(label: String, value: String, valueColor: Color) -> some View {
@@ -883,7 +940,7 @@ public struct SignalCardView: View {
                 }
                 Spacer(minLength: DesignTokens.Spacing.xxs)
                 if let pill {
-                    compactGatePillView(pill)
+                    compactGatePillView(pill, allowWrap: false)
                 }
             }
 
@@ -892,23 +949,52 @@ public struct SignalCardView: View {
                     MTFAlignmentMatrixView(snapshot: mtfSnapshot, compact: true)
                 }
                 if let pill {
-                    compactGatePillView(pill)
+                    compactGatePillView(pill, allowWrap: true)
                 }
             }
         }
     }
 
+    @ViewBuilder
     private func compactGatePillView(
-        _ pill: (text: String, icon: String, color: Color, a11y: String)
+        _ pill: (text: String, icon: String, color: Color, a11y: String),
+        allowWrap: Bool
     ) -> some View {
-        Label(pill.text, systemImage: pill.icon)
-            .font(DesignTokens.Typography.compactValue.weight(.semibold))
-            .foregroundStyle(pill.color)
-            .lineLimit(1)
-            .padding(.horizontal, DesignTokens.Spacing.xs)
-            .padding(.vertical, DesignTokens.Spacing.xxs)
-            .background(pill.color.opacity(0.14), in: Capsule())
+        if allowWrap {
+            ViewThatFits(in: .horizontal) {
+                Label(pill.text, systemImage: pill.icon)
+                    .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                    .foregroundStyle(pill.color)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, DesignTokens.Spacing.xs)
+                    .padding(.vertical, DesignTokens.Spacing.xxs)
+                    .background(pill.color.opacity(0.14), in: Capsule())
+
+                Label(pill.text, systemImage: pill.icon)
+                    .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                    .foregroundStyle(pill.color)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, DesignTokens.Spacing.xs)
+                    .padding(.vertical, DesignTokens.Spacing.xxs)
+                    .background(
+                        pill.color.opacity(0.14),
+                        in: RoundedRectangle(cornerRadius: DesignTokens.Radius.micro, style: .continuous)
+                    )
+            }
             .accessibilityLabel(pill.a11y)
+        } else {
+            Label(pill.text, systemImage: pill.icon)
+                .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                .foregroundStyle(pill.color)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, DesignTokens.Spacing.xs)
+                .padding(.vertical, DesignTokens.Spacing.xxs)
+                .background(pill.color.opacity(0.14), in: Capsule())
+                .accessibilityLabel(pill.a11y)
+        }
     }
 
     // MARK: - Clean 2-Button Action Row (32pt Visible · 44pt Invisible Hit Target)
@@ -951,18 +1037,31 @@ public struct SignalCardView: View {
             return signal.formattedCopyText(decimals: decimals)
         }
         let fmt = "%.\(decimals)f"
+        let netSuffix = meaningfulNetRiskReward(for: lv).map {
+            " (Net 1:\(String(format: "%.2f", $0)))"
+        } ?? ""
         var lines = [
             "CONFLUENCE \(signal.direction.rawValue.uppercased()) | \(signal.symbol) (\(signal.timeframe.displayLabel)) [Broker-Adjusted]",
             "Score: \(Int(signal.confidencePercent.rounded()))/100 (\(signal.tier.displayName)) | Regime: \(signal.regime.badgeLabel) | \(signal.killzone.displayName)",
             "Entry Zone: \(String(format: fmt, lv.entryLow)) - \(String(format: fmt, lv.entryHigh))",
             "Stop Loss: \(String(format: fmt, lv.stopLoss)) (-\(String(format: "%.2f", lv.riskPercent))%)",
-            "TP1: \(String(format: fmt, lv.tp1)) (+\(String(format: "%.2f", lv.reward1Percent))%) | R:R 1:\(String(format: "%.2f", lv.riskRewardRatio))"
+            "TP1: \(String(format: fmt, lv.tp1)) (+\(String(format: "%.2f", lv.reward1Percent))%) | R:R 1:\(String(format: "%.2f", lv.riskRewardRatio))\(netSuffix)"
         ]
         if lv.isTP2Enabled {
             lines.append("TP2: \(String(format: fmt, lv.tp2)) (+\(String(format: "%.2f", lv.reward2Percent))%)")
         }
         return lines.joined(separator: "\n")
     }
+}
+
+private func meaningfulNetRiskReward(for levels: TradeLevels) -> Double? {
+    guard let net = levels.netRiskRewardRatio,
+          net.isFinite,
+          levels.riskRewardRatio.isFinite,
+          abs(levels.riskRewardRatio - net) > 0.02 else {
+        return nil
+    }
+    return net
 }
 
 // MARK: - Progressive Disclosure Detail Sheet (Full Breakdown, Levels, Psychology, Score, Context & Actions)
@@ -1176,6 +1275,13 @@ private struct SignalDetailSheet: View {
                         label: "Target 2",
                         value: "\(PriceFormatHelper.format(levels.tp2, decimals: dec)) (+\(String(format: "%.2f", levels.reward2Percent))%)",
                         color: theme.positive
+                    )
+                }
+                if let netRR = meaningfulNetRiskReward(for: levels) {
+                    levelDetailRow(
+                        label: "Net R:R (After Costs)",
+                        value: "1:\(String(format: "%.2f", netRR))",
+                        color: theme.accent
                     )
                 }
             }
@@ -1669,23 +1775,46 @@ private struct SignalDetailSheet: View {
                     let fillFraction = item.passed ? 1.0 : min(0.95, max(0.0, item.marginRatio))
 
                     VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
-                        HStack(spacing: DesignTokens.Spacing.xs) {
-                            Image(systemName: item.passed ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                .font(DesignTokens.Typography.caption.weight(.semibold))
-                                .foregroundStyle(statusColor)
-                                .accessibilityHidden(true)
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: DesignTokens.Spacing.xs) {
+                                Image(systemName: item.passed ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                                    .foregroundStyle(statusColor)
+                                    .accessibilityHidden(true)
 
-                            Text(item.label)
-                                .font(DesignTokens.Typography.caption.weight(.semibold))
-                                .foregroundStyle(theme.textPrimary)
-                                .lineLimit(1)
+                                Text(item.label)
+                                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                                    .foregroundStyle(theme.textPrimary)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
 
-                            Spacer(minLength: DesignTokens.Spacing.xs)
+                                Spacer(minLength: DesignTokens.Spacing.xs)
 
-                            Text("\(item.actualDisplay) / \(item.requiredDisplay)")
-                                .font(DesignTokens.Typography.compactValue.weight(.semibold))
-                                .foregroundStyle(statusColor)
-                                .lineLimit(1)
+                                Text("\(item.actualDisplay) / \(item.requiredDisplay)")
+                                    .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                                    .foregroundStyle(statusColor)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+
+                            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                                HStack(spacing: DesignTokens.Spacing.xs) {
+                                    Image(systemName: item.passed ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                        .font(DesignTokens.Typography.caption.weight(.semibold))
+                                        .foregroundStyle(statusColor)
+                                        .accessibilityHidden(true)
+
+                                    Text(item.label)
+                                        .font(DesignTokens.Typography.caption.weight(.semibold))
+                                        .foregroundStyle(theme.textPrimary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+
+                                Text("\(item.actualDisplay) / \(item.requiredDisplay)")
+                                    .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                                    .foregroundStyle(statusColor)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
 
                         ProgressView(value: fillFraction, total: 1.0)

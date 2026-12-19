@@ -77,6 +77,12 @@ public struct WalkForwardReplayReport: Codable, Sendable, Equatable {
     public let sharpeRatio: Double?
     public let sortinoRatio: Double?
     public let fillRatePercent: Double?
+    /// Student t-statistic `meanR / (stdR / sqrt(n))` on resolved filled trades when `n >= 2` and `stdR > 1e-9`.
+    public let expectancyTStat: Double?
+    /// Fraction of evaluated bars with >= 1 active `.open` or `.trackingTP2` position, clamped to `[0.0, 1.0]`.
+    public let exposureFraction: Double?
+    /// Deterministic plain-English sample-confidence badge based on resolved trade count and `expectancyTStat`.
+    public let sampleConfidenceLabel: String?
 
     public init(
         symbol: String,
@@ -94,24 +100,30 @@ public struct WalkForwardReplayReport: Codable, Sendable, Equatable {
         profitFactor: Double? = nil,
         sharpeRatio: Double? = nil,
         sortinoRatio: Double? = nil,
-        fillRatePercent: Double? = nil
+        fillRatePercent: Double? = nil,
+        expectancyTStat: Double? = nil,
+        exposureFraction: Double? = nil,
+        sampleConfidenceLabel: String? = nil
     ) {
         self.symbol = symbol
         self.timeframe = timeframe
-        self.barsEvaluated = barsEvaluated
-        self.strongSignalsEmitted = strongSignalsEmitted
-        self.trapsDetected = trapsDetected
-        self.strategyNetReturnPercent = strategyNetReturnPercent
-        self.buyAndHoldReturnPercent = buyAndHoldReturnPercent
-        self.maxDrawdownPercent = maxDrawdownPercent
+        self.barsEvaluated = max(0, barsEvaluated)
+        self.strongSignalsEmitted = max(0, strongSignalsEmitted)
+        self.trapsDetected = max(0, trapsDetected)
+        self.strategyNetReturnPercent = strategyNetReturnPercent.isFinite ? strategyNetReturnPercent : 0.0
+        self.buyAndHoldReturnPercent = buyAndHoldReturnPercent.isFinite ? buyAndHoldReturnPercent : 0.0
+        self.maxDrawdownPercent = maxDrawdownPercent.isFinite ? min(100.0, max(0.0, maxDrawdownPercent)) : 0.0
         self.calibration = calibration
-        self.roundTripCostBps = roundTripCostBps
+        self.roundTripCostBps = roundTripCostBps.isFinite ? max(0.0, roundTripCostBps) : 0.0
         self.equityCurve = equityCurve
         self.trades = trades
-        self.profitFactor = (profitFactor?.isFinite == true && profitFactor! >= 0) ? profitFactor : nil
-        self.sharpeRatio = (sharpeRatio?.isFinite == true) ? sharpeRatio : nil
-        self.sortinoRatio = (sortinoRatio?.isFinite == true) ? sortinoRatio : nil
-        self.fillRatePercent = (fillRatePercent?.isFinite == true) ? min(100.0, max(0.0, fillRatePercent!)) : nil
+        self.profitFactor = profitFactor.flatMap { ($0.isFinite && $0 >= 0.0) ? $0 : nil }
+        self.sharpeRatio = sharpeRatio.flatMap { $0.isFinite ? $0 : nil }
+        self.sortinoRatio = sortinoRatio.flatMap { $0.isFinite ? $0 : nil }
+        self.fillRatePercent = fillRatePercent.flatMap { $0.isFinite ? min(100.0, max(0.0, $0)) : nil }
+        self.expectancyTStat = expectancyTStat.flatMap { $0.isFinite ? $0 : nil }
+        self.exposureFraction = exposureFraction.flatMap { $0.isFinite ? min(1.0, max(0.0, $0)) : nil }
+        self.sampleConfidenceLabel = sampleConfidenceLabel
     }
 
     enum CodingKeys: String, CodingKey {
@@ -119,6 +131,7 @@ public struct WalkForwardReplayReport: Codable, Sendable, Equatable {
         case strategyNetReturnPercent, buyAndHoldReturnPercent, maxDrawdownPercent
         case calibration, roundTripCostBps
         case equityCurve, trades, profitFactor, sharpeRatio, sortinoRatio, fillRatePercent
+        case expectancyTStat, exposureFraction, sampleConfidenceLabel
     }
 
     public init(from decoder: Decoder) throws {
@@ -139,7 +152,10 @@ public struct WalkForwardReplayReport: Codable, Sendable, Equatable {
             profitFactor: try c.decodeIfPresent(Double.self, forKey: .profitFactor),
             sharpeRatio: try c.decodeIfPresent(Double.self, forKey: .sharpeRatio),
             sortinoRatio: try c.decodeIfPresent(Double.self, forKey: .sortinoRatio),
-            fillRatePercent: try c.decodeIfPresent(Double.self, forKey: .fillRatePercent)
+            fillRatePercent: try c.decodeIfPresent(Double.self, forKey: .fillRatePercent),
+            expectancyTStat: try c.decodeIfPresent(Double.self, forKey: .expectancyTStat),
+            exposureFraction: try c.decodeIfPresent(Double.self, forKey: .exposureFraction),
+            sampleConfidenceLabel: try c.decodeIfPresent(String.self, forKey: .sampleConfidenceLabel)
         )
     }
 }
@@ -181,11 +197,73 @@ public enum WalkForwardReplayEngine {
         let startBarIndex: Int
     }
 
+    /// Realistic annual closed-bar count for `(marketClass, timeframe)` used to annualize
+    /// bar-level return Sharpe and Sortino ratios via `sqrt(barsPerYear)`.
+    /// - Crypto (`.crypto`, 24/7): `365` calendar days/year.
+    /// - Cash equities (`.stocks` or `isCashEquityETF`): `252` trading days × `6.5` RTH hours/day.
+    /// - FX, Metals, and 24/5 Index CFDs: `252` active trading days × `24` hours/day.
+    public static func barsPerYear(
+        for timeframe: Timeframe,
+        marketClass: MarketClass,
+        isCashEquityETF: Bool = false
+    ) -> Double {
+        if marketClass.is24x7 {
+            switch timeframe {
+            case .m15: return 35_040.0  // 365 * 96
+            case .m30: return 17_520.0  // 365 * 48
+            case .h1:  return 8_760.0   // 365 * 24
+            case .h4:  return 2_190.0   // 365 * 6
+            case .d1:  return 365.0
+            }
+        }
+        if marketClass == .stocks || isCashEquityETF {
+            switch timeframe {
+            case .m15: return 6_552.0   // 252 * 26
+            case .m30: return 3_276.0   // 252 * 13
+            case .h1:  return 1_638.0   // 252 * 6.5
+            case .h4:  return 504.0     // 252 * 2
+            case .d1:  return 252.0
+            }
+        }
+        switch timeframe {
+        case .m15: return 24_192.0      // 252 * 96
+        case .m30: return 12_096.0      // 252 * 48
+        case .h1:  return 6_048.0       // 252 * 24
+        case .h4:  return 1_512.0       // 252 * 6
+        case .d1:  return 252.0
+        }
+    }
+
+    /// Deterministic plain-English sample-confidence badge derived from resolved filled trade count `n`
+    /// and Student t-statistic `expectancyTStat = meanR / (stdR / sqrt(n))`.
+    /// - `n == 0` -> `nil`
+    /// - `1..<15` -> `"Low sample (n=\(n))"`
+    /// - `15..<30` -> `"Moderate sample (n=\(n))"`
+    /// - `n >= 30 && t >= 2.0` -> `"Statistically meaningful (t=\(fmt), n=\(n))"`
+    /// - Otherwise -> `"Inconclusive edge (n=\(n))"`
+    public static func sampleConfidenceLabel(
+        sampleCount n: Int,
+        expectancyTStat: Double?
+    ) -> String? {
+        guard n > 0 else { return nil }
+        if n < 15 {
+            return "Low sample (n=\(n))"
+        }
+        if n < 30 {
+            return "Moderate sample (n=\(n))"
+        }
+        if let t = expectancyTStat, t.isFinite, t >= 2.0 {
+            return "Statistically meaningful (t=\(String(format: "%.2f", t)), n=\(n))"
+        }
+        return "Inconclusive edge (n=\(n))"
+    }
+
     /// Strictly causal bar-by-bar event-driven walk-forward simulator.
     /// - Pre-sanitizes entry & HTF candles via `CandleHygieneEngine.sanitize(...)` (stripping synthetic OTC volume and malformed/duplicate bars).
     /// - Enforces non-overlapping position concurrency (`maxConcurrentPositionsPerSymbol = 1` default) with explicit `pending -> open -> trackingTP2 -> closed` lifecycle.
     /// - Queries `SessionCalendar.sessionStatus(asset:at:)` at every bar close instead of hardcoding `isMarketClosed = false`.
     /// - Realizes equity & drawdown strictly on exit bars (and leg-1 TP1 locked-floor bars when TP2 is split), anchored additively to fill-time `entryEquity` with a hard `equity = max(0.0, equity)` bankruptcy floor.
+    /// - Computes exposure-diluted annualized bar-level Sharpe & Sortino ratios across all evaluated bars (including idle cash bars with `r = 0`), active exposure fraction, Student `expectancyTStat`, and `sampleConfidenceLabel`.
     /// - Uses rolling 300-bar slices to eliminate `O(N^2)` prefix copying and computes causal `trapAccuracy` via `TrapEvaluationHelper`.
     public static func run(
         asset: AssetDescriptor,
@@ -205,13 +283,14 @@ public enum WalkForwardReplayEngine {
                 return max(0.0, explicit)
             }
             if feeBps != nil || slippageBps != nil {
-                let f = (feeBps?.isFinite == true) ? feeBps! : 0.0
-                let s = (slippageBps?.isFinite == true) ? slippageBps! : 0.0
+                let f = feeBps.flatMap { $0.isFinite ? $0 : nil } ?? 0.0
+                let s = slippageBps.flatMap { $0.isFinite ? $0 : nil } ?? 0.0
                 return max(0.0, f + s)
             }
             return asset.marketClass.defaultRoundTripCostBps
         }()
         let effectiveMaxConcurrent = max(1, maxConcurrentPositionsPerSymbol)
+        let effectiveWarmup = max(0, warmupBars)
 
         let replayServerNow: TimeInterval = entryCandles
             .filter { bar in
@@ -254,7 +333,7 @@ public enum WalkForwardReplayEngine {
                 asset: asset
             ).candles
 
-        guard sorted.count > warmupBars + 5, let finalBar = sorted.last else {
+        guard sorted.count > effectiveWarmup + 5, let finalBar = sorted.last else {
             return WalkForwardReplayReport(
                 symbol: asset.symbol,
                 timeframe: timeframe,
@@ -269,14 +348,17 @@ public enum WalkForwardReplayEngine {
             )
         }
 
-        let startPrice = sorted[warmupBars].close
+        let startPrice = sorted[effectiveWarmup].close
         let endPrice = finalBar.close
-        let buyAndHoldPct = startPrice > 0 ? ((endPrice - startPrice) / startPrice) * 100.0 : 0.0
+        let rawBuyAndHoldPct = (startPrice.isFinite && endPrice.isFinite && startPrice > 0.0)
+            ? ((endPrice - startPrice) / startPrice) * 100.0
+            : 0.0
+        let buyAndHoldPct = rawBuyAndHoldPct.isFinite ? rawBuyAndHoldPct : 0.0
 
         var outcomes: [SignalOutcomeRecord] = []
         var tradeSummaries: [ReplayTradeSummary] = []
         var rawEquityPoints: [ReplayEquityPoint] = []
-        rawEquityPoints.reserveCapacity(max(0, sorted.count - warmupBars))
+        rawEquityPoints.reserveCapacity(max(0, sorted.count - effectiveWarmup))
         var activePositions: [ActivePosition] = []
         var recentHistory: [(fingerprint: String, symbol: String, direction: TradeDirection, epochSeconds: TimeInterval)] = []
         var seenTrapKeys = Set<String>()
@@ -290,6 +372,7 @@ public enum WalkForwardReplayEngine {
         var strongCount = 0
         var trapCount = 0
         var htfCursor = 0
+        var activeExposureBars = 0
 
         func recordTradeSummary(
             for pos: ActivePosition,
@@ -373,9 +456,12 @@ public enum WalkForwardReplayEngine {
 
         let maxLookforwardBars = 48
 
-        for t in warmupBars..<sorted.count {
+        for t in effectiveWarmup..<sorted.count {
             let bar = sorted[t]
             let nowEpoch = bar.closeTimeEpochSeconds
+            var barHadActiveExposure = activePositions.contains {
+                $0.phase == .open || $0.phase == .trackingTP2
+            }
 
             // 1. Advance active positions emitted on strictly earlier bars (< t) on newly closed `bar`
             if !activePositions.isEmpty {
@@ -407,6 +493,7 @@ public enum WalkForwardReplayEngine {
                             ))
 
                         case .fill(let fillP, let slippageR):
+                            barHadActiveExposure = true
                             pos.phase = .open
                             pos.fillAnchorPrice = fillP
                             pos.fillSlippageR = slippageR
@@ -628,8 +715,15 @@ public enum WalkForwardReplayEngine {
                 activePositions = nextPositions
             }
 
+            if barHadActiveExposure {
+                activeExposureBars += 1
+            }
+
             // Record causal equity point on bar `t` right after bar exits have been realized
-            let bhEquity = startPrice > 0 ? (100.0 * bar.close / startPrice) : 100.0
+            let rawBHEquity = (startPrice.isFinite && bar.close.isFinite && startPrice > 0.0)
+                ? (100.0 * bar.close / startPrice)
+                : 100.0
+            let bhEquity = rawBHEquity.isFinite ? rawBHEquity : 100.0
             rawEquityPoints.append(ReplayEquityPoint(
                 barIndex: t,
                 epochSeconds: nowEpoch,
@@ -812,29 +906,96 @@ public enum WalkForwardReplayEngine {
 
         let downsampledCurve = downsampleEquityCurve(rawEquityPoints, maxPoints: 250)
 
+        let barsEvaluated = max(0, sorted.count - effectiveWarmup - 1)
+        let exposureFraction: Double? = barsEvaluated > 0
+            ? min(1.0, max(0.0, Double(activeExposureBars) / Double(barsEvaluated)))
+            : nil
+
         let resolvedFilled = outcomes.filter {
             $0.status == .hitTP1 || $0.status == .hitTP2 || $0.status == .hitSL
         }
         let rs = resolvedFilled.map(\.rMultiple).filter(\.isFinite)
         let grossProfit = rs.reduce(0.0) { $0 + max(0.0, $1) }
         let grossLoss = rs.reduce(0.0) { $0 + max(0.0, -$1) }
-        let profitFactor: Double? = (grossLoss > 1e-9) ? (grossProfit / grossLoss) : nil
+        let rawProfitFactor: Double? = (grossLoss > 1e-9) ? (grossProfit / grossLoss) : nil
+        let profitFactor: Double? = rawProfitFactor.flatMap { ($0.isFinite && $0 >= 0.0) ? $0 : nil }
 
-        let sharpeRatio: Double?
-        let sortinoRatio: Double?
-        if rs.count >= 2 {
+        // Student t-statistic on resolved filled trade R-multiples: t = mean(R) / (std(R) / sqrt(n)).
+        let expectancyTStat: Double? = {
+            guard rs.count >= 2 else { return nil }
             let n = Double(rs.count)
             let meanR = rs.reduce(0.0, +) / n
-            let sampleVar = rs.reduce(0.0) { $0 + ($1 - meanR) * ($1 - meanR) } / Double(rs.count - 1)
+            let sampleVar = rs.reduce(0.0) { acc, r in
+                let d = r - meanR
+                return acc + d * d
+            } / Double(rs.count - 1)
             let stdR = sqrt(max(0.0, sampleVar))
-            sharpeRatio = (stdR > 1e-9 && (meanR / stdR).isFinite) ? (meanR / stdR) : nil
+            guard stdR > 1e-9 else { return nil }
+            let seR = stdR / sqrt(n)
+            guard seR > 1e-12 else { return nil }
+            let tStat = meanR / seR
+            return tStat.isFinite ? tStat : nil
+        }()
+        let sampleConfidence = sampleConfidenceLabel(sampleCount: rs.count, expectancyTStat: expectancyTStat)
 
-            let downsideSq = rs.reduce(0.0) { acc, r in
+        // Exposure-diluted annualized bar-level Sharpe & Sortino ratios across all evaluated bars:
+        // - For each bar interval k = 1..<rawEquityPoints.count, simple return r_k = (E_k - E_{k-1}) / E_{k-1}
+        //   (0.0 on idle cash bars and post-bankruptcy bars where E_{k-1} <= 1e-12).
+        // - Including every evaluated bar (including zero-return idle cash bars) honestly dilutes
+        //   risk-adjusted ratios by time-in-market instead of flattering rare lucky trades via per-trade R variance.
+        // - Annualized by sqrt(barsPerYear(timeframe, marketClass, isCashEquityETF)).
+        // - Strictly requires >= 2 resolved filled trades and >= 2 bar intervals; zero-variance series
+        //   yield nil Sharpe, and zero-loss / zero-negative-return series yield nil Sortino.
+        let sharpeRatio: Double?
+        let sortinoRatio: Double?
+        if rs.count >= 2 && rawEquityPoints.count >= 3 {
+            var barReturns: [Double] = []
+            barReturns.reserveCapacity(rawEquityPoints.count - 1)
+            for i in 1..<rawEquityPoints.count {
+                let prev = rawEquityPoints[i - 1].strategyEquity
+                let curr = rawEquityPoints[i].strategyEquity
+                if prev.isFinite && curr.isFinite && prev > 1e-12 {
+                    let r = (curr - prev) / prev
+                    barReturns.append(r.isFinite ? r : 0.0)
+                } else {
+                    barReturns.append(0.0)
+                }
+            }
+
+            let k = Double(barReturns.count)
+            let meanBarReturn = barReturns.reduce(0.0, +) / k
+            let sampleVar = barReturns.reduce(0.0) { acc, r in
+                let d = r - meanBarReturn
+                return acc + d * d
+            } / Double(barReturns.count - 1)
+            let stdBarReturn = sqrt(max(0.0, sampleVar))
+            let annualScale = sqrt(
+                barsPerYear(
+                    for: timeframe,
+                    marketClass: asset.marketClass,
+                    isCashEquityETF: asset.isCashEquityETF
+                )
+            )
+
+            if stdBarReturn > 1e-12 && meanBarReturn.isFinite && annualScale.isFinite {
+                let candidateSharpe = (meanBarReturn / stdBarReturn) * annualScale
+                sharpeRatio = candidateSharpe.isFinite ? candidateSharpe : nil
+            } else {
+                sharpeRatio = nil
+            }
+
+            // Target downside deviation (MAR = 0) averaged over all K evaluated bar periods.
+            let downsideSq = barReturns.reduce(0.0) { acc, r in
                 let d = min(0.0, r)
                 return acc + d * d
             }
-            let downsideDev = sqrt(max(0.0, downsideSq / n))
-            sortinoRatio = (downsideDev > 1e-9 && (meanR / downsideDev).isFinite) ? (meanR / downsideDev) : nil
+            let downsideDev = sqrt(max(0.0, downsideSq / k))
+            if downsideDev > 1e-12 && meanBarReturn.isFinite && annualScale.isFinite {
+                let candidateSortino = (meanBarReturn / downsideDev) * annualScale
+                sortinoRatio = candidateSortino.isFinite ? candidateSortino : nil
+            } else {
+                sortinoRatio = nil
+            }
         } else {
             sharpeRatio = nil
             sortinoRatio = nil
@@ -850,18 +1011,21 @@ public enum WalkForwardReplayEngine {
                     || rec.status == .open
                     || rec.status == .expired
             }.count
-            fillRatePercent = (Double(filledCount) / Double(outcomes.count)) * 100.0
+            let rawFillRate = (Double(filledCount) / Double(outcomes.count)) * 100.0
+            fillRatePercent = rawFillRate.isFinite ? min(100.0, max(0.0, rawFillRate)) : nil
         } else {
             fillRatePercent = nil
         }
 
+        let strategyReturnPct = (equity - 100.0).isFinite ? (equity - 100.0) : -100.0
+
         return WalkForwardReplayReport(
             symbol: asset.symbol,
             timeframe: timeframe,
-            barsEvaluated: sorted.count - warmupBars - 1,
+            barsEvaluated: barsEvaluated,
             strongSignalsEmitted: strongCount,
             trapsDetected: trapCount,
-            strategyNetReturnPercent: equity - 100.0,
+            strategyNetReturnPercent: strategyReturnPct,
             buyAndHoldReturnPercent: buyAndHoldPct,
             maxDrawdownPercent: maxDrawdown,
             calibration: summary,
@@ -871,7 +1035,10 @@ public enum WalkForwardReplayEngine {
             profitFactor: profitFactor,
             sharpeRatio: sharpeRatio,
             sortinoRatio: sortinoRatio,
-            fillRatePercent: fillRatePercent
+            fillRatePercent: fillRatePercent,
+            expectancyTStat: expectancyTStat,
+            exposureFraction: exposureFraction,
+            sampleConfidenceLabel: sampleConfidence
         )
     }
 

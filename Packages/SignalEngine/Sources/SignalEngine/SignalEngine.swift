@@ -283,18 +283,26 @@ public enum SignalEngine {
             timeframe: timeframe
         )
 
+        let lastBarCloseTime = entryCandles.last?.closeTimeEpochSeconds ?? nowEpochSeconds
+        let causalCutoff = min(lastBarCloseTime, nowEpochSeconds)
+        let causalHTFCandles = htfCandles.filter { bar in
+            bar.isClosed &&
+            bar.closeTimeEpochSeconds.isFinite &&
+            bar.closeTimeEpochSeconds <= causalCutoff
+        }
+
         let htfICT: ICTAnalysis?
         let htfBias: TradeDirection
-        if htfCandles.count >= 25 {
+        if causalHTFCandles.count >= 25 {
             let hICT = CausalICTDetector.analyze(
-                candles: htfCandles,
+                candles: causalHTFCandles,
                 weights: config.historicalReliabilityWeights,
                 enabled: enabled,
                 symbol: asset.symbol,
                 marketClass: asset.marketClass
             )
             let hMom = TrendMomentumDetector.analyze(
-                candles: htfCandles,
+                candles: causalHTFCandles,
                 weights: config.historicalReliabilityWeights,
                 enabled: enabled,
                 marketClass: asset.marketClass,
@@ -340,8 +348,7 @@ public enum SignalEngine {
         // strictly requiring `scheduledEpochSeconds < lastBarCloseTime` (and `<= nowEpochSeconds`)
         // and filtering by `asset.exposedMacroCurrencies` so Friday post-news whipsaw traps survive weekends
         // and 3-day holiday weekends with 100% prefix invariance.
-        let lastBarCloseTime = entryCandles.last?.closeTimeEpochSeconds ?? nowEpochSeconds
-        let trapMacroCutoff = min(lastBarCloseTime, nowEpochSeconds)
+        let trapMacroCutoff = causalCutoff
         let oldestWindowCandleOpen = entryCandles.isEmpty
             ? trapMacroCutoff
             : entryCandles[max(0, entryCandles.count - 26)].openTimeEpochSeconds
@@ -529,8 +536,9 @@ public enum SignalEngine {
     ) -> String {
         let safeConf = signal.confidencePercent.isFinite ? Int(min(100.0, max(0.0, signal.confidencePercent)).rounded()) : 0
         let rrRounded: Double? = signal.levels.flatMap { lv in
-            guard lv.riskRewardRatio.isFinite else { return nil }
-            return (lv.riskRewardRatio * 100.0).rounded() / 100.0
+            let rr = lv.effectiveRiskRewardRatio
+            guard rr.isFinite else { return nil }
+            return (rr * 100.0).rounded() / 100.0
         }
         let slRounded: Double? = signal.levels.flatMap { lv in
             guard lv.riskPercent.isFinite else { return nil }

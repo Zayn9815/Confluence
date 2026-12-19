@@ -322,8 +322,16 @@ final class Sprint2SignalEngineCoreTests: XCTestCase {
             makeBar(openTime: boundary + Double(i) * 3_600, step: 3_600, open: 100, high: 102, low: 99, close: 101)
         }
         let wrongDur4H = makeBar(openTime: boundary + 14_400, step: 14_400, open: 100, high: 105, low: 98, close: 104)
-        let complete4Bars = (0..<4).map { i in
-            makeBar(openTime: boundary + 28_800 + Double(i) * 3_600, step: 3_600, open: 100 + Double(i), high: 102 + Double(i), low: 99 + Double(i), close: 101 + Double(i))
+        let complete4Bars: [Candle] = (0..<4).map { i in
+            let offset = Double(i)
+            return makeBar(
+                openTime: boundary + 28_800 + offset * 3_600,
+                step: 3_600,
+                open: 100 + offset,
+                high: 102 + offset,
+                low: 99 + offset,
+                close: 101 + offset
+            )
         }
         let res4H = CandleHygieneEngine.resample1HTo4H(
             hourlyCandles: incomplete3Bars + [wrongDur4H] + complete4Bars,

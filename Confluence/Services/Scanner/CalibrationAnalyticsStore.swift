@@ -34,27 +34,82 @@ public final class CalibrationAnalyticsStore {
 
     public init() {}
 
-    /// Single unified reliability weighter shared across live scans, cached profile re-evaluation,
-    /// and interactive News + Math trade analysis.
-    /// Strictly reads the locked `.headlineFixed` summary (never mutable UI filter state),
-    /// shrinking mean expectancy R toward `0.0R` with Empirical Bayes prior `m = 20` and clamping to `[0.80, 1.25]`.
+    /// Bounded Empirical Bayes multiplier range (`[0.80, 1.25]`, centered at neutral `1.0`).
+    /// Values returned by `buildReliabilityWeights(from:minimumSamples:priorStrength:)` are
+    /// dimensionless **multipliers** applied multiplicatively to `ConfluenceScorer.defaultBaseWeight(for:)`
+    /// — never raw base-weight replacements.
+    public nonisolated static let reliabilityMultiplierBounds: ClosedRange<Double> = 0.80...1.25
+
+    /// Single unified Empirical Bayes reliability multiplier builder shared across live scans,
+    /// cached profile re-evaluation, walk-forward replay, and interactive News + Math trade analysis.
+    /// - Returns a dictionary mapping `StrategyID.rawValue` -> bounded **multiplier** in `[0.80, 1.25]`
+    ///   centered at `1.0` (`1.0` = neutral prior, `< 1.0` = dampening, `> 1.0` = boost).
+    /// - Downstream scoring (`ConfluenceScorer`) applies each value **multiplicatively** against
+    ///   `ConfluenceScorer.defaultBaseWeight(for:)` (`defaultBaseWeight * multiplier`), never as a
+    ///   raw replacement for the strategy's base weight.
+    /// - Strictly reads the locked `.headlineFixed` summary (never mutable UI filter state),
+    ///   shrinking mean expectancy R toward `0.0R` with Empirical Bayes prior `m = 20`.
     public nonisolated static func buildReliabilityWeights(
         from headlineSummary: CalibrationSummary,
         minimumSamples: Int = 15,
         priorStrength: Double = 20.0
     ) -> [String: Double] {
-        var weights: [String: Double] = [:]
-        for stat in headlineSummary.strategyRankings where stat.totalResolved >= minimumSamples {
+        let minSamples = max(0, minimumSamples)
+        let prior = (priorStrength.isFinite && priorStrength >= 0.0) ? priorStrength : 20.0
+        var multipliers: [String: Double] = [:]
+        for stat in headlineSummary.strategyRankings where stat.totalResolved >= minSamples {
             guard stat.expectancyR.isFinite else { continue }
             let n = Double(stat.totalResolved)
+            let denom = n + prior
+            guard denom > 0.0 else { continue }
             let sumR = stat.expectancyR * n
-            let shrunkExpectancyR = (sumR + priorStrength * 0.0) / (n + priorStrength)
-            let rawWeight = 1.0 + (0.5 * shrunkExpectancyR)
-            weights[stat.strategyId] = max(0.80, min(1.25, rawWeight))
+            let shrunkExpectancyR = (sumR + prior * 0.0) / denom
+            let rawMultiplier = 1.0 + (0.5 * shrunkExpectancyR)
+            guard rawMultiplier.isFinite else { continue }
+            multipliers[stat.strategyId] = min(
+                reliabilityMultiplierBounds.upperBound,
+                max(reliabilityMultiplierBounds.lowerBound, rawMultiplier)
+            )
         }
-        return weights
+        return multipliers
     }
 
+    /// Semantic alias for `buildReliabilityWeights(from:minimumSamples:priorStrength:)` emphasizing
+    /// that returned values are bounded `[0.80, 1.25]` Empirical Bayes multipliers centered at `1.0`.
+    public nonisolated static func buildReliabilityMultipliers(
+        from headlineSummary: CalibrationSummary,
+        minimumSamples: Int = 15,
+        priorStrength: Double = 20.0
+    ) -> [String: Double] {
+        buildReliabilityWeights(
+            from: headlineSummary,
+            minimumSamples: minimumSamples,
+            priorStrength: priorStrength
+        )
+    }
+
+    /// Resolves the effective multiplicative weight (`ConfluenceScorer.defaultBaseWeight(for:) * clampedMultiplier`)
+    /// for diagnostics and UI display parity, defaulting to neutral `1.0` when a strategy has no override.
+    public nonisolated static func effectiveStrategyWeight(
+        for strategyID: StrategyID,
+        reliabilityMultipliers: [String: Double]
+    ) -> Double {
+        let baseWeight = ConfluenceScorer.defaultBaseWeight(for: strategyID)
+        guard let rawMultiplier = reliabilityMultipliers[strategyID.rawValue],
+              rawMultiplier.isFinite,
+              rawMultiplier > 0.0
+        else {
+            return baseWeight
+        }
+        let clampedMultiplier = min(
+            reliabilityMultiplierBounds.upperBound,
+            max(reliabilityMultiplierBounds.lowerBound, rawMultiplier)
+        )
+        return baseWeight * clampedMultiplier
+    }
+
+    /// Returns the current bounded `[0.80, 1.25]` Empirical Bayes strategy multipliers derived strictly
+    /// from the locked `.headlineFixed` calibration summary.
     public func currentReliabilityWeights() -> [String: Double] {
         Self.buildReliabilityWeights(from: headlineCalibrationSummary)
     }
