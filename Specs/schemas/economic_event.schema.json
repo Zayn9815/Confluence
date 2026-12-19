@@ -12,7 +12,25 @@
     "countryCode": { "type": "string" },
     "currency": { "type": "string" },
     "name": { "type": "string" },
-    "canonicalIndicator": { "type": ["string", "null"] },
+    "canonicalIndicator": {
+      "type": ["string", "null"],
+      "enum": [
+        "cpi",
+        "coreCpi",
+        "pce",
+        "corePce",
+        "nfp",
+        "unemploymentRate",
+        "centralBankRate",
+        "gdp",
+        "retailSales",
+        "ismPmi",
+        "ppi",
+        "averageHourlyEarnings",
+        "initialJoblessClaims",
+        null
+      ]
+    },
     "importance": { "enum": ["low", "medium", "high"] },
     "timeMode": { "enum": ["exact", "date", "notime", "tentative"] },
     "scheduledEpochSeconds": { "type": "number" },
@@ -23,5 +41,6 @@
     "previous": { "type": ["number", "null"] },
     "revisedPrevious": { "type": ["number", "null"] },
     "supportsActualRelease": { "type": "boolean" }
-  }
+  },
+  "additionalProperties": false
 }

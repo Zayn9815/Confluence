@@ -124,7 +124,7 @@ public enum SignalTier: String, Codable, Sendable, Hashable {
     }
 }
 
-public enum MarketRegime: String, Codable, Sendable, Hashable {
+public enum MarketRegime: String, Codable, Sendable, CaseIterable, Hashable {
     case trending
     case meanReverting
     case highVol
@@ -146,7 +146,7 @@ public enum RiskState: String, Codable, Sendable, Hashable {
     case reduce
 }
 
-public enum KillzoneSession: String, Codable, Sendable, Hashable {
+public enum KillzoneSession: String, Codable, Sendable, CaseIterable, Hashable {
     case london
     case newYork
     case londonClose
@@ -241,6 +241,7 @@ public struct AssetDescriptor: Codable, Sendable, Equatable, Hashable, Identifia
     public let cftcDataset: String?
     public let roundNumberStep: Double
     public let priceDecimals: Int
+    public let isCashEquityETF: Bool
 
     public init(
         symbol: String,
@@ -256,7 +257,8 @@ public struct AssetDescriptor: Codable, Sendable, Equatable, Hashable, Identifia
         cftcContractCode: String? = nil,
         cftcDataset: String? = nil,
         roundNumberStep: Double,
-        priceDecimals: Int
+        priceDecimals: Int,
+        isCashEquityETF: Bool = false
     ) {
         self.symbol = symbol
         self.displayName = displayName
@@ -272,6 +274,32 @@ public struct AssetDescriptor: Codable, Sendable, Equatable, Hashable, Identifia
         self.cftcDataset = cftcDataset
         self.roundNumberStep = roundNumberStep
         self.priceDecimals = priceDecimals
+        self.isCashEquityETF = isCashEquityETF
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case symbol, displayName, marketClass, baseCurrency, quoteCurrency
+        case binanceSymbol, okxSwapInstId, krakenPair, yahooSymbol, biquoteSymbol
+        case cftcContractCode, cftcDataset, roundNumberStep, priceDecimals, isCashEquityETF
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        symbol = try c.decode(String.self, forKey: .symbol)
+        displayName = try c.decode(String.self, forKey: .displayName)
+        marketClass = try c.decode(MarketClass.self, forKey: .marketClass)
+        baseCurrency = try c.decode(String.self, forKey: .baseCurrency)
+        quoteCurrency = try c.decode(String.self, forKey: .quoteCurrency)
+        binanceSymbol = try c.decodeIfPresent(String.self, forKey: .binanceSymbol)
+        okxSwapInstId = try c.decodeIfPresent(String.self, forKey: .okxSwapInstId)
+        krakenPair = try c.decodeIfPresent(String.self, forKey: .krakenPair)
+        yahooSymbol = try c.decodeIfPresent(String.self, forKey: .yahooSymbol)
+        biquoteSymbol = try c.decodeIfPresent(String.self, forKey: .biquoteSymbol)
+        cftcContractCode = try c.decodeIfPresent(String.self, forKey: .cftcContractCode)
+        cftcDataset = try c.decodeIfPresent(String.self, forKey: .cftcDataset)
+        roundNumberStep = try c.decode(Double.self, forKey: .roundNumberStep)
+        priceDecimals = try c.decode(Int.self, forKey: .priceDecimals)
+        isCashEquityETF = (try? c.decodeIfPresent(Bool.self, forKey: .isCashEquityETF)) ?? false
     }
 
     public var exposedMacroCurrencies: Set<String> {
@@ -318,8 +346,8 @@ public enum WatchlistDefaults {
             krakenPair: "ETHUSDT",
             yahooSymbol: "ETH-USD",
             biquoteSymbol: "ETHUSD",
-            cftcContractCode: nil,
-            cftcDataset: nil,
+            cftcContractCode: "146021",
+            cftcDataset: "gpe5-46if",
             roundNumberStep: 50.0,
             priceDecimals: 2
         ),
@@ -400,7 +428,7 @@ public enum WatchlistDefaults {
             marketClass: .indices,
             baseCurrency: "SPX",
             quoteCurrency: "USD",
-            yahooSymbol: "^GSPC",
+            yahooSymbol: "ES=F",
             biquoteSymbol: "US500",
             cftcContractCode: "13874A",
             cftcDataset: "gpe5-46if",
@@ -413,7 +441,7 @@ public enum WatchlistDefaults {
             marketClass: .indices,
             baseCurrency: "NDX",
             quoteCurrency: "USD",
-            yahooSymbol: "^NDX",
+            yahooSymbol: "NQ=F",
             biquoteSymbol: "USTEC",
             cftcContractCode: "209742",
             cftcDataset: "gpe5-46if",
@@ -431,7 +459,8 @@ public enum WatchlistDefaults {
             cftcContractCode: "13874A",
             cftcDataset: "gpe5-46if",
             roundNumberStep: 5.0,
-            priceDecimals: 2
+            priceDecimals: 2,
+            isCashEquityETF: true
         ),
         AssetDescriptor(
             symbol: "QQQ",
@@ -444,7 +473,8 @@ public enum WatchlistDefaults {
             cftcContractCode: "209742",
             cftcDataset: "gpe5-46if",
             roundNumberStep: 5.0,
-            priceDecimals: 2
+            priceDecimals: 2,
+            isCashEquityETF: true
         ),
         // US Stocks
         AssetDescriptor(

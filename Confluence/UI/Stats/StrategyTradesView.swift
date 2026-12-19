@@ -25,25 +25,27 @@ public struct StrategyTradesView: View {
     public let strategyId: String
     public let displayName: String
     @Bindable public var coordinator: MarketScannerCoordinator
-    public let palette: ConfluencePalette
+
+    @Environment(\.designTheme) private var theme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var scope: StrategyTradeScope = .counted
     @State private var filter: StrategyTradeFilter = .all
     @State private var replayContext: TradeReplayContext? = nil
     @State private var loadingTradeId: String? = nil
-    @State private var cachedTrades: [StrategyTradeItem] = []
+    @State private var replayLoadTask: Task<Void, Never>? = nil
+    @State private var cachedTradesByFilter: [StrategyTradeFilter: [StrategyTradeItem]] = [:]
+    @State private var cachedTabCounts: [StrategyTradeFilter: Int] = [:]
     @State private var cachedBreakdown: StrategyDiagnosticBreakdown? = nil
 
     public init(
         strategyId: String,
         displayName: String,
-        coordinator: MarketScannerCoordinator,
-        palette: ConfluencePalette
+        coordinator: MarketScannerCoordinator
     ) {
         self.strategyId = strategyId
         self.displayName = displayName
         self.coordinator = coordinator
-        self.palette = palette
     }
 
     private var configuredFilter: CalibrationFilterConfig {
@@ -72,36 +74,49 @@ public struct StrategyTradesView: View {
         }
     }
 
-    private func matchesChip(_ trade: StrategyTradeItem, tab: StrategyTradeFilter, under cfg: CalibrationFilterConfig) -> Bool {
-        switch tab {
-        case .all:
-            return true
-        case .wins:
-            return isCountedWin(trade.status, under: cfg)
-        case .losses:
-            return trade.status.isLoss
-        case .open:
-            return trade.status.isActive
-        case .other:
-            return !isCountedWin(trade.status, under: cfg) && !trade.status.isLoss && !trade.status.isActive
-        }
-    }
-
     private func reloadCachedTrades() {
         let scopeFilter = activeScopeFilter
-        cachedTrades = coordinator.trades(forStrategyId: strategyId, filter: scopeFilter)
+        let allTrades = coordinator.trades(forStrategyId: strategyId, filter: scopeFilter)
+        var wins: [StrategyTradeItem] = []
+        var losses: [StrategyTradeItem] = []
+        var open: [StrategyTradeItem] = []
+        var other: [StrategyTradeItem] = []
+        wins.reserveCapacity(allTrades.count)
+        losses.reserveCapacity(allTrades.count)
+
+        for trade in allTrades {
+            if isCountedWin(trade.status, under: scopeFilter) {
+                wins.append(trade)
+            } else if trade.status.isLoss {
+                losses.append(trade)
+            } else if trade.status.isActive {
+                open.append(trade)
+            } else {
+                other.append(trade)
+            }
+        }
+
+        cachedTradesByFilter = [
+            .all: allTrades,
+            .wins: wins,
+            .losses: losses,
+            .open: open,
+            .other: other
+        ]
+        cachedTabCounts = [
+            .all: allTrades.count,
+            .wins: wins.count,
+            .losses: losses.count,
+            .open: open.count,
+            .other: other.count
+        ]
         cachedBreakdown = coordinator.strategyBreakdown(forStrategyId: strategyId, filter: scopeFilter)
     }
 
     public var body: some View {
         let scopeFilter = activeScopeFilter
-        let allTrades = cachedTrades
-        let filteredTrades = allTrades.filter { matchesChip($0, tab: filter, under: scopeFilter) }
+        let filteredTrades = cachedTradesByFilter[filter] ?? []
         let breakdown = cachedBreakdown
-        let winCount = allTrades.filter { matchesChip($0, tab: .wins, under: scopeFilter) }.count
-        let lossCount = allTrades.filter { matchesChip($0, tab: .losses, under: scopeFilter) }.count
-        let openCount = allTrades.filter { matchesChip($0, tab: .open, under: scopeFilter) }.count
-        let otherCount = allTrades.filter { matchesChip($0, tab: .other, under: scopeFilter) }.count
 
         VStack(spacing: 0) {
             // Scope Selector (Counted vs. All Signals) — keeps header & list 100% synchronized
@@ -110,11 +125,16 @@ public struct StrategyTradesView: View {
                 Text("All Signals").tag(StrategyTradeScope.allSignals)
             }
             .pickerStyle(.segmented)
-            .padding(.horizontal, 14)
-            .padding(.top, 8)
-            .padding(.bottom, 6)
-            .background(palette.surface)
+            .padding(.horizontal, DesignTokens.Spacing.md)
+            .padding(.top, DesignTokens.Spacing.xs)
+            .padding(.bottom, DesignTokens.Spacing.xs)
+            .background(theme.surface)
             .onAppear { reloadCachedTrades() }
+            .onDisappear {
+                replayLoadTask?.cancel()
+                replayLoadTask = nil
+                loadingTradeId = nil
+            }
             .onChange(of: scope) { _, _ in reloadCachedTrades() }
             .onChange(of: coordinator.calibrationSummary.resolvedSignals) { _, _ in reloadCachedTrades() }
             .onChange(of: coordinator.tradeLedgerVersion) { _, _ in reloadCachedTrades() }
@@ -123,54 +143,46 @@ public struct StrategyTradesView: View {
 
             if let stats = breakdown {
                 strategySummaryHeader(stats, scopeSubtitle: scopeFilter.summarySubtitle)
-                Divider().overlay(palette.border)
+                Divider().overlay(theme.hairline)
             } else {
-                HStack(spacing: 6) {
+                HStack(spacing: DesignTokens.Spacing.xs) {
                     Image(systemName: "info.circle")
-                        .font(.caption2)
-                        .foregroundStyle(palette.champagneGold)
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(theme.accent)
+                        .accessibilityHidden(true)
                     Text("No resolved filled trades yet under \(scopeFilter.summarySubtitle).")
-                        .font(.caption2)
-                        .foregroundStyle(palette.secondaryInk)
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(theme.textSecondary)
                     Spacer()
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(palette.surface)
-                Divider().overlay(palette.border)
+                .padding(.horizontal, DesignTokens.Spacing.md)
+                .padding(.vertical, DesignTokens.Spacing.xs)
+                .background(theme.surface)
+                Divider().overlay(theme.hairline)
             }
 
-            // Filter Chips (Wins + Losses + Open + Other == All)
+            // Filter Chips (44pt invisible hit targets, O(1) precomputed counts)
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 7) {
+                HStack(spacing: DesignTokens.Spacing.xs) {
                     ForEach(StrategyTradeFilter.allCases) { tab in
                         let isSelected = (filter == tab)
-                        let tabCount: Int = {
-                            switch tab {
-                            case .all: return allTrades.count
-                            case .wins: return winCount
-                            case .losses: return lossCount
-                            case .open: return openCount
-                            case .other: return otherCount
-                            }
-                        }()
+                        let tabCount = cachedTabCounts[tab] ?? 0
                         Button {
                             filter = tab
                         } label: {
                             Text("\(tab.rawValue) (\(tabCount))")
-                                .font(.caption2.weight(.bold).monospacedDigit())
-                                .foregroundStyle(isSelected ? palette.onAccentInk : palette.secondaryInk)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(isSelected ? palette.champagneGold : palette.elevatedSurface, in: Capsule())
+                                .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                                .foregroundStyle(isSelected ? theme.onAccent : theme.textSecondary)
+                                .lineLimit(1)
+                                .compactPillChrome(fill: isSelected ? theme.accent : theme.surfaceElevated)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.horizontal, DesignTokens.Spacing.md)
+                .padding(.vertical, DesignTokens.Spacing.xxs)
             }
-            .background(palette.canvas)
 
             if filteredTrades.isEmpty {
                 ContentUnavailableView(
@@ -179,29 +191,28 @@ public struct StrategyTradesView: View {
                     description: Text("No recorded setups match \(scopeFilter.summarySubtitle) in this filter for \(displayName).")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(palette.canvas)
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 10) {
+                    LazyVStack(spacing: DesignTokens.Spacing.sm) {
                         ForEach(filteredTrades) { trade in
                             tradeCard(trade)
                         }
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.top, 4)
+                    .padding(.horizontal, DesignTokens.Spacing.md)
+                    .padding(.top, DesignTokens.Spacing.xxs)
+                    .padding(.bottom, DesignTokens.Spacing.lg)
                 }
-                .background(palette.canvas)
             }
         }
-        .background(palette.canvas.ignoresSafeArea())
+        .themedCanvasBackground()
         .navigationTitle(displayName)
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: replaySheetBinding) { wrapper in
             FullScreenChartSheet(
                 replayContext: wrapper.context,
-                palette: palette,
                 coordinator: coordinator
             )
+            .environment(\.designTheme, theme)
         }
     }
 
@@ -213,57 +224,66 @@ public struct StrategyTradesView: View {
     }
 
     private func strategySummaryHeader(_ s: StrategyDiagnosticBreakdown, scopeSubtitle: String) -> some View {
-        let wrText: String = {
-            let pct = String(format: "%.1f%%", s.winRate * 100.0)
-            if let ci = s.winRateCI {
-                return "\(pct) (\(ci.percentRangeLabel))"
-            }
-            return pct
-        }()
-        return VStack(alignment: .leading, spacing: 8) {
-            Text("Scope: \(scopeSubtitle)")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(palette.champagneGold)
-                .lineLimit(1)
+        let secondaryMetrics = Group {
+            statPill("EXPECTANCY", String(format: "%+.2fR", s.expectancyR), s.expectancyR >= 0 ? theme.accent : theme.negative)
+            statPill("RECORD", "\(s.wins)W / \(s.losses)L", theme.textPrimary)
+            statPill("BRIER", String(format: "%.3f", s.brierContribution), theme.accent)
+        }
 
-            LazyVGrid(
-                columns: [
-                    GridItem(.flexible(), spacing: 10),
-                    GridItem(.flexible(), spacing: 10)
-                ],
-                spacing: 8
-            ) {
-                statPill("WIN RATE (95% CI)", wrText, s.winRate >= 0.5 ? palette.longEmerald : palette.shortCrimson)
-                statPill("EXPECTANCY", String(format: "%+.2fR", s.expectancyR), s.expectancyR >= 0 ? palette.champagneGold : palette.shortCrimson)
-                statPill("RECORD", "\(s.wins)W / \(s.losses)L", palette.primaryInk)
-                statPill("BRIER", String(format: "%.3f", s.brierContribution), palette.champagneGold)
+        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+            Text("Scope: \(scopeSubtitle)")
+                .font(DesignTokens.Typography.caption.weight(.semibold))
+                .foregroundStyle(theme.accent)
+                .lineLimit(2)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("WIN RATE (95% CI)")
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                    .foregroundStyle(theme.textTertiary)
+                WinRateBadgeView(
+                    wins: s.wins,
+                    totalResolved: s.wins + s.losses,
+                    compact: false
+                )
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                    secondaryMetrics
+                }
+            } else {
+                HStack(alignment: .top, spacing: DesignTokens.Spacing.sm) {
+                    secondaryMetrics
+                }
+            }
+
             if !s.bestPairs.isEmpty || !s.worstPairs.isEmpty {
-                ConfluenceFlowLayout(horizontalSpacing: 8, verticalSpacing: 4) {
+                ConfluenceFlowLayout(horizontalSpacing: DesignTokens.Spacing.xs, verticalSpacing: DesignTokens.Spacing.xxs) {
                     if !s.bestPairs.isEmpty {
                         Text("Best: \(s.bestPairs.joined(separator: ", "))")
-                            .foregroundStyle(palette.longEmerald)
+                            .foregroundStyle(theme.positive)
                     }
                     if !s.worstPairs.isEmpty {
                         Text("Weak: \(s.worstPairs.joined(separator: ", "))")
-                            .foregroundStyle(palette.shortCrimson)
+                            .foregroundStyle(theme.negative)
                     }
                 }
-                .font(.caption2.weight(.medium))
+                .font(DesignTokens.Typography.caption.weight(.medium))
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(palette.surface)
+        .padding(.horizontal, DesignTokens.Spacing.md)
+        .padding(.vertical, DesignTokens.Spacing.sm)
+        .background(theme.surface)
     }
 
     private func statPill(_ title: String, _ value: String, _ color: Color) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title)
-                .font(.caption2.weight(.bold))
-                .foregroundStyle(palette.tertiaryInk)
+                .font(DesignTokens.Typography.caption.weight(.semibold))
+                .foregroundStyle(theme.textTertiary)
             Text(value)
-                .font(.caption.weight(.bold).monospacedDigit())
+                .font(DesignTokens.Typography.compactValue.weight(.semibold))
                 .foregroundStyle(color)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
@@ -273,9 +293,17 @@ public struct StrategyTradesView: View {
 
     private func categoryTagSpec(for category: SignalCategory) -> (label: String, color: Color) {
         switch category {
-        case .strongSignal: return ("Strong", palette.champagneGold)
-        case .trapAlert: return ("Trap", palette.trapAmber)
-        case .weakSignal: return ("Filtered", palette.secondaryInk)
+        case .strongSignal: return ("Strong", theme.accent)
+        case .trapAlert: return ("Trap", theme.warning)
+        case .weakSignal: return ("Filtered", theme.textSecondary)
+        }
+    }
+
+    private func directionIcon(_ direction: TradeDirection) -> String {
+        switch direction {
+        case .long: return "arrow.up.right"
+        case .short: return "arrow.down.right"
+        case .neutral: return "minus"
         }
     }
 
@@ -287,117 +315,142 @@ public struct StrategyTradesView: View {
         )
         let outcomeColor = statusColor(trade.status)
         let categoryTag = categoryTagSpec(for: trade.category)
+        let dirColor = theme.color(for: trade.direction)
+        let dirIcon = directionIcon(trade.direction)
         let isLoading = (loadingTradeId == trade.fingerprint)
 
         return Button {
             guard loadingTradeId == nil else { return }
             loadingTradeId = trade.fingerprint
-            Task {
+            replayLoadTask?.cancel()
+            replayLoadTask = Task {
                 let ctx = await coordinator.loadTradeReplayContext(for: trade)
+                guard !Task.isCancelled else { return }
                 loadingTradeId = nil
                 replayContext = ctx
             }
         } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                HStack(spacing: DesignTokens.Spacing.xs) {
                     Text(trade.symbol)
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(palette.primaryInk)
+                        .font(DesignTokens.Typography.primaryLabel)
+                        .foregroundStyle(theme.textPrimary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                         .layoutPriority(1)
                     Text(trade.timeframe.displayLabel)
-                        .font(.caption2.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(palette.secondaryInk)
-                        .padding(.horizontal, 6)
+                        .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                        .foregroundStyle(theme.textSecondary)
+                        .padding(.horizontal, DesignTokens.Spacing.xs)
                         .padding(.vertical, 2)
-                        .background(palette.elevatedSurface, in: Capsule())
-                    Text(trade.direction.rawValue.uppercased())
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(trade.direction == .long ? palette.longEmerald : palette.shortCrimson)
+                        .background(theme.surfaceElevated, in: Capsule())
+                    Label(trade.direction.rawValue.uppercased(), systemImage: dirIcon)
+                        .font(DesignTokens.Typography.caption.weight(.semibold))
+                        .foregroundStyle(dirColor)
+                        .lineLimit(1)
                     Text(categoryTag.label)
-                        .font(.system(size: 9.5, weight: .bold))
+                        .font(DesignTokens.Typography.caption.weight(.semibold))
                         .foregroundStyle(categoryTag.color)
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, DesignTokens.Spacing.xs)
                         .padding(.vertical, 2)
                         .background(categoryTag.color.opacity(0.14), in: Capsule())
-                    Spacer(minLength: 4)
+                    Spacer(minLength: DesignTokens.Spacing.xxs)
 
                     Text(trade.status.rawValue)
-                        .font(.caption2.weight(.bold))
+                        .font(DesignTokens.Typography.caption.weight(.semibold))
                         .foregroundStyle(outcomeColor)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
+                        .padding(.horizontal, DesignTokens.Spacing.xs)
+                        .padding(.vertical, DesignTokens.Spacing.xxs)
                         .background(outcomeColor.opacity(0.15), in: Capsule())
                         .fixedSize(horizontal: true, vertical: false)
                 }
 
-                // Price levels row (dynamic precision)
-                HStack(spacing: 10) {
-                    levelPair("ENTRY", prec.format(trade.levels.entryMid), palette.champagneGold)
-                    levelPair("SL", prec.format(trade.levels.stopLoss), palette.shortCrimson)
-                    levelPair("TP1", prec.format(trade.levels.tp1), palette.longEmerald)
+                // Price levels row (dynamic precision; adapts to 2x2 grid at AX3+)
+                let levelsContent = Group {
+                    levelPair("ENTRY", prec.format(trade.levels.entryMid), theme.accent)
+                    levelPair("SL", prec.format(trade.levels.stopLoss), theme.negative)
+                    levelPair("TP1", prec.format(trade.levels.tp1), theme.positive)
                     if trade.levels.isTP2Enabled {
-                        levelPair("TP2", prec.format(trade.levels.tp2), palette.longEmerald)
+                        levelPair("TP2", prec.format(trade.levels.tp2), theme.positive)
+                    }
+                }
+                if dynamicTypeSize.isAccessibilitySize {
+                    LazyVGrid(
+                        columns: [
+                            GridItem(.flexible(), spacing: DesignTokens.Spacing.xs),
+                            GridItem(.flexible(), spacing: DesignTokens.Spacing.xs)
+                        ],
+                        alignment: .leading,
+                        spacing: DesignTokens.Spacing.xs
+                    ) {
+                        levelsContent
+                    }
+                } else {
+                    HStack(spacing: DesignTokens.Spacing.sm) {
+                        levelsContent
                     }
                 }
 
                 // Dedicated timestamps line (prevents 390pt crowding with R & Replay button)
-                HStack(spacing: 6) {
+                HStack(spacing: DesignTokens.Spacing.xs) {
                     Text("In \(formatUTC(trade.entryEpochSeconds))")
                     if let ex = trade.exitEpochSeconds {
                         Text("→ Out \(formatUTC(ex))")
                     }
                 }
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(palette.tertiaryInk)
+                .font(DesignTokens.Typography.compactValue)
+                .foregroundStyle(theme.textTertiary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
 
-                // Footer: Net R, Score, Replay cue
-                HStack(spacing: 8) {
+                // Footer: Net R, Raw Score (no %), Replay cue
+                HStack(spacing: DesignTokens.Spacing.xs) {
                     Text(String(format: "%+.2fR", trade.netRMultiple))
-                        .font(.caption.weight(.bold).monospacedDigit())
-                        .foregroundStyle(trade.netRMultiple >= 0 ? palette.longEmerald : palette.shortCrimson)
-                    Text("· Score \(Int(trade.confidencePercent.rounded()))%")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(palette.secondaryInk)
+                        .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                        .foregroundStyle(trade.netRMultiple >= 0 ? theme.positive : theme.negative)
+                    Text("· \(WinRateBadgeView.rawScoreLabel(trade.confidencePercent))")
+                        .font(DesignTokens.Typography.compactValue)
+                        .foregroundStyle(theme.textSecondary)
                     Spacer()
                     if isLoading {
                         ProgressView().controlSize(.mini)
                     } else {
                         Label("Replay", systemImage: "play.circle.fill")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(palette.champagneGold)
+                            .font(DesignTokens.Typography.caption.weight(.semibold))
+                            .foregroundStyle(theme.accent)
                     }
                 }
             }
-            .padding(12)
-            .institutionalCard(palette: palette, accentBorder: outcomeColor.opacity(0.35))
+            .padding(DesignTokens.Spacing.md)
+            .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
         }
         .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("Opens interactive chart replay for this setup")
     }
 
     private func levelPair(_ label: String, _ value: String, _ color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
+        VStack(alignment: .leading, spacing: 2) {
             Text(label)
-                .font(.system(size: 9, weight: .bold))
+                .font(DesignTokens.Typography.caption.weight(.semibold))
                 .foregroundStyle(color)
             Text(value)
-                .font(.caption2.weight(.semibold).monospacedDigit())
-                .foregroundStyle(palette.primaryInk)
+                .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                .foregroundStyle(theme.textPrimary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func statusColor(_ status: TradeLedgerStatus) -> Color {
         switch status {
-        case .tp1Win, .tp2Win: return palette.longEmerald
-        case .slLoss: return palette.shortCrimson
-        case .open: return palette.champagneGold
-        case .pending: return palette.secondaryInk
-        case .invalidated: return palette.trapAmber
-        case .notFilled, .expired: return palette.tertiaryInk
+        case .tp1Win, .tp2Win: return theme.positive
+        case .slLoss: return theme.negative
+        case .open: return theme.accent
+        case .pending: return theme.textSecondary
+        case .invalidated: return theme.warning
+        case .notFilled, .expired: return theme.textTertiary
         }
     }
 

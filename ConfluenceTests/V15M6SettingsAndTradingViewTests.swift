@@ -110,17 +110,9 @@ final class V15M6SettingsAndTradingViewTests: XCTestCase {
         XCTAssertEqual(web?.host, "www.tradingview.com")
         XCTAssertTrue(web?.absoluteString.contains("OANDA") == true)
         XCTAssertTrue(web?.absoluteString.contains("interval=240") == true)
-
-        // Official embed snippet + attribution
-        let html = TradingViewSymbolMapper.embedHTML(symbol: "GBP/USD", timeframe: .h1, isDark: true)
-        XCTAssertTrue(html.contains("https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js"))
-        XCTAssertTrue(html.contains("\"symbol\": \"OANDA:GBPUSD\""))
-        XCTAssertTrue(html.contains("\"interval\": \"60\""))
-        XCTAssertTrue(html.contains("\"theme\": \"dark\""))
-        XCTAssertTrue(html.contains("Track all markets on TradingView"))
     }
 
-    func testBackupSchemaVersionIsV2() {
-        XCTAssertEqual(ConfluenceBackupArchive.currentSchemaVersion, 2)
+    func testBackupSchemaVersionIsV3() {
+        XCTAssertEqual(ConfluenceBackupArchive.currentSchemaVersion, 3)
     }
 }

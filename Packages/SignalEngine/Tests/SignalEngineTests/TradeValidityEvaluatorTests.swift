@@ -124,42 +124,66 @@ final class TradeValidityEvaluatorTests: XCTestCase {
     // MARK: - Timeframe Windows & Bar Close Anchoring
 
     func testTimeframeValidityWindowsAndBarCloseAnchoring() {
-        XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .m15), 2_700)
-        XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .m30), 5_400)
-        XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .h1), 10_800)
-        XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .h4), 28_800)
-        XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .d1), 86_400)
+        XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .m15), 14_400)
+        XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .m30), 21_600)
+        XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .h1), 43_200)
+        XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .h4), 86_400)
+        XCTAssertEqual(TradeValidityEvaluator.validityWindowSeconds(for: .d1), 259_200)
 
-        let barClose: TimeInterval = 1_759_993_200 // 2025-10-09 07:00:00 UTC = 08:00:00 BST (.london)
-        // Scan ran 30m after bar close; 15m window (45m) MUST anchor to barClose, NOT generatedAt
+        XCTAssertEqual(TradeValidityEvaluator.freshActionWindowSeconds(for: .m15), 2_700)
+        XCTAssertEqual(TradeValidityEvaluator.freshActionWindowSeconds(for: .m30), 5_400)
+        XCTAssertEqual(TradeValidityEvaluator.freshActionWindowSeconds(for: .h1), 10_800)
+        XCTAssertEqual(TradeValidityEvaluator.freshActionWindowSeconds(for: .h4), 28_800)
+        XCTAssertEqual(TradeValidityEvaluator.freshActionWindowSeconds(for: .d1), 86_400)
+
+        // 2025-10-09 11:00:00 UTC = 07:00:00 EDT (.newYork); +45m = 07:45 EDT (.newYork); +3h59m = 10:59 EDT (.londonClose)
+        let barClose: TimeInterval = 1_760_007_600
+        // Scan ran 30m after bar close; 15m 4h window MUST anchor to barClose, NOT generatedAt
         let signal = makeSignal(
             timeframe: .m15,
+            killzone: .newYork,
             barCloseEpochSeconds: barClose,
             generatedAtEpochSeconds: barClose + 1_800
         )
 
-        // At barClose + 44m -> still active (60s left, late timer caution)
-        let beforeExpiry = TradeValidityEvaluator.evaluate(
-            signal: signal,
-            context: TradeValidityContext(
-                nowEpochSeconds: barClose + 2_640,
-                liveQuotePrice: 100.0,
-                liveQuoteEpochSeconds: barClose + 2_635
-            )
-        )
-        XCTAssertEqual(beforeExpiry.signalAnchorEpochSeconds, barClose)
-        XCTAssertEqual(beforeExpiry.expiresAtEpochSeconds, barClose + 2_700)
-        XCTAssertEqual(beforeExpiry.remainingSeconds, 60, accuracy: 0.001)
-        XCTAssertEqual(beforeExpiry.status, .cautionRisk)
-        XCTAssertEqual(beforeExpiry.primaryReasonCode, .lateValidityTimer)
-
-        // At barClose + 45m (even though generatedAt was only 15m ago) -> EXPIRED!
-        let atExpiry = TradeValidityEvaluator.evaluate(
+        // At barClose + 45m (freshActionWindowSeconds) -> aging .cautionRisk (.lateValidityTimer), NOT prematurely expired
+        let aging = TradeValidityEvaluator.evaluate(
             signal: signal,
             context: TradeValidityContext(
                 nowEpochSeconds: barClose + 2_700,
                 liveQuotePrice: 100.0,
                 liveQuoteEpochSeconds: barClose + 2_695
+            )
+        )
+        XCTAssertEqual(aging.signalAnchorEpochSeconds, barClose)
+        XCTAssertEqual(aging.expiresAtEpochSeconds, barClose + 14_400)
+        XCTAssertEqual(aging.remainingSeconds, 11_700, accuracy: 0.001)
+        XCTAssertEqual(aging.status, .cautionRisk)
+        XCTAssertEqual(aging.primaryReasonCode, .lateValidityTimer)
+        XCTAssertFalse(aging.isExpired)
+
+        // At barClose + 3h 59m (14_340s) -> still active (60s left, late timer caution)
+        let beforeExpiry = TradeValidityEvaluator.evaluate(
+            signal: signal,
+            context: TradeValidityContext(
+                nowEpochSeconds: barClose + 14_340,
+                liveQuotePrice: 100.0,
+                liveQuoteEpochSeconds: barClose + 14_335
+            )
+        )
+        XCTAssertEqual(beforeExpiry.signalAnchorEpochSeconds, barClose)
+        XCTAssertEqual(beforeExpiry.expiresAtEpochSeconds, barClose + 14_400)
+        XCTAssertEqual(beforeExpiry.remainingSeconds, 60, accuracy: 0.001)
+        XCTAssertEqual(beforeExpiry.status, .cautionRisk)
+        XCTAssertEqual(beforeExpiry.primaryReasonCode, .lateValidityTimer)
+
+        // At barClose + 4h (14_400s, even though generatedAt was 30m later) -> EXPIRED!
+        let atExpiry = TradeValidityEvaluator.evaluate(
+            signal: signal,
+            context: TradeValidityContext(
+                nowEpochSeconds: barClose + 14_400,
+                liveQuotePrice: 100.0,
+                liveQuoteEpochSeconds: barClose + 14_395
             )
         )
         XCTAssertEqual(atExpiry.status, .invalidDoNotTrade)
@@ -799,9 +823,11 @@ final class TradeValidityEvaluatorTests: XCTestCase {
             return XCTFail("Expected pending journal trade")
         }
 
-        // 1. Live-tick fill & TP1 hit MUST NOT leak into PassiveOutcomeEvaluator or ConfidenceCalibrator
+        // 1. Live-tick fill & TP1 hit MUST enforce fill-bar SL-only containment and MUST NOT leak into PassiveOutcomeEvaluator or ConfidenceCalibrator
         let tickFilled = SignalJournalEngine.evaluateLiveTick(entry: pending, livePrice: 100.0, now: base + 4_000)
-        let tickTP1 = SignalJournalEngine.evaluateLiveTick(entry: tickFilled, livePrice: 102.5, now: base + 4_500)
+        let sameBarTickTP1 = SignalJournalEngine.evaluateLiveTick(entry: tickFilled, livePrice: 102.5, now: base + 4_500)
+        XCTAssertEqual(sameBarTickTP1.status, .live, "Fill-bar live tick must NOT lock TP1 before fill bar closes (base + 7_200)")
+        let tickTP1 = SignalJournalEngine.evaluateLiveTick(entry: sameBarTickTP1, livePrice: 102.5, now: base + 7_500)
         XCTAssertEqual(tickTP1.status, .winTrackingTP2)
         XCTAssertTrue(tickTP1.isLiveTickDrivenResolution)
 
@@ -817,6 +843,31 @@ final class TradeValidityEvaluatorTests: XCTestCase {
 
         let plattFromLiveTick = ConfidenceCalibrator.fit(journalEntries: [tickTP1])
         XCTAssertEqual(plattFromLiveTick.sampleCount, 0, "Live-tick journal hits must NEVER enter Platt calibration")
+
+        // 1b. Subsequent closed-bar reconciliation (`closed_bar_be`) MUST preserve sticky `touchedByLiveTick` quarantine
+        let beBar = makeBar(open: 102.1, high: 102.3, low: 99.8, close: 100.1, openTime: base + 10_800, duration: 3_600)
+        let reconciledAfterLive = SignalJournalEngine.reconcile(
+            entry: tickTP1,
+            againstClosedCandles: [fillBar, tp1Bar, beBar],
+            livePrice: nil,
+            now: base + 14_400
+        )
+        XCTAssertEqual(reconciledAfterLive.status, .winTP1)
+        XCTAssertTrue(
+            reconciledAfterLive.isLiveTickDrivenResolution,
+            "Sticky touchedByLiveTick quarantine must survive subsequent closed-bar reconciliation"
+        )
+        let leakedAfterClosedReconcile = PassiveOutcomeEvaluator.reconcileWithJournal(
+            records: [openPassive],
+            journalEntries: [reconciledAfterLive]
+        )
+        XCTAssertEqual(leakedAfterClosedReconcile.first?.status, .open, "Sticky live-tick trade must NEVER leak into PassiveOutcomeEvaluator after closed-bar BE")
+        let plattAfterClosedReconcile = ConfidenceCalibrator.fit(journalEntries: [reconciledAfterLive])
+        XCTAssertEqual(plattAfterClosedReconcile.sampleCount, 0, "Sticky live-tick trade must NEVER enter Platt calibration after closed-bar BE")
+        let ofDeltaExcluded = WinRateBreakdown.cryptoOrderFlowEdgeDelta(entries: [reconciledAfterLive])
+        XCTAssertEqual(ofDeltaExcluded.aligned.totalResolved + ofDeltaExcluded.neutral.totalResolved + ofDeltaExcluded.conflicting.totalResolved + ofDeltaExcluded.off.totalResolved, 0, "Sticky live-tick trade must be excluded from default cryptoOrderFlowEdgeDelta")
+        let ofDeltaIncluded = WinRateBreakdown.cryptoOrderFlowEdgeDelta(entries: [reconciledAfterLive], includeLiveTicks: true)
+        XCTAssertEqual(ofDeltaIncluded.off.totalResolved, 1, "Entry would be eligible when includeLiveTicks == true, proving exclusion is specifically due to sticky live-tick quarantine")
 
         // 2. Closed-candle reconciliation remains 100% eligible for calibration parity
         let closedTP1 = SignalJournalEngine.reconcile(

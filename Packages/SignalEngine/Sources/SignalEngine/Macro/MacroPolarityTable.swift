@@ -1,51 +1,115 @@
 import Foundation
 
-public enum MacroPolarityTable {
-    /// Maps raw multi-source indicator names (e.g., `mql5` "CPI y/y" or `fxempire` "Inflation Rate YoY")
-    /// to a canonical indicator key for deterministic polarity lookup.
-    public static func canonicalIndicator(for rawName: String) -> CanonicalMacroIndicator? {
-        let lower = rawName.lowercased()
+/// Distinguishes discount-rate/inflation macro surprises from real-economy growth surprises
+/// so pro-growth USD beats (`GDP`, `Retail Sales`, `ISM/PMI`, `NFP`) do not hardcode SHORT equities.
+public enum MacroTransmissionChannel: String, Codable, Sendable, Equatable, Hashable {
+    case inflationAndRates
+    case realGrowth
+}
 
-        if lower.contains("core cpi") || (lower.contains("core") && lower.contains("inflation")) {
+public enum MacroPolarityTable {
+    /// Normalizes indicator titles into space-padded alphanumeric tokens for whole-word boundary matching
+    /// (preventing substring collisions such as `"Optimism"` -> `.ismPmi`).
+    private static func normalizedIndicatorTokens(_ rawName: String) -> String {
+        var out = String()
+        out.reserveCapacity(rawName.count + 2)
+        out.append(" ")
+        var lastWasSpace = true
+        for scalar in rawName.lowercased().unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar) {
+                out.unicodeScalars.append(scalar)
+                lastWasSpace = false
+            } else if !lastWasSpace {
+                out.append(" ")
+                lastWasSpace = true
+            }
+        }
+        if !lastWasSpace {
+            out.append(" ")
+        }
+        return out
+    }
+
+    private static func hasWholeTerm(_ padded: String, _ term: String) -> Bool {
+        padded.contains(" \(term) ")
+    }
+
+    /// Maps raw multi-source indicator names (e.g., `mql5` "CPI y/y" or `fxempire` "Inflation Rate YoY")
+    /// to a canonical indicator key using whole-word boundary matching (excluding `"minutes"` and `"speaks"`).
+    public static func canonicalIndicator(for rawName: String) -> CanonicalMacroIndicator? {
+        let norm = normalizedIndicatorTokens(rawName)
+
+        if hasWholeTerm(norm, "core cpi") || (hasWholeTerm(norm, "core") && hasWholeTerm(norm, "inflation")) {
             return .coreCpi
         }
-        if lower.contains("cpi") || lower.contains("consumer price index") || lower.contains("inflation rate") {
+        if hasWholeTerm(norm, "cpi") || hasWholeTerm(norm, "consumer price index") || hasWholeTerm(norm, "inflation rate") {
             return .cpi
         }
-        if lower.contains("core pce") {
+        if hasWholeTerm(norm, "core pce") {
             return .corePce
         }
-        if lower.contains("pce price") || lower.contains("personal consumption expenditures") {
+        if hasWholeTerm(norm, "pce price") || hasWholeTerm(norm, "personal consumption expenditures") {
             return .pce
         }
-        if lower.contains("nonfarm payroll") || lower.contains("non-farm payroll") || lower.contains("non-farm employment") {
+        if hasWholeTerm(norm, "nonfarm payroll") || hasWholeTerm(norm, "nonfarm payrolls")
+            || hasWholeTerm(norm, "non farm payroll") || hasWholeTerm(norm, "non farm payrolls")
+            || hasWholeTerm(norm, "non farm employment") || hasWholeTerm(norm, "nfp") {
             return .nfp
         }
-        if lower.contains("unemployment rate") || lower.contains("jobless rate") {
+        if hasWholeTerm(norm, "unemployment rate") || hasWholeTerm(norm, "jobless rate") {
             return .unemploymentRate
         }
-        if lower.contains("initial jobless") || lower.contains("jobless claims") || lower.contains("continuing claims") || lower.contains("unemployment claims") || lower.contains("claimant count") {
+        if hasWholeTerm(norm, "initial jobless") || hasWholeTerm(norm, "jobless claims")
+            || hasWholeTerm(norm, "continuing claims") || hasWholeTerm(norm, "unemployment claims")
+            || hasWholeTerm(norm, "claimant count") {
             return .initialJoblessClaims
         }
-        if lower.contains("interest rate") || lower.contains("fed funds") || lower.contains("rate decision") || lower.contains("fomc") || lower.contains("ecb rate") || lower.contains("boe rate") || lower.contains("boj rate") {
+
+        // Exclude non-decision central bank speeches, minutes, testimony, and press conferences from rate decisions
+        let isSpeechOrMinutes = hasWholeTerm(norm, "minutes")
+            || hasWholeTerm(norm, "speaks")
+            || hasWholeTerm(norm, "speech")
+            || hasWholeTerm(norm, "testifies")
+            || hasWholeTerm(norm, "testimony")
+            || hasWholeTerm(norm, "press conference")
+            || (hasWholeTerm(norm, "statement") && !hasWholeTerm(norm, "rate"))
+        if !isSpeechOrMinutes && (
+            hasWholeTerm(norm, "interest rate") || hasWholeTerm(norm, "fed funds")
+            || hasWholeTerm(norm, "rate decision") || hasWholeTerm(norm, "fomc")
+            || hasWholeTerm(norm, "ecb rate") || hasWholeTerm(norm, "boe rate")
+            || hasWholeTerm(norm, "boj rate") || hasWholeTerm(norm, "cash rate")
+            || hasWholeTerm(norm, "official bank rate")
+        ) {
             return .centralBankRate
         }
-        if lower.contains("gdp") || lower.contains("gross domestic product") {
+        if hasWholeTerm(norm, "gdp") || hasWholeTerm(norm, "gross domestic product") {
             return .gdp
         }
-        if lower.contains("retail sales") {
+        if hasWholeTerm(norm, "retail sales") {
             return .retailSales
         }
-        if lower.contains("ism") || lower.contains("pmi") {
+        if hasWholeTerm(norm, "ism") || hasWholeTerm(norm, "pmi") {
             return .ismPmi
         }
-        if lower.contains("ppi") || lower.contains("producer price") {
+        if hasWholeTerm(norm, "ppi") || hasWholeTerm(norm, "producer price") {
             return .ppi
         }
-        if lower.contains("average hourly earnings") || lower.contains("wage growth") {
+        if hasWholeTerm(norm, "average hourly earnings") || hasWholeTerm(norm, "wage growth") {
             return .averageHourlyEarnings
         }
         return nil
+    }
+
+    /// Maps a canonical macro indicator to its primary cross-asset transmission channel.
+    public static func transmissionChannel(for indicator: CanonicalMacroIndicator?) -> MacroTransmissionChannel {
+        switch indicator {
+        case .cpi, .coreCpi, .pce, .corePce, .ppi, .centralBankRate, .averageHourlyEarnings:
+            return .inflationAndRates
+        case .gdp, .retailSales, .ismPmi, .nfp, .unemploymentRate, .initialJoblessClaims:
+            return .realGrowth
+        case nil:
+            return .inflationAndRates
+        }
     }
 
     /// True if a HIGHER-than-forecast reading is hawkish / bullish for the publishing currency.
@@ -72,9 +136,14 @@ public enum MacroPolarityTable {
         }
     }
 
-    /// Maps a publishing currency's hawkish/dovish stance into concrete cross-market directional impacts.
-    public static func directionalImpacts(currency: String, stance: MacroStance) -> [AssetMacroImpact] {
-        let ccy = currency.uppercased()
+    /// Maps a publishing currency's hawkish/dovish stance into concrete cross-market directional impacts,
+    /// honoring `.inflationAndRates` vs `.realGrowth` equity/crypto transmission.
+    public static func directionalImpacts(
+        currency: String,
+        stance: MacroStance,
+        channel: MacroTransmissionChannel = .inflationAndRates
+    ) -> [AssetMacroImpact] {
+        let ccy = currency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard stance == .hawkish || stance == .dovish else {
             return [AssetMacroImpact(assetLabel: ccy, direction: .neutral)]
         }
@@ -82,22 +151,34 @@ public enum MacroPolarityTable {
         let isHawkish = (stance == .hawkish)
         switch ccy {
         case "USD":
+            let equityDir: TradeDirection
+            let cryptoDir: TradeDirection
+            switch channel {
+            case .inflationAndRates:
+                equityDir = isHawkish ? .short : .long
+                cryptoDir = isHawkish ? .short : .long
+            case .realGrowth:
+                // Pro-growth USD beats lift corporate earnings expectations (bullish equities) rather than hardcoding SHORT;
+                // crypto faces competing strong-USD vs risk-on cross-currents so stays neutral instead of forced SHORT.
+                equityDir = isHawkish ? .long : .short
+                cryptoDir = .neutral
+            }
             return [
                 AssetMacroImpact(assetLabel: "USD", direction: isHawkish ? .long : .short),
                 AssetMacroImpact(assetLabel: "XAU/USD", direction: isHawkish ? .short : .long),
-                AssetMacroImpact(assetLabel: "BTC/USDT", direction: isHawkish ? .short : .long),
-                AssetMacroImpact(assetLabel: "ETH/USDT", direction: isHawkish ? .short : .long),
-                AssetMacroImpact(assetLabel: "SOL/USDT", direction: isHawkish ? .short : .long),
-                AssetMacroImpact(assetLabel: "US500", direction: isHawkish ? .short : .long),
-                AssetMacroImpact(assetLabel: "NAS100", direction: isHawkish ? .short : .long),
+                AssetMacroImpact(assetLabel: "BTC/USDT", direction: cryptoDir),
+                AssetMacroImpact(assetLabel: "ETH/USDT", direction: cryptoDir),
+                AssetMacroImpact(assetLabel: "SOL/USDT", direction: cryptoDir),
+                AssetMacroImpact(assetLabel: "US500", direction: equityDir),
+                AssetMacroImpact(assetLabel: "NAS100", direction: equityDir),
                 AssetMacroImpact(assetLabel: "EUR/USD", direction: isHawkish ? .short : .long),
                 AssetMacroImpact(assetLabel: "GBP/USD", direction: isHawkish ? .short : .long),
                 AssetMacroImpact(assetLabel: "USD/JPY", direction: isHawkish ? .long : .short),
-                AssetMacroImpact(assetLabel: "SPY", direction: isHawkish ? .short : .long),
-                AssetMacroImpact(assetLabel: "QQQ", direction: isHawkish ? .short : .long),
-                AssetMacroImpact(assetLabel: "NVDA", direction: isHawkish ? .short : .long),
-                AssetMacroImpact(assetLabel: "AAPL", direction: isHawkish ? .short : .long),
-                AssetMacroImpact(assetLabel: "MSFT", direction: isHawkish ? .short : .long)
+                AssetMacroImpact(assetLabel: "SPY", direction: equityDir),
+                AssetMacroImpact(assetLabel: "QQQ", direction: equityDir),
+                AssetMacroImpact(assetLabel: "NVDA", direction: equityDir),
+                AssetMacroImpact(assetLabel: "AAPL", direction: equityDir),
+                AssetMacroImpact(assetLabel: "MSFT", direction: equityDir)
             ]
         case "EUR":
             return [
@@ -116,10 +197,15 @@ public enum MacroPolarityTable {
         }
     }
 
-    /// Computes directional impact for a specific AssetDescriptor given a currency stance.
-    public static func impactDirection(for asset: AssetDescriptor, currency: String, stance: MacroStance) -> TradeDirection {
+    /// Computes directional impact for a specific AssetDescriptor given a currency stance and transmission channel.
+    public static func impactDirection(
+        for asset: AssetDescriptor,
+        currency: String,
+        stance: MacroStance,
+        channel: MacroTransmissionChannel = .inflationAndRates
+    ) -> TradeDirection {
         guard stance == .hawkish || stance == .dovish else { return .neutral }
-        let ccy = currency.uppercased()
+        let ccy = currency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let isHawkish = (stance == .hawkish)
 
         switch asset.marketClass {
@@ -131,11 +217,40 @@ public enum MacroPolarityTable {
                 return isHawkish ? .short : .long
             }
             return .neutral
-        case .metals, .crypto, .indices, .stocks:
+        case .metals:
             if ccy == "USD" {
                 return isHawkish ? .short : .long
             }
             return .neutral
+        case .indices, .stocks:
+            guard ccy == "USD" else { return .neutral }
+            switch channel {
+            case .inflationAndRates:
+                return isHawkish ? .short : .long
+            case .realGrowth:
+                return isHawkish ? .long : .short
+            }
+        case .crypto:
+            guard ccy == "USD" else { return .neutral }
+            switch channel {
+            case .inflationAndRates:
+                return isHawkish ? .short : .long
+            case .realGrowth:
+                return .neutral
+            }
         }
+    }
+
+    /// Convenience overload automatically resolving the dominant transmission channel from a `MacroClusterImpulse`.
+    public static func impactDirection(
+        for asset: AssetDescriptor,
+        impulse: MacroClusterImpulse
+    ) -> TradeDirection {
+        impactDirection(
+            for: asset,
+            currency: impulse.currency,
+            stance: impulse.netStance,
+            channel: impulse.dominantChannel
+        )
     }
 }

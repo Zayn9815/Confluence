@@ -89,10 +89,14 @@ public enum YahooPricingProtobufDecoder {
                 guard let raw = readVarint() else { return nil }
                 // Protobuf sint64 ZigZag decoding
                 let signed = Int64(bitPattern: (raw >> 1) ^ (0 &- (raw & 1)))
-                if signed.magnitude > 100_000_000_000 {
-                    timeEpochSec = TimeInterval(signed) / 1000.0
-                } else {
-                    timeEpochSec = TimeInterval(signed)
+                // Reject <= 0 and pre-2000 epochs so corrupted wire times never emit 1970 timestamps
+                if signed > 0 {
+                    let candidateSec: TimeInterval = (signed > 100_000_000_000)
+                        ? (TimeInterval(signed) / 1000.0)
+                        : TimeInterval(signed)
+                    if candidateSec.isFinite && candidateSec >= 946_684_800 {
+                        timeEpochSec = candidateSec
+                    }
                 }
             case (8, 5):
                 changePercent = readFloat32()
@@ -152,6 +156,7 @@ public enum YahooPricingProtobufDecoder {
 /// Lightweight foreground-only `URLSessionWebSocketTask` client for `wss://streamer.finance.yahoo.com/`.
 public actor YahooLiveStreamAdapter {
     public static let endpointURL = URL(string: "wss://streamer.finance.yahoo.com/")!
+    public static let keepalivePingIntervalSeconds: TimeInterval = 25.0
 
     private let session: URLSession
     private var webSocketTask: URLSessionWebSocketTask?
@@ -170,20 +175,24 @@ public actor YahooLiveStreamAdapter {
         let cleaned = Array(Set(yahooSymbols.filter { !$0.isEmpty })).sorted()
         guard !cleaned.isEmpty else { return }
 
+        let subPayload: [String: Any] = ["subscribe": cleaned]
+        guard let data = try? JSONSerialization.data(withJSONObject: subPayload),
+              let subJSON = String(data: data, encoding: .utf8)
+        else { return }
+
         var request = URLRequest(url: Self.endpointURL)
         request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
         let ws = session.webSocketTask(with: request)
         self.webSocketTask = ws
         ws.resume()
 
-        let subPayload: [String: Any] = ["subscribe": cleaned]
-        if let data = try? JSONSerialization.data(withJSONObject: subPayload),
-           let json = String(data: data, encoding: .utf8) {
-            ws.send(.string(json)) { _ in }
-        }
-
         receiveLoopTask = Task { [weak self] in
-            await self?.runReceiveLoop(ws: ws, onTick: onTick, onDisconnect: onDisconnect)
+            await self?.runReceiveLoop(
+                ws: ws,
+                subscribeJSON: subJSON,
+                onTick: onTick,
+                onDisconnect: onDisconnect
+            )
         }
     }
 
@@ -196,9 +205,44 @@ public actor YahooLiveStreamAdapter {
 
     private func runReceiveLoop(
         ws: URLSessionWebSocketTask,
+        subscribeJSON: String,
         onTick: @escaping @Sendable (YahooPricingTick) async -> Void,
         onDisconnect: @escaping @Sendable (String) async -> Void
     ) async {
+        // Send subscribe frame via async/await so send failures immediately close & trigger onDisconnect
+        do {
+            try await ws.send(.string(subscribeJSON))
+        } catch is CancellationError {
+            ws.cancel(with: .normalClosure, reason: nil)
+            return
+        } catch let urlErr as URLError where urlErr.code == .cancelled {
+            ws.cancel(with: .normalClosure, reason: nil)
+            return
+        } catch {
+            ws.cancel(with: .goingAway, reason: nil)
+            guard self.webSocketTask === ws else { return }
+            self.webSocketTask = nil
+            if !Task.isCancelled {
+                await onDisconnect(error.localizedDescription)
+            }
+            return
+        }
+
+        // 25s keepalive ping watchdog cancels half-open sockets so ws.receive() fails cleanly
+        let pingInterval = Self.keepalivePingIntervalSeconds
+        let pingTask = Task(priority: .utility) {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(pingInterval))
+                if Task.isCancelled { break }
+                ws.sendPing { error in
+                    if error != nil {
+                        ws.cancel(with: .goingAway, reason: nil)
+                    }
+                }
+            }
+        }
+        defer { pingTask.cancel() }
+
         while !Task.isCancelled {
             do {
                 let message = try await ws.receive()
@@ -220,7 +264,9 @@ public actor YahooLiveStreamAdapter {
             } catch let urlErr as URLError where urlErr.code == .cancelled {
                 return
             } catch {
+                ws.cancel(with: .goingAway, reason: nil)
                 guard self.webSocketTask === ws else { return }
+                self.webSocketTask = nil
                 if !Task.isCancelled {
                     await onDisconnect(error.localizedDescription)
                 }

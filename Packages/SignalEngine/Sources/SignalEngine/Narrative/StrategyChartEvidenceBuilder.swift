@@ -163,10 +163,11 @@ public struct StrategyChartEvidence: Codable, Sendable, Equatable, Hashable, Ide
         signalTimeframe != chartTimeframe
     }
 
-    /// Price envelope of the strategy's primary zone/line for anti-squash vertical framing checks.
+    /// Price envelope of the strategy's primary zone/line (or causal candle high/low fallback)
+    /// for anti-squash vertical framing checks.
     public var focusPriceRange: StrategyFocusPriceRange? {
-        var lo = Double.greatestFiniteMagnitude
-        var hi = -Double.greatestFiniteMagnitude
+        var lo = Double.infinity
+        var hi = -Double.infinity
         for z in zones {
             if z.bottom.isFinite && z.bottom > 0 { lo = min(lo, z.bottom) }
             if z.top.isFinite && z.top > 0 { hi = max(hi, z.top) }
@@ -181,13 +182,24 @@ public struct StrategyChartEvidence: Codable, Sendable, Equatable, Hashable, Ide
                 hi = max(hi, l.endPrice)
             }
         }
-        if !lo.isFinite || !hi.isFinite {
+        if !lo.isFinite || !hi.isFinite || lo > hi {
+            lo = Double.infinity
+            hi = -Double.infinity
+            for c in causalCandles {
+                if c.low.isFinite && c.low > 0 { lo = min(lo, c.low) }
+                if c.high.isFinite && c.high > 0 { hi = max(hi, c.high) }
+            }
+        }
+        if !lo.isFinite || !hi.isFinite || lo > hi {
             if indicatorAnchor.price.isFinite && indicatorAnchor.price > 0 {
                 lo = indicatorAnchor.price
                 hi = indicatorAnchor.price
             } else {
                 return nil
             }
+        }
+        guard lo.isFinite, hi.isFinite, lo > 0, hi > 0, lo <= hi else {
+            return nil
         }
         return StrategyFocusPriceRange(
             strategyID: chip.id,
@@ -230,9 +242,101 @@ public struct StrategyChartEvidence: Codable, Sendable, Equatable, Hashable, Ide
     }
 }
 
+/// Pre-computed, timestamp-anchored snapshot of all strategy chart evidence for a signal,
+/// enabling instant replay/sheet inspection with zero re-run drift across paged candle frames.
+public struct StrategyChartEvidenceBundle: Codable, Sendable, Equatable, Hashable {
+    public let signalID: String
+    public let signalFingerprint: String
+    public let symbol: String
+    public let signalTimeframe: Timeframe
+    public let chartTimeframe: Timeframe
+    public let barCloseEpochSeconds: TimeInterval
+    public let chips: [StrategyChipItem]
+    public let evidenceByChipID: [String: StrategyChartEvidence]
+
+    public init(
+        signalID: String,
+        signalFingerprint: String,
+        symbol: String,
+        signalTimeframe: Timeframe,
+        chartTimeframe: Timeframe,
+        barCloseEpochSeconds: TimeInterval,
+        chips: [StrategyChipItem],
+        evidenceByChipID: [String: StrategyChartEvidence]
+    ) {
+        self.signalID = signalID
+        self.signalFingerprint = signalFingerprint
+        self.symbol = symbol
+        self.signalTimeframe = signalTimeframe
+        self.chartTimeframe = chartTimeframe
+        self.barCloseEpochSeconds = barCloseEpochSeconds
+        self.chips = chips
+        self.evidenceByChipID = evidenceByChipID
+    }
+
+    public func evidence(for chipID: String) -> StrategyChartEvidence? {
+        evidenceByChipID[chipID]
+    }
+}
+
 // MARK: - Deterministic On-The-Fly Evidence Builder (Works For New & Legacy Saved Signals)
 
+private struct StrategyICTCacheKey: Hashable, Sendable {
+    let signalID: String
+    let count: Int
+    let firstOpen: TimeInterval
+    let lastClose: TimeInterval
+    let lastPrice: Double
+}
+
+private final class BoundedStrategyICTCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private let maxEntries = 16
+    private var storage: [StrategyICTCacheKey: ICTAnalysis] = [:]
+    private var order: [StrategyICTCacheKey] = []
+
+    func analysis(for key: StrategyICTCacheKey, compute: () -> ICTAnalysis) -> ICTAnalysis {
+        lock.lock()
+        if let existing = storage[key] {
+            lock.unlock()
+            return existing
+        }
+        lock.unlock()
+
+        let computed = compute()
+
+        lock.lock()
+        if storage[key] == nil {
+            if order.count >= maxEntries, let oldest = order.first {
+                order.removeFirst()
+                storage.removeValue(forKey: oldest)
+            }
+            order.append(key)
+        }
+        storage[key] = computed
+        lock.unlock()
+        return computed
+    }
+}
+
 public enum StrategyChartEvidenceBuilder {
+    private static let ictCache = BoundedStrategyICTCache()
+
+    private static func cachedICT(for signal: TradeSignal, candles: [Candle]) -> ICTAnalysis {
+        guard let first = candles.first, let last = candles.last else {
+            return CausalICTDetector.analyze(candles: candles)
+        }
+        let key = StrategyICTCacheKey(
+            signalID: signal.id,
+            count: candles.count,
+            firstOpen: first.openTimeEpochSeconds,
+            lastClose: last.closeTimeEpochSeconds,
+            lastPrice: last.close
+        )
+        return ictCache.analysis(for: key) {
+            CausalICTDetector.analyze(candles: candles)
+        }
+    }
     /// Returns the compact deduplicated list of strategies that generated `signal`.
     public static func availableChips(for signal: TradeSignal) -> [StrategyChipItem] {
         var seen = Set<String>()
@@ -299,6 +403,38 @@ public enum StrategyChartEvidenceBuilder {
         }
     }
 
+    /// Pre-computes a complete timestamp-anchored `StrategyChartEvidenceBundle` for all available chips
+    /// on `signal` using strictly causal closed candles up to `signal.barCloseEpochSeconds`.
+    public static func buildBundle(
+        for signal: TradeSignal,
+        chartCandles: [Candle],
+        chartTimeframe: Timeframe
+    ) -> StrategyChartEvidenceBundle {
+        let chips = availableChips(for: signal)
+        var byID: [String: StrategyChartEvidence] = [:]
+        byID.reserveCapacity(chips.count)
+        for chip in chips {
+            if let ev = build(
+                chip: chip,
+                signal: signal,
+                chartCandles: chartCandles,
+                chartTimeframe: chartTimeframe
+            ) {
+                byID[chip.id] = ev
+            }
+        }
+        return StrategyChartEvidenceBundle(
+            signalID: signal.id,
+            signalFingerprint: signal.fingerprint,
+            symbol: signal.symbol,
+            signalTimeframe: signal.timeframe,
+            chartTimeframe: chartTimeframe,
+            barCloseEpochSeconds: signal.barCloseEpochSeconds,
+            chips: chips,
+            evidenceByChipID: byID
+        )
+    }
+
     /// Builds exact on-chart geometry and everyday-language explanation for `chip` on `signal`.
     /// Uses closed chart candles up to `signal.barCloseEpochSeconds` when viewing the signal's timeframe,
     /// seamlessly falling back to `signal.recentCandles` for legacy saved signals or switched timeframes.
@@ -361,7 +497,7 @@ public enum StrategyChartEvidenceBuilder {
         case .ictPremiumEq, .ictDiscountEq:
             return buildEquilibrium(
                 sid: sid, chip: chip, signal: signal, candles: evalCandles,
-                chartTimeframe: chartTimeframe, prec: prec, direction: dir
+                chartTimeframe: chartTimeframe, prec: prec, direction: dir, contrib: contrib
             )
         case .trapOslerRoundNumber, .trapNewsWhipsaw, .trapLiquiditySwingSweep, .trapAttentionFomo:
             return buildTrap(
@@ -371,7 +507,7 @@ public enum StrategyChartEvidenceBuilder {
         case .candleBullishEngulfing, .candleBearishEngulfing:
             return buildEngulfing(
                 chip: chip, signal: signal, candles: evalCandles, lastIdx: lastIdx,
-                chartTimeframe: chartTimeframe, prec: prec, direction: dir
+                chartTimeframe: chartTimeframe, prec: prec, direction: dir, contrib: contrib
             )
         case .candleHammerPinbar, .candleShootingStar:
             return buildRejectionPin(
@@ -386,7 +522,7 @@ public enum StrategyChartEvidenceBuilder {
         case .candleInsideBreakout:
             return buildInsideBreakout(
                 chip: chip, signal: signal, candles: evalCandles, lastIdx: lastIdx,
-                chartTimeframe: chartTimeframe, prec: prec, direction: dir
+                chartTimeframe: chartTimeframe, prec: prec, direction: dir, contrib: contrib
             )
         case .momentumEmaPullback:
             return buildEMAPullback(
@@ -401,7 +537,7 @@ public enum StrategyChartEvidenceBuilder {
         case .momentumAtrSqueeze:
             return buildATRSqueeze(
                 chip: chip, signal: signal, candles: evalCandles, lastIdx: lastIdx,
-                chartTimeframe: chartTimeframe, prec: prec, direction: dir
+                chartTimeframe: chartTimeframe, prec: prec, direction: dir, contrib: contrib
             )
         case .momentumRvol:
             return buildRVOL(
@@ -433,13 +569,14 @@ public enum StrategyChartEvidenceBuilder {
             }
         }
         let recent = signal.recentCandles
-            .filter(\.isClosed)
+            .filter { $0.isClosed && $0.closeTimeEpochSeconds <= cutoff }
             .sorted { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }
         if !recent.isEmpty {
             return recent
         }
+        // Strictly enforce `closeTimeEpochSeconds <= cutoff` even when `recentCandles` is empty so future bars never leak.
         return chartCandles
-            .filter(\.isClosed)
+            .filter { $0.isClosed && $0.closeTimeEpochSeconds <= cutoff }
             .sorted { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }
     }
 
@@ -476,9 +613,16 @@ public enum StrategyChartEvidenceBuilder {
         return String(cleaned.prefix(15)) + "…"
     }
 
+    /// Canonical Wilder RMA ATR(14) matching `TrendMomentumDetector` & `WilderATRHelper` (falls back to true-range average on `< 15` bars).
     private static func causalATR14(candles: [Candle], upTo lastIdx: Int) -> Double {
+        guard lastIdx >= 0, lastIdx < candles.count else { return 0 }
+        let slice = Array(candles[0...lastIdx])
+        let floorATR = max(candles[lastIdx].close * 0.0005, Double.leastNormalMagnitude)
+        if let wilder = WilderATRHelper.latestATR(candles: slice, period: 14),
+           wilder.isFinite, wilder > 0 {
+            return max(wilder, floorATR)
+        }
         let count = min(14, lastIdx + 1)
-        guard count > 0 else { return 0 }
         var sum = 0.0
         for i in (lastIdx - count + 1)...lastIdx {
             let c = candles[i]
@@ -489,7 +633,7 @@ public enum StrategyChartEvidenceBuilder {
                 sum += max(c.high - c.low, max(abs(c.high - pc), abs(c.low - pc)))
             }
         }
-        return max(sum / Double(count), candles[lastIdx].close * 0.0005)
+        return max(sum / Double(count), floorATR)
     }
 
     // MARK: - 1. ICT BOS / MSS
@@ -504,15 +648,16 @@ public enum StrategyChartEvidenceBuilder {
         direction: TradeDirection,
         contrib: StrategyContribution?
     ) -> StrategyChartEvidence {
-        let ict = CausalICTDetector.analyze(candles: candles)
+        let ict = cachedICT(for: signal, candles: candles)
         let lastBar = candles.last!
         let targetKind: StructureBreakKind = (sid == .ictMss) ? .mss : .bos
 
+        // Strictly require direction match — never silently highlight an opposite-direction break
         let matchedBreak = ict.structureBreaks.reversed().first {
-            $0.kind == targetKind && $0.direction == direction
+            $0.kind == targetKind && (direction == .neutral || $0.direction == direction)
         } ?? ict.structureBreaks.reversed().first {
-            $0.direction == direction
-        } ?? ict.structureBreaks.last
+            direction == .neutral || $0.direction == direction
+        }
 
         if let brk = matchedBreak,
            brk.breakBarIndex >= 0, brk.breakBarIndex < candles.count {
@@ -588,12 +733,15 @@ public enum StrategyChartEvidenceBuilder {
             )
         }
 
-        // Fallback to persisted StructureOverlayEvent on legacy saved signals
+        // Fallback to persisted StructureOverlayEvent on legacy saved signals (strict direction match + exact open-time match)
         let targetOverlayKind: StructureOverlayEvent.Kind = (sid == .ictMss) ? .choch : .bos
-        if let ev = signal.overlays.structureEvents.last(where: { $0.kind == targetOverlayKind && $0.direction == direction })
-            ?? signal.overlays.structureEvents.last(where: { $0.kind == targetOverlayKind }) {
+        if let ev = signal.overlays.structureEvents.last(where: { $0.kind == targetOverlayKind && (direction == .neutral || $0.direction == direction) }) {
             let isLong = ev.direction == .long
-            let matchedBar = nearestBar(to: ev.timestampEpochSeconds, in: candles) ?? lastBar
+            let matched = barMatchingOpenTime(ev.timestampEpochSeconds, in: candles)
+            let matchedIdx = matched?.index ?? (candles.count - 1)
+            let matchedBar = matched?.bar ?? lastBar
+            // Clamp start index strictly <= matchedIdx so line geometry never runs backwards in time
+            let startIdx = max(0, min(matchedIdx, matchedIdx - 12))
             let invalidPrice = signal.levels?.stopLoss ?? (isLong ? matchedBar.low : matchedBar.high)
             return StrategyChartEvidence(
                 chip: chip,
@@ -612,7 +760,7 @@ public enum StrategyChartEvidenceBuilder {
                     StrategyLineGeometry(
                         id: "line-\(chip.id)",
                         label: ev.label,
-                        startEpochSeconds: candles[max(0, candles.count - 12)].openTimeEpochSeconds,
+                        startEpochSeconds: candles[startIdx].openTimeEpochSeconds,
                         startPrice: ev.price,
                         endEpochSeconds: matchedBar.openTimeEpochSeconds,
                         endPrice: ev.price,
@@ -647,11 +795,11 @@ public enum StrategyChartEvidenceBuilder {
         direction: TradeDirection,
         contrib: StrategyContribution?
     ) -> StrategyChartEvidence {
-        let ict = CausalICTDetector.analyze(candles: candles)
+        let ict = cachedICT(for: signal, candles: candles)
         let lastBar = candles.last!
-        let matchedOB = ict.orderBlocks.reversed().first { $0.isUnmitigated && $0.direction == direction }
-            ?? ict.orderBlocks.reversed().first { $0.direction == direction }
-            ?? ict.orderBlocks.last
+        // Strict direction filter — never silently fall back to an opposite-direction Order Block
+        let matchedOB = ict.orderBlocks.reversed().first { $0.isUnmitigated && (direction == .neutral || $0.direction == direction) }
+            ?? ict.orderBlocks.reversed().first { direction == .neutral || $0.direction == direction }
 
         if let ob = matchedOB, ob.originBarIndex >= 0, ob.originBarIndex < candles.count {
             let originBar = candles[ob.originBarIndex]
@@ -718,12 +866,10 @@ public enum StrategyChartEvidenceBuilder {
             )
         }
 
-        // Fallback to persisted overlay OB zone
-        if let z = signal.overlays.zones.last(where: { $0.kind == .orderBlock && $0.direction == direction })
-            ?? signal.overlays.zones.last(where: { $0.kind == .orderBlock }) {
+        // Fallback to persisted overlay OB zone (strict direction match + price-geometry bar lookup avoiding raw startBarIndex drift)
+        if let z = signal.overlays.zones.last(where: { $0.kind == .orderBlock && (direction == .neutral || $0.direction == direction) }) {
             let isLong = z.direction == .long
-            let idx = max(0, min(candles.count - 1, z.startBarIndex))
-            let bar = candles[idx]
+            let bar = matchPersistedZoneOriginBar(zone: z, in: candles) ?? lastBar
             let invalidPrice = isLong ? z.bottom : z.top
             return StrategyChartEvidence(
                 chip: chip,
@@ -766,11 +912,11 @@ public enum StrategyChartEvidenceBuilder {
         direction: TradeDirection,
         contrib: StrategyContribution?
     ) -> StrategyChartEvidence {
-        let ict = CausalICTDetector.analyze(candles: candles)
+        let ict = cachedICT(for: signal, candles: candles)
         let lastBar = candles.last!
-        let matchedFVG = ict.fvgs.reversed().first { $0.isUnmitigated && $0.direction == direction }
-            ?? ict.fvgs.reversed().first { $0.direction == direction }
-            ?? ict.fvgs.last
+        // Strict direction filter — never silently fall back to an opposite-direction FVG
+        let matchedFVG = ict.fvgs.reversed().first { $0.isUnmitigated && (direction == .neutral || $0.direction == direction) }
+            ?? ict.fvgs.reversed().first { direction == .neutral || $0.direction == direction }
 
         if let fvg = matchedFVG, fvg.formedAtIndex >= 2, fvg.formedAtIndex < candles.count {
             let c0 = candles[fvg.formedAtIndex - 2]
@@ -839,11 +985,9 @@ public enum StrategyChartEvidenceBuilder {
             )
         }
 
-        if let z = signal.overlays.zones.last(where: { $0.kind == .fvg && $0.direction == direction })
-            ?? signal.overlays.zones.last(where: { $0.kind == .fvg }) {
+        if let z = signal.overlays.zones.last(where: { $0.kind == .fvg && (direction == .neutral || $0.direction == direction) }) {
             let isLong = z.direction == .long
-            let idx = max(0, min(candles.count - 1, z.startBarIndex))
-            let bar = candles[idx]
+            let bar = matchPersistedZoneOriginBar(zone: z, in: candles) ?? lastBar
             let invalidPrice = isLong ? z.bottom : z.top
             return StrategyChartEvidence(
                 chip: chip,
@@ -851,7 +995,7 @@ public enum StrategyChartEvidenceBuilder {
                 signalTimeframe: signal.timeframe,
                 chartTimeframe: chartTimeframe,
                 formationExplanation: "A fast 3-candle move left an unfilled price gap between \(prec.format(z.bottom)) and \(prec.format(z.top)).",
-                causalCandles: [makeCandleEvidence(bar, badge: 1, role: "3rd candle completing the Fair Value Gap", highlightPrice: (z.top + z.bottom) * 0.5)],
+                causalCandles: [makeCandleEvidence(bar, badge: 1, role: "Candle anchoring the Fair Value Gap", highlightPrice: (z.top + z.bottom) * 0.5)],
                 invalidationPrice: invalidPrice,
                 invalidationHeadline: isLong ? "Close below \(prec.format(invalidPrice))" : "Close above \(prec.format(invalidPrice))",
                 invalidationExplanation: isLong
@@ -886,10 +1030,10 @@ public enum StrategyChartEvidenceBuilder {
         direction: TradeDirection,
         contrib: StrategyContribution?
     ) -> StrategyChartEvidence {
-        let ict = CausalICTDetector.analyze(candles: candles)
+        let ict = cachedICT(for: signal, candles: candles)
         let lastBar = candles.last!
-        let matched = ict.liquiditySweeps.reversed().first { $0.reversalDirection == direction }
-            ?? ict.liquiditySweeps.last
+        // Strict direction filter — never silently fall back to an opposite-direction liquidity sweep
+        let matched = ict.liquiditySweeps.reversed().first { direction == .neutral || $0.reversalDirection == direction }
 
         if let sw = matched, sw.sweepBarIndex >= 0, sw.sweepBarIndex < candles.count {
             let sweepBar = candles[sw.sweepBarIndex]
@@ -972,24 +1116,46 @@ public enum StrategyChartEvidenceBuilder {
         candles: [Candle],
         chartTimeframe: Timeframe,
         prec: ChartPricePrecision,
-        direction: TradeDirection
+        direction: TradeDirection,
+        contrib: StrategyContribution?
     ) -> StrategyChartEvidence {
-        let ict = CausalICTDetector.analyze(candles: candles)
+        let ict = cachedICT(for: signal, candles: candles)
         let lastBar = candles.last!
         let isDiscount = (sid == .ictDiscountEq)
         let highSwing = ict.swings.last(where: \.isHigh)
         let lowSwing = ict.swings.last(where: { !$0.isHigh })
-        let rangeHigh = ict.dealingRangeHigh ?? highSwing?.price ?? candles.map(\.high).max() ?? lastBar.high
-        let rangeLow = ict.dealingRangeLow ?? lowSwing?.price ?? candles.map(\.low).min() ?? lastBar.low
-        let eq = ict.equilibriumPrice ?? signal.overlays.equilibriumPrice ?? ((rangeHigh + rangeLow) * 0.5)
+        var rangeHigh = ict.dealingRangeHigh ?? highSwing?.price ?? candles.map(\.high).max() ?? lastBar.high
+        var rangeLow = ict.dealingRangeLow ?? lowSwing?.price ?? candles.map(\.low).min() ?? lastBar.low
+        var eq = ict.equilibriumPrice ?? signal.overlays.equilibriumPrice ?? ((rangeHigh + rangeLow) * 0.5)
+
+        // Verify dealing-range consistency so a truncated 48-bar slice NEVER prints ">50% discount" or "<50% premium"
+        let isConsistent = rangeHigh > rangeLow
+            && eq >= rangeLow && eq <= rangeHigh
+            && (isDiscount ? (lastBar.close <= eq + 1e-9) : (lastBar.close >= eq - 1e-9))
+
+        if !isConsistent {
+            if let savedEq = signal.overlays.equilibriumPrice, savedEq.isFinite, savedEq > 0,
+               (isDiscount ? (lastBar.close <= savedEq + 1e-9) : (lastBar.close >= savedEq - 1e-9)) {
+                let halfSpan = max(abs(lastBar.close - savedEq) * 1.35, max(rangeHigh - rangeLow, lastBar.rangeSize) * 0.5)
+                eq = savedEq
+                rangeLow = max(Double.leastNormalMagnitude, savedEq - halfSpan)
+                rangeHigh = savedEq + halfSpan
+            } else {
+                return buildGenericFallback(
+                    chip: chip, signal: signal, chartTimeframe: chartTimeframe,
+                    lastBar: lastBar, detail: contrib?.detail, prec: prec, direction: direction
+                )
+            }
+        }
+
         let span = max(rangeHigh - rangeLow, 1e-9)
         let pctInRange = min(100.0, max(0.0, ((lastBar.close - rangeLow) / span) * 100.0))
 
         var causal: [StrategyCandleEvidence] = []
-        if let h = highSwing, h.index >= 0, h.index < candles.count {
+        if let h = highSwing, h.index >= 0, h.index < candles.count, abs(h.price - rangeHigh) <= max(rangeHigh * 0.01, 1e-6) {
             causal.append(makeCandleEvidence(candles[h.index], badge: 1, role: "Dealing range high (\(prec.format(h.price)))", highlightPrice: h.price))
         }
-        if let l = lowSwing, l.index >= 0, l.index < candles.count {
+        if let l = lowSwing, l.index >= 0, l.index < candles.count, abs(l.price - rangeLow) <= max(rangeLow * 0.01, 1e-6) {
             causal.append(makeCandleEvidence(candles[l.index], badge: causal.count + 1, role: "Dealing range low (\(prec.format(l.price)))", highlightPrice: l.price))
         }
         causal.append(makeCandleEvidence(
@@ -1071,15 +1237,20 @@ public enum StrategyChartEvidenceBuilder {
     ) -> StrategyChartEvidence {
         let lastBar = candles.last!
         let targetKind = sid.trapKind
-        let trap = signal.overlays.traps.last(where: { $0.triggerKind == targetKind && $0.isActionable })
-            ?? signal.overlays.traps.last(where: { $0.triggerKind == targetKind })
-            ?? signal.overlays.traps.last(where: \.isActionable)
-            ?? signal.overlays.traps.last
+        // Strict direction match: never highlight a Bull Trap (SHORT) when inspecting a LONG chip (or vice versa)
+        let matchesDirection: (BehavioralTrap) -> Bool = { trap in
+            direction == .neutral || trap.direction.institutionalDirection == direction
+        }
+        let trap = signal.overlays.traps.last(where: { $0.triggerKind == targetKind && $0.isActionable && matchesDirection($0) })
+            ?? signal.overlays.traps.last(where: { $0.triggerKind == targetKind && matchesDirection($0) })
+            ?? signal.overlays.traps.last(where: { $0.isActionable && matchesDirection($0) })
+            ?? signal.overlays.traps.last(where: matchesDirection)
 
         if let t = trap {
             let isBullTrap = (t.direction == .bullTrap) // traps buyers -> play SHORT
             let tradeDir = t.direction.institutionalDirection
-            let triggerBar = nearestBar(to: t.triggerEpochSeconds, in: candles) ?? lastBar
+            let triggerMatch = barMatchingCloseTime(t.triggerEpochSeconds, in: candles)
+            let triggerBar = triggerMatch?.bar ?? lastBar
 
             var causal = [
                 makeCandleEvidence(
@@ -1091,16 +1262,31 @@ public enum StrategyChartEvidenceBuilder {
                     highlightPrice: t.extremePrice
                 )
             ]
-            if let retIdx = t.returnedAtBarIndex, retIdx >= 0, retIdx < candles.count {
-                let retBar = candles[retIdx]
-                if abs(retBar.openTimeEpochSeconds - triggerBar.openTimeEpochSeconds) > 1.0 {
-                    causal.append(makeCandleEvidence(
-                        retBar,
-                        badge: 2,
-                        role: "Retest candle — price touched \(prec.format(t.level)) again and rejected without closing through",
-                        highlightPrice: t.level
-                    ))
+            // Anchor retest candle strictly via timestamp (`returnedAtEpochSeconds`) when present;
+            // on legacy traps without `returnedAtEpochSeconds`, project relative offset from `triggerMatch.index`
+            // so 48-bar vs 500-bar array frame shifts never index the wrong bar.
+            let retestBar: Candle? = {
+                if let retEpoch = t.returnedAtEpochSeconds, retEpoch.isFinite, retEpoch > 0,
+                   let matched = barMatchingCloseTime(retEpoch, in: candles) {
+                    return matched.bar
                 }
+                if let retIdx = t.returnedAtBarIndex,
+                   let trigIdx = triggerMatch?.index {
+                    let delta = retIdx - t.triggerBarIndex
+                    let mappedIdx = trigIdx + delta
+                    if delta > 0, mappedIdx >= 0, mappedIdx < candles.count {
+                        return candles[mappedIdx]
+                    }
+                }
+                return nil
+            }()
+            if let retBar = retestBar, abs(retBar.openTimeEpochSeconds - triggerBar.openTimeEpochSeconds) > 1.0 {
+                causal.append(makeCandleEvidence(
+                    retBar,
+                    badge: 2,
+                    role: "Retest candle — price touched \(prec.format(t.level)) again and rejected without closing through",
+                    highlightPrice: t.level
+                ))
             }
 
             let trapCause: String = {
@@ -1185,10 +1371,17 @@ public enum StrategyChartEvidenceBuilder {
         lastIdx: Int,
         chartTimeframe: Timeframe,
         prec: ChartPricePrecision,
-        direction: TradeDirection
+        direction: TradeDirection,
+        contrib: StrategyContribution?
     ) -> StrategyChartEvidence {
         let current = candles[lastIdx]
-        let prev = candles[max(0, lastIdx - 1)]
+        guard lastIdx >= 1 else {
+            return buildGenericFallback(
+                chip: chip, signal: signal, chartTimeframe: chartTimeframe,
+                lastBar: current, detail: contrib?.detail, prec: prec, direction: direction
+            )
+        }
+        let prev = candles[lastIdx - 1]
         let isLong = (direction == .long)
         let atr = causalATR14(candles: candles, upTo: lastIdx)
         let atrMult = atr > 0 ? current.bodySize / atr : 1.0
@@ -1355,11 +1548,18 @@ public enum StrategyChartEvidenceBuilder {
         lastIdx: Int,
         chartTimeframe: Timeframe,
         prec: ChartPricePrecision,
-        direction: TradeDirection
+        direction: TradeDirection,
+        contrib: StrategyContribution?
     ) -> StrategyChartEvidence {
         let current = candles[lastIdx]
-        let inside = candles[max(0, lastIdx - 1)]
-        let mother = candles[max(0, lastIdx - 2)]
+        guard lastIdx >= 2 else {
+            return buildGenericFallback(
+                chip: chip, signal: signal, chartTimeframe: chartTimeframe,
+                lastBar: current, detail: contrib?.detail, prec: prec, direction: direction
+            )
+        }
+        let inside = candles[lastIdx - 1]
+        let mother = candles[lastIdx - 2]
         let isLong = (direction == .long)
         let invalidPrice = isLong ? mother.low : mother.high
 
@@ -1502,44 +1702,45 @@ public enum StrategyChartEvidenceBuilder {
         var priorRSIVal: Double? = nil
         let currentRSIVal = rsiSeries.last
 
-        if rsiSeries.count >= 16, lastIdx >= 14 {
+        if rsiSeries.count >= 16, lastIdx >= 14, let cR = currentRSIVal, cR.isFinite {
             let windowStart = max(1, lastIdx - 12)
             let windowEnd = lastIdx - 2
             let rsiOffset = lastIdx - (rsiSeries.count - 1)
-            if windowStart < windowEnd {
-                for i in windowStart..<windowEnd {
+            if windowStart <= windowEnd {
+                for i in windowStart...windowEnd {
                     let isPivot = isLong
                         ? (candles[i].low <= candles[i - 1].low && candles[i].low <= candles[i + 1].low)
                         : (candles[i].high >= candles[i - 1].high && candles[i].high >= candles[i + 1].high)
                     guard isPivot else { continue }
+                    let rIdx = i - rsiOffset
+                    guard rIdx >= 0, rIdx < rsiSeries.count else { continue }
+                    let pR = rsiSeries[rIdx]
+                    guard pR.isFinite else { continue }
+                    // Strictly enforce the true divergence inequality before accepting any pivot
+                    let qualifiesDivergence = isLong
+                        ? (lastBar.low < candles[i].low && cR > pR)
+                        : (lastBar.high > candles[i].high && cR < pR)
+                    guard qualifiesDivergence else { continue }
+
                     if let best = priorIdx {
                         if (isLong && candles[i].low < candles[best].low) || (!isLong && candles[i].high > candles[best].high) {
                             priorIdx = i
+                            priorRSIVal = pR
                         }
                     } else {
                         priorIdx = i
+                        priorRSIVal = pR
                     }
-                }
-            }
-            if let pIdx = priorIdx {
-                let rIdx = pIdx - rsiOffset
-                if rIdx >= 0 && rIdx < rsiSeries.count {
-                    priorRSIVal = rsiSeries[rIdx]
                 }
             }
         }
 
         let invalidPrice = isLong ? lastBar.low : lastBar.high
-        if let pIdx = priorIdx, pIdx < candles.count {
+        if let pIdx = priorIdx, pIdx < candles.count, let pR = priorRSIVal, let cR = currentRSIVal {
             let priorBar = candles[pIdx]
             let pPrice = isLong ? priorBar.low : priorBar.high
             let cPrice = isLong ? lastBar.low : lastBar.high
-            let rsiSnippet: String = {
-                if let pR = priorRSIVal, let cR = currentRSIVal {
-                    return "RSI(14) moved from \(String(format: "%.1f", pR)) to \(String(format: "%.1f", cR))"
-                }
-                return contrib?.detail ?? "momentum diverged against price"
-            }()
+            let rsiSnippet = "RSI(14) moved from \(String(format: "%.1f", pR)) to \(String(format: "%.1f", cR))"
 
             let explanation = isLong
                 ? "Price pushed to a lower low (\(prec.format(pPrice)) → \(prec.format(cPrice))), but selling strength actually weakened: \(rsiSnippet). When price makes a new low with less downside force, sellers are running out of steam."
@@ -1610,9 +1811,16 @@ public enum StrategyChartEvidenceBuilder {
         lastIdx: Int,
         chartTimeframe: Timeframe,
         prec: ChartPricePrecision,
-        direction: TradeDirection
+        direction: TradeDirection,
+        contrib: StrategyContribution?
     ) -> StrategyChartEvidence {
         let bar = candles[lastIdx]
+        guard lastIdx >= 1 else {
+            return buildGenericFallback(
+                chip: chip, signal: signal, chartTimeframe: chartTimeframe,
+                lastBar: bar, detail: contrib?.detail, prec: prec, direction: direction
+            )
+        }
         let isLong = (direction == .long)
         let boxStart = max(0, lastIdx - 8)
         let squeezeBars = Array(candles[boxStart..<lastIdx])
@@ -1677,12 +1885,14 @@ public enum StrategyChartEvidenceBuilder {
         let bar = candles[lastIdx]
         let isLong = (direction == .long)
         let rvol = TrendMomentumDetector.computeRVOL(candles: candles, lastIdx: lastIdx, lookback: 20)
-        let rvolText = rvol.map { String(format: "%.2fx", $0) } ?? "elevated"
+        let rvolPhrase = rvol.map { String(format: "%.2fx the 20-bar average", $0) } ?? "well above the 20-bar average"
+        let roleSnippet = rvol.map { String(format: "%.2fx 20-bar average volume", $0) } ?? "elevated volume above 20-bar average"
+        let anchorLabel = rvol.map { String(format: "RVOL %.2fx", $0) } ?? "RVOL HIGH"
         let invalidPrice = isLong ? bar.low : bar.high
 
         let explanation = isLong
-            ? "Trading volume on this green candle surged to \(rvolText) the 20-bar average as price closed at \(prec.format(bar.close)). Heavy volume behind an up-candle means real participation is backing the move, not thin drift."
-            : "Trading volume on this red candle surged to \(rvolText) the 20-bar average as price closed at \(prec.format(bar.close)). Heavy volume behind a down-candle means real selling pressure is backing the move."
+            ? "Trading volume on this green candle surged to \(rvolPhrase) as price closed at \(prec.format(bar.close)). Heavy volume behind an up-candle means real participation is backing the move, not thin drift."
+            : "Trading volume on this red candle surged to \(rvolPhrase) as price closed at \(prec.format(bar.close)). Heavy volume behind a down-candle means real selling pressure is backing the move."
 
         let invalidExplain = isLong
             ? "If a candle closes below this high-volume bar's low at \(prec.format(invalidPrice)), sellers overwhelmed the heavy buying."
@@ -1697,7 +1907,7 @@ public enum StrategyChartEvidenceBuilder {
             causalCandles: [
                 makeCandleEvidence(
                     bar, badge: 1,
-                    role: "Volume surge bar (\(rvolText) 20-bar average volume, close \(prec.format(bar.close)))",
+                    role: "Volume surge bar (\(roleSnippet), close \(prec.format(bar.close)))",
                     highlightPrice: bar.close
                 )
             ],
@@ -1707,7 +1917,7 @@ public enum StrategyChartEvidenceBuilder {
             zones: [],
             lines: [],
             indicatorAnchor: StrategyIndicatorAnchor(
-                label: arrowTag("RVOL \(rvolText)", direction: direction),
+                label: arrowTag(anchorLabel, direction: direction),
                 epochSeconds: bar.openTimeEpochSeconds,
                 price: isLong ? bar.low : bar.high,
                 direction: direction,
@@ -1825,13 +2035,89 @@ public enum StrategyChartEvidenceBuilder {
         )
     }
 
-    private static func nearestBar(to epochSeconds: TimeInterval, in candles: [Candle]) -> Candle? {
+    /// Matches a candle OPEN timestamp (`StructureOverlayEvent.timestampEpochSeconds`) using exact open match first,
+    /// then half-open `[open, close)` containment so contiguous bars NEVER suffer `-1` bar off-by-one drift.
+    private static func barMatchingOpenTime(_ epochSeconds: TimeInterval, in candles: [Candle]) -> (index: Int, bar: Candle)? {
+        guard !candles.isEmpty, epochSeconds.isFinite else { return nil }
+        if let exactIdx = candles.firstIndex(where: { abs($0.openTimeEpochSeconds - epochSeconds) <= 1.0 }) {
+            return (exactIdx, candles[exactIdx])
+        }
+        if let containingIdx = candles.firstIndex(where: { $0.openTimeEpochSeconds <= epochSeconds && epochSeconds < $0.closeTimeEpochSeconds }) {
+            return (containingIdx, candles[containingIdx])
+        }
+        guard let nearest = candles.enumerated().min(by: {
+            abs($0.element.openTimeEpochSeconds - epochSeconds) < abs($1.element.openTimeEpochSeconds - epochSeconds)
+        }) else { return nil }
+        return (nearest.offset, nearest.element)
+    }
+
+    /// Matches a candle CLOSE timestamp (`BehavioralTrap.triggerEpochSeconds`, `returnedAtEpochSeconds`)
+    /// using exact close match first, then half-open `(open, close]` containment.
+    private static func barMatchingCloseTime(_ epochSeconds: TimeInterval, in candles: [Candle]) -> (index: Int, bar: Candle)? {
+        guard !candles.isEmpty, epochSeconds.isFinite else { return nil }
+        if let exactIdx = candles.firstIndex(where: { abs($0.closeTimeEpochSeconds - epochSeconds) <= 1.0 }) {
+            return (exactIdx, candles[exactIdx])
+        }
+        if let containingIdx = candles.firstIndex(where: { $0.openTimeEpochSeconds < epochSeconds && epochSeconds <= $0.closeTimeEpochSeconds }) {
+            return (containingIdx, candles[containingIdx])
+        }
+        guard let nearest = candles.enumerated().min(by: {
+            abs($0.element.closeTimeEpochSeconds - epochSeconds) < abs($1.element.closeTimeEpochSeconds - epochSeconds)
+        }) else { return nil }
+        return (nearest.offset, nearest.element)
+    }
+
+    /// Locates the true origin candle of a persisted `PriceZoneOverlay`, preferring its exact
+    /// timestamp anchor (`startEpochSeconds`) when present and in-frame before falling back to
+    /// price-geometry matching across arbitrary candle array frames (48-bar vs 5,000-bar charts).
+    private static func matchPersistedZoneOriginBar(zone: PriceZoneOverlay, in candles: [Candle]) -> Candle? {
         guard !candles.isEmpty else { return nil }
-        if let containing = candles.first(where: { $0.openTimeEpochSeconds <= epochSeconds && epochSeconds <= $0.closeTimeEpochSeconds }) {
-            return containing
+        if let startEpoch = zone.startEpochSeconds,
+           startEpoch.isFinite,
+           startEpoch > 0,
+           let matched = barMatchingOpenTime(startEpoch, in: candles) {
+            let barStep = max(matched.bar.closeTimeEpochSeconds - matched.bar.openTimeEpochSeconds, 60.0)
+            if abs(matched.bar.openTimeEpochSeconds - startEpoch) <= barStep {
+                return matched.bar
+            }
         }
-        return candles.min {
-            abs($0.openTimeEpochSeconds - epochSeconds) < abs($1.openTimeEpochSeconds - epochSeconds)
+        let tol = max((zone.top + zone.bottom) * 0.0005, Double.leastNormalMagnitude)
+        switch zone.kind {
+        case .orderBlock:
+            if let exact = candles.last(where: { abs($0.high - zone.top) <= tol && abs($0.low - zone.bottom) <= tol }) {
+                return exact
+            }
+            if let overlapping = candles.last(where: {
+                let matchesOpposingBody = (zone.direction == .long) ? ($0.close <= $0.open) : ($0.close >= $0.open)
+                return matchesOpposingBody && $0.low <= zone.top + tol && $0.high >= zone.bottom - tol
+            }) {
+                return overlapping
+            }
+        case .fvg:
+            if candles.count >= 3 {
+                for i in stride(from: candles.count - 1, through: 2, by: -1) {
+                    let c0 = candles[i - 2]
+                    let c2 = candles[i]
+                    if zone.direction == .long {
+                        if abs(c0.high - zone.bottom) <= tol && abs(c2.low - zone.top) <= tol {
+                            return c0
+                        }
+                    } else if zone.direction == .short {
+                        if abs(c2.high - zone.bottom) <= tol && abs(c0.low - zone.top) <= tol {
+                            return c0
+                        }
+                    }
+                }
+            }
+        case .liquidityLevel:
+            if let touching = candles.last(where: { $0.low <= zone.top + tol && $0.high >= zone.bottom - tol }) {
+                return touching
+            }
         }
+        // Only use raw startBarIndex if it safely lies within current array bounds and does not clamp off-frame
+        if zone.startBarIndex >= 0 && zone.startBarIndex < candles.count {
+            return candles[zone.startBarIndex]
+        }
+        return candles.first
     }
 }

@@ -7,33 +7,33 @@ import SignalEngine
 public struct StrategyEvidenceSheetView: View {
     let evidence: StrategyChartEvidence
     let precision: ChartPricePrecision
-    let palette: ConfluencePalette
     let use24HourTime: Bool
     let useUTCTimeZone: Bool
     let onDismiss: () -> Void
 
+    @Environment(\.designTheme) private var theme
+    @ScaledMetric(relativeTo: .caption2) private var badgeDiameter: CGFloat = 20
+
     public init(
         evidence: StrategyChartEvidence,
         precision: ChartPricePrecision,
-        palette: ConfluencePalette,
         use24HourTime: Bool,
         useUTCTimeZone: Bool,
         onDismiss: @escaping () -> Void
     ) {
         self.evidence = evidence
         self.precision = precision
-        self.palette = palette
         self.use24HourTime = use24HourTime
         self.useUTCTimeZone = useUTCTimeZone
         self.onDismiss = onDismiss
     }
 
     private var accentColor: Color {
-        switch evidence.chip.direction {
-        case .long: return palette.longEmerald
-        case .short: return palette.shortCrimson
-        case .neutral: return palette.champagneGold
-        }
+        theme.color(for: evidence.chip.direction)
+    }
+
+    private var badgeInkColor: Color {
+        evidence.chip.direction == .neutral ? theme.onAccent : theme.onStatusFill
     }
 
     private var directionBadgeLabel: String {
@@ -44,62 +44,75 @@ public struct StrategyEvidenceSheetView: View {
         }
     }
 
+    private var directionIcon: String {
+        switch evidence.chip.direction {
+        case .long: return "arrow.up.right"
+        case .short: return "arrow.down.right"
+        case .neutral: return "sparkles"
+        }
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             // Compact Header
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
+            HStack(spacing: DesignTokens.Spacing.sm) {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                    HStack(spacing: DesignTokens.Spacing.xs) {
                         Text(evidence.chip.fullTitle)
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(palette.primaryInk)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
+                            .font(theme.sectionTitleFont)
+                            .foregroundStyle(theme.textPrimary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
 
-                        Text(directionBadgeLabel)
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(accentColor)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(accentColor.opacity(0.15), in: Capsule())
-                            .fixedSize(horizontal: true, vertical: false)
+                        HStack(spacing: 3) {
+                            Image(systemName: directionIcon)
+                                .font(.caption2.weight(.bold))
+                            Text(directionBadgeLabel)
+                                .font(.caption2.weight(.bold))
+                        }
+                        .foregroundStyle(accentColor)
+                        .padding(.horizontal, DesignTokens.Spacing.xs)
+                        .padding(.vertical, 2)
+                        .background(accentColor.opacity(0.14), in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
                     }
 
-                    HStack(spacing: 5) {
+                    HStack(spacing: DesignTokens.Spacing.xs) {
                         Text("\(evidence.symbol) · \(evidence.signalTimeframe.displayLabel)")
-                            .font(.caption2.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(palette.secondaryInk)
+                            .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                            .foregroundStyle(theme.textSecondary)
                         if evidence.isDifferentChartTimeframe {
                             Text("Formed on \(evidence.signalTimeframe.displayLabel)")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(palette.trapAmber)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(palette.trapAmber.opacity(0.14), in: Capsule())
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(theme.warning)
+                                .padding(.horizontal, DesignTokens.Spacing.xs)
+                                .padding(.vertical, 2)
+                                .background(theme.warning.opacity(0.14), in: Capsule())
                         }
                     }
                 }
 
-                Spacer(minLength: 6)
+                Spacer(minLength: DesignTokens.Spacing.xxs)
 
                 Button {
                     onDismiss()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.title3)
-                        .foregroundStyle(palette.tertiaryInk)
+                        .foregroundStyle(theme.textTertiary)
+                        .minimumHitTarget()
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Close breakdown")
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 14)
-            .padding(.bottom, 10)
+            .padding(.horizontal, DesignTokens.Spacing.lg)
+            .padding(.top, DesignTokens.Spacing.sm)
+            .padding(.bottom, DesignTokens.Spacing.xs)
 
-            Divider().overlay(palette.border)
+            Divider().overlay(theme.hairline)
 
             ScrollView(.vertical, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
                     // 1. How it formed on THIS chart
                     sectionCard(
                         icon: "sparkles",
@@ -107,8 +120,8 @@ public struct StrategyEvidenceSheetView: View {
                         title: "1. What Happened Here"
                     ) {
                         Text(evidence.formationExplanation)
-                            .font(.caption)
-                            .foregroundStyle(palette.primaryInk)
+                            .font(DesignTokens.Typography.body)
+                            .foregroundStyle(theme.textPrimary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
@@ -116,10 +129,10 @@ public struct StrategyEvidenceSheetView: View {
                     if !evidence.causalCandles.isEmpty {
                         sectionCard(
                             icon: "chart.bar.xaxis",
-                            iconColor: palette.champagneGold,
+                            iconColor: theme.accent,
                             title: "2. Candles That Caused It"
                         ) {
-                            VStack(alignment: .leading, spacing: 7) {
+                            VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
                                 ForEach(evidence.causalCandles) { item in
                                     candleRow(item)
                                 }
@@ -130,31 +143,31 @@ public struct StrategyEvidenceSheetView: View {
                     // 3. What exact price proves it wrong
                     sectionCard(
                         icon: "xmark.shield.fill",
-                        iconColor: palette.shortCrimson,
+                        iconColor: theme.negative,
                         title: "3. What Proves It Wrong"
                     ) {
-                        VStack(alignment: .leading, spacing: 5) {
-                            HStack(spacing: 6) {
+                        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                            HStack(spacing: DesignTokens.Spacing.xs) {
                                 Text(evidence.invalidationHeadline)
-                                    .font(.caption.weight(.bold).monospacedDigit())
-                                    .foregroundStyle(palette.shortCrimson)
-                                    .padding(.horizontal, 8)
+                                    .font(DesignTokens.Typography.secondary.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(theme.negative)
+                                    .padding(.horizontal, DesignTokens.Spacing.xs)
                                     .padding(.vertical, 3)
-                                    .background(palette.shortCrimson.opacity(0.14), in: Capsule())
-                                Spacer()
+                                    .background(theme.negative.opacity(0.14), in: Capsule())
+                                Spacer(minLength: 0)
                             }
                             Text(evidence.invalidationExplanation)
-                                .font(.caption)
-                                .foregroundStyle(palette.primaryInk)
+                                .font(DesignTokens.Typography.body)
+                                .foregroundStyle(theme.textPrimary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
+                .padding(.horizontal, DesignTokens.Spacing.md)
+                .padding(.vertical, DesignTokens.Spacing.md)
             }
         }
-        .background(palette.modalSurface)
+        .background(theme.modalSurface)
     }
 
     @ViewBuilder
@@ -164,61 +177,67 @@ public struct StrategyEvidenceSheetView: View {
         title: String,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 5) {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+            HStack(spacing: DesignTokens.Spacing.xs) {
                 Image(systemName: icon)
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(iconColor)
-                Text(title)
                     .font(.caption.weight(.bold))
-                    .foregroundStyle(palette.secondaryInk)
+                    .foregroundStyle(iconColor)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(DesignTokens.Typography.secondary.weight(.bold))
+                    .foregroundStyle(theme.textSecondary)
             }
             content()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
-        .background(palette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(palette.border, lineWidth: 0.75)
-        )
+        .padding(DesignTokens.Spacing.md)
+        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.inner)
     }
 
     private func candleRow(_ item: StrategyCandleEvidence) -> some View {
         let stamp = formatCandleTime(item.barEpochSeconds)
-        return HStack(alignment: .top, spacing: 8) {
+        let highlightText = precision.format(item.highlightPrice)
+        let openText = precision.format(item.open)
+        let closeText = precision.format(item.close)
+
+        return HStack(alignment: .top, spacing: DesignTokens.Spacing.sm) {
             Text("\(item.badgeNumber)")
-                .font(.system(size: 10, weight: .bold).monospacedDigit())
-                .foregroundStyle(palette.onAccentInk)
-                .frame(width: 18, height: 18)
+                .font(.caption2.weight(.bold).monospacedDigit())
+                .foregroundStyle(badgeInkColor)
+                .frame(minWidth: badgeDiameter, minHeight: badgeDiameter)
                 .background(accentColor, in: Circle())
                 .padding(.top, 1)
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                HStack(spacing: DesignTokens.Spacing.xs) {
                     Text(stamp)
-                        .font(.system(size: 11, weight: .bold).monospacedDigit())
-                        .foregroundStyle(palette.primaryInk)
+                        .font(DesignTokens.Typography.secondary.weight(.bold).monospacedDigit())
+                        .foregroundStyle(theme.textPrimary)
                         .lineLimit(1)
                     Text("·")
-                        .foregroundStyle(palette.tertiaryInk)
-                    Text(precision.format(item.highlightPrice))
-                        .font(.system(size: 11, weight: .bold).monospacedDigit())
+                        .foregroundStyle(theme.textTertiary)
+                        .accessibilityHidden(true)
+                    Text(highlightText)
+                        .font(DesignTokens.Typography.secondary.weight(.bold).monospacedDigit())
                         .foregroundStyle(accentColor)
                         .lineLimit(1)
-                    Spacer(minLength: 2)
-                    Text("O \(precision.format(item.open))  C \(precision.format(item.close))")
-                        .font(.system(size: 9.5, weight: .medium).monospacedDigit())
-                        .foregroundStyle(palette.tertiaryInk)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
+                    Spacer(minLength: 0)
                 }
+
+                Text("O \(openText) · C \(closeText)")
+                    .font(DesignTokens.Typography.compactValue)
+                    .foregroundStyle(theme.textTertiary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+
                 Text(item.role)
-                    .font(.caption2)
-                    .foregroundStyle(palette.secondaryInk)
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Candle \(item.badgeNumber), \(stamp), key price \(highlightText), open \(openText), close \(closeText). \(item.role)")
     }
 
     private func formatCandleTime(_ epoch: TimeInterval) -> String {

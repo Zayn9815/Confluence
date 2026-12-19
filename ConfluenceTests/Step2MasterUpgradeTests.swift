@@ -84,6 +84,7 @@ final class Step2MasterUpgradeTests: XCTestCase {
 
     // MARK: - SideStore Dynamic Bundle ID Backup Acceptance & tvLastChartURL Round-Trip
 
+    @MainActor
     func testBackupArchiveAcceptsSideStoreSuffixedBundleIDAndPreservesTVChartURL() throws {
         let payload = PersistedSettingsPayload()
         let archive = ConfluenceBackupArchive(
@@ -98,7 +99,7 @@ final class Step2MasterUpgradeTests: XCTestCase {
             trackedJournalEntries: [],
             tvLastChartURL: "https://www.tradingview.com/chart/MyLayout1/?symbol=BINANCE:BTCUSDT&interval=60"
         )
-        let encoded = try JSONEncoder().encode(archive)
+        let encoded = try BackupArchiveService.encodeRedactedArchiveData(archive)
         let decoded = try BackupArchiveService.decodeAndValidateArchive(from: encoded)
         XCTAssertEqual(decoded.appBundleId, "com.bilal.confluence.ABC123TEAM")
         XCTAssertEqual(
@@ -116,14 +117,12 @@ final class Step2MasterUpgradeTests: XCTestCase {
         XCTAssertFalse(decoded.isOrderFlowEnabled)
         XCTAssertFalse(decoded.tradingViewPreferDesktop)
         XCTAssertEqual(decoded.chartEngine, .tradingViewWeb)
-        XCTAssertEqual(decoded.defaultChartViewMode, .tradingView)
     }
 
     @MainActor
     func testAppSettingsCoreFloorBlocksDisablingLastCoreStrategy() {
-        let store = AppSettingsStore()
-        let original = store.payload
-        defer { store.payload = original }
+        let (store, defaults, suiteName) = makeIsolatedSettingsStore()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
 
         store.payload.enabledStrategies = [.ictBos]
         let accepted = store.setStrategyEnforcingCoreFloor(.ictBos, enabled: false)

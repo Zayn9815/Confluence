@@ -15,42 +15,46 @@ public struct ConfluenceFlowLayout: Layout {
 
     public func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let maxWidth = proposal.width ?? .greatestFiniteMagnitude
+        let childProposal = ProposedViewSize(width: maxWidth.isFinite ? maxWidth : nil, height: nil)
         var currentX: CGFloat = 0
         var currentY: CGFloat = 0
         var rowHeight: CGFloat = 0
         var totalWidth: CGFloat = 0
 
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if currentX > 0 && currentX + size.width > maxWidth {
+            let size = subview.sizeThatFits(childProposal)
+            let clampedWidth = min(size.width, maxWidth)
+            if currentX > 0 && currentX + clampedWidth > maxWidth {
                 currentX = 0
                 currentY += rowHeight + verticalSpacing
                 rowHeight = 0
             }
-            totalWidth = max(totalWidth, currentX + size.width)
-            currentX += size.width + horizontalSpacing
+            totalWidth = max(totalWidth, currentX + clampedWidth)
+            currentX += clampedWidth + horizontalSpacing
             rowHeight = max(rowHeight, size.height)
         }
         return CGSize(width: proposal.width ?? totalWidth, height: currentY + rowHeight)
     }
 
     public func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let childProposal = ProposedViewSize(width: bounds.width, height: nil)
         var currentX = bounds.minX
         var currentY = bounds.minY
         var rowHeight: CGFloat = 0
 
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
+            let size = subview.sizeThatFits(childProposal)
+            let clampedWidth = min(size.width, bounds.width)
+            if currentX > bounds.minX && currentX + clampedWidth > bounds.maxX {
                 currentX = bounds.minX
                 currentY += rowHeight + verticalSpacing
                 rowHeight = 0
             }
             subview.place(
                 at: CGPoint(x: currentX, y: currentY),
-                proposal: ProposedViewSize(width: min(size.width, bounds.width), height: size.height)
+                proposal: ProposedViewSize(width: clampedWidth, height: size.height)
             )
-            currentX += size.width + horizontalSpacing
+            currentX += clampedWidth + horizontalSpacing
             rowHeight = max(rowHeight, size.height)
         }
     }
@@ -84,14 +88,16 @@ private struct SignalLivePriceLeafView: View {
     let marketClass: MarketClass
     let referencePrice: Double?
     let priceOffset: Double
+    let referenceNowEpochSeconds: TimeInterval?
     let livePriceService: LivePriceService
     @Environment(\.designTheme) private var theme
 
     var body: some View {
         let slot = livePriceService.slot(for: symbol)
         if let quote = slot.quote, quote.price.isFinite, quote.price > 0 {
-            let now = Date().timeIntervalSince1970
-            let isFresh = slot.isTracked && (now - quote.asOfEpochSeconds) <= 60.0
+            let refNow = referenceNowEpochSeconds ?? Date().timeIntervalSince1970
+            let effectiveNow = max(refNow, quote.asOfEpochSeconds)
+            let isFresh = slot.isTracked && (effectiveNow - quote.asOfEpochSeconds) <= 60.0
             let displayPrice = quote.price + priceOffset
             let prec = PriceFormatHelper.precision(
                 for: symbol,
@@ -117,21 +123,22 @@ private struct SignalLivePriceLeafView: View {
                     .lineLimit(1)
             }
             .accessibilityElement(children: .combine)
-            .accessibilityLabel("Live price \(prec.format(displayPrice))")
+            .accessibilityLabel(isFresh ? "Live price \(prec.format(displayPrice))" : "Stale price \(prec.format(displayPrice))")
         }
     }
 }
 
 private struct SignalMiniChartLeafView: View {
     let symbol: String
+    let marketClass: MarketClass
     let candles: [Candle]
     let levels: TradeLevels?
     let overlays: ChartOverlayData
     let priceOffset: Double
-    let palette: ConfluencePalette
     let height: CGFloat
     let livePriceService: LivePriceService
 
+    @Environment(\.designTheme) private var theme
     @State private var throttledLivePrice: Double? = nil
     @State private var miniThrottle = LiveChartThrottle(minimumIntervalSeconds: 1.0)
 
@@ -142,10 +149,12 @@ private struct SignalMiniChartLeafView: View {
             candles: candles,
             levels: levels,
             overlays: overlays,
-            palette: palette,
+            theme: theme,
             height: height,
             livePrice: throttledLivePrice,
-            priceOffset: priceOffset
+            priceOffset: priceOffset,
+            symbol: symbol,
+            marketClass: marketClass
         )
         .equatable()
         .onAppear {
@@ -169,7 +178,7 @@ private struct SignalMiniChartLeafView: View {
 }
 
 /// Compact leaf-only live validity strip anchored to `signal.barCloseEpochSeconds` and `LiveQuoteSlot`.
-/// Uses a coarse 30s `TimelineView` (zero per-card 1s timers) and stays 100% legible even when
+/// Uses parent coarse 30s ticker (or fallback 30s `TimelineView`) and stays 100% legible even when
 /// the card body dims for `Invalid · Do Not Trade`.
 private struct SignalValidityHeaderLeafView: View {
     let signal: TradeSignal
@@ -194,13 +203,14 @@ private struct SignalValidityHeaderLeafView: View {
         let isTracked = slot.isTracked
 
         if let refNow = referenceNowEpochSeconds {
-            let assessment = evaluateValidity(quote: rawQuote, isTracked: isTracked, now: refNow)
+            let effectiveNow = max(refNow, rawQuote?.asOfEpochSeconds ?? refNow)
+            let assessment = evaluateValidity(quote: rawQuote, isTracked: isTracked, now: effectiveNow)
             headerBody(assessment: assessment)
                 .onAppear { syncInvalidState(assessment.status.isInvalid) }
                 .onChange(of: assessment.status.isInvalid) { _, newInvalid in syncInvalidState(newInvalid) }
         } else {
             TimelineView(.periodic(from: .now, by: 30)) { timeline in
-                let now = timeline.date.timeIntervalSince1970
+                let now = max(timeline.date.timeIntervalSince1970, rawQuote?.asOfEpochSeconds ?? timeline.date.timeIntervalSince1970)
                 let assessment = evaluateValidity(quote: rawQuote, isTracked: isTracked, now: now)
                 headerBody(assessment: assessment)
                     .onAppear { syncInvalidState(assessment.status.isInvalid) }
@@ -291,18 +301,30 @@ private struct SignalValidityHeaderLeafView: View {
 
                 Spacer(minLength: DesignTokens.Spacing.xs)
 
-                HStack(spacing: DesignTokens.Spacing.xxs) {
-                    Image(systemName: assessment.isExpired ? "clock.badge.xmark" : "timer")
-                        .font(DesignTokens.Typography.caption)
-                        .foregroundStyle(assessment.isExpired ? theme.negative : style.accent)
-                        .accessibilityHidden(true)
-                    Text(countdownText)
-                        .font(DesignTokens.Typography.compactValue)
-                        .foregroundStyle(assessment.isExpired ? theme.negative : theme.textSecondary)
+                if assessment.isTimerPausedForMarketClose {
+                    let pausedText = assessment.sessionCountdownLabel ?? "Paused — Market Closed"
+                    Label(pausedText, systemImage: "pause.circle.fill")
+                        .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                        .foregroundStyle(theme.warning)
                         .lineLimit(1)
+                        .padding(.horizontal, DesignTokens.Spacing.xs)
+                        .padding(.vertical, DesignTokens.Spacing.xxs)
+                        .background(theme.warning.opacity(0.14), in: Capsule())
+                        .accessibilityLabel(pausedText)
+                } else {
+                    HStack(spacing: DesignTokens.Spacing.xxs) {
+                        Image(systemName: assessment.isExpired ? "clock.badge.xmark" : "timer")
+                            .font(DesignTokens.Typography.caption)
+                            .foregroundStyle(assessment.isExpired ? theme.negative : style.accent)
+                            .accessibilityHidden(true)
+                        Text(countdownText)
+                            .font(DesignTokens.Typography.compactValue)
+                            .foregroundStyle(assessment.isExpired ? theme.negative : theme.textSecondary)
+                            .lineLimit(1)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Validity remaining \(countdownText)")
                 }
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("Validity remaining \(countdownText)")
             }
 
             if isInvalid {
@@ -332,7 +354,7 @@ private enum SignalDetailTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-// MARK: - Signal Card View (iOS 27 Solid Content Surface · ≤ 3 Data Points · Sheet Progressive Disclosure)
+// MARK: - Signal Card View (iOS 27 Solid Content Surface · <= 3 Data Points · Sheet Progressive Disclosure)
 
 public struct SignalCardView: View {
     let signal: TradeSignal
@@ -343,16 +365,12 @@ public struct SignalCardView: View {
     let correlationWarnings: [CorrelationPairWarning]
     let use24HourTime: Bool
     let useUTCTimeZone: Bool
-    let palette: ConfluencePalette
     let density: CardDensity
     let showMiniChart: Bool
-    let animateArrival: Bool
     let hapticsEnabled: Bool
     let isSelecting: Bool
     let isSelected: Bool
-    let isExpanded: Bool
     let livePriceService: LivePriceService
-    let onToggleExpand: () -> Void
     let onToggleSelect: (() -> Void)?
     let onDelete: (() -> Void)?
     let onToggleBrokerAdjusted: (() -> Void)?
@@ -369,11 +387,15 @@ public struct SignalCardView: View {
     let postNewsWhipsawMinutes: Int
     let groupedTimeframeOptions: [SignalTimeframeOption]
     let referenceNowEpochSeconds: TimeInterval?
+    let mtfSnapshot: MTFConfluenceSnapshot?
+    let minimumConfidenceThreshold: Double
 
     @Environment(\.designTheme) private var theme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var isDetailSheetPresented = false
+    @State private var pendingSheetAction: (() -> Void)? = nil
+    @State private var confirmDeleteSingleSignal = false
     @State private var isCardInvalid: Bool
 
     public init(
@@ -385,16 +407,12 @@ public struct SignalCardView: View {
         correlationWarnings: [CorrelationPairWarning] = [],
         use24HourTime: Bool = false,
         useUTCTimeZone: Bool = false,
-        palette: ConfluencePalette,
         density: CardDensity,
         showMiniChart: Bool,
-        animateArrival: Bool,
         hapticsEnabled: Bool,
         isSelecting: Bool = false,
         isSelected: Bool = false,
-        isExpanded: Bool = false,
         livePriceService: LivePriceService,
-        onToggleExpand: @escaping () -> Void = {},
         onToggleSelect: (() -> Void)? = nil,
         onDelete: (() -> Void)? = nil,
         onToggleBrokerAdjusted: (() -> Void)? = nil,
@@ -409,7 +427,9 @@ public struct SignalCardView: View {
         postNewsWhipsawMinutes: Int = 5,
         groupedTimeframeOptions: [SignalTimeframeOption] = [],
         referenceNowEpochSeconds: TimeInterval? = nil,
-        initialIsInvalid: Bool? = nil
+        initialIsInvalid: Bool? = nil,
+        mtfSnapshot: MTFConfluenceSnapshot? = nil,
+        minimumConfidenceThreshold: Double = 70.0
     ) {
         self.signal = signal
         self.outcome = outcome
@@ -419,16 +439,12 @@ public struct SignalCardView: View {
         self.correlationWarnings = correlationWarnings
         self.use24HourTime = use24HourTime
         self.useUTCTimeZone = useUTCTimeZone
-        self.palette = palette
         self.density = density
         self.showMiniChart = showMiniChart
-        self.animateArrival = animateArrival
         self.hapticsEnabled = hapticsEnabled
         self.isSelecting = isSelecting
         self.isSelected = isSelected
-        self.isExpanded = isExpanded
         self.livePriceService = livePriceService
-        self.onToggleExpand = onToggleExpand
         self.onToggleSelect = onToggleSelect
         self.onDelete = onDelete
         self.onToggleBrokerAdjusted = onToggleBrokerAdjusted
@@ -443,6 +459,8 @@ public struct SignalCardView: View {
         self.postNewsWhipsawMinutes = postNewsWhipsawMinutes
         self.groupedTimeframeOptions = groupedTimeframeOptions
         self.referenceNowEpochSeconds = referenceNowEpochSeconds
+        self.mtfSnapshot = mtfSnapshot
+        self.minimumConfidenceThreshold = max(70.0, minimumConfidenceThreshold)
         _isCardInvalid = State(initialValue: initialIsInvalid ?? false)
     }
 
@@ -458,11 +476,7 @@ public struct SignalCardView: View {
     }
 
     private var directionColor: Color {
-        switch signal.direction {
-        case .long: return theme.positive
-        case .short: return theme.negative
-        case .neutral: return theme.textSecondary
-        }
+        theme.color(for: signal.direction)
     }
 
     private var directionIcon: String {
@@ -474,12 +488,7 @@ public struct SignalCardView: View {
     }
 
     private var scoreColor: Color {
-        switch signal.tier {
-        case .aPlusInstitutional, .aligned: return theme.accent
-        case .highConviction: return theme.positive
-        case .trapWarning: return theme.warning
-        case .weakFiltered: return theme.textSecondary
-        }
+        theme.color(for: signal.tier)
     }
 
     public var body: some View {
@@ -489,7 +498,7 @@ public struct SignalCardView: View {
             referencePrice: activeLevels?.entryMid ?? signal.recentCandles.last?.close
         )
         let cardPadding: CGFloat = density == .compact ? DesignTokens.Spacing.sm : DesignTokens.Spacing.md
-        let stackSpacing: CGFloat = density == .compact ? DesignTokens.Spacing.sm : DesignTokens.Spacing.sm
+        let stackSpacing: CGFloat = density == .compact ? DesignTokens.Spacing.xs : DesignTokens.Spacing.md
 
         VStack(alignment: .leading, spacing: stackSpacing) {
             // 1. Live Validity Strip (100% contrast even when setup is invalid)
@@ -509,9 +518,13 @@ public struct SignalCardView: View {
                 isCardInvalid: $isCardInvalid
             )
 
-            // 2. Core Setup Body (≤ 3 data points: Live Price, Score, Entry/SL/TP1)
+            // 2. Core Setup Body (<= 3 data points: Live Price, Score, Entry/SL/TP1)
             VStack(alignment: .leading, spacing: stackSpacing) {
                 heroIdentityRow
+
+                if isBrokerAdjusted {
+                    brokerOffsetBadge
+                }
 
                 if groupedTimeframeOptions.count > 1 {
                     groupedTimeframeStrip
@@ -536,18 +549,22 @@ public struct SignalCardView: View {
                     } label: {
                         SignalMiniChartLeafView(
                             symbol: signal.symbol,
+                            marketClass: signal.marketClass,
                             candles: signal.recentCandles,
                             levels: activeLevels,
                             overlays: signal.overlays,
                             priceOffset: effectivePriceOffset,
-                            palette: palette,
-                            height: density == .compact ? 80 : 96,
+                            height: density == .compact ? 76 : 100,
                             livePriceService: livePriceService
                         )
                         .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous))
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Open \(signal.symbol) interactive chart")
+                }
+
+                if hasMTFOrGateFooter {
+                    compactMTFAndGateFooter
                 }
 
                 cardActionRow
@@ -597,19 +614,39 @@ public struct SignalCardView: View {
             } label: {
                 Label("Copy Setup", systemImage: "doc.on.doc")
             }
-            if let onDelete {
+            if onDelete != nil {
                 Divider()
                 Button(role: .destructive) {
-                    onDelete()
+                    confirmDeleteSingleSignal = true
                 } label: {
                     Label("Delete Signal", systemImage: "trash")
                 }
             }
         }
-        .sheet(isPresented: $isDetailSheetPresented) {
+        .confirmationDialog(
+            "Delete \(signal.symbol) (\(signal.timeframe.displayLabel)) Signal?",
+            isPresented: $confirmDeleteSingleSignal,
+            titleVisibility: .visible
+        ) {
+            Button("Delete Signal", role: .destructive) {
+                onDelete?()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Removes this card from the feed permanently. Your automatic Journal and Calibration history remain preserved.")
+        }
+        .sheet(
+            isPresented: $isDetailSheetPresented,
+            onDismiss: {
+                let action = pendingSheetAction
+                pendingSheetAction = nil
+                action?()
+            }
+        ) {
             SignalDetailSheet(
                 signal: signal,
                 outcome: outcome,
+                linkedJournalStatus: linkedJournalStatus,
                 activeLevels: activeLevels,
                 effectivePriceOffset: effectivePriceOffset,
                 brokerOffsetInfo: brokerOffsetInfo,
@@ -617,10 +654,10 @@ public struct SignalCardView: View {
                 correlationWarnings: correlationWarnings,
                 use24HourTime: use24HourTime,
                 useUTCTimeZone: useUTCTimeZone,
-                palette: palette,
                 hapticsEnabled: hapticsEnabled,
                 livePriceService: livePriceService,
                 formattedCopyText: formattedSetupCopyText(decimals: dec),
+                mtfSnapshot: mtfSnapshot,
                 onToggleBrokerAdjusted: onToggleBrokerAdjusted,
                 onOpenChart: {
                     dismissThen { onOpenChart() }
@@ -638,18 +675,30 @@ public struct SignalCardView: View {
                     { dismissThen { action() } }
                 }
             )
+            .environment(\.designTheme, theme)
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
         }
     }
 
-    /// Cleanly dismisses the detail sheet before invoking a parent modal action so modals never stack.
-    private func dismissThen(_ action: @escaping @MainActor () -> Void) {
+    /// Cleanly dismisses the detail sheet and runs the follow-up modal action strictly inside `onDismiss`.
+    private func dismissThen(_ action: @escaping () -> Void) {
+        pendingSheetAction = action
         isDetailSheetPresented = false
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(220))
-            action()
-        }
+    }
+
+    private var brokerOffsetBadge: some View {
+        let isStale = brokerOffsetInfo?.isStale() == true
+        let accent = isStale ? theme.warning : theme.accent
+        return Label(
+            isStale ? "Offset Stale >24h" : "Broker Offset",
+            systemImage: isStale ? "exclamationmark.triangle.fill" : "arrow.left.arrow.right"
+        )
+        .font(DesignTokens.Typography.caption.weight(.semibold))
+        .foregroundStyle(accent)
+        .padding(.horizontal, DesignTokens.Spacing.xs)
+        .padding(.vertical, DesignTokens.Spacing.xxs)
+        .background(accent.opacity(0.14), in: Capsule())
     }
 
     // MARK: - Hero Row (Pair Identity + Data Point 1: Live Price + Data Point 2: Score)
@@ -683,12 +732,13 @@ public struct SignalCardView: View {
                     }
                 }
 
-                // Data Point 1: Live Price (isolated leaf view)
+                // Data Point 1: Live Price (isolated leaf view with coarse 30s staleness re-check)
                 SignalLivePriceLeafView(
                     symbol: signal.symbol,
                     marketClass: signal.marketClass,
                     referencePrice: activeLevels?.entryMid ?? signal.recentCandles.last.map { $0.close + effectivePriceOffset },
                     priceOffset: effectivePriceOffset,
+                    referenceNowEpochSeconds: referenceNowEpochSeconds,
                     livePriceService: livePriceService
                 )
             }
@@ -730,7 +780,11 @@ public struct SignalCardView: View {
             HStack(spacing: DesignTokens.Spacing.xs) {
                 ForEach(groupedTimeframeOptions) { option in
                     Button {
-                        option.onSelect()
+                        if isSelecting {
+                            onToggleSelect?()
+                        } else {
+                            option.onSelect()
+                        }
                     } label: {
                         Text(option.timeframe.displayLabel)
                             .font(DesignTokens.Typography.compactValue)
@@ -764,7 +818,7 @@ public struct SignalCardView: View {
             levelMetricColumn(label: "TP1 · \(rrText)", value: tp1Text, valueColor: theme.positive)
         }
         .padding(.horizontal, DesignTokens.Spacing.sm)
-        .padding(.vertical, DesignTokens.Spacing.sm)
+        .padding(.vertical, density == .compact ? DesignTokens.Spacing.xxs : DesignTokens.Spacing.sm)
         .background(
             theme.surfaceElevated,
             in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
@@ -788,12 +842,85 @@ public struct SignalCardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    // MARK: - Compact Single-Row Footer (MTF Matrix + Pre-Trade Gate Margin Pill)
+
+    private var hasMTFOrGateFooter: Bool {
+        let hasMTF = (mtfSnapshot?.timeframes.isEmpty == false)
+        return hasMTF || gateMarginFooterPill != nil
+    }
+
+    private var gateMarginFooterPill: (text: String, icon: String, color: Color, a11y: String)? {
+        if let failedSummary = signal.strengthBreakdown?.failedGateMarginSummary, !failedSummary.isEmpty {
+            return (
+                text: failedSummary,
+                icon: "exclamationmark.circle.fill",
+                color: theme.warning,
+                a11y: "Failed gate margin: \(failedSummary), \(WinRateBadgeView.rawScoreLabel(signal.confidencePercent))"
+            )
+        }
+        if signal.category == .strongSignal {
+            let delta = Int((signal.confidencePercent - minimumConfidenceThreshold).rounded())
+            let sign = delta >= 0 ? "+" : ""
+            return (
+                text: "\(sign)\(delta) pts",
+                icon: "checkmark.circle.fill",
+                color: theme.positive,
+                a11y: "\(sign)\(delta) points above gate, \(WinRateBadgeView.rawScoreLabel(signal.confidencePercent))"
+            )
+        }
+        return nil
+    }
+
+    @ViewBuilder
+    private var compactMTFAndGateFooter: some View {
+        let hasMTF = (mtfSnapshot?.timeframes.isEmpty == false)
+        let pill = gateMarginFooterPill
+
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: DesignTokens.Spacing.xs) {
+                if hasMTF {
+                    MTFAlignmentMatrixView(snapshot: mtfSnapshot, compact: true)
+                }
+                Spacer(minLength: DesignTokens.Spacing.xxs)
+                if let pill {
+                    compactGatePillView(pill)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                if hasMTF {
+                    MTFAlignmentMatrixView(snapshot: mtfSnapshot, compact: true)
+                }
+                if let pill {
+                    compactGatePillView(pill)
+                }
+            }
+        }
+    }
+
+    private func compactGatePillView(
+        _ pill: (text: String, icon: String, color: Color, a11y: String)
+    ) -> some View {
+        Label(pill.text, systemImage: pill.icon)
+            .font(DesignTokens.Typography.compactValue.weight(.semibold))
+            .foregroundStyle(pill.color)
+            .lineLimit(1)
+            .padding(.horizontal, DesignTokens.Spacing.xs)
+            .padding(.vertical, DesignTokens.Spacing.xxs)
+            .background(pill.color.opacity(0.14), in: Capsule())
+            .accessibilityLabel(pill.a11y)
+    }
+
     // MARK: - Clean 2-Button Action Row (32pt Visible · 44pt Invisible Hit Target)
 
     private var cardActionRow: some View {
         HStack(spacing: DesignTokens.Spacing.xs) {
             Button {
-                onOpenChart()
+                if isSelecting {
+                    onToggleSelect?()
+                } else {
+                    onOpenChart()
+                }
             } label: {
                 Label("Chart", systemImage: "chart.xyaxis.line")
                     .font(DesignTokens.Typography.secondary.weight(.semibold))
@@ -803,7 +930,11 @@ public struct SignalCardView: View {
             .buttonStyle(.plain)
 
             Button {
-                isDetailSheetPresented = true
+                if isSelecting {
+                    onToggleSelect?()
+                } else {
+                    isDetailSheetPresented = true
+                }
             } label: {
                 Label("Details", systemImage: "doc.text.magnifyingglass")
                     .font(DesignTokens.Typography.secondary.weight(.semibold))
@@ -812,6 +943,7 @@ public struct SignalCardView: View {
             }
             .buttonStyle(.plain)
         }
+        .opacity(isSelecting ? 0.65 : 1.0)
     }
 
     private func formattedSetupCopyText(decimals: Int) -> String {
@@ -838,6 +970,7 @@ public struct SignalCardView: View {
 private struct SignalDetailSheet: View {
     let signal: TradeSignal
     let outcome: SignalOutcomeRecord?
+    let linkedJournalStatus: JournalTradeStatus?
     let activeLevels: TradeLevels?
     let effectivePriceOffset: Double
     let brokerOffsetInfo: BrokerPriceOffset?
@@ -845,10 +978,10 @@ private struct SignalDetailSheet: View {
     let correlationWarnings: [CorrelationPairWarning]
     let use24HourTime: Bool
     let useUTCTimeZone: Bool
-    let palette: ConfluencePalette
     let hapticsEnabled: Bool
     let livePriceService: LivePriceService
     let formattedCopyText: String
+    let mtfSnapshot: MTFConfluenceSnapshot?
     let onToggleBrokerAdjusted: (() -> Void)?
     let onOpenChart: () -> Void
     let onOpenPositionSizer: (() -> Void)?
@@ -863,6 +996,8 @@ private struct SignalDetailSheet: View {
     @State private var selectedTab: SignalDetailTab = .overview
     @State private var showStrategyWeights = false
     @State private var didCopy = false
+    @State private var copyResetTask: Task<Void, Never>? = nil
+    @State private var confirmDeleteSignal = false
 
     var body: some View {
         NavigationStack {
@@ -895,13 +1030,29 @@ private struct SignalDetailSheet: View {
                 }
                 .padding(DesignTokens.Spacing.md)
             }
-            .background(theme.canvas.ignoresSafeArea())
+            .themedCanvasBackground()
             .navigationTitle("\(signal.symbol) · \(signal.timeframe.displayLabel)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { dismiss() }
                 }
+            }
+            .onDisappear {
+                copyResetTask?.cancel()
+                copyResetTask = nil
+            }
+            .confirmationDialog(
+                "Delete \(signal.symbol) (\(signal.timeframe.displayLabel)) Signal?",
+                isPresented: $confirmDeleteSignal,
+                titleVisibility: .visible
+            ) {
+                Button("Delete Signal", role: .destructive) {
+                    onDelete?()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Removes this card from the feed permanently. Your automatic Journal and Calibration history remain preserved.")
             }
         }
     }
@@ -937,8 +1088,10 @@ private struct SignalDetailSheet: View {
                     UIPasteboard.general.string = formattedCopyText
                     SignalSoundEngine.shared.playCopyConfirmationHaptic(enabled: hapticsEnabled)
                     didCopy = true
-                    Task { @MainActor in
+                    copyResetTask?.cancel()
+                    copyResetTask = Task { @MainActor in
                         try? await Task.sleep(for: .seconds(1.5))
+                        guard !Task.isCancelled else { return }
                         didCopy = false
                     }
                 } label: {
@@ -976,12 +1129,27 @@ private struct SignalDetailSheet: View {
             marketClass: signal.marketClass,
             referencePrice: levels.entryMid
         )
+        let isStaleOffset = brokerOffsetInfo?.isStale() == true
+
         return VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
-            HStack {
+            HStack(spacing: DesignTokens.Spacing.xs) {
                 Text("Trade Levels")
                     .font(DesignTokens.Typography.primaryLabel)
                     .foregroundStyle(theme.textPrimary)
-                Spacer()
+                if isBrokerAdjusted {
+                    let accent = isStaleOffset ? theme.warning : theme.accent
+                    Label(
+                        isStaleOffset ? "Offset Stale >24h" : "Broker Offset",
+                        systemImage: isStaleOffset ? "exclamationmark.triangle.fill" : "arrow.left.arrow.right"
+                    )
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                    .foregroundStyle(accent)
+                    .padding(.horizontal, DesignTokens.Spacing.xs)
+                    .padding(.vertical, 2)
+                    .background(accent.opacity(0.14), in: Capsule())
+                    .lineLimit(1)
+                }
+                Spacer(minLength: DesignTokens.Spacing.xxs)
                 Text("R:R 1:\(String(format: "%.2f", levels.riskRewardRatio))")
                     .font(DesignTokens.Typography.compactValue.weight(.semibold))
                     .foregroundStyle(theme.accent)
@@ -1012,14 +1180,14 @@ private struct SignalDetailSheet: View {
                 }
             }
 
+            // Visual proportion ladder only (`showFullAnchors: false` avoids duplicating the 4 rows above)
             SignalRiskRewardLadderView(
                 symbol: signal.symbol,
                 marketClass: signal.marketClass,
                 direction: signal.direction,
                 levels: levels,
                 livePriceService: livePriceService,
-                palette: palette,
-                showFullAnchors: true,
+                showFullAnchors: false,
                 priceOffset: effectivePriceOffset
             )
         }
@@ -1046,8 +1214,7 @@ private struct SignalDetailSheet: View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
             SignalNarrativeBox(
                 narrative: signal.narrative ?? SignalNarrativeBuilder.build(for: signal),
-                category: signal.category,
-                palette: palette
+                category: signal.category
             )
 
             psychologyCard
@@ -1089,7 +1256,7 @@ private struct SignalDetailSheet: View {
                         .foregroundStyle(theme.textSecondary)
                     Text(psych.proDirection.rawValue.uppercased())
                         .font(DesignTokens.Typography.secondary.weight(.semibold))
-                        .foregroundStyle(directionColor(psych.proDirection))
+                        .foregroundStyle(theme.color(for: psych.proDirection))
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -1103,7 +1270,7 @@ private struct SignalDetailSheet: View {
                         .foregroundStyle(theme.textSecondary)
                     Text(psych.retailCrowdDirection.rawValue.uppercased())
                         .font(DesignTokens.Typography.secondary.weight(.semibold))
-                        .foregroundStyle(directionColor(psych.retailCrowdDirection))
+                        .foregroundStyle(theme.color(for: psych.retailCrowdDirection))
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -1120,7 +1287,7 @@ private struct SignalDetailSheet: View {
                         .foregroundStyle(theme.textSecondary)
                     Text(macroDir.rawValue.uppercased())
                         .font(DesignTokens.Typography.caption.weight(.semibold))
-                        .foregroundStyle(directionColor(macroDir))
+                        .foregroundStyle(theme.color(for: macroDir))
                     Spacer()
                     if let aligns = psych.macroAlignsWithSetup {
                         badgePill(
@@ -1187,7 +1354,7 @@ private struct SignalDetailSheet: View {
                             .font(DesignTokens.Typography.secondary.weight(.semibold))
                             .foregroundStyle(theme.textPrimary)
                         Spacer()
-                        Text("\(Int(bd.finalConfidencePercent.rounded()))/100")
+                        Text(WinRateBadgeView.rawScoreLabel(bd.finalConfidencePercent))
                             .font(DesignTokens.Typography.primaryValue)
                             .foregroundStyle(theme.accent)
                     }
@@ -1218,7 +1385,7 @@ private struct SignalDetailSheet: View {
                             .font(DesignTokens.Typography.primaryLabel)
                             .foregroundStyle(theme.textPrimary)
                         Spacer()
-                        Text("\(Int(signal.confidencePercent.rounded()))/100 · \(signal.tier.displayName)")
+                        Text("\(WinRateBadgeView.rawScoreLabel(signal.confidencePercent)) · \(signal.tier.displayName)")
                             .font(DesignTokens.Typography.primaryValue)
                             .foregroundStyle(theme.accent)
                     }
@@ -1226,6 +1393,12 @@ private struct SignalDetailSheet: View {
             }
             .padding(DesignTokens.Spacing.md)
             .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
+
+            if let margins = signal.strengthBreakdown?.gateMargins, !margins.isEmpty {
+                gateMarginsTableCard(margins: margins)
+            }
+
+            MTFAlignmentMatrixView(snapshot: mtfSnapshot, compact: false)
 
             if !signal.alignedStrategies.isEmpty || !signal.matchedStrategyIDs.isEmpty {
                 let matchedCount = !signal.matchedStrategyIDs.isEmpty ? signal.matchedStrategyIDs.count : signal.alignedStrategies.count
@@ -1254,15 +1427,21 @@ private struct SignalDetailSheet: View {
                         }
                     }
 
-                    ConfluenceFlowLayout(horizontalSpacing: DesignTokens.Spacing.xs, verticalSpacing: DesignTokens.Spacing.xs) {
+                    // 44pt invisible hit targets on every interactive strategy glossary pill
+                    ConfluenceFlowLayout(horizontalSpacing: DesignTokens.Spacing.xs, verticalSpacing: DesignTokens.Spacing.xxs) {
                         if !signal.matchedStrategyIDs.isEmpty {
                             ForEach(signal.matchedStrategyIDs) { sid in
                                 Button {
                                     onOpenGlossaryTerm?(sid.displayName)
                                 } label: {
-                                    badgePill(sid.displayName, color: theme.textPrimary, fill: theme.surfaceElevated)
+                                    Text(sid.displayName)
+                                        .font(DesignTokens.Typography.compactValue)
+                                        .foregroundStyle(theme.textPrimary)
+                                        .lineLimit(1)
+                                        .compactPillChrome(fill: theme.surfaceElevated, horizontalPadding: DesignTokens.Spacing.sm)
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityHint("Opens glossary definition for \(sid.displayName)")
                             }
                         } else {
                             ForEach(signal.alignedStrategies) { strat in
@@ -1270,9 +1449,14 @@ private struct SignalDetailSheet: View {
                                 Button {
                                     onOpenGlossaryTerm?(label)
                                 } label: {
-                                    badgePill(label, color: theme.textPrimary, fill: theme.surfaceElevated)
+                                    Text(label)
+                                        .font(DesignTokens.Typography.compactValue)
+                                        .foregroundStyle(theme.textPrimary)
+                                        .lineLimit(1)
+                                        .compactPillChrome(fill: theme.surfaceElevated, horizontalPadding: DesignTokens.Spacing.sm)
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityHint("Opens glossary definition for \(label)")
                             }
                         }
                     }
@@ -1282,7 +1466,7 @@ private struct SignalDetailSheet: View {
                             ForEach(signal.alignedStrategies) { strat in
                                 HStack(alignment: .top, spacing: DesignTokens.Spacing.xs) {
                                     Circle()
-                                        .fill(directionColor(strat.direction))
+                                        .fill(theme.color(for: strat.direction))
                                         .frame(width: 6, height: 6)
                                         .padding(.top, 6)
                                         .accessibilityHidden(true)
@@ -1292,7 +1476,7 @@ private struct SignalDetailSheet: View {
                                                 .font(DesignTokens.Typography.caption.weight(.semibold))
                                                 .foregroundStyle(theme.textPrimary)
                                             Spacer()
-                                            Text("W \(String(format: "%.2f", strat.weight)) · WR \(Int((strat.historicalWinRate * 100).rounded()))%")
+                                            Text("W \(String(format: "%.2f", strat.weight)) · Prior WR \(Int((strat.historicalWinRate * 100).rounded()))%")
                                                 .font(DesignTokens.Typography.compactValue)
                                                 .foregroundStyle(theme.textTertiary)
                                         }
@@ -1303,6 +1487,11 @@ private struct SignalDetailSheet: View {
                                     }
                                 }
                             }
+                            Text("Prior WR reflects engine model priors (not live sample outcomes). See Calibration Stats for observed n & 95% Wilson CI.")
+                                .font(DesignTokens.Typography.caption)
+                                .foregroundStyle(theme.textTertiary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.top, DesignTokens.Spacing.xxs)
                         }
                         .padding(DesignTokens.Spacing.sm)
                         .background(
@@ -1328,14 +1517,15 @@ private struct SignalDetailSheet: View {
 
                 ConfluenceFlowLayout(horizontalSpacing: DesignTokens.Spacing.xs, verticalSpacing: DesignTokens.Spacing.xs) {
                     badgePill(signal.killzone.displayName, color: theme.textSecondary, fill: theme.surfaceElevated)
-                    badgePill("HTF \(signal.htfTimeframe.displayLabel): \(signal.htfBias.rawValue.uppercased())", color: directionColor(signal.htfBias), fill: theme.surfaceElevated)
-                    badgePill(signal.regime.badgeLabel, color: regimeColor(signal.regime), fill: regimeColor(signal.regime).opacity(0.14))
+                    badgePill("HTF \(signal.htfTimeframe.displayLabel): \(signal.htfBias.rawValue.uppercased())", color: theme.color(for: signal.htfBias), fill: theme.surfaceElevated)
+                    let regimeColor = theme.color(for: signal.regime)
+                    badgePill(signal.regime.badgeLabel, color: regimeColor, fill: regimeColor.opacity(0.14))
 
                     if let lifecycle = lifecycleBadge {
                         badgePill(lifecycle.text, color: lifecycle.color, fill: lifecycle.color.opacity(0.14))
                     }
                     if signal.marketClass == .crypto, let ofSummary = signal.orderFlowSummary {
-                        OrderFlowSignPill(summary: ofSummary, palette: palette) {
+                        OrderFlowSignPill(summary: ofSummary) {
                             onOpenOrderFlow?(ofSummary)
                         }
                     }
@@ -1408,8 +1598,10 @@ private struct SignalDetailSheet: View {
             .padding(DesignTokens.Spacing.md)
             .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
 
-            if let onDelete {
-                Button(role: .destructive, action: onDelete) {
+            if onDelete != nil {
+                Button(role: .destructive) {
+                    confirmDeleteSignal = true
+                } label: {
                     Label("Delete Signal", systemImage: "trash")
                         .font(DesignTokens.Typography.secondary.weight(.semibold))
                         .foregroundStyle(theme.negative)
@@ -1426,25 +1618,20 @@ private struct SignalDetailSheet: View {
 
     // MARK: - Sheet Helpers
 
-    private func directionColor(_ direction: TradeDirection) -> Color {
-        switch direction {
-        case .long: return theme.positive
-        case .short: return theme.negative
-        case .neutral: return theme.textSecondary
-        }
-    }
-
-    private func regimeColor(_ regime: MarketRegime) -> Color {
-        switch regime {
-        case .trending: return theme.positive
-        case .meanReverting: return theme.textSecondary
-        case .highVol: return theme.warning
-        case .crisis: return theme.negative
-        }
-    }
-
     private var lifecycleBadge: (text: String, color: Color)? {
         guard signal.category == .strongSignal || signal.category == .trapAlert else { return nil }
+        // Prioritize live automatic Journal status when present so sheet & card header never conflict
+        if let journalStatus = linkedJournalStatus {
+            switch journalStatus {
+            case .pending: return ("Pending Fill", theme.textSecondary)
+            case .live: return ("Open · Filled", theme.accent)
+            case .winTrackingTP2: return ("TP1 Hit · Runner", theme.positive)
+            case .winTP1: return ("TP1 Win", theme.positive)
+            case .winTP2: return ("TP2 Win", theme.positive)
+            case .loss: return ("SL Hit", theme.negative)
+            case .expired: return ("Not Filled", theme.textTertiary)
+            }
+        }
         guard let rec = outcome else { return ("Pending Fill", theme.textSecondary) }
         switch rec.status {
         case .pending: return ("Pending Fill", theme.textSecondary)
@@ -1456,6 +1643,70 @@ private struct SignalDetailSheet: View {
         case .invalidated: return ("Invalidated", theme.warning)
         case .expired: return ("Expired", theme.textTertiary)
         }
+    }
+
+    private func gateMarginsTableCard(margins: [GateMarginItem]) -> some View {
+        let passedCount = margins.filter(\.passed).count
+        let allPassed = (passedCount == margins.count)
+
+        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                Label("Pre-Trade Hard Gates", systemImage: "checklist")
+                    .font(DesignTokens.Typography.primaryLabel)
+                    .foregroundStyle(theme.textPrimary)
+                Spacer()
+                Text("\(passedCount)/\(margins.count) Passed")
+                    .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                    .foregroundStyle(allPassed ? theme.positive : theme.warning)
+                    .padding(.horizontal, DesignTokens.Spacing.xs)
+                    .padding(.vertical, DesignTokens.Spacing.xxs)
+                    .background((allPassed ? theme.positive : theme.warning).opacity(0.14), in: Capsule())
+            }
+
+            VStack(spacing: DesignTokens.Spacing.xs) {
+                ForEach(margins) { item in
+                    let statusColor = item.passed ? theme.positive : theme.negative
+                    let fillFraction = item.passed ? 1.0 : min(0.95, max(0.0, item.marginRatio))
+
+                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                        HStack(spacing: DesignTokens.Spacing.xs) {
+                            Image(systemName: item.passed ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                .font(DesignTokens.Typography.caption.weight(.semibold))
+                                .foregroundStyle(statusColor)
+                                .accessibilityHidden(true)
+
+                            Text(item.label)
+                                .font(DesignTokens.Typography.caption.weight(.semibold))
+                                .foregroundStyle(theme.textPrimary)
+                                .lineLimit(1)
+
+                            Spacer(minLength: DesignTokens.Spacing.xs)
+
+                            Text("\(item.actualDisplay) / \(item.requiredDisplay)")
+                                .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                                .foregroundStyle(statusColor)
+                                .lineLimit(1)
+                        }
+
+                        ProgressView(value: fillFraction, total: 1.0)
+                            .progressViewStyle(.linear)
+                            .tint(statusColor)
+                            .accessibilityHidden(true)
+                    }
+                    .padding(.horizontal, DesignTokens.Spacing.sm)
+                    .padding(.vertical, DesignTokens.Spacing.xs)
+                    .background(
+                        theme.surfaceElevated,
+                        in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
+                    )
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("\(item.label), \(item.passed ? "passed" : "failed"), actual \(item.actualDisplay), required \(item.requiredDisplay)")
+                }
+            }
+        }
+        .padding(DesignTokens.Spacing.md)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
     }
 
     private func breakdownRow(_ title: String, score: Double) -> some View {
@@ -1487,7 +1738,8 @@ private struct SignalDetailSheet: View {
         Text(text)
             .font(DesignTokens.Typography.compactValue)
             .foregroundStyle(color)
-            .fixedSize(horizontal: true, vertical: false)
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, DesignTokens.Spacing.xs)
             .padding(.vertical, DesignTokens.Spacing.xxs)
             .background(fill, in: Capsule())
@@ -1499,18 +1751,15 @@ private struct SignalDetailSheet: View {
 public struct SignalNarrativeBox: View {
     public let narrative: SignalNarrative
     public let category: SignalCategory
-    public let palette: ConfluencePalette
 
     @Environment(\.designTheme) private var theme
 
     public init(
         narrative: SignalNarrative,
-        category: SignalCategory,
-        palette: ConfluencePalette
+        category: SignalCategory
     ) {
         self.narrative = narrative
         self.category = category
-        self.palette = palette
     }
 
     private var accentColor: Color {

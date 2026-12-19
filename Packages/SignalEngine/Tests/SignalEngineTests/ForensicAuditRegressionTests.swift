@@ -72,8 +72,10 @@ final class ForensicAuditRegressionTests: XCTestCase {
             orderFlowSummary: nil
         )
 
-        // 1. Causal post-fill live tick hitting TP1 locks WIN immediately (even within fill candle bucket),
-        //    and a subsequent drop below SL locks .winTP1 (never .loss).
+        // 1. P0-01 Fill-Bar SL-Only containment: an unclosed live tick hitting TP1 inside the fill candle bucket
+        //    (`created + 300 < created + 3600`) MUST NOT lock TP1; once the fill candle closes (`>= created + 3600`),
+        //    a post-fill live tick hitting TP1 locks `.winTrackingTP2` with sticky `touchedByLiveTick == true`,
+        //    and a subsequent drop below SL locks `.winTP1` (never `.loss`).
         guard var liveTrade = SignalJournalEngine.createEntry(
             from: sig,
             section: .strongSignals,
@@ -85,12 +87,19 @@ final class ForensicAuditRegressionTests: XCTestCase {
         XCTAssertEqual(liveTrade.status, .live)
 
         liveTrade = SignalJournalEngine.evaluateLiveTick(entry: liveTrade, livePrice: 105.0, now: created + 300)
+        XCTAssertEqual(liveTrade.status, .live, "Fill-bar live tick must NOT award TP1 before fill bar closes")
+        XCTAssertFalse(liveTrade.isWinLocked)
+
+        liveTrade = SignalJournalEngine.evaluateLiveTick(entry: liveTrade, livePrice: 105.0, now: created + 3_600)
         XCTAssertEqual(liveTrade.status, .winTrackingTP2)
         XCTAssertTrue(liveTrade.isWinLocked)
+        XCTAssertTrue(liveTrade.isLiveTickDrivenResolution)
+        XCTAssertEqual(liveTrade.forensics?.touchedByLiveTick, true)
 
-        liveTrade = SignalJournalEngine.evaluateLiveTick(entry: liveTrade, livePrice: 97.5, now: created + 600)
+        liveTrade = SignalJournalEngine.evaluateLiveTick(entry: liveTrade, livePrice: 97.5, now: created + 3_900)
         XCTAssertEqual(liveTrade.status, .winTP1)
         XCTAssertTrue(liveTrade.isWinLocked)
+        XCTAssertTrue(liveTrade.isLiveTickDrivenResolution)
 
         // 2. Closed-bar reconcile MUST still enforce the fill-bar SL-only rule (never award TP1 on fill candle)
         guard let pending = SignalJournalEngine.createEntry(
@@ -175,7 +184,7 @@ final class ForensicAuditRegressionTests: XCTestCase {
             volume: .nan,
             isClosed: true
         )
-        let goodBar = Candle(
+        let orphanGoodBar = Candle(
             openTimeEpochSeconds: aligned + 900,
             closeTimeEpochSeconds: aligned + 1_800,
             open: 100,
@@ -185,13 +194,37 @@ final class ForensicAuditRegressionTests: XCTestCase {
             volume: 250,
             isClosed: true
         )
+        // Complete valid 2nd 30m bucket (:30..:00) with finite positive volumes sums cleanly to 400
+        let completeBar1 = Candle(
+            openTimeEpochSeconds: aligned + 1_800,
+            closeTimeEpochSeconds: aligned + 2_700,
+            open: 101,
+            high: 103,
+            low: 100,
+            close: 102,
+            volume: 250,
+            isClosed: true
+        )
+        let completeBar2 = Candle(
+            openTimeEpochSeconds: aligned + 2_700,
+            closeTimeEpochSeconds: aligned + 3_600,
+            open: 102,
+            high: 104,
+            low: 101,
+            close: 103,
+            volume: 150,
+            isClosed: true
+        )
+        // Incomplete bucket (after badBar is filtered out) MUST be dropped; complete 2-bar bucket emits cleanly.
         let resampled = CandleHygieneEngine.resample15MTo30M(
-            m15Candles: [badBar, goodBar],
+            m15Candles: [badBar, orphanGoodBar, completeBar1, completeBar2],
             serverNowEpochSeconds: aligned + 3_600
         )
         XCTAssertEqual(resampled.count, 1)
-        XCTAssertEqual(resampled[0].low, 99)
-        XCTAssertEqual(resampled[0].volume, 250)
+        XCTAssertEqual(resampled[0].openTimeEpochSeconds, aligned + 1_800)
+        XCTAssertEqual(resampled[0].low, 100)
+        XCTAssertEqual(resampled[0].high, 104)
+        XCTAssertEqual(resampled[0].volume, 400)
     }
 
     func testA1_11_EngineConfigDecodesMissingFieldsAndUnknownStrategyIDs() throws {

@@ -1,13 +1,14 @@
 import Foundation
+import CryptoKit
 import SwiftUI
 import UIKit
 import WebKit
 import Observation
 import SignalEngine
 
-// MARK: - LiveContainer-Proof Cookie Vault Record
+// MARK: - LiveContainer-Proof Encrypted Cookie Vault Record
 
-private struct PersistedWebCookieRecord: Codable, Sendable {
+internal struct PersistedWebCookieRecord: Codable, Sendable, Equatable {
     let name: String
     let value: String
     let domain: String
@@ -17,6 +18,28 @@ private struct PersistedWebCookieRecord: Codable, Sendable {
     let isHTTPOnly: Bool
     let sameSitePolicy: String?
     let version: Int
+
+    init(
+        name: String,
+        value: String,
+        domain: String,
+        path: String = "/",
+        expiresEpochSeconds: TimeInterval? = nil,
+        isSecure: Bool = true,
+        isHTTPOnly: Bool = true,
+        sameSitePolicy: String? = nil,
+        version: Int = 0
+    ) {
+        self.name = name
+        self.value = value
+        self.domain = domain
+        self.path = path
+        self.expiresEpochSeconds = expiresEpochSeconds
+        self.isSecure = isSecure
+        self.isHTTPOnly = isHTTPOnly
+        self.sameSitePolicy = sameSitePolicy
+        self.version = version
+    }
 
     init(cookie: HTTPCookie) {
         self.name = cookie.name
@@ -31,6 +54,9 @@ private struct PersistedWebCookieRecord: Codable, Sendable {
     }
 
     func toHTTPCookie(nowEpochSeconds: TimeInterval) -> HTTPCookie? {
+        guard TradingViewWebSessionManager.isStrictTradingViewCookieDomain(domain) else {
+            return nil
+        }
         if let exp = expiresEpochSeconds, exp <= nowEpochSeconds {
             return nil
         }
@@ -57,42 +83,225 @@ private struct PersistedWebCookieRecord: Codable, Sendable {
     }
 }
 
-private actor CookieVaultStorage {
-    private let fileName: String
+internal enum CookieVaultLoadResult: Sendable, Equatable {
+    case loaded([PersistedWebCookieRecord])
+    case empty
+    case transientFailure
 
-    init(fileName: String = "tv_session_cookies.json") {
-        self.fileName = fileName
+    var records: [PersistedWebCookieRecord] {
+        if case .loaded(let items) = self {
+            return items
+        }
+        return []
     }
+}
 
-    private func vaultURL() -> URL? {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
-            .first?
-            .appendingPathComponent(fileName, isDirectory: false)
-    }
+internal actor CookieVaultStorage {
+    static let defaultSealedFileName = "tv_session_cookies.sealed"
+    static let defaultLegacyPlaintextFileName = "tv_session_cookies.json"
 
-    func save(_ records: [PersistedWebCookieRecord]) {
-        guard let url = vaultURL() else { return }
-        do {
-            let dir = url.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let data = try JSONEncoder().encode(records)
-            try data.write(to: url, options: [.atomic])
-        } catch {
-            // Non-fatal: WebKit's default store still holds cookies in-process.
+    private let directoryURLProvider: @Sendable () -> URL?
+    private let sealedFileName: String
+    private let legacyFileName: String
+    private let keyDataProvider: @Sendable () async throws -> Data
+    private var clearedUpToGeneration: UInt64? = nil
+    private var mutationSequence: UInt64 = 0
+    private var clearedSequence: UInt64 = 0
+
+    init(
+        directoryURL: URL? = nil,
+        sealedFileName: String = CookieVaultStorage.defaultSealedFileName,
+        legacyFileName: String = CookieVaultStorage.defaultLegacyPlaintextFileName,
+        keyDataProvider: (@Sendable () async throws -> Data)? = nil
+    ) {
+        if let explicitDir = directoryURL {
+            self.directoryURLProvider = { explicitDir }
+        } else {
+            self.directoryURLProvider = {
+                FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            }
+        }
+        self.sealedFileName = sealedFileName
+        self.legacyFileName = legacyFileName
+        self.keyDataProvider = keyDataProvider ?? {
+            try await KeychainStore.shared.readOrCreateSymmetricKeyData()
         }
     }
 
-    func load() -> [PersistedWebCookieRecord] {
-        guard let url = vaultURL(),
-              let data = try? Data(contentsOf: url),
-              let records = try? JSONDecoder().decode([PersistedWebCookieRecord].self, from: data)
-        else { return [] }
-        return records
+    func sealedVaultURL() -> URL? {
+        directoryURLProvider()?.appendingPathComponent(sealedFileName, isDirectory: false)
     }
 
-    func clear() {
-        guard let url = vaultURL() else { return }
-        try? FileManager.default.removeItem(at: url)
+    func legacyPlaintextURL() -> URL? {
+        directoryURLProvider()?.appendingPathComponent(legacyFileName, isDirectory: false)
+    }
+
+    private func isWriteBlocked(generation: UInt64?, startSequence: UInt64) -> Bool {
+        if clearedSequence > startSequence {
+            return true
+        }
+        if let generation, let clearedGen = clearedUpToGeneration, generation <= clearedGen {
+            return true
+        }
+        return false
+    }
+
+    @discardableResult
+    func save(_ records: [PersistedWebCookieRecord], generation: UInt64? = nil) async -> Bool {
+        await saveInternal(records, generation: generation, startSequence: mutationSequence)
+    }
+
+    private func saveInternal(
+        _ records: [PersistedWebCookieRecord],
+        generation: UInt64?,
+        startSequence: UInt64
+    ) async -> Bool {
+        if isWriteBlocked(generation: generation, startSequence: startSequence) {
+            return false
+        }
+        let filtered = records.filter {
+            TradingViewWebSessionManager.isStrictTradingViewCookieDomain($0.domain)
+        }
+        guard !filtered.isEmpty else {
+            clear(upToGeneration: generation)
+            return true
+        }
+        guard let url = sealedVaultURL() else { return false }
+        do {
+            let keyData = try await keyDataProvider()
+            if isWriteBlocked(generation: generation, startSequence: startSequence) {
+                return false
+            }
+            guard keyData.count == 32 else { return false }
+            let key = SymmetricKey(data: keyData)
+
+            let dir = url.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+            let plaintext = try JSONEncoder().encode(filtered)
+            let sealedBox = try AES.GCM.seal(plaintext, using: key)
+            guard let combined = sealedBox.combined else { return false }
+
+            if isWriteBlocked(generation: generation, startSequence: startSequence) {
+                return false
+            }
+            try combined.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+
+            var mutableURL = url
+            var resourceValues = URLResourceValues()
+            resourceValues.isExcludedFromBackup = true
+            try? mutableURL.setResourceValues(resourceValues)
+
+            // Ensure any legacy plaintext file is permanently removed ONLY after sealed storage succeeds on disk.
+            if FileManager.default.fileExists(atPath: url.path),
+               let legacy = legacyPlaintextURL(),
+               FileManager.default.fileExists(atPath: legacy.path) {
+                try? FileManager.default.removeItem(at: legacy)
+            }
+            return true
+        } catch {
+            // Non-fatal: WebKit's default store still holds cookies in-process.
+            return false
+        }
+    }
+
+    func load() async -> CookieVaultLoadResult {
+        let startSequence = mutationSequence
+        let fm = FileManager.default
+        if let url = sealedVaultURL(), fm.fileExists(atPath: url.path) {
+            let combined: Data
+            do {
+                combined = try Data(contentsOf: url)
+            } catch {
+                return .transientFailure
+            }
+            let keyData: Data
+            do {
+                keyData = try await keyDataProvider()
+            } catch {
+                return .transientFailure
+            }
+            if clearedSequence > startSequence {
+                return .empty
+            }
+            guard keyData.count == 32 else {
+                return .transientFailure
+            }
+            let key = SymmetricKey(data: keyData)
+            guard let box = try? AES.GCM.SealedBox(combined: combined),
+                  let plaintext = try? AES.GCM.open(box, using: key),
+                  let records = try? JSONDecoder().decode([PersistedWebCookieRecord].self, from: plaintext)
+            else {
+                return .transientFailure
+            }
+            // Defensively remove any stray legacy plaintext file now that sealed vault decrypted cleanly.
+            if let legacy = legacyPlaintextURL(), fm.fileExists(atPath: legacy.path) {
+                try? fm.removeItem(at: legacy)
+            }
+            let valid = records.filter {
+                TradingViewWebSessionManager.isStrictTradingViewCookieDomain($0.domain)
+            }
+            return valid.isEmpty ? .empty : .loaded(valid)
+        }
+
+        // One-time migration from legacy plaintext `tv_session_cookies.json` -> AES-GCM `.sealed` + delete plaintext.
+        if let legacy = legacyPlaintextURL(), fm.fileExists(atPath: legacy.path) {
+            let legacyData: Data
+            do {
+                legacyData = try Data(contentsOf: legacy)
+            } catch {
+                return .transientFailure
+            }
+            let migrated: [PersistedWebCookieRecord]
+            if let decoded = try? JSONDecoder().decode([PersistedWebCookieRecord].self, from: legacyData) {
+                migrated = decoded.filter {
+                    TradingViewWebSessionManager.isStrictTradingViewCookieDomain($0.domain)
+                }
+            } else {
+                migrated = []
+            }
+
+            if migrated.isEmpty {
+                try? fm.removeItem(at: legacy)
+                return .empty
+            }
+
+            let saved = await saveInternal(migrated, generation: nil, startSequence: startSequence)
+            if clearedSequence > startSequence {
+                return .empty
+            }
+            if saved, let sealedURL = sealedVaultURL(), fm.fileExists(atPath: sealedURL.path) {
+                if fm.fileExists(atPath: legacy.path) {
+                    try? fm.removeItem(at: legacy)
+                }
+                return .loaded(migrated)
+            }
+            // Keychain/disk save failed transiently: preserve legacy plaintext for retry on next unlock.
+            return .transientFailure
+        }
+
+        return .empty
+    }
+
+    func clear(upToGeneration generation: UInt64? = nil) {
+        mutationSequence &+= 1
+        clearedSequence = mutationSequence
+        if let generation {
+            if let existing = clearedUpToGeneration {
+                if generation > existing {
+                    clearedUpToGeneration = generation
+                }
+            } else {
+                clearedUpToGeneration = generation
+            }
+        }
+        let fm = FileManager.default
+        if let sealed = sealedVaultURL(), fm.fileExists(atPath: sealed.path) {
+            try? fm.removeItem(at: sealed)
+        }
+        if let legacy = legacyPlaintextURL(), fm.fileExists(atPath: legacy.path) {
+            try? fm.removeItem(at: legacy)
+        }
     }
 }
 
@@ -111,7 +320,10 @@ private final class WeakTVScriptMessageHandler: NSObject, WKScriptMessageHandler
         _ userContentController: WKUserContentController,
         didReceive message: WKScriptMessage
     ) {
-        guard message.frameInfo.isMainFrame else { return }
+        guard message.frameInfo.isMainFrame,
+              message.frameInfo.securityOrigin.`protocol`.lowercased() == "https",
+              TradingViewWebSessionManager.isStrictTradingViewHost(message.frameInfo.securityOrigin.host)
+        else { return }
         owner?.handleScriptMessage(name: message.name, body: message.body)
     }
 }
@@ -137,7 +349,38 @@ private final class TradingViewWebDelegateProxy: NSObject, WKNavigationDelegate,
     ) {
         let preferDesktop = manager?.preferDesktop ?? false
         preferences.preferredContentMode = preferDesktop ? .desktop : .mobile
-        decisionHandler(.allow, preferences)
+
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.cancel, preferences)
+            return
+        }
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "about" {
+            let lowerURL = url.absoluteString.lowercased()
+            let isSubframe = (navigationAction.targetFrame?.isMainFrame == false)
+            if lowerURL == "about:blank" || (isSubframe && lowerURL == "about:srcdoc") {
+                decisionHandler(.allow, preferences)
+            } else {
+                decisionHandler(.cancel, preferences)
+            }
+            return
+        }
+        if scheme == "blob" {
+            decisionHandler(.allow, preferences)
+            return
+        }
+        if scheme == "https",
+           let host = url.host?.lowercased(),
+           TradingViewWebSessionManager.isAllowedWebNavigationHost(host) {
+            decisionHandler(.allow, preferences)
+            return
+        }
+        // Route external user-tapped HTTP(S) links out to Safari instead of hijacking the persistent WebView
+        if navigationAction.navigationType == .linkActivated,
+           (scheme == "https" || scheme == "http") {
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        }
+        decisionHandler(.cancel, preferences)
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -172,8 +415,17 @@ private final class TradingViewWebDelegateProxy: NSObject, WKNavigationDelegate,
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        if navigationAction.targetFrame == nil || navigationAction.targetFrame?.isMainFrame == false {
-            webView.load(navigationAction.request)
+        guard let url = navigationAction.request.url else { return nil }
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "https",
+           let host = url.host?.lowercased(),
+           TradingViewWebSessionManager.isAllowedWebNavigationHost(host) {
+            if navigationAction.targetFrame == nil || navigationAction.targetFrame?.isMainFrame == false {
+                webView.load(navigationAction.request)
+            }
+        } else if navigationAction.navigationType == .linkActivated,
+                  (scheme == "https" || scheme == "http") {
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
         }
         return nil
     }
@@ -294,10 +546,11 @@ private final class TradingViewWebDelegateProxy: NSObject, WKNavigationDelegate,
 /// Singleton persistent `WKWebView` session manager for **TradingView Full Web**.
 /// - Lazily constructs the `WKWebView` ONLY when the user selects the `TradingView Web` engine.
 /// - Preserves TradingView login, chart layouts, drawings, and watchlists across sheet dismissals,
-///   app restarts, SideStore re-signs, and LiveContainer launches via an atomic JSON Cookie Vault
-///   at `Application Support/tv_session_cookies.json` (never touching `Cookies.binarycookies` and
-///   never hardcoding bundle IDs).
-/// - Injects CSS/JS to suppress mobile web "Open in App" nag banners and enable 1-tap Clean Chart Mode.
+///   app restarts, SideStore re-signs, and LiveContainer launches via an AES-GCM encrypted Cookie Vault
+///   at `Application Support/tv_session_cookies.sealed` (backed by a device-only Keychain key and excluded
+///   from iCloud/Finder backups; migrates and deletes legacy plaintext `tv_session_cookies.json`).
+/// - Locks navigation strictly to TradingView + auth/captcha allowlist and suppresses mobile web
+///   "Open in App" nag banners via zero-reflow `addedNodes` observation with 15s auto-disconnect.
 @MainActor
 @Observable
 public final class TradingViewWebSessionManager {
@@ -325,20 +578,41 @@ public final class TradingViewWebSessionManager {
     private var backObservation: NSKeyValueObservation?
     private var forwardObservation: NSKeyValueObservation?
     private var hasLoadedInitialPage: Bool = false
+    internal private(set) var hasCompletedInitialCookieReseed: Bool = false
     private var lastSyncedKey: String? = nil
-    private var lifecycleGeneration: UInt64 = 0
-    private var isReseedingCookies: Bool = false
-    private var cookieFlushTask: Task<Void, Never>?
-    private var idleTeardownTask: Task<Void, Never>?
-    private var backgroundFlushTaskID: UIBackgroundTaskIdentifier = .invalid
-    private let cookieVault = CookieVaultStorage(fileName: "tv_session_cookies.json")
+    @ObservationIgnored internal private(set) var lifecycleGeneration: UInt64 = 0
+    @ObservationIgnored internal private(set) var cookieWriteGeneration: UInt64 = 0
+    @ObservationIgnored private var reseedToken: UInt64 = 0
+    @ObservationIgnored internal private(set) var isReseedingCookies: Bool = false
+    @ObservationIgnored internal private(set) var isInitialLoadPending: Bool = false
+    @ObservationIgnored internal private(set) var reseedTask: Task<Void, Never>?
+    @ObservationIgnored internal private(set) var cookieFlushTask: Task<Void, Never>?
+    @ObservationIgnored internal private(set) var backgroundFlushTask: Task<Void, Never>?
+    @ObservationIgnored internal private(set) var idleTeardownTask: Task<Void, Never>?
+    @ObservationIgnored private var backgroundFlushTaskID: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private var backgroundFlushToken: UInt64 = 0
+    private let cookieVault: CookieVaultStorage
+    private let cookieRecordsProvider: (@MainActor () async -> [PersistedWebCookieRecord])?
+    private let idleTeardownDelay: Duration
+    private let cookieFlushDelay: Duration
+    private let autoLoadInitialRequest: Bool
 
     private static let scriptBridgeName = "confluenceBridge"
     private static let defaultChartURLString = "https://www.tradingview.com/chart/"
-    private static let safariUserAgent =
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
-    private init() {}
+    internal init(
+        cookieVault: CookieVaultStorage = CookieVaultStorage(),
+        cookieRecordsProvider: (@MainActor () async -> [PersistedWebCookieRecord])? = nil,
+        idleTeardownDelay: Duration = .seconds(30),
+        cookieFlushDelay: Duration = .milliseconds(500),
+        autoLoadInitialRequest: Bool = true
+    ) {
+        self.cookieVault = cookieVault
+        self.cookieRecordsProvider = cookieRecordsProvider
+        self.idleTeardownDelay = idleTeardownDelay
+        self.cookieFlushDelay = cookieFlushDelay
+        self.autoLoadInitialRequest = autoLoadInitialRequest
+    }
 
     // MARK: - Lazy WebView Lifecycle
 
@@ -358,9 +632,10 @@ public final class TradingViewWebSessionManager {
             self.preferDesktop = preferDesktop
         }
         if let existing = webView {
+            existing.customUserAgent = nil
             existing.configuration.defaultWebpagePreferences.preferredContentMode = preferDesktop ? .desktop : .mobile
             applyTheme(isDark: isDark, chartPalette: chartPalette, to: existing)
-            if !hasLoadedInitialPage {
+            if !hasLoadedInitialPage || isInitialLoadPending || isReseedingCookies {
                 seedCookiesAndLoadInitial(
                     webView: existing,
                     fallbackSymbol: initialSymbol,
@@ -376,7 +651,7 @@ public final class TradingViewWebSessionManager {
         config.allowsInlineMediaPlayback = true
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.defaultWebpagePreferences.preferredContentMode = preferDesktop ? .desktop : .mobile
-        config.preferences.javaScriptCanOpenWindowsAutomatically = true
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
 
         let contentController = WKUserContentController()
         let userScript = WKUserScript(
@@ -392,7 +667,9 @@ public final class TradingViewWebSessionManager {
         config.userContentController = contentController
 
         let wv = WKWebView(frame: .zero, configuration: config)
-        wv.customUserAgent = Self.safariUserAgent
+        // Leave customUserAgent nil so WebKit emits the authentic native iOS / macOS Safari UA
+        // matching preferredContentMode (.mobile vs .desktop) with zero stale iOS-version pinning.
+        wv.customUserAgent = nil
         wv.allowsBackForwardNavigationGestures = false
         wv.isOpaque = false
         wv.scrollView.contentInsetAdjustmentBehavior = .never
@@ -417,14 +694,15 @@ public final class TradingViewWebSessionManager {
     }
 
     /// Called when the chart sheet dismantles: flushes cookies and schedules an idle WebView teardown
-    /// after 120 seconds off-screen so switching between signals stays instant while reclaiming RAM
-    /// when charts aren't being used (login & layouts remain preserved in WebKit + Cookie Vault).
+    /// after 30 seconds off-screen so rapid chart switching stays instant while reclaiming 150–300 MB
+    /// promptly when charts aren't being used (login & layouts remain preserved in WebKit + Cookie Vault).
     public func detachFromHost() {
         let gen = lifecycleGeneration
+        let delay = idleTeardownDelay
         scheduleCookieVaultFlush()
         idleTeardownTask?.cancel()
         idleTeardownTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(120))
+            try? await Task.sleep(for: delay)
             guard !Task.isCancelled, let self, self.lifecycleGeneration == gen else { return }
             if self.webView?.superview == nil {
                 await self.teardownWebViewKeepingCookies(expectedGeneration: gen)
@@ -438,16 +716,31 @@ public final class TradingViewWebSessionManager {
         guard webView != nil, webView?.superview == nil else { return }
         let gen = lifecycleGeneration
         idleTeardownTask?.cancel()
-        idleTeardownTask = nil
-        Task { @MainActor [weak self] in
+        idleTeardownTask = Task { @MainActor [weak self] in
             await self?.teardownWebViewKeepingCookies(expectedGeneration: gen)
         }
     }
 
-    private func teardownWebViewKeepingCookies(expectedGeneration: UInt64) async {
-        await persistCookiesNow()
-        guard lifecycleGeneration == expectedGeneration, webView?.superview == nil else { return }
+    internal func teardownWebViewKeepingCookies(
+        expectedGeneration: UInt64,
+        persistCookiesFirst: Bool = true
+    ) async {
+        guard lifecycleGeneration == expectedGeneration, webView != nil, webView?.superview == nil else { return }
+        if persistCookiesFirst {
+            await persistCookiesNow(expectedGeneration: expectedGeneration)
+        }
+        guard lifecycleGeneration == expectedGeneration, let wv = webView, wv.superview == nil else { return }
 
+        lifecycleGeneration &+= 1
+        reseedToken &+= 1
+        reseedTask?.cancel()
+        reseedTask = nil
+        isReseedingCookies = false
+        isInitialLoadPending = false
+        cookieFlushTask?.cancel()
+        cookieFlushTask = nil
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
         urlObservation?.invalidate()
         urlObservation = nil
         progressObservation?.invalidate()
@@ -460,17 +753,17 @@ public final class TradingViewWebSessionManager {
         if let proxy = delegateProxy {
             WKWebsiteDataStore.default().httpCookieStore.remove(proxy)
         }
-        if let wv = webView {
-            wv.stopLoading()
-            wv.navigationDelegate = nil
-            wv.uiDelegate = nil
-            wv.configuration.userContentController.removeScriptMessageHandler(forName: Self.scriptBridgeName)
-            wv.removeFromSuperview()
-        }
+        wv.stopLoading()
+        wv.navigationDelegate = nil
+        wv.uiDelegate = nil
+        wv.configuration.userContentController.removeScriptMessageHandler(forName: Self.scriptBridgeName)
+        wv.removeFromSuperview()
+
         webView = nil
         delegateProxy = nil
         scriptHandler = nil
         hasLoadedInitialPage = false
+        hasCompletedInitialCookieReseed = false
         hasCompletedFirstPaint = false
         lastSyncedKey = nil
         isLoading = false
@@ -487,6 +780,7 @@ public final class TradingViewWebSessionManager {
         guard preferDesktop != newValue else { return }
         preferDesktop = newValue
         if let wv = webView {
+            wv.customUserAgent = nil
             wv.configuration.defaultWebpagePreferences.preferredContentMode = newValue ? .desktop : .mobile
             wv.reload()
         }
@@ -524,16 +818,24 @@ public final class TradingViewWebSessionManager {
         }
     }
 
+    /// Base pair/interval deduplication key (preserved for backward compatibility).
     public static func syncKey(for symbol: String, timeframe: Timeframe) -> String {
         let tvSymbol = TradingViewSymbolMapper.tradingViewSymbol(for: symbol)
         let tvInterval = TradingViewSymbolMapper.interval(for: timeframe)
         return "\(tvSymbol)|\(tvInterval)"
     }
 
-    /// Synchronizes the persistent WebView to `(symbol, timeframe)` ONLY when the target pair/interval
+    /// Theme-aware deduplication key so Dark/Light appearance switches reload `?theme=dark|light`.
+    public static func syncKey(for symbol: String, timeframe: Timeframe, isDark: Bool) -> String {
+        "\(syncKey(for: symbol, timeframe: timeframe))|\(isDark ? "dark" : "light")"
+    }
+
+    /// Synchronizes the persistent WebView to `(symbol, timeframe, isDark)` ONLY when the target tuple
     /// differs from `lastSyncedKey`, preserving any saved user chart layout path (`/chart/<layoutId>/`).
+    /// While initial cookie reseed or load is pending, delegates through `seedCookiesAndLoadInitial` so
+    /// navigation never bypasses cookie restoration or strands `hasCompletedInitialCookieReseed`.
     public func syncIfNeeded(symbol: String, timeframe: Timeframe, isDark: Bool = true) {
-        let key = Self.syncKey(for: symbol, timeframe: timeframe)
+        let key = Self.syncKey(for: symbol, timeframe: timeframe, isDark: isDark)
         guard lastSyncedKey != key else { return }
         syncToSymbol(symbol, timeframe: timeframe, isDark: isDark)
     }
@@ -543,7 +845,16 @@ public final class TradingViewWebSessionManager {
     public func syncToSymbol(_ symbol: String, timeframe: Timeframe, isDark: Bool = true) {
         guard let wv = webView else { return }
         loadErrorMessage = nil
-        lastSyncedKey = Self.syncKey(for: symbol, timeframe: timeframe)
+        if isInitialLoadPending || isReseedingCookies {
+            seedCookiesAndLoadInitial(
+                webView: wv,
+                fallbackSymbol: symbol,
+                fallbackTimeframe: timeframe,
+                isDark: isDark
+            )
+            return
+        }
+        lastSyncedKey = Self.syncKey(for: symbol, timeframe: timeframe, isDark: isDark)
         let targetURL = Self.buildSyncURL(
             symbol: symbol,
             timeframe: timeframe,
@@ -583,29 +894,43 @@ public final class TradingViewWebSessionManager {
         return components.url ?? URL(string: defaultChartURLString)!
     }
 
-    // MARK: - Cookie Vault Persistence (LiveContainer & SideStore Safe, Off-MainActor I/O)
+    // MARK: - Cookie Vault Persistence (LiveContainer & SideStore Safe, AES-GCM Encrypted Off-MainActor I/O)
 
     /// Flushes `tradingview.com` cookies from `WKWebsiteDataStore.default().httpCookieStore`
-    /// into `Application Support/tv_session_cookies.json` immediately on app backgrounding.
+    /// into the AES-GCM encrypted `Application Support/tv_session_cookies.sealed` vault immediately on app backgrounding,
+    /// and immediately tears down any off-screen WebView to release WebContent RAM before Jetsam.
     public func flushCookieVaultOnBackground() {
         guard webView != nil else { return }
+        let gen = lifecycleGeneration
         cookieFlushTask?.cancel()
+        backgroundFlushTask?.cancel()
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
+
+        backgroundFlushToken &+= 1
+        let flushToken = backgroundFlushToken
         if backgroundFlushTaskID != .invalid {
             UIApplication.shared.endBackgroundTask(backgroundFlushTaskID)
             backgroundFlushTaskID = .invalid
         }
         let taskID = UIApplication.shared.beginBackgroundTask(withName: "ConfluenceTVCookieFlush") { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, self.backgroundFlushTaskID != .invalid else { return }
+                guard let self,
+                      self.backgroundFlushToken == flushToken,
+                      self.backgroundFlushTaskID != .invalid
+                else { return }
                 UIApplication.shared.endBackgroundTask(self.backgroundFlushTaskID)
                 self.backgroundFlushTaskID = .invalid
             }
         }
         backgroundFlushTaskID = taskID
-        Task { @MainActor [weak self] in
-            await self?.persistCookiesNow()
+        backgroundFlushTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            if self.backgroundFlushTaskID == taskID, taskID != .invalid {
+            await self.persistCookiesNow(expectedGeneration: gen)
+            if !Task.isCancelled, self.lifecycleGeneration == gen, self.webView?.superview == nil {
+                await self.teardownWebViewKeepingCookies(expectedGeneration: gen, persistCookiesFirst: false)
+            }
+            if self.backgroundFlushToken == flushToken, self.backgroundFlushTaskID == taskID, taskID != .invalid {
                 UIApplication.shared.endBackgroundTask(taskID)
                 self.backgroundFlushTaskID = .invalid
             }
@@ -614,55 +939,140 @@ public final class TradingViewWebSessionManager {
 
     fileprivate func scheduleCookieVaultFlush() {
         guard !isReseedingCookies else { return }
+        let gen = lifecycleGeneration
+        let delay = cookieFlushDelay
         cookieFlushTask?.cancel()
         cookieFlushTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            try? await Task.sleep(for: delay)
             guard !Task.isCancelled else { return }
-            await self?.persistCookiesNow()
+            await self?.persistCookiesNow(expectedGeneration: gen)
         }
     }
 
-    private func persistCookiesNow() async {
-        let cookieStore = WKWebsiteDataStore.default().httpCookieStore
-        let allCookies = await cookieStore.allCookies()
-        let tvCookies = allCookies.filter {
-            let d = $0.domain.lowercased()
-            return d == "tradingview.com" || d == ".tradingview.com" || d.hasSuffix(".tradingview.com")
-        }
-        guard !tvCookies.isEmpty else { return }
-
-        let records = tvCookies.map(PersistedWebCookieRecord.init(cookie:))
-        await cookieVault.save(records)
+    internal enum CookieReseedOutcome: Sendable, Equatable {
+        case completedCleanly
+        case transientFailure
+        case timedOut
     }
 
-    private func reseedCookiesFromVault() async {
-        let records = await cookieVault.load()
-        guard !records.isEmpty else { return }
+    internal func persistCookieRecords(_ records: [PersistedWebCookieRecord], generation: UInt64? = nil) async {
+        let effectiveWriteGeneration = generation ?? cookieWriteGeneration
+        guard !isReseedingCookies, effectiveWriteGeneration == cookieWriteGeneration else { return }
+        let tvRecords = records.filter {
+            Self.isStrictTradingViewCookieDomain($0.domain)
+        }
+        if tvRecords.isEmpty {
+            // Once initial reseed + page load completed cleanly (no timeout, no transient Keychain error),
+            // empty TradingView cookies indicate sign-out: advance cookieWriteGeneration (never lifecycleGeneration)
+            // before wiping so no in-flight same-generation save can overwrite the cleared vault and resurrect a
+            // signed-out session, while off-screen WebView teardown hooks remain valid for the active lifecycle.
+            if hasLoadedInitialPage && hasCompletedInitialCookieReseed {
+                let clearedWriteGeneration = cookieWriteGeneration
+                cookieWriteGeneration &+= 1
+                cookieFlushTask?.cancel()
+                cookieFlushTask = nil
+                await cookieVault.clear(upToGeneration: clearedWriteGeneration)
+            }
+            return
+        }
 
+        await cookieVault.save(tvRecords, generation: effectiveWriteGeneration)
+    }
+
+    internal func persistCookiesNow(expectedGeneration: UInt64? = nil) async {
+        guard !isReseedingCookies else { return }
+        let gen = expectedGeneration ?? lifecycleGeneration
+        guard lifecycleGeneration == gen else { return }
+        let writeGen = cookieWriteGeneration
+        let records: [PersistedWebCookieRecord]
+        if let cookieRecordsProvider {
+            records = await cookieRecordsProvider()
+        } else {
+            let cookieStore = WKWebsiteDataStore.default().httpCookieStore
+            let allCookies = await cookieStore.allCookies()
+            records = allCookies.map(PersistedWebCookieRecord.init(cookie:))
+        }
+        guard !isReseedingCookies,
+              lifecycleGeneration == gen,
+              cookieWriteGeneration == writeGen
+        else { return }
+        await persistCookieRecords(records, generation: writeGen)
+    }
+
+    @discardableResult
+    private func reseedCookiesFromVault(
+        expectedGeneration: UInt64,
+        expectedReseedToken: UInt64
+    ) async -> CookieReseedOutcome {
+        defer {
+            if reseedToken == expectedReseedToken {
+                isReseedingCookies = false
+            }
+        }
+        guard !Task.isCancelled,
+              lifecycleGeneration == expectedGeneration,
+              reseedToken == expectedReseedToken
+        else { return .timedOut }
         isReseedingCookies = true
-        defer { isReseedingCookies = false }
 
-        let now = Date().timeIntervalSince1970
-        let validCookies = records.compactMap { $0.toHTTPCookie(nowEpochSeconds: now) }
-        guard !validCookies.isEmpty else { return }
+        let loadResult = await cookieVault.load()
+        guard !Task.isCancelled,
+              lifecycleGeneration == expectedGeneration,
+              reseedToken == expectedReseedToken
+        else { return .timedOut }
+        switch loadResult {
+        case .transientFailure:
+            return .transientFailure
+        case .empty:
+            return .completedCleanly
+        case .loaded(let records):
+            let now = Date().timeIntervalSince1970
+            let validCookies = records
+                .filter { Self.isStrictTradingViewCookieDomain($0.domain) }
+                .compactMap { $0.toHTTPCookie(nowEpochSeconds: now) }
+                .filter { Self.isStrictTradingViewCookieDomain($0.domain) }
+            guard !validCookies.isEmpty else { return .completedCleanly }
 
-        let cookieStore = WKWebsiteDataStore.default().httpCookieStore
-        for cookie in validCookies {
-            if Task.isCancelled { break }
-            await cookieStore.setCookie(cookie)
+            let cookieStore = WKWebsiteDataStore.default().httpCookieStore
+            for cookie in validCookies {
+                guard !Task.isCancelled,
+                      lifecycleGeneration == expectedGeneration,
+                      reseedToken == expectedReseedToken
+                else { return .timedOut }
+                await cookieStore.setCookie(cookie)
+            }
+            guard !Task.isCancelled,
+                  lifecycleGeneration == expectedGeneration,
+                  reseedToken == expectedReseedToken
+            else { return .timedOut }
+            return .completedCleanly
         }
     }
 
     // MARK: - Complete Sign-Out & Cache Wipe
 
-    /// Fully clears TradingView login session, cookies (both WebKit store and JSON Cookie Vault),
+    /// Fully clears TradingView login session, cookies (both WebKit store and encrypted Cookie Vault),
     /// saved last chart URL, and tears down the retained `WKWebView` so in-memory JS auth resets completely.
     public func clearSessionAndCache() async {
+        let clearedWriteGeneration = cookieWriteGeneration
+        cookieWriteGeneration &+= 1
         lifecycleGeneration &+= 1
+        reseedToken &+= 1
+        reseedTask?.cancel()
+        reseedTask = nil
+        isReseedingCookies = false
+        isInitialLoadPending = false
         cookieFlushTask?.cancel()
         cookieFlushTask = nil
+        backgroundFlushTask?.cancel()
+        backgroundFlushTask = nil
         idleTeardownTask?.cancel()
         idleTeardownTask = nil
+        backgroundFlushToken &+= 1
+        if backgroundFlushTaskID != .invalid {
+            UIApplication.shared.endBackgroundTask(backgroundFlushTaskID)
+            backgroundFlushTaskID = .invalid
+        }
 
         urlObservation?.invalidate()
         urlObservation = nil
@@ -689,6 +1099,7 @@ public final class TradingViewWebSessionManager {
         delegateProxy = nil
         scriptHandler = nil
         hasLoadedInitialPage = false
+        hasCompletedInitialCookieReseed = false
         hasCompletedFirstPaint = false
         lastSyncedKey = nil
         canGoBack = false
@@ -699,15 +1110,15 @@ public final class TradingViewWebSessionManager {
         loadErrorMessage = nil
         consecutiveCrashReloadCount = 0
 
-        // Delete persisted Cookie Vault file off-main-actor
-        await cookieVault.clear()
+        // Delete persisted Cookie Vault files off-main-actor & reject any stale in-flight writes from older generations
+        await cookieVault.clear(upToGeneration: clearedWriteGeneration)
 
         // Delete saved last chart URL
         UserDefaults.standard.removeObject(forKey: BackupArchiveService.tvLastChartURLDefaultsKey)
 
         // Remove all TradingView cookies & WebKit website data records
         let cookies = await store.httpCookieStore.allCookies()
-        for cookie in cookies where cookie.domain.lowercased().contains("tradingview") {
+        for cookie in cookies where Self.isStrictTradingViewCookieDomain(cookie.domain) {
             await store.httpCookieStore.deleteCookie(cookie)
         }
 
@@ -721,14 +1132,34 @@ public final class TradingViewWebSessionManager {
 
     // MARK: - Internal Delegate & Observer Callbacks
 
+    internal func runInitialCookieReseed(
+        timeoutMilliseconds: Int = 1500,
+        expectedGeneration: UInt64? = nil
+    ) async -> CookieReseedOutcome {
+        let gen = expectedGeneration ?? lifecycleGeneration
+        guard !Task.isCancelled, lifecycleGeneration == gen else { return .timedOut }
+        hasLoadedInitialPage = true
+        hasCompletedInitialCookieReseed = false
+        let outcome = await reseedCookiesWithTimeout(milliseconds: timeoutMilliseconds, expectedGeneration: gen)
+        guard !Task.isCancelled, lifecycleGeneration == gen else { return .timedOut }
+        if outcome == .completedCleanly {
+            hasCompletedInitialCookieReseed = true
+        }
+        return outcome
+    }
+
     private func seedCookiesAndLoadInitial(
         webView wv: WKWebView,
         fallbackSymbol: String,
         fallbackTimeframe: Timeframe,
         isDark: Bool
     ) {
+        let gen = lifecycleGeneration
+        let expectedKey = Self.syncKey(for: fallbackSymbol, timeframe: fallbackTimeframe, isDark: isDark)
         hasLoadedInitialPage = true
-        lastSyncedKey = Self.syncKey(for: fallbackSymbol, timeframe: fallbackTimeframe)
+        hasCompletedInitialCookieReseed = false
+        isInitialLoadPending = true
+        lastSyncedKey = expectedKey
         let initialURL = Self.buildSyncURL(
             symbol: fallbackSymbol,
             timeframe: fallbackTimeframe,
@@ -736,32 +1167,89 @@ public final class TradingViewWebSessionManager {
             isDark: isDark
         )
 
-        Task { @MainActor [weak self, weak wv] in
-            await self?.reseedCookiesWithTimeout(milliseconds: 1500)
-            guard let wv else { return }
-            wv.load(URLRequest(url: initialURL))
+        reseedTask?.cancel()
+        reseedTask = Task { @MainActor [weak self, weak wv] in
+            guard let self else { return }
+            _ = await self.runInitialCookieReseed(timeoutMilliseconds: 1500, expectedGeneration: gen)
+            guard !Task.isCancelled,
+                  self.lifecycleGeneration == gen,
+                  self.lastSyncedKey == expectedKey,
+                  let wv,
+                  wv === self.webView
+            else { return }
+            self.isInitialLoadPending = false
+            if self.autoLoadInitialRequest {
+                wv.load(URLRequest(url: initialURL))
+            }
         }
     }
 
     @MainActor
     private final class TimeoutGate {
         var didResume = false
+        var isCancelled = false
+        var reseedTask: Task<Void, Never>?
+        var timeoutTask: Task<Void, Never>?
+
+        func cancelAll() {
+            isCancelled = true
+            reseedTask?.cancel()
+            reseedTask = nil
+            timeoutTask?.cancel()
+            timeoutTask = nil
+        }
     }
 
-    private func reseedCookiesWithTimeout(milliseconds: Int) async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let gate = TimeoutGate()
-            Task { @MainActor [weak self] in
-                await self?.reseedCookiesFromVault()
-                guard !gate.didResume else { return }
-                gate.didResume = true
-                continuation.resume()
+    private func reseedCookiesWithTimeout(
+        milliseconds: Int,
+        expectedGeneration: UInt64
+    ) async -> CookieReseedOutcome {
+        let gate = TimeoutGate()
+        reseedToken &+= 1
+        let token = reseedToken
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<CookieReseedOutcome, Never>) in
+                if gate.isCancelled || Task.isCancelled {
+                    gate.didResume = true
+                    if reseedToken == token {
+                        isReseedingCookies = false
+                    }
+                    continuation.resume(returning: .timedOut)
+                    return
+                }
+                gate.reseedTask = Task { @MainActor [weak self] in
+                    let outcome = await self?.reseedCookiesFromVault(
+                        expectedGeneration: expectedGeneration,
+                        expectedReseedToken: token
+                    ) ?? .transientFailure
+                    guard !gate.didResume else { return }
+                    gate.didResume = true
+                    gate.timeoutTask?.cancel()
+                    gate.timeoutTask = nil
+                    gate.reseedTask = nil
+                    continuation.resume(returning: outcome)
+                }
+                gate.timeoutTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(milliseconds))
+                    guard !Task.isCancelled, !gate.didResume else { return }
+                    gate.didResume = true
+                    gate.reseedTask?.cancel()
+                    gate.reseedTask = nil
+                    gate.timeoutTask = nil
+                    if let self, self.reseedToken == token {
+                        self.reseedToken &+= 1
+                        self.isReseedingCookies = false
+                    }
+                    continuation.resume(returning: .timedOut)
+                }
             }
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(milliseconds))
-                guard !gate.didResume else { return }
-                gate.didResume = true
-                continuation.resume()
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                gate.cancelAll()
+                if let self, self.reseedToken == token {
+                    self.reseedToken &+= 1
+                    self.isReseedingCookies = false
+                }
             }
         }
     }
@@ -809,6 +1297,7 @@ public final class TradingViewWebSessionManager {
     }
 
     fileprivate func handleNavigationFinish(url: URL?) {
+        let gen = lifecycleGeneration
         isLoading = false
         hasCompletedFirstPaint = true
         estimatedProgress = 1.0
@@ -817,7 +1306,7 @@ public final class TradingViewWebSessionManager {
         handleObservedURL(url)
         applyCleanModeJS()
         Task { @MainActor [weak self] in
-            await self?.persistCookiesNow()
+            await self?.persistCookiesNow(expectedGeneration: gen)
         }
     }
 
@@ -837,7 +1326,7 @@ public final class TradingViewWebSessionManager {
 
     private var consecutiveCrashReloadCount: Int = 0
 
-    fileprivate func handleWebContentProcessTerminated() {
+    internal func handleWebContentProcessTerminated() {
         guard let wv = webView else { return }
         // Do not reload an off-screen WebView or enter an infinite crash-reload loop
         guard wv.window != nil else {
@@ -850,11 +1339,30 @@ public final class TradingViewWebSessionManager {
             return
         }
         consecutiveCrashReloadCount += 1
+        isInitialLoadPending = true
+        let gen = lifecycleGeneration
+        reseedToken &+= 1
+        let token = reseedToken
         let target = savedChartURL() ?? currentURL ?? URL(string: Self.defaultChartURLString)!
-        Task { @MainActor [weak self, weak wv] in
-            await self?.reseedCookiesFromVault()
-            guard let wv, wv.window != nil else { return }
-            wv.load(URLRequest(url: target))
+        reseedTask?.cancel()
+        reseedTask = Task { @MainActor [weak self, weak wv] in
+            guard let self else { return }
+            let outcome = await self.reseedCookiesFromVault(
+                expectedGeneration: gen,
+                expectedReseedToken: token
+            )
+            guard !Task.isCancelled,
+                  self.lifecycleGeneration == gen,
+                  self.reseedToken == token
+            else { return }
+            if outcome == .completedCleanly {
+                self.hasCompletedInitialCookieReseed = true
+            }
+            guard let wv, wv === self.webView, wv.window != nil else { return }
+            self.isInitialLoadPending = false
+            if self.autoLoadInitialRequest {
+                wv.load(URLRequest(url: target))
+            }
         }
     }
 
@@ -862,29 +1370,53 @@ public final class TradingViewWebSessionManager {
         guard name == Self.scriptBridgeName else { return }
         if let dict = body as? [String: Any],
            let href = dict["href"] as? String,
-           let url = URL(string: href) {
+           let url = URL(string: href),
+           url.scheme?.lowercased() == "https",
+           let host = url.host,
+           Self.isStrictTradingViewHost(host) {
             handleObservedURL(url)
         }
     }
 
-    private static func isStrictTradingViewHost(_ host: String) -> Bool {
-        host == "tradingview.com" || host.hasSuffix(".tradingview.com")
+    internal nonisolated static func isStrictTradingViewHost(_ host: String) -> Bool {
+        guard !host.isEmpty, host.utf8.allSatisfy({ $0 < 0x80 }) else { return false }
+        let lower = host.lowercased()
+        guard URLSessionHTTPClient.isValidRFC1035Hostname(lower) else { return false }
+        return lower == "tradingview.com" || lower.hasSuffix(".tradingview.com")
+    }
+
+    /// Strict navigation allowlist for TradingView web charts plus sign-in/captcha verification providers.
+    internal nonisolated static func isAllowedWebNavigationHost(_ host: String) -> Bool {
+        guard !host.isEmpty, host.utf8.allSatisfy({ $0 < 0x80 }) else { return false }
+        let lower = host.lowercased()
+        guard URLSessionHTTPClient.isValidRFC1035Hostname(lower) else { return false }
+        if isStrictTradingViewHost(lower) { return true }
+        if lower == "appleid.apple.com" || lower == "idmsa.apple.com" { return true }
+        if lower == "challenges.cloudflare.com" { return true }
+        if lower == "hcaptcha.com" || lower.hasSuffix(".hcaptcha.com") { return true }
+        if lower == "recaptcha.net" || lower.hasSuffix(".recaptcha.net") { return true }
+        if lower == "accounts.google.com" { return true }
+        return false
+    }
+
+    /// Validates an HTTP cookie domain (permitting a single optional RFC-6265 leading `.`) strictly against `tradingview.com`.
+    internal nonisolated static func isStrictTradingViewCookieDomain(_ domain: String) -> Bool {
+        guard !domain.isEmpty, domain.utf8.allSatisfy({ $0 < 0x80 }) else { return false }
+        let lower = domain.lowercased()
+        let normalizedHost = lower.hasPrefix(".") ? String(lower.dropFirst()) : lower
+        guard !normalizedHost.isEmpty, !normalizedHost.hasPrefix(".") else { return false }
+        return isStrictTradingViewHost(normalizedHost)
     }
 
     private func persistChartURLIfEligible(_ url: URL) {
-        guard let host = url.host?.lowercased(),
-              Self.isStrictTradingViewHost(host),
-              url.path.hasPrefix("/chart")
-        else { return }
+        guard BackupArchiveService.isStrictTradingViewChartURL(url.absoluteString) else { return }
         UserDefaults.standard.set(url.absoluteString, forKey: BackupArchiveService.tvLastChartURLDefaultsKey)
     }
 
     private func savedChartURL() -> URL? {
         guard let raw = UserDefaults.standard.string(forKey: BackupArchiveService.tvLastChartURLDefaultsKey),
-              let url = URL(string: raw),
-              let host = url.host?.lowercased(),
-              Self.isStrictTradingViewHost(host),
-              url.path.hasPrefix("/chart")
+              BackupArchiveService.isStrictTradingViewChartURL(raw),
+              let url = URL(string: raw)
         else { return nil }
         return url
     }
@@ -902,6 +1434,7 @@ public final class TradingViewWebSessionManager {
         let flag = isCleanModeEnabled ? "true" : "false"
         let js = """
         (function() {
+          if (!/(^|\\.)tradingview\\.com$/i.test(window.location.hostname)) return;
           if (document && document.documentElement) {
             document.documentElement.classList.toggle('confluence-clean-mode', \(flag));
           }
@@ -910,10 +1443,11 @@ public final class TradingViewWebSessionManager {
         wv.evaluateJavaScript(js, completionHandler: nil)
     }
 
-    // MARK: - Injected CSS + JS Augmentation (Mobile App Banner Strip + Clean Mode)
+    // MARK: - Injected CSS + JS Augmentation (Origin-Guarded, Zero-Reflow addedNodes Observer, 15s Auto-Disconnect)
 
     private static let injectedAugmentationJS: String = """
     (function() {
+      if (!/(^|\\.)tradingview\\.com$/i.test(window.location.hostname)) return;
       if (window.__confluenceTVInjected) return;
       window.__confluenceTVInjected = true;
 
@@ -947,46 +1481,87 @@ public final class TradingViewWebSessionManager {
       `;
       (document.head || document.documentElement).appendChild(style);
 
-      function hideAppNags() {
+      function checkSingleNode(node) {
         try {
-          var candidates = document.querySelectorAll('div, section, aside');
-          for (var i = 0; i < candidates.length; i++) {
-            var el = candidates[i];
-            if (!el || el.getAttribute('role') === 'dialog') continue;
-            var txt = (el.innerText || '').trim();
-            if (txt.length > 0 && txt.length < 140) {
-              var lower = txt.toLowerCase();
-              if ((lower.indexOf('open in app') !== -1 || lower.indexOf('get the mobile app') !== -1 || lower.indexOf('continue in app') !== -1) &&
-                  lower.indexOf('sign in') === -1 && lower.indexOf('log in') === -1) {
-                var rect = el.getBoundingClientRect();
-                if (rect.height > 0 && rect.height < 130) {
-                  el.style.setProperty('display', 'none', 'important');
-                }
+          if (!node || node.nodeType !== 1) return;
+          if (node.getAttribute && node.getAttribute('role') === 'dialog') return;
+          var tag = (node.tagName || '').toUpperCase();
+          if (tag !== 'DIV' && tag !== 'SECTION' && tag !== 'ASIDE') return;
+          var txt = (node.textContent || '').trim();
+          if (txt.length > 0 && txt.length < 160) {
+            var lower = txt.toLowerCase();
+            if ((lower.indexOf('open in app') !== -1 || lower.indexOf('get the mobile app') !== -1 || lower.indexOf('continue in app') !== -1) &&
+                lower.indexOf('sign in') === -1 && lower.indexOf('log in') === -1) {
+              var rect = node.getBoundingClientRect();
+              if (rect.height > 0 && rect.height < 130) {
+                node.style.setProperty('display', 'none', 'important');
               }
             }
           }
         } catch (_) {}
       }
 
-      hideAppNags();
-      var nagDebounceTimer = null;
-      var observer = new MutationObserver(function() {
-        if (nagDebounceTimer) return;
-        nagDebounceTimer = setTimeout(function() {
-          nagDebounceTimer = null;
-          hideAppNags();
-        }, 250);
-      });
-      if (document.body) {
-        observer.observe(document.body, { childList: true, subtree: true });
+      function scanTargetedInitialBanners() {
+        try {
+          var targeted = document.querySelectorAll('[class*="Banner"], [class*="banner"], [class*="toast"], [data-name*="banner"]');
+          for (var i = 0; i < targeted.length; i++) {
+            checkSingleNode(targeted[i]);
+          }
+        } catch (_) {}
       }
 
-      // Report SPA pushState / replaceState chart layout URL changes back to Swift
+      scanTargetedInitialBanners();
+
+      var observer = null;
+      var disconnectTimer = null;
+
+      function stopObserver() {
+        if (observer) {
+          observer.disconnect();
+        }
+        if (disconnectTimer) {
+          clearTimeout(disconnectTimer);
+          disconnectTimer = null;
+        }
+      }
+
+      function armObserverWindow() {
+        if (!document.body) return;
+        if (!observer) {
+          observer = new MutationObserver(function(mutations) {
+            for (var i = 0; i < mutations.length; i++) {
+              var added = mutations[i].addedNodes;
+              if (!added || added.length === 0) continue;
+              for (var j = 0; j < added.length; j++) {
+                var n = added[j];
+                if (!n || n.nodeType !== 1) continue;
+                checkSingleNode(n);
+                if (n.querySelectorAll) {
+                  var nested = n.querySelectorAll('[class*="Banner"], [class*="banner"], [class*="toast"], [data-name*="banner"]');
+                  for (var k = 0; k < nested.length; k++) {
+                    checkSingleNode(nested[k]);
+                  }
+                }
+              }
+            }
+          });
+        }
+        observer.disconnect();
+        observer.observe(document.body, { childList: true, subtree: true });
+        if (disconnectTimer) clearTimeout(disconnectTimer);
+        disconnectTimer = setTimeout(stopObserver, 15000);
+      }
+
+      armObserverWindow();
+
+      // Report SPA pushState / replaceState chart layout URL changes back to Swift and re-arm brief nag observer
       var reportURL = function() {
         try {
-          if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.confluenceBridge) {
+          if (/(^|\\.)tradingview\\.com$/i.test(window.location.hostname) &&
+              window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.confluenceBridge) {
             window.webkit.messageHandlers.confluenceBridge.postMessage({ href: window.location.href });
           }
+          armObserverWindow();
         } catch (_) {}
       };
       var origPush = history.pushState;
@@ -1099,12 +1674,12 @@ private struct TradingViewWebContainerView: UIViewRepresentable {
 public struct ChartLoadingSkeletonView: View {
     public let symbol: String
     public let timeframeLabel: String
-    public let palette: ConfluencePalette
 
-    public init(symbol: String, timeframeLabel: String, palette: ConfluencePalette) {
+    @Environment(\.designTheme) private var theme
+
+    public init(symbol: String, timeframeLabel: String) {
         self.symbol = symbol
         self.timeframeLabel = timeframeLabel
-        self.palette = palette
     }
 
     private static let barOffsets: [(height: CGFloat, yShift: CGFloat, isBull: Bool)] = [
@@ -1116,25 +1691,25 @@ public struct ChartLoadingSkeletonView: View {
 
     public var body: some View {
         ZStack {
-            palette.canvas
+            theme.chart.background.color
 
             VStack(spacing: 0) {
                 Spacer()
                 ForEach(0..<4, id: \.self) { _ in
                     Rectangle()
-                        .fill(palette.hairlineDivider.opacity(0.45))
+                        .fill(theme.hairline.opacity(0.6))
                         .frame(height: 0.75)
                     Spacer()
                 }
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, DesignTokens.Spacing.lg)
 
-            HStack(spacing: 8) {
+            HStack(spacing: DesignTokens.Spacing.xs) {
                 ForEach(Array(Self.barOffsets.enumerated()), id: \.offset) { _, bar in
                     RoundedRectangle(cornerRadius: 2.5, style: .continuous)
                         .fill(
-                            (bar.isBull ? palette.longEmerald : palette.shortCrimson)
-                                .opacity(palette.isLight ? 0.22 : 0.28)
+                            (bar.isBull ? theme.chart.bullCandle.color : theme.chart.bearCandle.color)
+                                .opacity(theme.isLight ? 0.22 : 0.28)
                         )
                         .frame(width: 8, height: bar.height)
                         .offset(y: bar.yShift)
@@ -1142,19 +1717,19 @@ public struct ChartLoadingSkeletonView: View {
             }
             .nativeShimmer()
 
-            VStack(spacing: 8) {
-                HStack(spacing: 8) {
+            VStack(spacing: DesignTokens.Spacing.xs) {
+                HStack(spacing: DesignTokens.Spacing.xs) {
                     ProgressView()
                         .controlSize(.small)
-                        .tint(palette.champagneGold)
+                        .tint(theme.accent)
                     Text("Loading \(symbol) · \(timeframeLabel)…")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(palette.primaryInk)
+                        .font(DesignTokens.Typography.secondary.weight(.semibold))
+                        .foregroundStyle(theme.textPrimary)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(palette.elevatedSurface.opacity(0.92), in: Capsule())
-                .overlay(Capsule().strokeBorder(palette.border, lineWidth: 0.75))
+                .padding(.horizontal, DesignTokens.Spacing.md)
+                .padding(.vertical, DesignTokens.Spacing.xs)
+                .background(theme.surfaceElevated.opacity(0.94), in: Capsule())
+                .overlay(Capsule().strokeBorder(theme.hairline, lineWidth: 0.75))
             }
         }
         .accessibilityElement(children: .combine)
@@ -1167,10 +1742,10 @@ public struct ChartLoadingSkeletonView: View {
 public struct TradingViewWebAdapterView: View {
     public let symbol: String
     public let timeframe: Timeframe
-    public let palette: ConfluencePalette
     public let isDark: Bool
     @Binding public var preferDesktop: Bool
 
+    @Environment(\.designTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("tv_web_signin_tip_dismissed") private var isSignInTipDismissed: Bool = false
 
@@ -1181,13 +1756,11 @@ public struct TradingViewWebAdapterView: View {
     public init(
         symbol: String,
         timeframe: Timeframe,
-        palette: ConfluencePalette,
         isDark: Bool,
         preferDesktop: Binding<Bool>
     ) {
         self.symbol = symbol
         self.timeframe = timeframe
-        self.palette = palette
         self.isDark = isDark
         self._preferDesktop = preferDesktop
     }
@@ -1196,58 +1769,60 @@ public struct TradingViewWebAdapterView: View {
         let showSkeleton = (!session.hasCompletedFirstPaint || (session.isLoading && session.estimatedProgress < 0.72)) && session.loadErrorMessage == nil
 
         VStack(spacing: 0) {
-            // Compact Liquid Glass utility bar
-            HStack(spacing: 6) {
+            // Compact utility bar: solid Sync pill kept outside glass; Liquid Glass wraps strictly the icon-only cluster
+            HStack(spacing: DesignTokens.Spacing.xs) {
                 Button {
                     session.syncToSymbol(symbol, timeframe: timeframe, isDark: isDark)
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: DesignTokens.Spacing.xxs) {
                         Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.caption2.weight(.bold))
                         Text("Sync \(symbol)")
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.caption2.weight(.bold))
                             .lineLimit(1)
                     }
-                    .foregroundStyle(palette.onAccentInk)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(palette.champagneGold, in: Capsule())
+                    .foregroundStyle(theme.onAccent)
+                    .compactPillChrome(fill: theme.accent, horizontalPadding: DesignTokens.Spacing.sm)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Sync TradingView chart to \(symbol)")
 
-                Spacer(minLength: 4)
+                Spacer(minLength: DesignTokens.Spacing.xxs)
 
-                Group {
+                HStack(spacing: 0) {
                     Button { session.goBack() } label: {
                         Image(systemName: "chevron.left")
-                            .font(.system(size: 11, weight: .semibold))
-                            .frame(width: 26, height: 26)
+                            .font(.caption.weight(.semibold))
+                            .minimumHitTarget()
                     }
                     .disabled(!session.canGoBack)
                     .opacity(session.canGoBack ? 1.0 : 0.35)
+                    .accessibilityLabel("Go back")
 
                     Button { session.goForward() } label: {
                         Image(systemName: "chevron.right")
-                            .font(.system(size: 11, weight: .semibold))
-                            .frame(width: 26, height: 26)
+                            .font(.caption.weight(.semibold))
+                            .minimumHitTarget()
                     }
                     .disabled(!session.canGoForward)
                     .opacity(session.canGoForward ? 1.0 : 0.35)
+                    .accessibilityLabel("Go forward")
 
                     Button { session.reload() } label: {
                         Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 11, weight: .semibold))
-                            .frame(width: 26, height: 26)
+                            .font(.caption.weight(.semibold))
+                            .minimumHitTarget()
                     }
+                    .accessibilityLabel("Reload TradingView chart")
 
                     Button {
                         preferDesktop.toggle()
                         session.setPreferDesktop(preferDesktop)
                     } label: {
                         Image(systemName: preferDesktop ? "desktopcomputer" : "iphone")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(preferDesktop ? palette.champagneGold : palette.primaryInk)
-                            .frame(width: 26, height: 26)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(preferDesktop ? theme.accent : theme.textPrimary)
+                            .minimumHitTarget()
                     }
                     .accessibilityLabel(preferDesktop ? "Desktop Web Mode" : "Mobile Web Mode")
 
@@ -1255,78 +1830,80 @@ public struct TradingViewWebAdapterView: View {
                         session.toggleCleanMode()
                     } label: {
                         Image(systemName: session.isCleanModeEnabled ? "sparkles.rectangle.stack.fill" : "sparkles.rectangle.stack")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(session.isCleanModeEnabled ? palette.champagneGold : palette.primaryInk)
-                            .frame(width: 26, height: 26)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(session.isCleanModeEnabled ? theme.accent : theme.textPrimary)
+                            .minimumHitTarget()
                     }
-                    .accessibilityLabel("Clean Chart Mode")
+                    .accessibilityLabel(session.isCleanModeEnabled ? "Clean Chart Mode On" : "Clean Chart Mode Off")
                 }
-                .foregroundStyle(palette.primaryInk)
+                .foregroundStyle(theme.textPrimary)
                 .buttonStyle(.plain)
+                .padding(.horizontal, DesignTokens.Spacing.xxs)
+                .liquidGlassControl(.regular, in: Capsule(), interactive: false)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .confluenceLiquidGlass(cornerRadius: 12, borderColor: palette.border)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(palette.surface)
+            .padding(.horizontal, DesignTokens.Spacing.xs)
+            .padding(.vertical, DesignTokens.Spacing.xxs)
+            .background(theme.surface)
 
             // Fixed-height 2pt progress bar (never shifts WKWebView layout height while loading)
             ProgressView(value: min(1.0, max(0.0, session.estimatedProgress)))
                 .progressViewStyle(.linear)
-                .tint(palette.champagneGold)
+                .tint(theme.accent)
                 .frame(height: 2)
                 .opacity((session.isLoading && session.estimatedProgress > 0 && session.estimatedProgress < 1.0) ? 1.0 : 0.0)
 
             // Dismissible 1-line Sign-In Tip
             if !isSignInTipDismissed {
-                HStack(spacing: 6) {
+                HStack(spacing: DesignTokens.Spacing.xs) {
                     Image(systemName: "person.badge.key.fill")
-                        .font(.system(size: 10))
-                        .foregroundStyle(palette.secondaryInk)
+                        .font(.caption2)
+                        .foregroundStyle(theme.textSecondary)
+                        .accessibilityHidden(true)
                     Text("Sign in with TradingView email/username & password to keep layouts saved (Google blocks embedded WebView Sign-In).")
-                        .font(.system(size: 10))
-                        .foregroundStyle(palette.secondaryInk)
+                        .font(.caption2)
+                        .foregroundStyle(theme.textSecondary)
                         .lineLimit(2)
-                    Spacer(minLength: 4)
+                    Spacer(minLength: DesignTokens.Spacing.xxs)
                     Button {
                         isSignInTipDismissed = true
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(palette.tertiaryInk)
-                            .padding(4)
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(theme.textTertiary)
+                            .minimumHitTarget()
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss sign-in tip")
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(palette.elevatedSurface)
+                .padding(.leading, DesignTokens.Spacing.md)
+                .padding(.trailing, DesignTokens.Spacing.xxs)
+                .background(theme.surfaceElevated)
             }
 
             // Inline Offline / Error Retry Banner
             if let err = session.loadErrorMessage {
-                HStack(spacing: 8) {
+                HStack(spacing: DesignTokens.Spacing.xs) {
                     Image(systemName: "wifi.exclamationmark")
-                        .foregroundStyle(palette.shortCrimson)
+                        .foregroundStyle(theme.negative)
+                        .accessibilityHidden(true)
                     Text(err)
                         .font(.caption2)
-                        .foregroundStyle(palette.primaryInk)
+                        .foregroundStyle(theme.textPrimary)
                         .lineLimit(2)
-                    Spacer()
-                    Button("Retry") {
+                    Spacer(minLength: DesignTokens.Spacing.xxs)
+                    Button {
                         session.reload()
+                    } label: {
+                        Text("Retry")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(theme.onAccent)
+                            .compactPillChrome(fill: theme.accent, horizontalPadding: DesignTokens.Spacing.sm)
                     }
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(palette.onAccentInk)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(palette.champagneGold, in: Capsule())
                     .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(palette.shortCrimson.opacity(0.14))
+                .padding(.horizontal, DesignTokens.Spacing.md)
+                .padding(.vertical, DesignTokens.Spacing.xxs)
+                .background(theme.negative.opacity(0.14))
             }
 
             // Persistent WebView + Shimmer Loading Skeleton Overlay
@@ -1336,15 +1913,14 @@ public struct TradingViewWebAdapterView: View {
                     timeframe: timeframe,
                     preferDesktop: preferDesktop,
                     isDark: isDark,
-                    chartPalette: palette.chart
+                    chartPalette: theme.chart
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 if showSkeleton {
                     ChartLoadingSkeletonView(
                         symbol: symbol,
-                        timeframeLabel: timeframe.displayLabel,
-                        palette: palette
+                        timeframeLabel: timeframe.displayLabel
                     )
                     .allowsHitTesting(false)
                     .transition(.opacity)
@@ -1355,6 +1931,10 @@ public struct TradingViewWebAdapterView: View {
         }
         .onChange(of: "\(symbol)|\(timeframe.rawValue)") { _, _ in
             session.syncIfNeeded(symbol: symbol, timeframe: timeframe, isDark: isDark)
+        }
+        .onChange(of: isDark) { _, nextDark in
+            session.updateAppearance(isDark: nextDark, chartPalette: theme.chart)
+            session.syncIfNeeded(symbol: symbol, timeframe: timeframe, isDark: nextDark)
         }
         .onChange(of: preferDesktop) { _, newValue in
             session.setPreferDesktop(newValue)

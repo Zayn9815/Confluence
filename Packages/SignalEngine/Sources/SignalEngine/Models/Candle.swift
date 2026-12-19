@@ -33,6 +33,9 @@ public struct Candle: Codable, Sendable, Equatable, Hashable {
 
     public var isBullish: Bool { close >= open }
     public var isBearish: Bool { close < open }
+    public var isStrictlyBullish: Bool { close > open }
+    public var isStrictlyBearish: Bool { close < open }
+    public var isDoji: Bool { close == open }
     public var bodySize: Double { abs(close - open) }
     public var rangeSize: Double { max(high - low, 0.0) }
     public var upperWick: Double { max(high - max(open, close), 0.0) }

@@ -131,6 +131,12 @@ public struct ICTAnalysis: Codable, Sendable, Equatable {
     public let dealingRangeLow: Double?
     public let dealingZone: DealingRangeZone?
     public let contributions: [StrategyContribution]
+    /// Strictly causal stack of unbroken/intact swing highs (no bar in `(p+1)...lastIdx` exceeded `swing.price`).
+    public let intactSwingHighs: [SwingPivot]
+    /// Strictly causal stack of unbroken/intact swing lows (no bar in `(p+1)...lastIdx` breached below `swing.price`).
+    public let intactSwingLows: [SwingPivot]
+    /// Strictly causal resting/swept institutional liquidity pools (`PDH`/`PDL`, Asia/London H/L, `EQH`/`EQL`).
+    public let liquidityPools: [LiquidityPoolLevel]
 
     public init(
         swings: [SwingPivot],
@@ -143,7 +149,10 @@ public struct ICTAnalysis: Codable, Sendable, Equatable {
         dealingRangeHigh: Double?,
         dealingRangeLow: Double?,
         dealingZone: DealingRangeZone?,
-        contributions: [StrategyContribution]
+        contributions: [StrategyContribution],
+        intactSwingHighs: [SwingPivot]? = nil,
+        intactSwingLows: [SwingPivot]? = nil,
+        liquidityPools: [LiquidityPoolLevel] = []
     ) {
         self.swings = swings
         self.structureBreaks = structureBreaks
@@ -156,6 +165,34 @@ public struct ICTAnalysis: Codable, Sendable, Equatable {
         self.dealingRangeLow = dealingRangeLow
         self.dealingZone = dealingZone
         self.contributions = contributions
+        self.intactSwingHighs = intactSwingHighs ?? swings.filter(\.isHigh)
+        self.intactSwingLows = intactSwingLows ?? swings.filter { !$0.isHigh }
+        self.liquidityPools = liquidityPools
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case swings, structureBreaks, fvgs, orderBlocks, liquiditySweeps
+        case currentStructureBias, equilibriumPrice, dealingRangeHigh, dealingRangeLow
+        case dealingZone, contributions, intactSwingHighs, intactSwingLows, liquidityPools
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedSwings = try c.decode([SwingPivot].self, forKey: .swings)
+        swings = decodedSwings
+        structureBreaks = try c.decode([StructureBreak].self, forKey: .structureBreaks)
+        fvgs = try c.decode([FairValueGap].self, forKey: .fvgs)
+        orderBlocks = try c.decode([OrderBlock].self, forKey: .orderBlocks)
+        liquiditySweeps = try c.decode([LiquiditySweep].self, forKey: .liquiditySweeps)
+        currentStructureBias = try c.decode(TradeDirection.self, forKey: .currentStructureBias)
+        equilibriumPrice = try c.decodeIfPresent(Double.self, forKey: .equilibriumPrice)
+        dealingRangeHigh = try c.decodeIfPresent(Double.self, forKey: .dealingRangeHigh)
+        dealingRangeLow = try c.decodeIfPresent(Double.self, forKey: .dealingRangeLow)
+        dealingZone = try c.decodeIfPresent(DealingRangeZone.self, forKey: .dealingZone)
+        contributions = try c.decode([StrategyContribution].self, forKey: .contributions)
+        intactSwingHighs = (try? c.decodeIfPresent([SwingPivot].self, forKey: .intactSwingHighs)) ?? decodedSwings.filter(\.isHigh)
+        intactSwingLows = (try? c.decodeIfPresent([SwingPivot].self, forKey: .intactSwingLows)) ?? decodedSwings.filter { !$0.isHigh }
+        liquidityPools = (try? c.decodeIfPresent([LiquidityPoolLevel].self, forKey: .liquidityPools)) ?? []
     }
 }
 
@@ -168,7 +205,9 @@ public enum CausalICTDetector {
         upTo endIndex: Int? = nil,
         swingWing: Int = 3,
         weights: [String: Double] = [:],
-        enabled: Set<StrategyID> = StrategyID.allSet
+        enabled: Set<StrategyID> = StrategyID.allSet,
+        symbol: String = "",
+        marketClass: MarketClass? = nil
     ) -> ICTAnalysis {
         // NOTE: structural primitives (swings, FVG/OB zones, sweeps, EQ) are always computed because
         // Stop loss / Target anchoring, trap detection and chart overlays depend on them. Only the
@@ -187,7 +226,9 @@ public enum CausalICTDetector {
                 dealingRangeHigh: nil,
                 dealingRangeLow: nil,
                 dealingZone: nil,
-                contributions: []
+                contributions: [],
+                intactSwingHighs: [],
+                intactSwingLows: []
             )
         }
 
@@ -221,13 +262,13 @@ public enum CausalICTDetector {
             }
         }
 
-        // 2. Causal Fair Value Gaps (3-bar pattern completed at bar i; mitigated at 50% Consequent Encroachment)
+        // 2. Causal Fair Value Gaps (3-bar pattern completed at bar i; strict non-doji displacement candle c1)
         var fvgs: [FairValueGap] = []
         for i in 2...lastIdx {
             let c0 = candles[i - 2]
             let c1 = candles[i - 1]
             let c2 = candles[i]
-            if c0.high < c2.low && c1.isBullish {
+            if c0.high < c2.low && c1.isStrictlyBullish {
                 let top = c2.low
                 let bottom = c0.high
                 let ceMidpoint = (top + bottom) * 0.5
@@ -241,7 +282,7 @@ public enum CausalICTDetector {
                     }
                 }
                 fvgs.append(FairValueGap(direction: .long, top: top, bottom: bottom, formedAtIndex: i, mitigatedAtIndex: mitigated))
-            } else if c0.low > c2.high && c1.isBearish {
+            } else if c0.low > c2.high && c1.isStrictlyBearish {
                 let top = c0.low
                 let bottom = c2.high
                 let ceMidpoint = (top + bottom) * 0.5
@@ -258,13 +299,16 @@ public enum CausalICTDetector {
             }
         }
 
-        // 3. Causal BOS / MSS, Order Blocks, and Liquidity Sweeps (step bar-by-bar using ONLY already-confirmed swings)
+        // 3. Causal BOS / MSS, Order Blocks, Liquidity Sweeps & Intact-Swing Stacks
+        // (step bar-by-bar using ONLY already-confirmed swings; strictly prefix-invariant)
         var structureBreaks: [StructureBreak] = []
         var orderBlocks: [OrderBlock] = []
         var sweeps: [LiquiditySweep] = []
         var trendBias: TradeDirection = .neutral
-        var activeHigh: SwingPivot?
-        var activeLow: SwingPivot?
+        var intactHighStack: [SwingPivot] = []
+        var intactLowStack: [SwingPivot] = []
+        var unbrokenCloseHighs: [SwingPivot] = []
+        var unbrokenCloseLows: [SwingPivot] = []
         var brokenHighSwingIndices = Set<Int>()
         var brokenLowSwingIndices = Set<Int>()
         var sweptHighSwingIndices = Set<Int>()
@@ -274,81 +318,152 @@ public enum CausalICTDetector {
         for i in 0...lastIdx {
             while swingCursor < swings.count && swings[swingCursor].confirmedAtIndex <= i {
                 let piv = swings[swingCursor]
-                if piv.isHigh { activeHigh = piv } else { activeLow = piv }
+                if piv.isHigh {
+                    intactHighStack.append(piv)
+                    unbrokenCloseHighs.append(piv)
+                } else {
+                    intactLowStack.append(piv)
+                    unbrokenCloseLows.append(piv)
+                }
                 swingCursor += 1
             }
 
             let bar = candles[i]
             var didEmitBreakOnBar = false
 
-            // Check Liquidity Sweep & bullish BOS/MSS of active swing high
-            if let sh = activeHigh, sh.confirmedAtIndex < i, !brokenHighSwingIndices.contains(sh.index) {
-                if bar.high > sh.price && bar.close < sh.price && !sweptHighSwingIndices.contains(sh.index) {
-                    sweptHighSwingIndices.insert(sh.index)
-                    sweeps.append(
-                        LiquiditySweep(
-                            reversalDirection: .short,
-                            sweptLevel: sh.price,
-                            sweepBarIndex: i,
-                            extremePrice: bar.high,
-                            pierceDepth: bar.high - sh.price
-                        )
+            // Check Liquidity Sweep & bullish BOS/MSS across unbroken confirmed swing highs
+            let eligibleCloseHighs = unbrokenCloseHighs.filter { $0.confirmedAtIndex < i && !brokenHighSwingIndices.contains($0.index) }
+            if let sweptHigh = eligibleCloseHighs.reversed().first(where: {
+                bar.high > $0.price && bar.close < $0.price && !sweptHighSwingIndices.contains($0.index)
+            }) {
+                sweptHighSwingIndices.insert(sweptHigh.index)
+                sweeps.append(
+                    LiquiditySweep(
+                        reversalDirection: .short,
+                        sweptLevel: sweptHigh.price,
+                        sweepBarIndex: i,
+                        extremePrice: bar.high,
+                        pierceDepth: bar.high - sweptHigh.price
                     )
+                )
+            }
+            let newlyBrokenHighs = eligibleCloseHighs.filter { bar.close > $0.price }
+            if let primaryBrokenHigh = newlyBrokenHighs.max(by: { $0.price < $1.price }) {
+                for bh in newlyBrokenHighs {
+                    brokenHighSwingIndices.insert(bh.index)
                 }
-                if bar.close > sh.price {
-                    brokenHighSwingIndices.insert(sh.index)
-                    didEmitBreakOnBar = true
-                    let kind: StructureBreakKind = (trendBias == .short) ? .mss : .bos
-                    structureBreaks.append(
-                        StructureBreak(kind: kind, direction: .long, brokenLevel: sh.price, breakBarIndex: i, brokenSwingIndex: sh.index)
+                unbrokenCloseHighs.removeAll { brokenHighSwingIndices.contains($0.index) }
+                didEmitBreakOnBar = true
+                let kind: StructureBreakKind = (trendBias == .short) ? .mss : .bos
+                structureBreaks.append(
+                    StructureBreak(
+                        kind: kind,
+                        direction: .long,
+                        brokenLevel: primaryBrokenHigh.price,
+                        breakBarIndex: i,
+                        brokenSwingIndex: primaryBrokenHigh.index
                     )
-                    trendBias = .long
+                )
+                trendBias = .long
 
-                    // Locate causal bullish Order Block: last bearish candle between sh.index and i-1
-                    if let ob = findOrderBlock(candles: candles, direction: .long, searchStart: max(sh.index, i - 10), breakIndex: i, endIndex: lastIdx) {
-                        orderBlocks.append(ob)
-                    }
+                // Locate causal bullish Order Block: last bearish candle between broken swing and i-1
+                if let ob = findOrderBlock(candles: candles, direction: .long, searchStart: max(primaryBrokenHigh.index, i - 10), breakIndex: i, endIndex: lastIdx) {
+                    orderBlocks.append(ob)
                 }
             }
 
-            // Check Liquidity Sweep & bearish BOS/MSS of active swing low
-            if let sl = activeLow, sl.confirmedAtIndex < i, !brokenLowSwingIndices.contains(sl.index) {
-                if bar.low < sl.price && bar.close > sl.price && !sweptLowSwingIndices.contains(sl.index) {
-                    sweptLowSwingIndices.insert(sl.index)
-                    sweeps.append(
-                        LiquiditySweep(
-                            reversalDirection: .long,
-                            sweptLevel: sl.price,
-                            sweepBarIndex: i,
-                            extremePrice: bar.low,
-                            pierceDepth: sl.price - bar.low
-                        )
+            // Check Liquidity Sweep & bearish BOS/MSS across unbroken confirmed swing lows
+            let eligibleCloseLows = unbrokenCloseLows.filter { $0.confirmedAtIndex < i && !brokenLowSwingIndices.contains($0.index) }
+            if let sweptLow = eligibleCloseLows.reversed().first(where: {
+                bar.low < $0.price && bar.close > $0.price && !sweptLowSwingIndices.contains($0.index)
+            }) {
+                sweptLowSwingIndices.insert(sweptLow.index)
+                sweeps.append(
+                    LiquiditySweep(
+                        reversalDirection: .long,
+                        sweptLevel: sweptLow.price,
+                        sweepBarIndex: i,
+                        extremePrice: bar.low,
+                        pierceDepth: sweptLow.price - bar.low
                     )
-                }
-                if !didEmitBreakOnBar && bar.close < sl.price {
-                    brokenLowSwingIndices.insert(sl.index)
+                )
+            }
+            if !didEmitBreakOnBar {
+                let newlyBrokenLows = eligibleCloseLows.filter { bar.close < $0.price }
+                if let primaryBrokenLow = newlyBrokenLows.min(by: { $0.price < $1.price }) {
+                    for bl in newlyBrokenLows {
+                        brokenLowSwingIndices.insert(bl.index)
+                    }
+                    unbrokenCloseLows.removeAll { brokenLowSwingIndices.contains($0.index) }
                     let kind: StructureBreakKind = (trendBias == .long) ? .mss : .bos
                     structureBreaks.append(
-                        StructureBreak(kind: kind, direction: .short, brokenLevel: sl.price, breakBarIndex: i, brokenSwingIndex: sl.index)
+                        StructureBreak(
+                            kind: kind,
+                            direction: .short,
+                            brokenLevel: primaryBrokenLow.price,
+                            breakBarIndex: i,
+                            brokenSwingIndex: primaryBrokenLow.index
+                        )
                     )
                     trendBias = .short
 
-                    if let ob = findOrderBlock(candles: candles, direction: .short, searchStart: max(sl.index, i - 10), breakIndex: i, endIndex: lastIdx) {
+                    if let ob = findOrderBlock(candles: candles, direction: .short, searchStart: max(primaryBrokenLow.index, i - 10), breakIndex: i, endIndex: lastIdx) {
                         orderBlocks.append(ob)
                     }
                 }
             }
+
+            // Maintain causal intact-liquidity stacks: once any subsequent bar wicks or closes past a swing, it is broken
+            intactHighStack.removeAll { $0.confirmedAtIndex < i && bar.high > $0.price }
+            intactLowStack.removeAll { $0.confirmedAtIndex < i && bar.low < $0.price }
         }
 
-        // 4. Premium / Discount 50% Equilibrium from latest confirmed swing high & low
-        let latestHigh = swings.last(where: { $0.isHigh })
-        let latestLow = swings.last(where: { !$0.isHigh })
+        // 4. Premium / Discount 50% Equilibrium anchored to the latest BOS/MSS impulse leg
+        // (prevents equilibriumPrice from vanishing in strong trends when latest swing low >= latest swing high)
         var eqPrice: Double? = nil
         var drHigh: Double? = nil
         var drLow: Double? = nil
         var dealingZone: DealingRangeZone? = nil
 
-        if let h = latestHigh?.price, let l = latestLow?.price, h > l {
+        var candidateHigh: Double? = nil
+        var candidateLow: Double? = nil
+        if let latestBreak = structureBreaks.last {
+            let legSearchStart = max(0, min(latestBreak.brokenSwingIndex, latestBreak.breakBarIndex - 20))
+            if latestBreak.direction == .long {
+                let legSwingLow = swings
+                    .filter { !$0.isHigh && $0.index >= legSearchStart && $0.index <= latestBreak.breakBarIndex }
+                    .map(\.price)
+                    .min()
+                let legBarLow = candles[legSearchStart...latestBreak.breakBarIndex].map(\.low).min()
+                candidateLow = legSwingLow ?? legBarLow
+                candidateHigh = candles[latestBreak.breakBarIndex...lastIdx].map(\.high).max()
+            } else if latestBreak.direction == .short {
+                let legSwingHigh = swings
+                    .filter { $0.isHigh && $0.index >= legSearchStart && $0.index <= latestBreak.breakBarIndex }
+                    .map(\.price)
+                    .max()
+                let legBarHigh = candles[legSearchStart...latestBreak.breakBarIndex].map(\.high).max()
+                candidateHigh = legSwingHigh ?? legBarHigh
+                candidateLow = candles[latestBreak.breakBarIndex...lastIdx].map(\.low).min()
+            }
+        }
+        if candidateHigh == nil || candidateLow == nil || !(candidateHigh! > candidateLow!) {
+            let latestHigh = swings.last(where: { $0.isHigh })
+            let latestLow = swings.last(where: { !$0.isHigh })
+            if let h = latestHigh?.price, let l = latestLow?.price, h > l {
+                candidateHigh = h
+                candidateLow = l
+            } else {
+                let recentH = swings.filter(\.isHigh).suffix(3).map(\.price).max()
+                let recentL = swings.filter { !$0.isHigh }.suffix(3).map(\.price).min()
+                if let h = recentH, let l = recentL, h > l {
+                    candidateHigh = h
+                    candidateLow = l
+                }
+            }
+        }
+
+        if let h = candidateHigh, let l = candidateLow, h.isFinite, l.isFinite, h > l {
             drHigh = h
             drLow = l
             let eq = (h + l) * 0.5
@@ -367,22 +482,14 @@ public enum CausalICTDetector {
         // 5. Build causal StrategyContributions for the current closed bar `lastIdx`
         var contributions: [StrategyContribution] = []
         let lastBar = candles[lastIdx]
-        let priceFmt = ChartPricePrecision.resolve(symbol: "", referencePrice: lastBar.close)
+        let priceFmt = ChartPricePrecision.resolve(symbol: symbol, marketClass: marketClass, referencePrice: lastBar.close)
 
-        // Causal 14-bar ATR computed strictly over 0...lastIdx (preserves exact prefix invariance)
-        let atrLookback = min(14, lastIdx + 1)
-        var trSum = 0.0
-        for idx in (lastIdx - atrLookback + 1)...lastIdx {
-            let c = candles[idx]
-            if idx == 0 {
-                trSum += c.rangeSize
-            } else {
-                let pc = candles[idx - 1].close
-                trSum += max(c.high - c.low, max(abs(c.high - pc), abs(c.low - pc)))
-            }
-        }
-        let causalATR = max(trSum / Double(max(atrLookback, 1)), lastBar.close * 0.0005)
+        // Canonical 14-bar Wilder RMA ATR computed strictly over 0...lastIdx (exact prefix invariance)
+        let rawWilderATR = WilderATRHelper.latestATR(candles: Array(candles[0...lastIdx]), period: 14)
+        let resolvedATR = (rawWilderATR != nil && rawWilderATR!.isFinite && rawWilderATR! > 0) ? rawWilderATR! : lastBar.rangeSize
+        let causalATR = max(resolvedATR, lastBar.close * 0.0005)
         let proximityLimit = causalATR * 1.25
+        let freshDistanceCap = causalATR * 2.50
 
         // Recent BOS / MSS within last 6 bars
         let freshStructureBreak: StructureBreak?
@@ -390,17 +497,20 @@ public enum CausalICTDetector {
             freshStructureBreak = recentBreak
             let id = recentBreak.kind == .mss ? "ict_mss" : "ict_bos"
             if enabled.contains(recentBreak.kind == .mss ? .ictMss : .ictBos) {
-            contributions.append(
-                StrategyContribution(
-                    id: id,
-                    name: "ICT \(recentBreak.kind.rawValue)",
-                    group: .ictSmc,
-                    direction: recentBreak.direction,
-                    weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: recentBreak.kind == .mss ? .ictMss : .ictBos),
-                    historicalWinRate: 0.58,
-                    detail: "\(recentBreak.kind.rawValue) \(recentBreak.direction.rawValue.uppercased()) closed past swing level \(priceFmt.format(recentBreak.brokenLevel))."
+                let age = max(0, lastIdx - recentBreak.breakBarIndex)
+                let strength = min(1.0, max(0.55, 1.0 - Double(age) * 0.075))
+                contributions.append(
+                    StrategyContribution(
+                        id: id,
+                        name: "ICT \(recentBreak.kind.rawValue)",
+                        group: .ictSmc,
+                        direction: recentBreak.direction,
+                        weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: recentBreak.kind == .mss ? .ictMss : .ictBos),
+                        historicalWinRate: 0.58,
+                        detail: "\(recentBreak.kind.rawValue) \(recentBreak.direction.rawValue.uppercased()) closed past swing level \(priceFmt.format(recentBreak.brokenLevel)).",
+                        strength: strength
+                    )
                 )
-            )
             }
         } else {
             freshStructureBreak = nil
@@ -412,101 +522,134 @@ public enum CausalICTDetector {
             freshSweep = recentSweep
             let id = "ict_liquidity_sweep"
             if enabled.contains(.ictLiquiditySweep) {
-            contributions.append(
-                StrategyContribution(
-                    id: id,
-                    name: "Liquidity Sweep",
-                    group: .ictSmc,
-                    direction: recentSweep.reversalDirection,
-                    weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .ictLiquiditySweep),
-                    historicalWinRate: 0.61,
-                    detail: "Swept liquidity at \(priceFmt.format(recentSweep.sweptLevel)) and reclaimed inside range."
+                let pierceATR = recentSweep.pierceDepth / max(causalATR, 1e-12)
+                let strength = min(1.0, max(0.55, 0.55 + min(1.0, pierceATR / 0.75) * 0.45))
+                contributions.append(
+                    StrategyContribution(
+                        id: id,
+                        name: "Liquidity Sweep",
+                        group: .ictSmc,
+                        direction: recentSweep.reversalDirection,
+                        weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .ictLiquiditySweep),
+                        historicalWinRate: 0.61,
+                        detail: "Swept liquidity at \(priceFmt.format(recentSweep.sweptLevel)) and reclaimed inside range.",
+                        strength: strength
+                    )
                 )
-            )
             }
         } else {
             freshSweep = nil
         }
 
-        // Active FVG: must be freshly formed (age <= 4) OR actively retested / proximate within 1.25 * ATR
-        let recentActiveFVG: FairValueGap? = !enabled.contains(.ictFvg) ? nil : fvgs.reversed().first(where: { fvg in
-            let age = lastIdx - fvg.formedAtIndex
-            guard age >= 0 && age <= 18 else { return false }
-            let distanceToZone: Double
-            if lastBar.close > fvg.top {
-                distanceToZone = lastBar.close - fvg.top
-            } else if lastBar.close < fvg.bottom {
-                distanceToZone = fvg.bottom - lastBar.close
-            } else {
-                distanceToZone = 0.0
+        // Independent Bullish & Bearish Active FVG selection (prevents micro opposing FVG shadowing + caps fresh distance at 2.5x ATR)
+        if enabled.contains(.ictFvg) {
+            func findActiveFVG(direction: TradeDirection) -> (fvg: FairValueGap, distance: Double)? {
+                for fvg in fvgs.reversed() where fvg.direction == direction {
+                    let age = lastIdx - fvg.formedAtIndex
+                    guard age >= 0 && age <= 18 else { continue }
+                    let distanceToZone: Double
+                    if lastBar.close > fvg.top {
+                        distanceToZone = lastBar.close - fvg.top
+                    } else if lastBar.close < fvg.bottom {
+                        distanceToZone = fvg.bottom - lastBar.close
+                    } else {
+                        distanceToZone = 0.0
+                    }
+                    if fvg.isUnmitigated {
+                        let isFresh = age <= 4 && distanceToZone <= freshDistanceCap
+                        let isNear = distanceToZone <= proximityLimit
+                        if isFresh || isNear {
+                            return (fvg, distanceToZone)
+                        }
+                    } else if let mit = fvg.mitigatedAtIndex, lastIdx - mit <= 2 {
+                        let rejecting = (fvg.direction == .long && lastBar.close >= fvg.bottom && distanceToZone <= proximityLimit) ||
+                            (fvg.direction == .short && lastBar.close <= fvg.top && distanceToZone <= proximityLimit)
+                        if rejecting {
+                            return (fvg, distanceToZone)
+                        }
+                    }
+                }
+                return nil
             }
-            if fvg.isUnmitigated {
-                let isFresh = age <= 4
-                let isNear = distanceToZone <= proximityLimit
-                return isFresh || isNear
-            }
-            if let mit = fvg.mitigatedAtIndex, lastIdx - mit <= 2 {
-                // Just mitigated and rejecting in FVG direction
-                return (fvg.direction == .long && lastBar.close >= fvg.bottom && distanceToZone <= proximityLimit) ||
-                       (fvg.direction == .short && lastBar.close <= fvg.top && distanceToZone <= proximityLimit)
-            }
-            return false
-        })
-        if let fvg = recentActiveFVG {
+
             let id = "ict_fvg"
-            contributions.append(
-                StrategyContribution(
-                    id: id,
-                    name: fvg.direction == .long ? "Bullish FVG" : "Bearish FVG",
-                    group: .ictSmc,
-                    direction: fvg.direction,
-                    weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .ictFvg),
-                    historicalWinRate: 0.57,
-                    detail: "Active \(fvg.direction.rawValue) Fair Value Gap [\(priceFmt.format(fvg.bottom)) - \(priceFmt.format(fvg.top))]."
-                )
-            )
+            for dir in [TradeDirection.long, TradeDirection.short] {
+                if let hit = findActiveFVG(direction: dir) {
+                    let distRatio = hit.distance / max(freshDistanceCap, 1e-12)
+                    let strength = min(1.0, max(0.5, 1.0 - distRatio * 0.5))
+                    contributions.append(
+                        StrategyContribution(
+                            id: id,
+                            name: hit.fvg.direction == .long ? "Bullish FVG" : "Bearish FVG",
+                            group: .ictSmc,
+                            direction: hit.fvg.direction,
+                            weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .ictFvg),
+                            historicalWinRate: 0.57,
+                            detail: "Active \(hit.fvg.direction.rawValue) Fair Value Gap [\(priceFmt.format(hit.fvg.bottom)) - \(priceFmt.format(hit.fvg.top))].",
+                            strength: strength
+                        )
+                    )
+                }
+            }
         }
 
-        // Order Block: must be freshly validated (age <= 4) OR actively tapped / within 1.25 * ATR
-        let recentOB: OrderBlock? = !enabled.contains(.ictOrderBlock) ? nil : orderBlocks.reversed().first(where: { ob in
-            let age = lastIdx - ob.validFromIndex
-            guard age >= 0 && age <= 25 else { return false }
-            let distanceToZone: Double
-            if lastBar.close > ob.top {
-                distanceToZone = lastBar.close - ob.top
-            } else if lastBar.close < ob.bottom {
-                distanceToZone = ob.bottom - lastBar.close
-            } else {
-                distanceToZone = 0.0
+        // Independent Bullish & Bearish Active Order Block selection (prevents opposing OB shadowing + caps fresh distance at 2.5x ATR)
+        if enabled.contains(.ictOrderBlock) {
+            func findActiveOB(direction: TradeDirection) -> (ob: OrderBlock, distance: Double)? {
+                for ob in orderBlocks.reversed() where ob.direction == direction {
+                    let age = lastIdx - ob.validFromIndex
+                    guard age >= 0 && age <= 25, ob.isUnmitigated else { continue }
+                    let distanceToZone: Double
+                    if lastBar.close > ob.top {
+                        distanceToZone = lastBar.close - ob.top
+                    } else if lastBar.close < ob.bottom {
+                        distanceToZone = ob.bottom - lastBar.close
+                    } else {
+                        distanceToZone = 0.0
+                    }
+                    let nearZone: Bool
+                    if ob.direction == .long {
+                        nearZone = lastBar.close >= ob.bottom &&
+                            (lastBar.low <= ob.top + causalATR * 0.25 || distanceToZone <= proximityLimit)
+                    } else {
+                        nearZone = lastBar.close <= ob.top &&
+                            (lastBar.high >= ob.bottom - causalATR * 0.25 || distanceToZone <= proximityLimit)
+                    }
+                    let isFresh = age <= 4 && distanceToZone <= freshDistanceCap
+                    if isFresh || nearZone {
+                        return (ob, distanceToZone)
+                    }
+                }
+                return nil
             }
-            guard ob.isUnmitigated else { return false }
-            let nearZone: Bool
-            if ob.direction == .long {
-                nearZone = lastBar.close >= ob.bottom &&
-                    (lastBar.low <= ob.top + causalATR * 0.25 || distanceToZone <= proximityLimit)
-            } else {
-                nearZone = lastBar.close <= ob.top &&
-                    (lastBar.high >= ob.bottom - causalATR * 0.25 || distanceToZone <= proximityLimit)
-            }
-            return age <= 4 || nearZone
-        })
-        if let ob = recentOB {
+
             let id = "ict_order_block"
-            contributions.append(
-                StrategyContribution(
-                    id: id,
-                    name: ob.direction == .long ? "Bullish Order Block" : "Bearish Order Block",
-                    group: .ictSmc,
-                    direction: ob.direction,
-                    weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .ictOrderBlock),
-                    historicalWinRate: 0.59,
-                    detail: "Institutional \(ob.direction.rawValue) OB [\(priceFmt.format(ob.bottom)) - \(priceFmt.format(ob.top))]."
-                )
-            )
+            for dir in [TradeDirection.long, TradeDirection.short] {
+                if let hit = findActiveOB(direction: dir) {
+                    let distRatio = hit.distance / max(freshDistanceCap, 1e-12)
+                    let strength = min(1.0, max(0.5, 1.0 - distRatio * 0.5))
+                    contributions.append(
+                        StrategyContribution(
+                            id: id,
+                            name: hit.ob.direction == .long ? "Bullish Order Block" : "Bearish Order Block",
+                            group: .ictSmc,
+                            direction: hit.ob.direction,
+                            weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .ictOrderBlock),
+                            historicalWinRate: 0.59,
+                            detail: "Institutional \(hit.ob.direction.rawValue) OB [\(priceFmt.format(hit.ob.bottom)) - \(priceFmt.format(hit.ob.top))].",
+                            strength: strength
+                        )
+                    )
+                }
+            }
         }
 
         // Premium / Discount Equilibrium — avoid emitting standalone EQ against an opposing fresh BOS/MSS without a sweep
-        if let zone = dealingZone, let eq = eqPrice {
+        if let zone = dealingZone, let eq = eqPrice, let h = drHigh, let l = drLow, h > l {
+            let halfRange = (h - l) * 0.5
+            let depthRatio = min(1.0, max(0.0, abs(lastBar.close - eq) / max(halfRange, 1e-12)))
+            let eqStrength = min(1.0, max(0.55, 0.55 + depthRatio * 0.45))
+
             if zone == .discount {
                 let opposesFreshBreak = (freshStructureBreak?.direction == .short) && (freshSweep?.reversalDirection != .long)
                 if !opposesFreshBreak && enabled.contains(.ictDiscountEq) {
@@ -519,7 +662,8 @@ public enum CausalICTDetector {
                             direction: .long,
                             weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .ictDiscountEq),
                             historicalWinRate: 0.55,
-                            detail: "Price trading in discount below 50% equilibrium (\(priceFmt.format(eq)))."
+                            detail: "Price trading in discount below 50% equilibrium (\(priceFmt.format(eq))).",
+                            strength: eqStrength
                         )
                     )
                 }
@@ -535,12 +679,22 @@ public enum CausalICTDetector {
                             direction: .short,
                             weight: weights[id] ?? ConfluenceScorer.defaultBaseWeight(for: .ictPremiumEq),
                             historicalWinRate: 0.55,
-                            detail: "Price trading in premium above 50% equilibrium (\(priceFmt.format(eq)))."
+                            detail: "Price trading in premium above 50% equilibrium (\(priceFmt.format(eq))).",
+                            strength: eqStrength
                         )
                     )
                 }
             }
         }
+
+        let liquidityPools = CausalLiquidityPoolDetector.detect(
+            candles: candles,
+            upTo: lastIdx,
+            intactSwingHighs: intactHighStack,
+            intactSwingLows: intactLowStack,
+            atr: causalATR,
+            marketClass: marketClass
+        )
 
         return ICTAnalysis(
             swings: swings,
@@ -553,7 +707,10 @@ public enum CausalICTDetector {
             dealingRangeHigh: drHigh,
             dealingRangeLow: drLow,
             dealingZone: dealingZone,
-            contributions: contributions
+            contributions: contributions,
+            intactSwingHighs: intactHighStack,
+            intactSwingLows: intactLowStack,
+            liquidityPools: liquidityPools
         )
     }
 
@@ -567,11 +724,11 @@ public enum CausalICTDetector {
         guard breakIndex > 1, searchStart < breakIndex else { return nil }
         var originIdx: Int? = nil
         for idx in stride(from: breakIndex - 1, through: max(0, searchStart), by: -1) {
-            if direction == .long && candles[idx].isBearish {
+            if direction == .long && candles[idx].isStrictlyBearish {
                 originIdx = idx
                 break
             }
-            if direction == .short && candles[idx].isBullish {
+            if direction == .short && candles[idx].isStrictlyBullish {
                 originIdx = idx
                 break
             }

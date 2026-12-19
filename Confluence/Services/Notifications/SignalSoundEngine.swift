@@ -18,30 +18,98 @@ public final class SignalSoundEngine {
 
     private var player: AVAudioPlayer?
     private var hapticEngine: CHHapticEngine?
+    private var isAudioSessionConfigured: Bool = false
+    private var isForegroundActive: Bool = true
+    private var hapticsDemandActivated: Bool = false
+    private var audioObserversInstalled: Bool = false
+    private nonisolated(unsafe) var audioObserverTokens: [NSObjectProtocol] = []
 
-    public init() {
-        configureAmbientAudioSession()
-        prepareHaptics()
+    public init() {}
+
+    deinit {
+        for token in audioObserverTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    public func setForegroundActive(_ isActive: Bool) {
+        isForegroundActive = isActive
+        if !isActive {
+            hapticEngine?.stop(completionHandler: nil)
+            hapticEngine = nil
+        } else if hapticsDemandActivated && hapticEngine == nil {
+            _ = activateHapticEngine()
+        }
     }
 
     public func configureAmbientAudioSession() {
+        configureAmbientAudioSessionIfNeeded(force: true)
+    }
+
+    private func configureAmbientAudioSessionIfNeeded(force: Bool = false) {
+        installAudioObserversIfNeeded()
+        guard force || !isAudioSessionConfigured else { return }
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
             try session.setActive(true, options: [])
+            isAudioSessionConfigured = true
         } catch {
+            isAudioSessionConfigured = false
             // Silent degradation if audio session is unavailable (e.g. simulator)
         }
     }
 
+    private func installAudioObserversIfNeeded() {
+        guard !audioObserversInstalled else { return }
+        audioObserversInstalled = true
+        let center = NotificationCenter.default
+        let interruptionToken = center.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isAudioSessionConfigured = false
+            }
+        }
+        let resetToken = center.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isAudioSessionConfigured = false
+                self?.hapticEngine = nil
+            }
+        }
+        audioObserverTokens = [interruptionToken, resetToken]
+    }
+
+    /// Re-warms CoreHaptics on foreground resume ONLY after haptics have actually been requested at least once.
     public func prepareHaptics() {
-        guard CHHapticEngine.capabilitiesForHardware().supportsHaptics else { return }
+        guard hapticsDemandActivated, isForegroundActive, hapticEngine == nil else { return }
+        _ = activateHapticEngine()
+    }
+
+    @discardableResult
+    private func activateHapticEngine() -> Bool {
+        guard isForegroundActive,
+              CHHapticEngine.capabilitiesForHardware().supportsHaptics
+        else { return false }
         do {
             let engine = try CHHapticEngine()
             engine.isAutoShutdownEnabled = true
             engine.resetHandler = { [weak self] in
                 Task { @MainActor [weak self] in
-                    try? self?.hapticEngine?.start()
+                    guard let self,
+                          self.isForegroundActive,
+                          UIApplication.shared.applicationState == .active
+                    else {
+                        self?.hapticEngine = nil
+                        return
+                    }
+                    try? self.hapticEngine?.start()
                 }
             }
             engine.stoppedHandler = { [weak self] _ in
@@ -51,8 +119,10 @@ public final class SignalSoundEngine {
             }
             try engine.start()
             self.hapticEngine = engine
+            return true
         } catch {
             self.hapticEngine = nil
+            return false
         }
     }
 
@@ -99,7 +169,7 @@ public final class SignalSoundEngine {
     }
 
     private func playBundledCAF(named fileName: String) {
-        configureAmbientAudioSession()
+        configureAmbientAudioSessionIfNeeded()
         let resource = (fileName as NSString).deletingPathExtension
         let ext = (fileName as NSString).pathExtension
         guard let url = Bundle.main.url(forResource: resource, withExtension: ext) else {
@@ -116,23 +186,32 @@ public final class SignalSoundEngine {
     }
 
     private func triggerDoubleTapHaptic(strong: Bool) {
+        hapticsDemandActivated = true
+        guard isForegroundActive else { return }
         if CHHapticEngine.capabilitiesForHardware().supportsHaptics {
-            do {
-                if hapticEngine == nil { prepareHaptics() }
-                try hapticEngine?.start()
-                let intensity1 = CHHapticEventParameter(parameterID: .hapticIntensity, value: strong ? 0.85 : 0.6)
-                let sharpness1 = CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.75)
-                let intensity2 = CHHapticEventParameter(parameterID: .hapticIntensity, value: strong ? 1.0 : 0.75)
-                let sharpness2 = CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.9)
+            var didJustCreate = false
+            if hapticEngine == nil {
+                didJustCreate = activateHapticEngine()
+            }
+            if let engine = hapticEngine {
+                do {
+                    if !didJustCreate {
+                        try engine.start()
+                    }
+                    let intensity1 = CHHapticEventParameter(parameterID: .hapticIntensity, value: strong ? 0.85 : 0.6)
+                    let sharpness1 = CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.75)
+                    let intensity2 = CHHapticEventParameter(parameterID: .hapticIntensity, value: strong ? 1.0 : 0.75)
+                    let sharpness2 = CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.9)
 
-                let tap1 = CHHapticEvent(eventType: .hapticTransient, parameters: [intensity1, sharpness1], relativeTime: 0.0)
-                let tap2 = CHHapticEvent(eventType: .hapticTransient, parameters: [intensity2, sharpness2], relativeTime: 0.11)
-                let pattern = try CHHapticPattern(events: [tap1, tap2], parameters: [])
-                let player = try hapticEngine?.makePlayer(with: pattern)
-                try player?.start(atTime: 0)
-                return
-            } catch {
-                // Fall back to UIKit generator below
+                    let tap1 = CHHapticEvent(eventType: .hapticTransient, parameters: [intensity1, sharpness1], relativeTime: 0.0)
+                    let tap2 = CHHapticEvent(eventType: .hapticTransient, parameters: [intensity2, sharpness2], relativeTime: 0.11)
+                    let pattern = try CHHapticPattern(events: [tap1, tap2], parameters: [])
+                    let player = try engine.makePlayer(with: pattern)
+                    try player.start(atTime: 0)
+                    return
+                } catch {
+                    // Fall back to UIKit generator below
+                }
             }
         }
         let gen = UIImpactFeedbackGenerator(style: strong ? .medium : .light)

@@ -68,7 +68,7 @@ public struct BrokerPriceOffset: Codable, Sendable, Equatable {
     }
 }
 
-public struct PersistedSettingsPayload: Codable, Sendable {
+public struct PersistedSettingsPayload: Codable, Sendable, Equatable {
     // Section 1 — Appearance, Accessibility & Time Display
     public var appearanceMode: AppearanceMode = .light
     public var usePureBlackAMOLED: Bool = false
@@ -90,7 +90,6 @@ public struct PersistedSettingsPayload: Codable, Sendable {
     public var preNewsCountdownSoundEnabled: Bool = true
     public var newsReleaseImpactSoundEnabled: Bool = true
     public var hapticsEnabled: Bool = true
-    public var arrivalAnimationsEnabled: Bool = true
     public var alertRules: AlertRulesConfig = AlertRulesConfig()
 
     // Section 3 — Markets, News, Broker Offsets & Data Feeds
@@ -113,7 +112,14 @@ public struct PersistedSettingsPayload: Codable, Sendable {
     // Section 4 — Signal Rules, Risk/TP, Sizing, Correlation & Strategy Selection
     public var htfTimeframe: Timeframe = .h4
     public var entryTimeframe: Timeframe = .h1
-    public var minimumConfidencePercent: Double = 70.0
+    public var minimumConfidencePercent: Double = 70.0 {
+        didSet {
+            let clamped = Self.clampMinimumConfidence(minimumConfidencePercent)
+            if minimumConfidencePercent != clamped {
+                minimumConfidencePercent = clamped
+            }
+        }
+    }
     public var minimumRiskReward: Double = 2.0
     public var maxStopLossPercentCryptoStocks: Double = 3.0
     public var maxStopLossPercentFXMetalsIndices: Double = 1.5
@@ -154,12 +160,96 @@ public struct PersistedSettingsPayload: Codable, Sendable {
     // Section 6 — Live Feeds, Chart Options & Auto-Scan
     public var tradFiLiveFeedMode: TradFiLiveFeedMode = .autoStreamWithBackup
     public var cryptoLiveFeedMode: CryptoLiveFeedMode = .liveStream
-    public var defaultChartViewMode: DefaultChartViewMode = .tradingView
-    public var chartEngine: ChartEngineOption = .tradingViewWeb
+    public var chartEngine: ChartEngineOption = .tradingViewWeb {
+        didSet {
+            normalizeChartEngineIfNeeded()
+        }
+    }
     public var tradingViewPreferDesktop: Bool = false
-    public var showTradingViewOption: Bool = true
+    public var showTradingViewOption: Bool = true {
+        didSet {
+            normalizeChartEngineIfNeeded()
+        }
+    }
     public var scanOnOpenEnabled: Bool = true
     public var autoScanIntervalMinutes: Int = ScanSchedulePolicy.defaultIntervalMinutes
+
+    public mutating func normalizeChartEngineIfNeeded() {
+        if !showTradingViewOption && chartEngine == .tradingViewWeb {
+            chartEngine = .nativeLevels
+        }
+    }
+
+    private static func clampDouble(_ value: Double, fallback: Double, min lo: Double, max hi: Double) -> Double {
+        guard value.isFinite else { return fallback }
+        return Swift.min(hi, Swift.max(lo, value))
+    }
+
+    public static func clampMinimumConfidence(_ value: Double) -> Double {
+        clampDouble(value, fallback: 70.0, min: 70.0, max: 95.0)
+    }
+
+    /// Clamps every numeric, range, interval, offset, and alert-rule field into safe finite bounds.
+    public mutating func sanitizeBounds() {
+        minimumConfidencePercent = Self.clampMinimumConfidence(minimumConfidencePercent)
+        minimumRiskReward = Self.clampDouble(minimumRiskReward, fallback: 2.0, min: 1.0, max: 5.0)
+        maxStopLossPercentCryptoStocks = Self.clampDouble(maxStopLossPercentCryptoStocks, fallback: 3.0, min: 0.5, max: 10.0)
+        maxStopLossPercentFXMetalsIndices = Self.clampDouble(maxStopLossPercentFXMetalsIndices, fallback: 1.5, min: 0.25, max: 5.0)
+        fixedStopLossPercent = Self.clampDouble(fixedStopLossPercent, fallback: 1.0, min: 0.10, max: 10.0)
+        fixedTP1Percent = Self.clampDouble(fixedTP1Percent, fallback: 2.0, min: 0.20, max: 25.0)
+        fixedTP2Percent = Self.clampDouble(fixedTP2Percent, fallback: 3.5, min: 0.5, max: 40.0)
+        if enableTP2Target && fixedTP2Percent <= fixedTP1Percent {
+            fixedTP2Percent = Swift.min(40.0, fixedTP1Percent + 0.5)
+        }
+        minimumAlignedStrategies = Swift.min(6, Swift.max(3, minimumAlignedStrategies))
+        backgroundRefreshIntervalMinutes = Swift.min(1440, Swift.max(15, backgroundRefreshIntervalMinutes))
+        if autoScanIntervalMinutes <= 0 {
+            autoScanIntervalMinutes = 0
+        } else {
+            autoScanIntervalMinutes = Swift.min(1440, Swift.max(5, autoScanIntervalMinutes))
+        }
+        if !defaultAccountBalance.isFinite || defaultAccountBalance <= 0 {
+            defaultAccountBalance = 10_000.0
+        } else {
+            defaultAccountBalance = Swift.min(1_000_000_000.0, Swift.max(1.0, defaultAccountBalance))
+        }
+        if !defaultRiskPercent.isFinite || defaultRiskPercent <= 0 {
+            defaultRiskPercent = 1.0
+        } else {
+            defaultRiskPercent = Swift.min(100.0, Swift.max(0.05, defaultRiskPercent))
+        }
+        if !manualUSDToAccountRate.isFinite || manualUSDToAccountRate <= 0 {
+            manualUSDToAccountRate = 1.0
+        } else {
+            manualUSDToAccountRate = Swift.min(1_000_000.0, Swift.max(1e-6, manualUSDToAccountRate))
+        }
+        calibrationMinConfidencePercent = Self.clampDouble(calibrationMinConfidencePercent, fallback: 0.0, min: 0.0, max: 100.0)
+        calibrationMinRiskReward = Self.clampDouble(calibrationMinRiskReward, fallback: 0.0, min: 0.0, max: 10.0)
+        geminiDailyCallLimit = Swift.min(500, Swift.max(1, geminiDailyCallLimit))
+        geminiConfirmationThreshold = Self.clampDouble(geminiConfirmationThreshold, fallback: 0.80, min: 0.50, max: 1.00)
+
+        brokerPriceOffsets = brokerPriceOffsets.filter { _, val in
+            val.offset.isFinite && val.calibratedAtEpochSeconds.isFinite
+        }
+
+        alertRules.quietHours.startHour = Swift.min(23, Swift.max(0, alertRules.quietHours.startHour))
+        alertRules.quietHours.endHour = Swift.min(23, Swift.max(0, alertRules.quietHours.endHour))
+        alertRules.quietHours.startMinute = Swift.min(59, Swift.max(0, alertRules.quietHours.startMinute))
+        alertRules.quietHours.endMinute = Swift.min(59, Swift.max(0, alertRules.quietHours.endMinute))
+        alertRules.quietHours.activeWeekdays = alertRules.quietHours.activeWeekdays.filter { (1...7).contains($0) }
+        for market in Array(alertRules.marketRules.keys) {
+            if var rule = alertRules.marketRules[market], let override = rule.minScoreOverride {
+                if override.isFinite {
+                    rule.minScoreOverride = Self.clampMinimumConfidence(override)
+                } else {
+                    rule.minScoreOverride = nil
+                }
+                alertRules.marketRules[market] = rule
+            }
+        }
+
+        normalizeChartEngineIfNeeded()
+    }
 
     public init() {}
 
@@ -168,7 +258,7 @@ public struct PersistedSettingsPayload: Codable, Sendable {
         case cardDensity, showMiniCharts, showAdvancedSettings, hasCompletedOnboarding
         case inAppSignalSoundEnabled, pushNotificationSoundEnabled, soundPreset
         case trapAlertSoundEnabled, preNewsCountdownSoundEnabled, newsReleaseImpactSoundEnabled
-        case hapticsEnabled, arrivalAnimationsEnabled, alertRules
+        case hapticsEnabled, alertRules
         case enabledMarkets, watchlistSymbols, tradFiProviderPreference, cryptoPrimaryExchange
         case economicCalendarEnabled, breakingNewsRadarEnabled, calendarPushImpactFilter
         case preNewsLead15m, preNewsLead5m, pauseSignalsDuringPreNewsWindow
@@ -184,7 +274,7 @@ public struct PersistedSettingsPayload: Codable, Sendable {
         case calibrationWinDefinition, calibrationCategoryScope
         case calibrationMinConfidencePercent, calibrationMinRiskReward
         case geminiEnabled, aiProvider, aiModelID, geminiDailyCallLimit, geminiConfirmationThreshold
-        case tradFiLiveFeedMode, cryptoLiveFeedMode, defaultChartViewMode, chartEngine, tradingViewPreferDesktop, showTradingViewOption
+        case tradFiLiveFeedMode, cryptoLiveFeedMode, chartEngine, tradingViewPreferDesktop, showTradingViewOption
         case scanOnOpenEnabled, autoScanIntervalMinutes
     }
 
@@ -222,8 +312,8 @@ public struct PersistedSettingsPayload: Codable, Sendable {
 
         if let mode = decodedMode {
             appearanceMode = mode
-        } else if legacyPreset == "Porcelain Desk" {
-            appearanceMode = .light
+        } else if let legacyPreset {
+            appearanceMode = (legacyPreset == "Porcelain Desk") ? .light : .dark
         } else {
             appearanceMode = d.appearanceMode
         }
@@ -251,7 +341,6 @@ public struct PersistedSettingsPayload: Codable, Sendable {
         preNewsCountdownSoundEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .preNewsCountdownSoundEnabled)) ?? d.preNewsCountdownSoundEnabled
         newsReleaseImpactSoundEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .newsReleaseImpactSoundEnabled)) ?? d.newsReleaseImpactSoundEnabled
         hapticsEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .hapticsEnabled)) ?? d.hapticsEnabled
-        arrivalAnimationsEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .arrivalAnimationsEnabled)) ?? d.arrivalAnimationsEnabled
         alertRules = (try? c.decodeIfPresent(AlertRulesConfig.self, forKey: .alertRules)) ?? d.alertRules
 
         enabledMarkets = (try? c.decodeIfPresent(Set<MarketClass>.self, forKey: .enabledMarkets)) ?? d.enabledMarkets
@@ -272,7 +361,8 @@ public struct PersistedSettingsPayload: Codable, Sendable {
 
         htfTimeframe = (try? c.decodeIfPresent(Timeframe.self, forKey: .htfTimeframe)) ?? d.htfTimeframe
         entryTimeframe = (try? c.decodeIfPresent(Timeframe.self, forKey: .entryTimeframe)) ?? d.entryTimeframe
-        minimumConfidencePercent = (try? c.decodeIfPresent(Double.self, forKey: .minimumConfidencePercent)) ?? d.minimumConfidencePercent
+        let decodedMinConfidence = (try? c.decodeIfPresent(Double.self, forKey: .minimumConfidencePercent)) ?? d.minimumConfidencePercent
+        minimumConfidencePercent = Self.clampMinimumConfidence(decodedMinConfidence)
         minimumRiskReward = (try? c.decodeIfPresent(Double.self, forKey: .minimumRiskReward)) ?? d.minimumRiskReward
         maxStopLossPercentCryptoStocks = (try? c.decodeIfPresent(Double.self, forKey: .maxStopLossPercentCryptoStocks)) ?? d.maxStopLossPercentCryptoStocks
         maxStopLossPercentFXMetalsIndices = (try? c.decodeIfPresent(Double.self, forKey: .maxStopLossPercentFXMetalsIndices)) ?? d.maxStopLossPercentFXMetalsIndices
@@ -324,12 +414,12 @@ public struct PersistedSettingsPayload: Codable, Sendable {
 
         tradFiLiveFeedMode = (try? c.decodeIfPresent(TradFiLiveFeedMode.self, forKey: .tradFiLiveFeedMode)) ?? d.tradFiLiveFeedMode
         cryptoLiveFeedMode = (try? c.decodeIfPresent(CryptoLiveFeedMode.self, forKey: .cryptoLiveFeedMode)) ?? d.cryptoLiveFeedMode
-        defaultChartViewMode = (try? c.decodeIfPresent(DefaultChartViewMode.self, forKey: .defaultChartViewMode)) ?? d.defaultChartViewMode
         chartEngine = (try? c.decodeIfPresent(ChartEngineOption.self, forKey: .chartEngine)) ?? d.chartEngine
         tradingViewPreferDesktop = (try? c.decodeIfPresent(Bool.self, forKey: .tradingViewPreferDesktop)) ?? d.tradingViewPreferDesktop
         showTradingViewOption = (try? c.decodeIfPresent(Bool.self, forKey: .showTradingViewOption)) ?? d.showTradingViewOption
         scanOnOpenEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .scanOnOpenEnabled)) ?? d.scanOnOpenEnabled
         autoScanIntervalMinutes = (try? c.decodeIfPresent(Int.self, forKey: .autoScanIntervalMinutes)) ?? d.autoScanIntervalMinutes
+        sanitizeBounds()
     }
 }
 
@@ -338,9 +428,18 @@ public struct PersistedSettingsPayload: Codable, Sendable {
 public final class AppSettingsStore {
     private static let storageKey = "com.bilal.confluence.settings.v1"
     private let defaults: UserDefaults
+    @ObservationIgnored private var isSanitizingPayload = false
 
     public var payload: PersistedSettingsPayload {
         didSet {
+            guard !isSanitizingPayload else { return }
+            var sanitized = payload
+            sanitized.sanitizeBounds()
+            if sanitized != payload {
+                isSanitizingPayload = true
+                payload = sanitized
+                isSanitizingPayload = false
+            }
             save()
         }
     }
@@ -352,12 +451,14 @@ public final class AppSettingsStore {
             if let storedEngineRaw = defaults.string(forKey: ChartEngineOption.appStorageKey) {
                 decoded.chartEngine = ChartEngineOption.fromStoredRawValue(storedEngineRaw)
             }
+            decoded.sanitizeBounds()
             self.payload = decoded
         } else {
             var initial = PersistedSettingsPayload()
             if let storedEngineRaw = defaults.string(forKey: ChartEngineOption.appStorageKey) {
                 initial.chartEngine = ChartEngineOption.fromStoredRawValue(storedEngineRaw)
             }
+            initial.sanitizeBounds()
             self.payload = initial
         }
     }
@@ -371,6 +472,28 @@ public final class AppSettingsStore {
 
     public func toggleDarkLightMode(currentlyDark: Bool) {
         payload.appearanceMode = currentlyDark ? .light : .dark
+    }
+
+    /// Atomically updates `chartEngine` for explicit user Settings selections.
+    /// When selecting `.tradingViewWeb` while `showTradingViewOption` is `false`, enables
+    /// `showTradingViewOption` BEFORE assigning `chartEngine` so `normalizeChartEngineIfNeeded()`
+    /// preserves the user's choice in a single persistence write.
+    public func setChartEngine(_ engine: ChartEngineOption) {
+        var updated = payload
+        if engine == .tradingViewWeb && !updated.showTradingViewOption {
+            updated.showTradingViewOption = true
+        }
+        updated.chartEngine = engine
+        payload = updated
+    }
+
+    /// Atomically updates `showTradingViewOption` and normalizes `chartEngine` to `.nativeLevels`
+    /// when TradingView is turned off, in a single persistence write.
+    public func setShowTradingViewOption(_ enabled: Bool) {
+        var updated = payload
+        updated.showTradingViewOption = enabled
+        updated.normalizeChartEngineIfNeeded()
+        payload = updated
     }
 
     public func contractSpec(for symbol: String, marketClass: MarketClass) -> InstrumentContractSpec {
@@ -397,16 +520,35 @@ public final class AppSettingsStore {
     /// Returns display-adjusted TradeLevels (adding broker offset strictly for UI/Copy; never mutates stored signal/outcome).
     public func displayLevels(for signal: TradeSignal) -> TradeLevels? {
         guard let lv = signal.levels else { return nil }
-        guard payload.showBrokerAdjustedLevels, let delta = payload.brokerPriceOffsets[signal.symbol]?.offset, abs(delta) > 1e-12 else {
+        guard payload.showBrokerAdjustedLevels,
+              let delta = payload.brokerPriceOffsets[signal.symbol]?.offset,
+              delta.isFinite,
+              abs(delta) > 1e-12
+        else {
             return lv
         }
+        let entryLow = lv.entryLow + delta
+        let entryHigh = lv.entryHigh + delta
+        let entryMid = lv.entryMid + delta
+        let stopLoss = lv.stopLoss + delta
+        let tp1 = lv.tp1 + delta
+        let shiftedTP2 = lv.tp2 + delta
+        let requiredPrices = lv.isTP2Enabled
+            ? [entryLow, entryHigh, entryMid, stopLoss, tp1, shiftedTP2]
+            : [entryLow, entryHigh, entryMid, stopLoss, tp1]
+        guard requiredPrices.allSatisfy({ $0.isFinite && $0 > 0 }) else {
+            return lv
+        }
+        let safeTP2 = lv.isTP2Enabled
+            ? shiftedTP2
+            : ((shiftedTP2.isFinite && shiftedTP2 > 0) ? shiftedTP2 : lv.tp2)
         return TradeLevels(
-            entryLow: lv.entryLow + delta,
-            entryHigh: lv.entryHigh + delta,
-            entryMid: lv.entryMid + delta,
-            stopLoss: lv.stopLoss + delta,
-            tp1: lv.tp1 + delta,
-            tp2: lv.tp2 + delta,
+            entryLow: entryLow,
+            entryHigh: entryHigh,
+            entryMid: entryMid,
+            stopLoss: stopLoss,
+            tp1: tp1,
+            tp2: safeTP2,
             riskPercent: lv.riskPercent,
             reward1Percent: lv.reward1Percent,
             reward2Percent: lv.reward2Percent,

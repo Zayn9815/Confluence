@@ -107,6 +107,7 @@ public struct ChartOrderFlowSummary: Codable, Sendable, Equatable, Hashable {
     public let divergenceRaw: String?
     public let absorptionRaw: String?
     public let isLowLiquidity: Bool?
+    public let blockingWallPrice: Double?
 
     public init(
         obiWeighted: Double,
@@ -134,7 +135,8 @@ public struct ChartOrderFlowSummary: Codable, Sendable, Equatable, Hashable {
         capturedAtEpochSeconds: TimeInterval? = nil,
         divergenceRaw: String? = nil,
         absorptionRaw: String? = nil,
-        isLowLiquidity: Bool? = nil
+        isLowLiquidity: Bool? = nil,
+        blockingWallPrice: Double? = nil
     ) {
         self.obiWeighted = obiWeighted.isFinite ? min(1.0, max(-1.0, obiWeighted)) : 0.0
         self.cvdRatio = cvdRatio.isFinite ? min(1.0, max(-1.0, cvdRatio)) : 0.0
@@ -162,6 +164,7 @@ public struct ChartOrderFlowSummary: Codable, Sendable, Equatable, Hashable {
         self.divergenceRaw = divergenceRaw
         self.absorptionRaw = absorptionRaw
         self.isLowLiquidity = isLowLiquidity
+        self.blockingWallPrice = (blockingWallPrice != nil && blockingWallPrice!.isFinite && blockingWallPrice! > 0) ? blockingWallPrice : nil
     }
 
     enum CodingKeys: String, CodingKey {
@@ -170,7 +173,7 @@ public struct ChartOrderFlowSummary: Codable, Sendable, Equatable, Hashable {
         case spreadBps, bidWallDistanceBps, askWallDistanceBps, bidWallSizeMultiple, askWallSizeMultiple
         case longLiquidationRatio, shortLiquidationRatio, liquidationExhaustionDirectionRaw
         case compositeScore, confirmedWallBlocksTP1, tradeSampleCount, capturedAtEpochSeconds
-        case divergenceRaw, absorptionRaw, isLowLiquidity
+        case divergenceRaw, absorptionRaw, isLowLiquidity, blockingWallPrice
     }
 
     public init(from decoder: Decoder) throws {
@@ -201,7 +204,8 @@ public struct ChartOrderFlowSummary: Codable, Sendable, Equatable, Hashable {
             capturedAtEpochSeconds: try c.decodeIfPresent(TimeInterval.self, forKey: .capturedAtEpochSeconds),
             divergenceRaw: try c.decodeIfPresent(String.self, forKey: .divergenceRaw),
             absorptionRaw: try c.decodeIfPresent(String.self, forKey: .absorptionRaw),
-            isLowLiquidity: try c.decodeIfPresent(Bool.self, forKey: .isLowLiquidity)
+            isLowLiquidity: try c.decodeIfPresent(Bool.self, forKey: .isLowLiquidity),
+            blockingWallPrice: try c.decodeIfPresent(Double.self, forKey: .blockingWallPrice)
         )
     }
 
@@ -212,7 +216,7 @@ public struct ChartOrderFlowSummary: Codable, Sendable, Equatable, Hashable {
 }
 
 /// Clean, engine-agnostic overlay model fed by `SignalEngine` for all chart engines
-/// (`CandleKit`, `DGCharts`, `SwiftTradingView` multi-pane Canvas, `TradingViewWeb`, and native SwiftUI fallback).
+/// (`SwiftTradingView` multi-pane Canvas, `TradingViewWeb`, and native SwiftUI fallback).
 public struct ChartSignalOverlayModel: Codable, Sendable, Equatable, Hashable {
     public let symbol: String
     public let marketClass: MarketClass
@@ -282,7 +286,7 @@ public struct ChartSignalOverlayModel: Codable, Sendable, Equatable, Hashable {
         self.breakevenPrice = Self.sanitizedPositive(breakevenPrice)
         self.traps = traps.filter { $0.price.isFinite && $0.price > 0 }
         self.structureEvents = structureEvents.filter { $0.price.isFinite && $0.price > 0 && $0.timestampEpochSeconds.isFinite && $0.timestampEpochSeconds > 0 }
-        self.zones = zones.filter { $0.top.isFinite && $0.bottom.isFinite && $0.top > 0 && $0.bottom > 0 }
+        self.zones = zones.filter { $0.top.isFinite && $0.bottom.isFinite && $0.top > 0 && $0.bottom > 0 && $0.top >= $0.bottom }
         self.livePrice = Self.sanitizedPositive(livePrice)
         self.orderFlowSummary = (marketClass == .crypto) ? orderFlowSummary : nil
     }
@@ -333,12 +337,16 @@ public struct ChartSignalOverlayModel: Codable, Sendable, Equatable, Hashable {
     public var trapLabel: String? { primaryTrap?.label }
     public var trapTimestamp: TimeInterval? { primaryTrap?.timestampEpochSeconds }
 
-    /// Live R:R ratio recomputed safely from Entry, Stop Loss, and Take Profit 1 (returns nil on zero stop distance).
+    /// Live R:R ratio recomputed safely from Entry, Stop Loss, and Take Profit 1 (returns nil on zero stop distance or inverted directional geometry).
     public var computedLiveRiskReward: Double? {
         if let rr = riskRewardRatio, rr.isFinite, rr > 0 {
             return rr
         }
         guard let entry = entryPrice, let sl = stopLoss, let tp1 = takeProfit1 else { return nil }
+        if let dir = direction {
+            if dir == .long, !(tp1 > entry && entry > sl) { return nil }
+            if dir == .short, !(tp1 < entry && entry < sl) { return nil }
+        }
         let risk = abs(entry - sl)
         let minRisk = max(Double.leastNormalMagnitude, entry * 1e-12)
         guard risk.isFinite, risk > minRisk else { return nil }
@@ -349,6 +357,11 @@ public struct ChartSignalOverlayModel: Codable, Sendable, Equatable, Hashable {
 
     public var hasAnyOverlayLevels: Bool {
         entryPrice != nil || stopLoss != nil || takeProfit1 != nil || primaryTrap != nil || orderFlowSummary != nil
+    }
+
+    /// Intact causal liquidity pool zones (`PDH`/`PDL`, Asia/London H/L, `EQH`/`EQL`).
+    public var liquidityPoolZones: [PriceZoneOverlay] {
+        zones.filter { $0.kind == .liquidityLevel }
     }
 
     /// Builds a `ChartSignalOverlayModel` from raw signal/chart components.

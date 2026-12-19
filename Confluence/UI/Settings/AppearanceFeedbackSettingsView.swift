@@ -1,20 +1,31 @@
 import SwiftUI
 import SignalEngine
 
-/// Settings Category 1: Appearance & Feedback (Theme Mode, Pure Black AMOLED, Accessibility, Time Format, Audio & Haptics).
+/// Settings Category 1: Appearance & Feedback (Theme Mode, Pure Black OLED, Accessibility, Time Format, Audio & Haptics).
 public struct AppearanceFeedbackSettingsView: View {
     @Bindable var coordinator: MarketScannerCoordinator
-    let palette: ConfluencePalette
 
-    public init(coordinator: MarketScannerCoordinator, palette: ConfluencePalette) {
+    @Environment(\.designTheme) private var theme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    public init(coordinator: MarketScannerCoordinator) {
         self.coordinator = coordinator
-        self.palette = palette
+    }
+
+    private var presetGridColumns: [GridItem] {
+        if dynamicTypeSize.isAccessibilitySize {
+            return [GridItem(.flexible(), spacing: DesignTokens.Spacing.xs)]
+        }
+        return [
+            GridItem(.flexible(), spacing: DesignTokens.Spacing.xs),
+            GridItem(.flexible(), spacing: DesignTokens.Spacing.xs)
+        ]
     }
 
     public var body: some View {
         Form {
             Section {
-                HStack(spacing: 6) {
+                HStack(spacing: DesignTokens.Spacing.xxs) {
                     Picker(SettingHelpKey.appearanceMode.copy.label, selection: $coordinator.settings.payload.appearanceMode) {
                         ForEach(AppearanceMode.allCases) { mode in
                             Text(mode.rawValue).tag(mode)
@@ -23,65 +34,31 @@ public struct AppearanceFeedbackSettingsView: View {
                     ConfluenceInfoButton(.appearanceMode)
                 }
 
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                    HStack(spacing: DesignTokens.Spacing.xxs) {
                         Text(SettingHelpKey.terminalThemePreset.copy.label)
-                            .font(.subheadline)
+                            .font(DesignTokens.Typography.sectionTitle)
+                            .foregroundStyle(theme.textPrimary)
                         ConfluenceInfoButton(.terminalThemePreset)
                     }
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                    LazyVGrid(columns: presetGridColumns, spacing: DesignTokens.Spacing.xs) {
                         ForEach(TerminalThemePreset.allCases) { preset in
-                            let isSelected = coordinator.settings.payload.terminalThemePreset == preset
-                            Button {
-                                coordinator.settings.payload.terminalThemePreset = preset
-                            } label: {
-                                HStack(spacing: 8) {
-                                    ZStack {
-                                        Circle()
-                                            .fill(Color(hex: preset.swatchBackgroundHex))
-                                            .frame(width: 22, height: 22)
-                                        Circle()
-                                            .fill(Color(hex: preset.swatchAccentHex))
-                                            .frame(width: 10, height: 10)
-                                    }
-                                    .overlay(
-                                        Circle()
-                                            .strokeBorder(palette.border, lineWidth: 0.75)
-                                    )
-                                    Text(preset.displayName)
-                                        .font(.caption.weight(isSelected ? .bold : .medium))
-                                        .foregroundStyle(palette.primaryInk)
-                                        .lineLimit(2)
-                                        .multilineTextAlignment(.leading)
-                                    Spacer(minLength: 0)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 8)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .fill(isSelected ? palette.champagneGold.opacity(0.14) : palette.elevatedSurface)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(isSelected ? palette.champagneGold : palette.border, lineWidth: isSelected ? 1.25 : 0.75)
-                                )
-                            }
-                            .buttonStyle(.plain)
+                            themePresetTile(preset)
                         }
                     }
                 }
-                .padding(.vertical, 4)
+                .padding(.vertical, DesignTokens.Spacing.xxs)
 
                 if coordinator.settings.payload.appearanceMode != .light {
                     Toggle(isOn: $coordinator.settings.payload.usePureBlackAMOLED) {
-                        HStack(spacing: 6) {
+                        HStack(spacing: DesignTokens.Spacing.xxs) {
                             Text(SettingHelpKey.pureBlackBackground.copy.label)
                             ConfluenceInfoButton(.pureBlackBackground)
                         }
                     }
                 }
 
-                HStack(spacing: 6) {
+                HStack(spacing: DesignTokens.Spacing.xxs) {
                     Picker(SettingHelpKey.liquidGlassIntensity.copy.label, selection: $coordinator.settings.payload.liquidGlassIntensity) {
                         ForEach(LiquidGlassIntensity.allCases) { level in
                             Text(level.displayName).tag(level)
@@ -91,7 +68,7 @@ public struct AppearanceFeedbackSettingsView: View {
                 }
 
                 Toggle(isOn: $coordinator.settings.payload.useColorBlindSafePalette) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: DesignTokens.Spacing.xxs) {
                         Text(SettingHelpKey.colorBlindSafePalette.copy.label)
                         ConfluenceInfoButton(.colorBlindSafePalette)
                     }
@@ -101,24 +78,26 @@ public struct AppearanceFeedbackSettingsView: View {
             } footer: {
                 Text(SettingHelpKey.colorBlindSafePalette.copy.subtitle)
             }
+            .listRowBackground(theme.surface)
 
             Section("Time Display") {
                 Toggle(isOn: $coordinator.settings.payload.use24HourTime) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: DesignTokens.Spacing.xxs) {
                         Text(SettingHelpKey.clock24Hour.copy.label)
                         ConfluenceInfoButton(.clock24Hour)
                     }
                 }
                 Toggle(isOn: $coordinator.settings.payload.useUTCTimeZone) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: DesignTokens.Spacing.xxs) {
                         Text(SettingHelpKey.universalTimeDisplay.copy.label)
                         ConfluenceInfoButton(.universalTimeDisplay)
                     }
                 }
             }
+            .listRowBackground(theme.surface)
 
             Section("Feed Layout") {
-                HStack(spacing: 6) {
+                HStack(spacing: DesignTokens.Spacing.xxs) {
                     Picker(SettingHelpKey.cardDensity.copy.label, selection: $coordinator.settings.payload.cardDensity) {
                         ForEach(CardDensity.allCases) { d in
                             Text(d.rawValue).tag(d)
@@ -128,12 +107,13 @@ public struct AppearanceFeedbackSettingsView: View {
                 }
 
                 Toggle(isOn: $coordinator.settings.payload.showMiniCharts) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: DesignTokens.Spacing.xxs) {
                         Text(SettingHelpKey.miniCharts.copy.label)
                         ConfluenceInfoButton(.miniCharts)
                     }
                 }
             }
+            .listRowBackground(theme.surface)
 
             Section {
                 Toggle("In-app signal sound", isOn: $coordinator.settings.payload.inAppSignalSoundEnabled)
@@ -152,7 +132,9 @@ public struct AppearanceFeedbackSettingsView: View {
                     )
                 } label: {
                     Label("Preview sound", systemImage: "speaker.wave.2.fill")
+                        .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.minHitTarget, alignment: .leading)
                 }
+                .foregroundStyle(theme.accent)
 
                 if coordinator.settings.payload.showAdvancedSettings {
                     Toggle("Trap warning sound", isOn: $coordinator.settings.payload.trapAlertSoundEnabled)
@@ -162,25 +144,75 @@ public struct AppearanceFeedbackSettingsView: View {
             } header: {
                 SettingsSectionHeader("Signal & Alert Audio", helpKey: .signalAudio)
             }
+            .listRowBackground(theme.surface)
 
-            Section("Touch & Motion") {
+            Section("Touch Feedback") {
                 Toggle(isOn: $coordinator.settings.payload.hapticsEnabled) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: DesignTokens.Spacing.xxs) {
                         Text(SettingHelpKey.haptics.copy.label)
                         ConfluenceInfoButton(.haptics)
                     }
                 }
-                Toggle(isOn: $coordinator.settings.payload.arrivalAnimationsEnabled) {
-                    HStack(spacing: 6) {
-                        Text(SettingHelpKey.arrivalAnimations.copy.label)
-                        ConfluenceInfoButton(.arrivalAnimations)
-                    }
-                }
             }
+            .listRowBackground(theme.surface)
         }
+        .tint(theme.accent)
         .scrollContentBackground(.hidden)
-        .background(palette.canvas)
+        .themedCanvasBackground()
         .navigationTitle("Appearance & Feedback")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func themePresetTile(_ preset: TerminalThemePreset) -> some View {
+        let isSelected = coordinator.settings.payload.terminalThemePreset == preset
+        let tileShape = RoundedRectangle(cornerRadius: theme.controlRadius, style: .continuous)
+
+        return Button {
+            coordinator.settings.payload.terminalThemePreset = preset
+        } label: {
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                ZStack {
+                    Circle()
+                        .fill(Color(hex: preset.swatchBackgroundHex))
+                        .frame(width: 24, height: 24)
+                    Circle()
+                        .fill(Color(hex: preset.swatchAccentHex))
+                        .frame(width: 10, height: 10)
+                }
+                .overlay(
+                    Circle()
+                        .strokeBorder(theme.hairline, lineWidth: 0.75)
+                )
+                .accessibilityHidden(true)
+
+                Text(preset.displayName)
+                    .font(DesignTokens.Typography.secondary.weight(isSelected ? .bold : .medium))
+                    .foregroundStyle(theme.textPrimary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+
+                Spacer(minLength: 0)
+
+                if isSelected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(DesignTokens.Typography.secondary.weight(.semibold))
+                        .foregroundStyle(theme.accent)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, DesignTokens.Spacing.sm)
+            .padding(.vertical, DesignTokens.Spacing.xs)
+            .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.minHitTarget, alignment: .leading)
+            .background(
+                tileShape.fill(isSelected ? theme.accentSubtle : theme.surfaceElevated)
+            )
+            .overlay(
+                tileShape.strokeBorder(isSelected ? theme.accent : theme.hairline, lineWidth: isSelected ? 1.25 : 0.75)
+            )
+            .contentShape(tileShape)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(preset.displayName), \(preset.subtitle)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }

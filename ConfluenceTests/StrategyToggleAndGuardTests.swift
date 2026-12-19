@@ -45,9 +45,8 @@ final class StrategyToggleAndGuardTests: XCTestCase {
 
     @MainActor
     func testZeroStrategyScanGuardAbortsImmediately() async {
-        let settings = AppSettingsStore()
-        let previous = settings.payload.enabledStrategies
-        defer { settings.payload.enabledStrategies = previous }
+        let (settings, defaults, suiteName) = makeIsolatedSettingsStore()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
 
         settings.payload.enabledStrategies = []
         let dataStore = ConfluenceDataStore(inMemory: true)

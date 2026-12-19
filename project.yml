@@ -10,9 +10,6 @@ options:
 packages:
   SignalEngine:
     path: Packages/SignalEngine
-  Pow:
-    url: https://github.com/EmergeTools/Pow
-    revision: 1b4b1dda28c50b95f0872927ee2226fe8b58950e
   PopupView:
     url: https://github.com/exyte/PopupView
     from: 5.0.9
@@ -38,18 +35,14 @@ targets:
         buildPhase: resources
       - path: Confluence/Resources/Sounds/news_release_ping.caf
         buildPhase: resources
-      - path: Confluence/Resources/Textures/globe_continents_dots.png
-        buildPhase: resources
-      - path: Confluence/Resources/Textures/globe_emissive_glow.png
-        buildPhase: resources
     info:
       path: Confluence/Resources/Info.plist
     settings:
       base:
         PRODUCT_NAME: Confluence
         PRODUCT_BUNDLE_IDENTIFIER: com.bilal.confluence
-        MARKETING_VERSION: "2.1.0"
-        CURRENT_PROJECT_VERSION: "7"
+        MARKETING_VERSION: "2.2.0"
+        CURRENT_PROJECT_VERSION: "8"
         SWIFT_VERSION: "6.0"
         SWIFT_STRICT_CONCURRENCY: complete
         SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
@@ -64,8 +57,6 @@ targets:
     dependencies:
       - package: SignalEngine
         product: SignalEngine
-      - package: Pow
-        product: Pow
       - package: PopupView
         product: PopupView
 
@@ -90,15 +81,38 @@ targets:
       - package: SignalEngine
         product: SignalEngine
 
+  ConfluenceUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: ConfluenceUITests
+    settings:
+      base:
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.bilal.confluence.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: Confluence
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        DEVELOPMENT_TEAM: ""
+    dependencies:
+      - target: Confluence
+
 schemes:
   Confluence:
     build:
       targets:
         Confluence: all
         ConfluenceTests: [test]
+        ConfluenceUITests: [test]
     test:
       config: Debug
       targets:
         - ConfluenceTests
+        - ConfluenceUITests
     archive:
       config: Release

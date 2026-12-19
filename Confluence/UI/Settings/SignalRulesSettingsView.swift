@@ -3,35 +3,77 @@ import SignalEngine
 
 /// Settings Category 4: Signal Rules & AI
 /// Consolidates core Score/R:R/TP rules, Advanced Fixed-%/Strategy-Selection/Custom-Calibration rules
-/// (with Random Subset permanently removed), and embedded optional Gemini AI Second-Opinion settings.
+/// (with Random Subset permanently removed), and embedded optional AI Second-Opinion settings.
 public struct SignalRulesSettingsView: View {
     @Bindable var coordinator: MarketScannerCoordinator
-    let palette: ConfluencePalette
+
+    @Environment(\.designTheme) private var theme
 
     @State private var geminiKeyInput = ""
     @State private var hasGeminiKey = false
+    @State private var isSavingAIKey = false
+    @State private var aiKeyStatusMessage: String? = nil
+    @State private var aiKeyStatusIsError = false
+    @State private var showRemoveAIKeyConfirm = false
     @State private var coreFloorNotice: String? = nil
 
     private let confidencePresets: [Double] = [70, 75, 80, 85]
+    private let riskRewardPresets: [Double] = [1.5, 2.0, 2.5, 3.0]
     private let calibrationConfidencePresets: [Double] = [0, 70, 80, 90]
 
-    public init(coordinator: MarketScannerCoordinator, palette: ConfluencePalette) {
+    public init(coordinator: MarketScannerCoordinator) {
         self.coordinator = coordinator
-        self.palette = palette
+    }
+
+    private var clampedConfidenceValue: Double {
+        min(95.0, max(70.0, coordinator.settings.payload.minimumConfidencePercent))
+    }
+
+    private var clampedConfidenceBinding: Binding<Double> {
+        Binding(
+            get: { clampedConfidenceValue },
+            set: { coordinator.settings.payload.minimumConfidencePercent = min(95.0, max(70.0, $0)) }
+        )
+    }
+
+    private var fixedRewardRiskRatio: Double {
+        let sl = max(0.05, coordinator.settings.payload.fixedStopLossPercent)
+        let tp1 = max(0.10, coordinator.settings.payload.fixedTP1Percent)
+        return tp1 / sl
     }
 
     private var fixedRatioPreview: String {
-        let sl = max(0.05, coordinator.settings.payload.fixedStopLossPercent)
-        let tp1 = max(0.10, coordinator.settings.payload.fixedTP1Percent)
-        let ratio = tp1 / sl
-        return "1 : \(String(format: "%.2f", ratio))"
+        "1 : \(String(format: "%.2f", fixedRewardRiskRatio))"
+    }
+
+    private var fixedTP1Binding: Binding<Double> {
+        Binding(
+            get: { coordinator.settings.payload.fixedTP1Percent },
+            set: { newTP1 in
+                coordinator.settings.payload.fixedTP1Percent = newTP1
+                if coordinator.settings.payload.fixedTP2Percent <= newTP1 {
+                    let raised = min(20.0, max(1.0, ((newTP1 + 0.5) * 2.0).rounded(.up) / 2.0))
+                    coordinator.settings.payload.fixedTP2Percent = raised
+                }
+            }
+        )
+    }
+
+    private var fixedTP2Binding: Binding<Double> {
+        Binding(
+            get: { coordinator.settings.payload.fixedTP2Percent },
+            set: { newTP2 in
+                let minAllowed = min(20.0, max(1.0, ((coordinator.settings.payload.fixedTP1Percent + 0.5) * 2.0).rounded(.up) / 2.0))
+                coordinator.settings.payload.fixedTP2Percent = max(minAllowed, newTP2)
+            }
+        )
     }
 
     private var enabledStrategyCount: Int {
         coordinator.settings.payload.enabledStrategies.count
     }
 
-    /// Mirrors the engine rule: `min(configured, max(1, enabled count))`.
+    /// Mirrors the engine rule: `min(configured, max(1, applicable enabled count))`.
     private var effectiveMinAligned: Int {
         min(max(3, coordinator.settings.payload.minimumAlignedStrategies), max(1, enabledStrategyCount))
     }
@@ -39,97 +81,109 @@ public struct SignalRulesSettingsView: View {
     private func strategyPresetButton(_ title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(palette.primaryInk)
+                .font(DesignTokens.Typography.secondary.weight(.semibold))
+                .foregroundStyle(theme.textPrimary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 6)
-                .background(palette.elevatedSurface, in: Capsule())
-                .contentShape(Capsule())
+                .compactPillChrome(fill: theme.surfaceElevated, horizontalPadding: DesignTokens.Spacing.xs)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.borderless)
     }
 
     public var body: some View {
         let isAdvanced = coordinator.settings.payload.showAdvancedSettings
+        let clampedScoreInt = Int(clampedConfidenceValue.rounded())
 
         Form {
             // SECTION 1 — Strong Signal Raw Score Gate
             Section {
-                HStack(spacing: 8) {
+                HStack(spacing: DesignTokens.Spacing.xs) {
                     ForEach(confidencePresets, id: \.self) { preset in
-                        let isSelected = Int(coordinator.settings.payload.minimumConfidencePercent.rounded()) == Int(preset)
+                        let isSelected = clampedScoreInt == Int(preset)
                         Button {
                             coordinator.settings.payload.minimumConfidencePercent = preset
                         } label: {
                             Text("\(Int(preset))+")
-                                .font(.caption.weight(.bold).monospacedDigit())
-                                .foregroundStyle(isSelected ? palette.onAccentInk : palette.primaryInk)
+                                .font(DesignTokens.Typography.secondary.weight(.bold).monospacedDigit())
+                                .foregroundStyle(isSelected ? theme.onAccent : theme.textPrimary)
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 7)
-                                .background(isSelected ? palette.champagneGold : palette.elevatedSurface, in: Capsule())
+                                .compactPillChrome(
+                                    fill: isSelected ? theme.accent : theme.surfaceElevated,
+                                    horizontalPadding: DesignTokens.Spacing.xs
+                                )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Minimum score \(Int(preset)) or higher")
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
-                .padding(.vertical, 2)
 
-                VStack(alignment: .leading) {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
                     HStack {
                         Text("Minimum strength threshold")
+                            .font(DesignTokens.Typography.body)
+                            .foregroundStyle(theme.textPrimary)
                         Spacer()
-                        Text("\(Int(max(70.0, coordinator.settings.payload.minimumConfidencePercent).rounded()))/100")
-                            .font(.subheadline.weight(.bold).monospacedDigit())
-                            .foregroundStyle(palette.longEmerald)
+                        Text(WinRateBadgeView.rawScoreLabel(clampedConfidenceValue))
+                            .font(DesignTokens.Typography.primaryValue)
+                            .foregroundStyle(theme.positive)
                             .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(palette.longEmerald.opacity(0.14), in: Capsule())
+                            .padding(.horizontal, DesignTokens.Spacing.sm)
+                            .padding(.vertical, DesignTokens.Spacing.xxs)
+                            .background(theme.positive.opacity(0.14), in: Capsule())
                     }
-                    Slider(value: $coordinator.settings.payload.minimumConfidencePercent, in: 70...95, step: 1)
+                    Slider(value: clampedConfidenceBinding, in: 70...95, step: 1)
                 }
 
                 if isAdvanced {
                     Stepper(
-                        "Fine adjust: \(Int(max(70.0, coordinator.settings.payload.minimumConfidencePercent).rounded()))",
-                        value: $coordinator.settings.payload.minimumConfidencePercent,
+                        "Fine adjust: \(clampedScoreInt)/100",
+                        value: clampedConfidenceBinding,
                         in: 70...95,
                         step: 1
                     )
-                    .font(.caption)
+                    .font(DesignTokens.Typography.secondary.monospacedDigit())
                 }
             } header: {
                 SettingsSectionHeader(SettingHelpKey.strongSignalScoreGate.copy.label, helpKey: .strongSignalScoreGate)
             } footer: {
                 Text(SettingHelpKey.strongSignalScoreGate.copy.subtitle)
             }
+            .listRowBackground(theme.surface)
 
             // SECTION 2 — Reward-to-Risk & Targets
             Section {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                    HStack(spacing: DesignTokens.Spacing.xxs) {
                         Text(SettingHelpKey.minimumRewardRatio.copy.label)
+                            .font(DesignTokens.Typography.body)
+                            .foregroundStyle(theme.textPrimary)
                         ConfluenceInfoButton(.minimumRewardRatio)
                         Spacer()
                         Text("1 : \(String(format: "%.1f", coordinator.settings.payload.minimumRiskReward))")
-                            .monospacedDigit()
-                            .fontWeight(.semibold)
+                            .font(DesignTokens.Typography.primaryValue)
+                            .foregroundStyle(theme.textPrimary)
                     }
-                    HStack(spacing: 6) {
-                        ForEach([1.5, 2.0, 2.5, 3.0], id: \.self) { rr in
+                    HStack(spacing: DesignTokens.Spacing.xs) {
+                        ForEach(riskRewardPresets, id: \.self) { rr in
                             let selected = abs(coordinator.settings.payload.minimumRiskReward - rr) < 0.05
                             Button {
                                 coordinator.settings.payload.minimumRiskReward = rr
                             } label: {
                                 Text("1:\(String(format: "%.1f", rr))")
-                                    .font(.caption2.weight(.bold).monospacedDigit())
-                                    .foregroundStyle(selected ? palette.canvas : palette.primaryInk)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(selected ? palette.champagneGold : palette.elevatedSurface, in: Capsule())
+                                    .font(DesignTokens.Typography.secondary.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(selected ? theme.onAccent : theme.textPrimary)
+                                    .frame(maxWidth: .infinity)
+                                    .compactPillChrome(
+                                        fill: selected ? theme.accent : theme.surfaceElevated,
+                                        horizontalPadding: DesignTokens.Spacing.xs
+                                    )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Minimum reward to risk 1 to \(String(format: "%.1f", rr))")
+                            .accessibilityAddTraits(selected ? .isSelected : [])
                         }
-                        Spacer()
                     }
                     if isAdvanced {
                         Stepper(
@@ -138,18 +192,18 @@ public struct SignalRulesSettingsView: View {
                             in: 1.0...5.0,
                             step: 0.1
                         )
-                        .font(.caption)
+                        .font(DesignTokens.Typography.secondary.monospacedDigit())
                     }
                 }
 
                 Toggle(isOn: $coordinator.settings.payload.enableTP2Target) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: DesignTokens.Spacing.xxs) {
                         Text(SettingHelpKey.enableTarget2.copy.label)
                         ConfluenceInfoButton(.enableTarget2)
                     }
                 }
                 Toggle(isOn: $coordinator.settings.payload.showWeakFilteredSignals) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: DesignTokens.Spacing.xxs) {
                         Text(SettingHelpKey.showWeakFilteredSignals.copy.label)
                         ConfluenceInfoButton(.showWeakFilteredSignals)
                     }
@@ -161,14 +215,14 @@ public struct SignalRulesSettingsView: View {
                         coordinator.recomputeCorrelations()
                     }
                 )) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: DesignTokens.Spacing.xxs) {
                         Text(SettingHelpKey.oneSignalPerCorrelatedCluster.copy.label)
                         ConfluenceInfoButton(.oneSignalPerCorrelatedCluster)
                     }
                 }
 
                 if isAdvanced {
-                    HStack(spacing: 6) {
+                    HStack(spacing: DesignTokens.Spacing.xxs) {
                         Picker(SettingHelpKey.levelCalculationMode.copy.label, selection: $coordinator.settings.payload.levelCalculationMode) {
                             ForEach(TradeLevelMode.allCases) { mode in
                                 Text(SettingHelpKey.displayLabel(for: mode)).tag(mode)
@@ -178,70 +232,96 @@ public struct SignalRulesSettingsView: View {
                     }
 
                     if coordinator.settings.payload.levelCalculationMode == .fixedPercent {
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
                             HStack {
                                 Text("Fixed Stop loss %")
+                                    .font(DesignTokens.Typography.body)
                                 Spacer()
                                 Text(String(format: "%.2f%%", coordinator.settings.payload.fixedStopLossPercent))
-                                    .monospacedDigit()
-                                    .fontWeight(.semibold)
-                                    .foregroundStyle(palette.shortCrimson)
+                                    .font(DesignTokens.Typography.primaryValue)
+                                    .foregroundStyle(theme.negative)
                             }
                             Slider(value: $coordinator.settings.payload.fixedStopLossPercent, in: 0.25...5.0, step: 0.25)
                         }
 
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
                             HStack {
                                 Text("Fixed Target 1 %")
+                                    .font(DesignTokens.Typography.body)
                                 Spacer()
                                 Text(String(format: "%.2f%%", coordinator.settings.payload.fixedTP1Percent))
-                                    .monospacedDigit()
-                                    .fontWeight(.semibold)
-                                    .foregroundStyle(palette.longEmerald)
+                                    .font(DesignTokens.Typography.primaryValue)
+                                    .foregroundStyle(theme.positive)
                             }
-                            Slider(value: $coordinator.settings.payload.fixedTP1Percent, in: 0.5...12.0, step: 0.25)
+                            Slider(value: fixedTP1Binding, in: 0.5...12.0, step: 0.25)
                         }
 
                         if coordinator.settings.payload.enableTP2Target {
-                            VStack(alignment: .leading, spacing: 4) {
+                            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
                                 HStack {
                                     Text("Fixed Target 2 %")
+                                        .font(DesignTokens.Typography.body)
                                     Spacer()
                                     Text(String(format: "%.2f%%", coordinator.settings.payload.fixedTP2Percent))
-                                        .monospacedDigit()
-                                        .fontWeight(.semibold)
-                                        .foregroundStyle(palette.longEmerald)
+                                        .font(DesignTokens.Typography.primaryValue)
+                                        .foregroundStyle(theme.positive)
                                 }
-                                Slider(value: $coordinator.settings.payload.fixedTP2Percent, in: 1.0...20.0, step: 0.5)
+                                Slider(value: fixedTP2Binding, in: 1.0...20.0, step: 0.5)
+                            }
+
+                            if coordinator.settings.payload.fixedTP2Percent <= coordinator.settings.payload.fixedTP1Percent {
+                                Label(
+                                    "Fixed Target 2 % must stay above Fixed Target 1 %. Adjust Target 2 higher so extended targets remain valid.",
+                                    systemImage: "exclamationmark.triangle.fill"
+                                )
+                                .font(DesignTokens.Typography.secondary)
+                                .foregroundStyle(theme.warning)
+                                .fixedSize(horizontal: false, vertical: true)
                             }
                         }
 
+                        let isFixedRRBelowGate = fixedRewardRiskRatio + 1e-9 < coordinator.settings.payload.minimumRiskReward
                         HStack {
                             Text("Computed reward-to-risk")
+                                .font(DesignTokens.Typography.body)
                             Spacer()
                             Text(fixedRatioPreview)
-                                .font(.subheadline.weight(.bold).monospacedDigit())
-                                .foregroundStyle(palette.champagneGold)
+                                .font(DesignTokens.Typography.primaryValue)
+                                .foregroundStyle(isFixedRRBelowGate ? theme.warning : theme.accent)
+                        }
+
+                        if isFixedRRBelowGate {
+                            Label(
+                                "Fixed ratio (\(fixedRatioPreview)) is below your minimum reward-to-risk gate (1 : \(String(format: "%.1f", coordinator.settings.payload.minimumRiskReward))). Setups will be filtered out until Target 1 % increases or Stop loss % decreases.",
+                                systemImage: "exclamationmark.triangle.fill"
+                            )
+                            .font(DesignTokens.Typography.secondary)
+                            .foregroundStyle(theme.warning)
+                            .fixedSize(horizontal: false, vertical: true)
                         }
                     }
 
-                    VStack(alignment: .leading) {
-                        HStack {
+                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                        HStack(spacing: DesignTokens.Spacing.xxs) {
                             Text("Max Stop loss % (Crypto / Stocks)")
+                                .font(DesignTokens.Typography.body)
                             ConfluenceInfoButton(.maxStopLossCap)
                             Spacer()
                             Text(String(format: "%.1f%%", coordinator.settings.payload.maxStopLossPercentCryptoStocks))
-                                .monospacedDigit()
+                                .font(DesignTokens.Typography.primaryValue)
+                                .foregroundStyle(theme.textPrimary)
                         }
                         Slider(value: $coordinator.settings.payload.maxStopLossPercentCryptoStocks, in: 1.0...6.0, step: 0.5)
                     }
 
-                    VStack(alignment: .leading) {
+                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
                         HStack {
                             Text("Max Stop loss % (Forex / Gold / Indices)")
+                                .font(DesignTokens.Typography.body)
                             Spacer()
                             Text(String(format: "%.2f%%", coordinator.settings.payload.maxStopLossPercentFXMetalsIndices))
-                                .monospacedDigit()
+                                .font(DesignTokens.Typography.primaryValue)
+                                .foregroundStyle(theme.textPrimary)
                         }
                         Slider(value: $coordinator.settings.payload.maxStopLossPercentFXMetalsIndices, in: 0.5...3.0, step: 0.25)
                     }
@@ -251,21 +331,23 @@ public struct SignalRulesSettingsView: View {
             } footer: {
                 Text(isAdvanced
                      ? SettingHelpKey.levelCalculationMode.copy.subtitle
-                     : "Turn on \"Show extra controls\" in Settings for fixed-percentage levels, custom rule filters, and custom stats views.")
+                     : "Turn on \"Show extra controls\" in Settings for fixed-percentage levels, individual strategy toggles, and custom stats views.")
             }
+            .listRowBackground(theme.surface)
 
-            // SECTION 3 — Individual Strategy Toggles (each StrategyID gates exactly one detector)
+            // SECTION 3 — Active Strategy Profile & Order Flow
             Section {
                 HStack {
                     Text("Selected strategies (\(enabledStrategyCount)/\(StrategyID.allCases.count))")
-                        .font(.subheadline.weight(.semibold))
-                        .monospacedDigit()
+                        .font(DesignTokens.Typography.sectionTitle.monospacedDigit())
+                        .foregroundStyle(theme.textPrimary)
                     Spacer()
                     Text("Min aligned: \(effectiveMinAligned)")
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(palette.champagneGold)
+                        .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                        .foregroundStyle(theme.accent)
                 }
-                HStack(spacing: 8) {
+
+                HStack(spacing: DesignTokens.Spacing.xs) {
                     strategyPresetButton("Proven Winners") {
                         coordinator.settings.payload.enabledStrategies = StrategyID.provenWinners
                         coreFloorNotice = nil
@@ -282,6 +364,7 @@ public struct SignalRulesSettingsView: View {
                         coordinator.reevaluateCachedSignalsForActiveStrategyProfile()
                     }
                 }
+
                 if isAdvanced {
                     Stepper(
                         "Minimum aligned strategies: \(max(3, coordinator.settings.payload.minimumAlignedStrategies))",
@@ -295,20 +378,21 @@ public struct SignalRulesSettingsView: View {
                         in: 3...6,
                         step: 1
                     )
-                    .font(.caption)
+                    .font(DesignTokens.Typography.secondary.monospacedDigit())
                 }
+
                 if let notice = coreFloorNotice {
                     Label(notice, systemImage: "info.circle.fill")
-                        .font(.caption)
-                        .foregroundStyle(palette.champagneGold)
+                        .font(DesignTokens.Typography.secondary)
+                        .foregroundStyle(theme.accent)
                 } else if enabledStrategyCount == 0 {
                     Label(MarketScannerCoordinator.noStrategiesEnabledMessage, systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(palette.trapAmber)
+                        .font(DesignTokens.Typography.secondary)
+                        .foregroundStyle(theme.warning)
                 }
 
                 // Crypto-Only Live Order Flow & Institutional Absorption Module
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
                     Toggle(isOn: Binding(
                         get: { coordinator.settings.payload.isOrderFlowEnabled },
                         set: { newValue in
@@ -316,51 +400,52 @@ public struct SignalRulesSettingsView: View {
                             coordinator.reevaluateCachedSignalsForActiveStrategyProfile()
                         }
                     )) {
-                        HStack(spacing: 6) {
-                            Text("Order Flow (Crypto Only)")
-                                .font(.subheadline.weight(.semibold))
-                            Text("CRYPTO ONLY")
-                                .font(.system(size: 9, weight: .heavy))
-                                .foregroundStyle(palette.canvas)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(palette.champagneGold, in: Capsule())
+                        HStack(spacing: DesignTokens.Spacing.xs) {
+                            Text(SettingHelpKey.isOrderFlowEnabled.copy.label)
+                                .font(DesignTokens.Typography.primaryLabel)
+                                .foregroundStyle(theme.textPrimary)
+                            ConfluenceInfoButton(.isOrderFlowEnabled)
                         }
                     }
-                    Text("Live Order Book Imbalance, CVD divergence, passive absorption, resting walls & liquidations from free public crypto feeds. Automatically skipped on Forex & TradFi with zero score penalty.")
-                        .font(.caption2)
-                        .foregroundStyle(palette.secondaryInk)
+                    Text(SettingHelpKey.isOrderFlowEnabled.copy.subtitle)
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(.vertical, 4)
+                .padding(.vertical, DesignTokens.Spacing.xxs)
             } header: {
                 SettingsSectionHeader(SettingHelpKey.strategySelection.copy.label, helpKey: .strategySelection)
             } footer: {
-                Text("Only selected strategies are scanned, with 100% dynamic weight re-normalization across active modules (zero dead weight). Keep at least 1 core price-action strategy enabled.")
+                Text(isAdvanced
+                     ? "Only selected strategies are scanned, with 100% dynamic weight re-normalization across per-market applicable modules. Keep at least 1 core price-action strategy enabled."
+                     : "Turn on \"Show extra controls\" in Settings to customize individual strategy toggles. Keep at least 1 core price-action strategy enabled.")
             }
-
-            ForEach(StrategyCategory.allCases) { category in
-                Section {
-                    ForEach(category.strategies) { sid in
-                        Toggle(sid.displayName, isOn: Binding(
-                            get: { coordinator.settings.payload.enabledStrategies.contains(sid) },
-                            set: { isOn in
-                                let ok = coordinator.settings.setStrategyEnforcingCoreFloor(sid, enabled: isOn)
-                                if ok {
-                                    coreFloorNotice = nil
-                                    coordinator.reevaluateCachedSignalsForActiveStrategyProfile()
-                                } else {
-                                    coreFloorNotice = "Keep at least 1 core candle strategy enabled."
-                                }
-                            }
-                        ))
-                    }
-                } header: {
-                    let selected = category.strategies.filter { coordinator.settings.payload.enabledStrategies.contains($0) }.count
-                    Text("\(category.displayName) (\(selected)/\(category.strategies.count))")
-                }
-            }
+            .listRowBackground(theme.surface)
 
             if isAdvanced {
+                ForEach(StrategyCategory.allCases) { category in
+                    Section {
+                        ForEach(category.strategies) { sid in
+                            Toggle(sid.displayName, isOn: Binding(
+                                get: { coordinator.settings.payload.enabledStrategies.contains(sid) },
+                                set: { isOn in
+                                    let ok = coordinator.settings.setStrategyEnforcingCoreFloor(sid, enabled: isOn)
+                                    if ok {
+                                        coreFloorNotice = nil
+                                        coordinator.reevaluateCachedSignalsForActiveStrategyProfile()
+                                    } else {
+                                        coreFloorNotice = "Keep at least 1 core candle strategy enabled."
+                                    }
+                                }
+                            ))
+                        }
+                    } header: {
+                        let selected = category.strategies.filter { coordinator.settings.payload.enabledStrategies.contains($0) }.count
+                        Text("\(category.displayName) (\(selected)/\(category.strategies.count))")
+                    }
+                    .listRowBackground(theme.surface)
+                }
+
                 // SECTION 4 — Custom Calibration View Filter (Advanced — never alters Fixed Headline Win Rate)
                 Section {
                     Picker("Win rule", selection: $coordinator.settings.payload.calibrationWinDefinition) {
@@ -375,30 +460,34 @@ public struct SignalRulesSettingsView: View {
                         }
                     }
 
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
                         HStack {
                             Text("Minimum strength filter")
+                                .font(DesignTokens.Typography.body)
                             Spacer()
                             Text(coordinator.settings.payload.calibrationMinConfidencePercent > 0
-                                 ? "≥\(Int(coordinator.settings.payload.calibrationMinConfidencePercent.rounded()))"
+                                 ? "Score ≥\(Int(coordinator.settings.payload.calibrationMinConfidencePercent.rounded()))"
                                  : "Any")
-                                .font(.caption.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(palette.champagneGold)
+                                .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                                .foregroundStyle(theme.accent)
                         }
-                        HStack(spacing: 6) {
+                        HStack(spacing: DesignTokens.Spacing.xs) {
                             ForEach(calibrationConfidencePresets, id: \.self) { val in
                                 let selected = Int(coordinator.settings.payload.calibrationMinConfidencePercent.rounded()) == Int(val)
                                 Button {
                                     coordinator.settings.payload.calibrationMinConfidencePercent = val
                                 } label: {
                                     Text(val == 0 ? "Any" : "≥\(Int(val))")
-                                        .font(.caption2.weight(.bold).monospacedDigit())
-                                        .foregroundStyle(selected ? palette.canvas : palette.primaryInk)
+                                        .font(DesignTokens.Typography.secondary.weight(.bold).monospacedDigit())
+                                        .foregroundStyle(selected ? theme.onAccent : theme.textPrimary)
                                         .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 5)
-                                        .background(selected ? palette.champagneGold : palette.elevatedSurface, in: Capsule())
+                                        .compactPillChrome(
+                                            fill: selected ? theme.accent : theme.surfaceElevated,
+                                            horizontalPadding: DesignTokens.Spacing.xs
+                                        )
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.borderless)
+                                .accessibilityAddTraits(selected ? .isSelected : [])
                             }
                         }
                     }
@@ -413,34 +502,39 @@ public struct SignalRulesSettingsView: View {
 
                     HStack {
                         Text("Active filter")
-                            .font(.caption)
-                            .foregroundStyle(palette.secondaryInk)
+                            .font(DesignTokens.Typography.secondary)
+                            .foregroundStyle(theme.textSecondary)
                         Spacer()
                         Text(coordinator.settings.buildCalibrationFilterConfig().summarySubtitle)
-                            .font(.caption2.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(palette.champagneGold)
+                            .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                            .foregroundStyle(theme.accent)
                     }
                 } header: {
                     SettingsSectionHeader(SettingHelpKey.customCalibrationView.copy.label, helpKey: .customCalibrationView)
                 } footer: {
                     Text(SettingHelpKey.customCalibrationView.copy.subtitle)
                 }
+                .listRowBackground(theme.surface)
             }
 
             // SECTION 5 — Embedded AI Second-Opinion (Optional · Always Visible Provider & Model Picker)
             Section {
                 Toggle(isOn: $coordinator.settings.payload.geminiEnabled) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: DesignTokens.Spacing.xxs) {
                         Text(SettingHelpKey.aiSecondOpinion.copy.label)
                         ConfluenceInfoButton(.aiSecondOpinion)
                     }
                 }
 
-                HStack(spacing: 6) {
+                HStack(spacing: DesignTokens.Spacing.xxs) {
                     Picker("Provider", selection: Binding(
                         get: { coordinator.settings.payload.aiProvider },
                         set: { newProvider in
                             coordinator.settings.payload.aiProvider = newProvider
+                            geminiKeyInput = ""
+                            coordinator.aiKeyTestMessage = nil
+                            aiKeyStatusMessage = nil
+                            aiKeyStatusIsError = false
                             let models = coordinator.availableModels(for: newProvider)
                             if !models.contains(where: { $0.id == coordinator.settings.payload.aiModelID }) {
                                 coordinator.settings.payload.aiModelID = newProvider.defaultModelID
@@ -468,23 +562,36 @@ public struct SignalRulesSettingsView: View {
                     }
                 }
 
-                HStack {
+                HStack(spacing: DesignTokens.Spacing.xs) {
                     SecureField(
                         hasGeminiKey ? "\(activeProvider.shortLabel) key saved (••••)" : "Enter \(activeProvider.shortLabel) personal key",
                         text: $geminiKeyInput
                     )
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    Button("Save") {
-                        let trimmed = geminiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty else { return }
-                        Task {
-                            try? await KeychainStore.shared.save(trimmed, for: activeProvider.keychainKey)
-                            geminiKeyInput = ""
-                            hasGeminiKey = await KeychainStore.shared.hasValue(for: activeProvider.keychainKey)
+                    .submitLabel(.done)
+
+                    Button {
+                        saveAIKey(for: activeProvider)
+                    } label: {
+                        if isSavingAIKey {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("Save")
+                                .font(DesignTokens.Typography.primaryLabel)
                         }
                     }
-                    .disabled(geminiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(theme.accent)
+                    .minimumHitTarget()
+                    .disabled(isSavingAIKey || geminiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                if let statusMsg = aiKeyStatusMessage {
+                    Label(statusMsg, systemImage: aiKeyStatusIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .font(DesignTokens.Typography.secondary)
+                        .foregroundStyle(aiKeyStatusIsError ? theme.negative : theme.positive)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Button {
@@ -497,63 +604,86 @@ public struct SignalRulesSettingsView: View {
                             ProgressView().controlSize(.small)
                         }
                     }
+                    .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.minHitTarget, alignment: .leading)
                 }
+                .foregroundStyle(theme.accent)
                 .disabled(coordinator.isTestingAIKey)
 
                 if let msg = coordinator.aiKeyTestMessage {
-                    Text(msg)
-                        .font(.caption)
-                        .foregroundStyle(msg.hasPrefix("Connected") ? palette.longEmerald : palette.trapAmber)
+                    Label(msg, systemImage: msg.hasPrefix("Connected") ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .font(DesignTokens.Typography.secondary)
+                        .foregroundStyle(msg.hasPrefix("Connected") ? theme.positive : theme.warning)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 if let note = activeProvider.rateLimitNote {
                     Text(note)
-                        .font(.caption2)
-                        .foregroundStyle(palette.secondaryInk)
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(theme.textSecondary)
                 }
 
                 if hasGeminiKey {
                     Button(role: .destructive) {
-                        Task {
-                            try? await KeychainStore.shared.delete(activeProvider.keychainKey)
-                            hasGeminiKey = await KeychainStore.shared.hasValue(for: activeProvider.keychainKey)
-                            coordinator.aiKeyTestMessage = nil
-                        }
+                        showRemoveAIKeyConfirm = true
                     } label: {
                         Label("Remove saved \(activeProvider.shortLabel) key", systemImage: "trash")
+                            .frame(maxWidth: .infinity, minHeight: DesignTokens.Spacing.minHitTarget, alignment: .leading)
                     }
                 }
 
-                HStack(spacing: 6) {
+                HStack(spacing: DesignTokens.Spacing.xxs) {
                     Stepper(
                         "Daily limit: \(coordinator.settings.payload.geminiDailyCallLimit)",
                         value: $coordinator.settings.payload.geminiDailyCallLimit,
                         in: 5...100,
                         step: 5
                     )
+                    .monospacedDigit()
                     ConfluenceInfoButton(.sharedDailyAILimit)
                 }
 
                 HStack {
                     Text("Used today (all providers)")
+                        .font(DesignTokens.Typography.body)
                     Spacer()
                     Text("\(coordinator.geminiDailyCallsUsed) / \(coordinator.settings.payload.geminiDailyCallLimit)")
-                        .monospacedDigit()
-                        .foregroundStyle(palette.secondaryInk)
+                        .font(DesignTokens.Typography.primaryValue)
+                        .foregroundStyle(theme.textSecondary)
                 }
+                .accessibilityElement(children: .combine)
             } header: {
                 Text("Optional Review Assistant (AI)")
             } footer: {
                 Text("Confluence works 100% natively with this off. When enabled, your selected provider reviews new Strong setups, Trap warnings, and News setups, but can NEVER override deterministic Stop loss, Target 1, Target 2, risk limits, or Crisis suppression.")
             }
+            .listRowBackground(theme.surface)
         }
+        .tint(theme.accent)
+        .scrollDismissesKeyboard(.interactively)
         .scrollContentBackground(.hidden)
-        .background(palette.canvas)
+        .themedCanvasBackground()
         .navigationTitle("Signal Rules & AI")
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog(
+            "Remove Saved \(coordinator.settings.payload.aiProvider.shortLabel) Key?",
+            isPresented: $showRemoveAIKeyConfirm,
+            titleVisibility: .visible
+        ) {
+            let provider = coordinator.settings.payload.aiProvider
+            Button("Remove \(provider.shortLabel) Key", role: .destructive) {
+                removeAIKey(for: provider)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Deletes your saved \(coordinator.settings.payload.aiProvider.shortLabel) API key from the iOS Keychain. Confluence continues working 100% natively without AI.")
+        }
         .task {
+            if coordinator.settings.payload.minimumConfidencePercent < 70.0 {
+                coordinator.settings.payload.minimumConfidencePercent = 70.0
+            }
             let activeProvider = coordinator.settings.payload.aiProvider
             hasGeminiKey = await KeychainStore.shared.hasValue(for: activeProvider.keychainKey)
+            coordinator.geminiDailyCallsUsed = AIDailyUsageTracker.currentCount()
         }
         .onChange(of: coordinator.settings.payload.calibrationWinDefinition) { _, _ in
             coordinator.recomputeCalibration()
@@ -566,6 +696,47 @@ public struct SignalRulesSettingsView: View {
         }
         .onChange(of: coordinator.settings.payload.calibrationMinRiskReward) { _, _ in
             coordinator.recomputeCalibration()
+        }
+    }
+
+    private func saveAIKey(for provider: AIProviderOption) {
+        let trimmed = geminiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isSavingAIKey else { return }
+        isSavingAIKey = true
+        aiKeyStatusMessage = nil
+        Task {
+            defer { isSavingAIKey = false }
+            do {
+                try await KeychainStore.shared.save(trimmed, for: provider.keychainKey)
+                geminiKeyInput = ""
+                coordinator.aiKeyTestMessage = nil
+                hasGeminiKey = await KeychainStore.shared.hasValue(for: provider.keychainKey)
+                if hasGeminiKey {
+                    aiKeyStatusIsError = false
+                    aiKeyStatusMessage = "\(provider.shortLabel) API key saved securely in Keychain."
+                } else {
+                    aiKeyStatusIsError = true
+                    aiKeyStatusMessage = "Keychain write finished, but key could not be verified."
+                }
+            } catch {
+                aiKeyStatusIsError = true
+                aiKeyStatusMessage = "Could not save \(provider.shortLabel) key: \(SecretRedactor.redact(error.localizedDescription))"
+            }
+        }
+    }
+
+    private func removeAIKey(for provider: AIProviderOption) {
+        Task {
+            do {
+                try await KeychainStore.shared.delete(provider.keychainKey)
+                hasGeminiKey = await KeychainStore.shared.hasValue(for: provider.keychainKey)
+                coordinator.aiKeyTestMessage = nil
+                aiKeyStatusIsError = false
+                aiKeyStatusMessage = "\(provider.shortLabel) API key removed from Keychain."
+            } catch {
+                aiKeyStatusIsError = true
+                aiKeyStatusMessage = "Could not remove \(provider.shortLabel) key: \(SecretRedactor.redact(error.localizedDescription))"
+            }
         }
     }
 }

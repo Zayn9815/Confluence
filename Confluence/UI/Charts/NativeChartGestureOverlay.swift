@@ -7,6 +7,33 @@ import UIKit
 /// - Explicitly requires ancestor sheet `UIPanGestureRecognizer`s to fail so dragging down moves candles
 ///   smoothly instead of triggering or rubber-banding iOS sheet swipe-to-dismiss.
 @MainActor
+private final class ChartGestureHostView: UIView {
+    var lastTwoTouchLocations: (CGPoint, CGPoint)?
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesBegan(touches, with: event)
+        captureTwoTouchLocations(from: event)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesMoved(touches, with: event)
+        captureTwoTouchLocations(from: event)
+    }
+
+    private func captureTwoTouchLocations(from event: UIEvent?) {
+        guard let allTouches = event?.allTouches else { return }
+        let active = allTouches.filter {
+            $0.phase == .began || $0.phase == .moved || $0.phase == .stationary
+        }
+        guard active.count >= 2 else { return }
+        let points = active.prefix(2).map { $0.location(in: self) }
+        if points.count == 2 {
+            lastTwoTouchLocations = (points[0], points[1])
+        }
+    }
+}
+
+@MainActor
 struct NativeChartGestureOverlay: UIViewRepresentable {
     let axisWidth: CGFloat
 
@@ -28,13 +55,50 @@ struct NativeChartGestureOverlay: UIViewRepresentable {
 
     let onPlotTap: (CGPoint) -> Void
     let onAxisDoubleTap: () -> Void
+    let onTwoFingerTap: ((CGPoint, CGPoint) -> Void)?
+
+    init(
+        axisWidth: CGFloat,
+        onPlotPanBegan: @escaping () -> Void,
+        onPlotPanChanged: @escaping (CGSize) -> Void,
+        onPlotPanEnded: @escaping (CGPoint) -> Void,
+        onAxisPanBegan: @escaping () -> Void,
+        onAxisPanChanged: @escaping (CGFloat) -> Void,
+        onAxisPanEnded: @escaping () -> Void,
+        onPinchBegan: @escaping (CGFloat) -> Void,
+        onPinchChanged: @escaping (CGFloat, CGFloat) -> Void,
+        onPinchEnded: @escaping () -> Void,
+        onCrosshairBegan: @escaping (CGFloat) -> Void,
+        onCrosshairChanged: @escaping (CGFloat) -> Void,
+        onCrosshairEnded: @escaping () -> Void,
+        onPlotTap: @escaping (CGPoint) -> Void,
+        onAxisDoubleTap: @escaping () -> Void,
+        onTwoFingerTap: ((CGPoint, CGPoint) -> Void)? = nil
+    ) {
+        self.axisWidth = axisWidth
+        self.onPlotPanBegan = onPlotPanBegan
+        self.onPlotPanChanged = onPlotPanChanged
+        self.onPlotPanEnded = onPlotPanEnded
+        self.onAxisPanBegan = onAxisPanBegan
+        self.onAxisPanChanged = onAxisPanChanged
+        self.onAxisPanEnded = onAxisPanEnded
+        self.onPinchBegan = onPinchBegan
+        self.onPinchChanged = onPinchChanged
+        self.onPinchEnded = onPinchEnded
+        self.onCrosshairBegan = onCrosshairBegan
+        self.onCrosshairChanged = onCrosshairChanged
+        self.onCrosshairEnded = onCrosshairEnded
+        self.onPlotTap = onPlotTap
+        self.onAxisDoubleTap = onAxisDoubleTap
+        self.onTwoFingerTap = onTwoFingerTap
+    }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
     }
 
     func makeUIView(context: Context) -> UIView {
-        let view = UIView(frame: .zero)
+        let view = ChartGestureHostView(frame: .zero)
         view.backgroundColor = .clear
         view.isMultipleTouchEnabled = true
 
@@ -66,22 +130,32 @@ struct NativeChartGestureOverlay: UIViewRepresentable {
         axisDoubleTap.cancelsTouchesInView = false
         axisDoubleTap.delegate = coord
 
+        let twoFingerTap = UITapGestureRecognizer(target: coord, action: #selector(Coordinator.handleTwoFingerTap(_:)))
+        twoFingerTap.numberOfTapsRequired = 1
+        twoFingerTap.numberOfTouchesRequired = 2
+        twoFingerTap.cancelsTouchesInView = false
+        twoFingerTap.isEnabled = (onTwoFingerTap != nil)
+        twoFingerTap.delegate = coord
+
         coord.panRecognizer = pan
         coord.pinchRecognizer = pinch
         coord.longPressRecognizer = longPress
         coord.singleTapRecognizer = singleTap
         coord.axisDoubleTapRecognizer = axisDoubleTap
+        coord.twoFingerTapRecognizer = twoFingerTap
 
         view.addGestureRecognizer(pan)
         view.addGestureRecognizer(pinch)
         view.addGestureRecognizer(longPress)
         view.addGestureRecognizer(singleTap)
         view.addGestureRecognizer(axisDoubleTap)
+        view.addGestureRecognizer(twoFingerTap)
         return view
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.parent = self
+        context.coordinator.twoFingerTapRecognizer?.isEnabled = (onTwoFingerTap != nil)
     }
 
     @MainActor
@@ -98,6 +172,7 @@ struct NativeChartGestureOverlay: UIViewRepresentable {
         weak var longPressRecognizer: UILongPressGestureRecognizer?
         weak var singleTapRecognizer: UITapGestureRecognizer?
         weak var axisDoubleTapRecognizer: UITapGestureRecognizer?
+        weak var twoFingerTapRecognizer: UITapGestureRecognizer?
 
         private var activePanTarget: PanTarget = .none
         private var isPinching: Bool = false
@@ -126,6 +201,18 @@ struct NativeChartGestureOverlay: UIViewRepresentable {
             }
             if gestureRecognizer === longPressRecognizer {
                 return !isInAxis(gestureRecognizer.location(in: view), in: view)
+            }
+            if gestureRecognizer === twoFingerTapRecognizer {
+                guard parent.onTwoFingerTap != nil else { return false }
+                if gestureRecognizer.numberOfTouches >= 2 {
+                    let p0 = gestureRecognizer.location(ofTouch: 0, in: view)
+                    let p1 = gestureRecognizer.location(ofTouch: 1, in: view)
+                    return !isInAxis(p0, in: view) && !isInAxis(p1, in: view)
+                }
+                if let host = view as? ChartGestureHostView, let pair = host.lastTwoTouchLocations {
+                    return !isInAxis(pair.0, in: view) && !isInAxis(pair.1, in: view)
+                }
+                return false
             }
             return true
         }
@@ -214,6 +301,19 @@ struct NativeChartGestureOverlay: UIViewRepresentable {
             }
         }
 
+        private func cancelActivePanIfNeeded() {
+            switch activePanTarget {
+            case .plot:
+                activePanTarget = .none
+                parent.onPlotPanEnded(.zero)
+            case .axis:
+                activePanTarget = .none
+                parent.onAxisPanEnded()
+            case .none:
+                break
+            }
+        }
+
         @objc func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
             guard let view = recognizer.view else { return }
             let plotWidth = max(1.0, view.bounds.width - parent.axisWidth)
@@ -221,9 +321,9 @@ struct NativeChartGestureOverlay: UIViewRepresentable {
 
             switch recognizer.state {
             case .began:
+                cancelActivePanIfNeeded()
                 isPinching = true
                 suppressCurrentPanAfterPinch = true
-                activePanTarget = .none
                 parent.onPinchBegan(anchorX)
 
             case .changed:
@@ -247,8 +347,8 @@ struct NativeChartGestureOverlay: UIViewRepresentable {
 
             switch recognizer.state {
             case .began:
+                cancelActivePanIfNeeded()
                 isCrosshairLongPress = true
-                activePanTarget = .none
                 parent.onCrosshairBegan(x)
             case .changed:
                 parent.onCrosshairChanged(x)
@@ -271,5 +371,26 @@ struct NativeChartGestureOverlay: UIViewRepresentable {
             guard recognizer.state == .ended else { return }
             parent.onAxisDoubleTap()
         }
+
+        @objc func handleTwoFingerTap(_ recognizer: UITapGestureRecognizer) {
+            guard recognizer.state == .ended,
+                  let view = recognizer.view,
+                  let handler = parent.onTwoFingerTap
+            else { return }
+            let points: (CGPoint, CGPoint)?
+            if recognizer.numberOfTouches >= 2 {
+                points = (
+                    recognizer.location(ofTouch: 0, in: view),
+                    recognizer.location(ofTouch: 1, in: view)
+                )
+            } else if let host = view as? ChartGestureHostView {
+                points = host.lastTwoTouchLocations
+            } else {
+                points = nil
+            }
+            guard let (p0, p1) = points, !isInAxis(p0, in: view), !isInAxis(p1, in: view) else { return }
+            handler(p0, p1)
+        }
     }
 }
+

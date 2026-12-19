@@ -11,11 +11,18 @@ public enum SecretRedactor {
 
     private static let compiledRules: [CompiledRule] = {
         let rawPatterns: [(String, String)] = [
-            (#"(?i)(apikey|api_key|token|key|sessionid|sessionid_sign)\s*=\s*[^&\s"'`\\;]+"#, "$1=[REDACTED]"),
-            (#"(?i)("(?:x-goog-api-key|x-finnhub-token|x-api-key|x-mbx-apikey|api_key|apikey|authorization|token|cookie|set-cookie|secret)"\s*:\s*")(?:[^"\\]|\\.)+(")"#, "$1[REDACTED]$2"),
-            (#"(?i)(x-goog-api-key|x-finnhub-token|x-api-key|x-mbx-apikey|authorization|cookie|set-cookie)\s*:\s*[^\r\n,;"{}\[\]\\]+"#, "$1: [REDACTED]"),
+            // 1. JSON string key-value pairs (runs before header rules so JSON quotes terminate cleanly)
+            (#"(?i)("(?:x-goog-api-key|x-finnhub-token|x-api-key|x-mbx-apikey|api_key|apikey|authorization|proxy-authorization|token|access_token|refresh_token|client_secret|cookie|set-cookie|secret|password|sessionid|sessionid_sign)"\s*:\s*")(?:[^"\\]|\\.)+(")"#, "$1[REDACTED]$2"),
+            // 2. Full Cookie / Set-Cookie header lines (JSON-escape aware so escaped quotes never corrupt JSON or leak secrets)
+            (#"(?i)(^|[\r\n\s(\[{,"'])((?:set-)?cookie)\s*:\s*(?:\\.|[^\\"\r\n])+"#, "$1$2: [REDACTED]"),
+            // 3. Space-delimited Bearer tokens & API keys (MUST precede generic KV `auth=` so `auth=Bearer <jwt>` scrubs the token too)
+            (#"(?i)\bbearer\s+[A-Za-z0-9\-_\.=+/]+"#, "Bearer [REDACTED]"),
             (#"(?i)\bapikey\s+[A-Za-z0-9\-_\.=]{8,}"#, "apikey [REDACTED]"),
-            (#"(?i)bearer\s+[A-Za-z0-9\-_\.=+/]+"#, "Bearer [REDACTED]"),
+            // 4. Word/delimiter-bounded query/kv pairs (preserves benign identifiers like profileKey=, trapKey=, and semanticKey=)
+            (#"(?i)(^|[?&\s;,(\[{"'])(apikey|api_key|api-key|x-goog-api-key|x-api-key|x-finnhub-token|token|access_token|refresh_token|id_token|client_secret|key|secret|password|auth|sessionid|sessionid_sign|tv_ecuid|device_t)\s*=\s*[^&\s"'`\\;,)\]}]+"#, "$1$2=[REDACTED]"),
+            // 5. Sensitive HTTP headers (including Proxy-Authorization and quoted/JSON-value-leading headers)
+            (#"(?i)(^|[\r\n\s(\[{,"'])(x-goog-api-key|x-finnhub-token|x-api-key|x-mbx-apikey|authorization|proxy-authorization)\s*:\s*[^\r\n,;"{}\[\]\\']+"#, "$1$2: [REDACTED]"),
+            // 6. Known provider secret prefixes
             (#"AIza[0-9A-Za-z\-_]{20,}"#, "[REDACTED_GEMINI_KEY]"),
             (#"sk-or-[A-Za-z0-9\-_]{16,}"#, "[REDACTED_OPENROUTER_KEY]"),
             (#"gsk_[A-Za-z0-9\-_]{16,}"#, "[REDACTED_GROQ_KEY]"),
@@ -141,7 +148,7 @@ public struct AntigravityDiagnosticBundle: Codable, Sendable {
 @Observable
 public final class DiagnosticLogStore {
     private let store: ConfluenceDataStore
-    private let osLogger = Logger(subsystem: "com.bilal.confluence", category: "diagnostics")
+    private let osLogger = Logger(subsystem: AppVersionMetadata.bundleIdentifier, category: "diagnostics")
 
     public private(set) var entries: [DiagnosticLogSnapshot] = []
 
@@ -167,6 +174,7 @@ public final class DiagnosticLogStore {
             message: safeMsg,
             detail: safeDetail
         )
+        // Coalesced 2s/20-row write batching is owned inside ConfluenceDataStore (zero double-buffering).
         store.appendDiagnosticLog(entry)
         entries.insert(entry, at: 0)
         if entries.count > ConfluenceDataStore.maxStoredLogs {
@@ -183,11 +191,21 @@ public final class DiagnosticLogStore {
         }
     }
 
+    public func flushPendingLogs() {
+        store.flushDiagnosticLogs()
+    }
+
+    public func flushPendingLogsAsync() async {
+        await store.flushDiagnosticLogsAsync()
+    }
+
     public func reload() {
+        flushPendingLogs()
         entries = store.fetchDiagnosticLogs()
     }
 
     public func clear() {
+        flushPendingLogs()
         store.clearDiagnosticLogs()
         entries = []
     }
@@ -223,12 +241,12 @@ public final class DiagnosticLogStore {
         timestampInvariantViolations: Int = 0,
         journalForensics: [TrackedJournalTrade] = []
     ) -> String {
-        let iso = ISO8601DateFormatter().string(from: Date())
+        let iso = Date().ISO8601Format()
         var lines: [String] = []
         lines.append("# Confluence Antigravity Diagnostic Report")
         lines.append("- **Schema Version:** \(AntigravityDiagnosticBundle.currentSchemaVersion)")
         lines.append("- **Generated:** \(iso)")
-        lines.append("- **App:** Confluence \(appVersion) (\(appBuild)) · `com.bilal.confluence`")
+        lines.append("- **App:** Confluence \(appVersion) (\(appBuild)) · `\(AppVersionMetadata.bundleIdentifier)`")
         lines.append("- **Timestamp Invariant Violations:** \(timestampInvariantViolations)")
 
         lines.append("\n## Feed Health")
@@ -252,7 +270,7 @@ public final class DiagnosticLogStore {
         lines.append("- Resolved: \(calibration.resolvedSignals) (\(calibration.tp2Hits) TP2, \(calibration.tp1Hits) TP1, \(calibration.slHits) SL) · Win Rate: \(Int((calibration.winRate * 100).rounded()))% · Net Expectancy: \(String(format: "%+.2fR", calibration.expectancyR)) · Brier: \(String(format: "%.3f", calibration.brierScore)) · Trap Accuracy: \(trapAccText)")
         let recentTrades = tradeLedger.prefix(10)
         for t in recentTrades {
-            lines.append("  - \(t.symbol) \(t.timeframe.displayLabel) \(t.direction.rawValue.uppercased()) [\(t.status.rawValue)] \(String(format: "%+.2fR", t.netRMultiple)) · \(Int(t.confidencePercent.rounded()))% · \(t.regime.badgeLabel) · \(t.dataProvider)")
+            lines.append("  - \(t.symbol) \(t.timeframe.displayLabel) \(t.direction.rawValue.uppercased()) [\(t.status.rawValue)] \(String(format: "%+.2fR", t.netRMultiple)) · Score \(Int(t.confidencePercent.rounded()))/100 · \(t.regime.badgeLabel) · \(t.dataProvider)")
         }
 
         lines.append("\n## Journal Forensics (\(journalForensics.count))")
@@ -292,7 +310,11 @@ public final class DiagnosticLogStore {
         } else {
             for tr in trapLogs.prefix(12) {
                 let bf = tr.isBackfilled ? " [BACKFILLED]" : ""
-                lines.append("- \(tr.symbol) \(tr.timeframe.displayLabel) \(tr.direction.rawValue) (\(tr.triggerKind.rawValue)) @ \(String(format: "%.2f", tr.priceLevel)) · State: \(tr.currentState.rawValue.uppercased()) · Outcome: \(tr.postTrapOutcome.rawValue)\(bf)")
+                let priceText = ChartPricePrecision.resolve(
+                    symbol: tr.symbol,
+                    referencePrice: tr.priceLevel
+                ).format(tr.priceLevel)
+                lines.append("- \(tr.symbol) \(tr.timeframe.displayLabel) \(tr.direction.rawValue) (\(tr.triggerKind.rawValue)) @ \(priceText) · State: \(tr.currentState.rawValue.uppercased()) · Outcome: \(tr.postTrapOutcome.rawValue)\(bf)")
             }
         }
 
@@ -301,7 +323,7 @@ public final class DiagnosticLogStore {
             lines.append("- Zero suppressed signals recorded in this session.")
         } else {
             for sup in suppressedSignals.prefix(15) {
-                lines.append("- \(sup.symbol) \(sup.timeframe.displayLabel) \(sup.direction.rawValue.uppercased()) [\(sup.section)]: \(sup.reason)")
+                lines.append("- \(sup.symbol) \(sup.timeframe.displayLabel) \(sup.direction.rawValue.uppercased()) [\(sup.section.displayName)]: \(sup.reason)")
             }
         }
 
@@ -310,7 +332,7 @@ public final class DiagnosticLogStore {
             lines.append("- Zero crashes or MetricKit hangs recorded.")
         } else {
             for c in crashLogs.prefix(10) {
-                let ts = ISO8601DateFormatter().string(from: c.timestamp)
+                let ts = c.timestamp.ISO8601Format()
                 lines.append("- [\(c.source.rawValue)] \(ts) · v\(c.appVersion) (\(c.appBuild)) · **\(c.crashType)**: \(c.summary)")
                 let previewFrames = c.stackTrace.components(separatedBy: .newlines).prefix(6).joined(separator: " | ")
                 if !previewFrames.isEmpty {
@@ -325,7 +347,7 @@ public final class DiagnosticLogStore {
             lines.append("- Zero warnings or errors recorded.")
         } else {
             for e in issues {
-                let ts = ISO8601DateFormatter().string(from: e.timestamp)
+                let ts = e.timestamp.ISO8601Format()
                 lines.append("- [\(e.severity.rawValue)][\(e.category.rawValue)] \(ts): \(e.message)")
             }
         }
@@ -346,12 +368,13 @@ public final class DiagnosticLogStore {
         timestampInvariantViolations: Int = 0,
         journalForensics: [TrackedJournalTrade] = []
     ) -> URL? {
+        flushPendingLogs()
         let bundle = AntigravityDiagnosticBundle(
             schemaVersion: AntigravityDiagnosticBundle.currentSchemaVersion,
-            exportedAtISO8601: ISO8601DateFormatter().string(from: Date()),
+            exportedAtISO8601: Date().ISO8601Format(),
             appVersion: appVersion,
             appBuild: appBuild,
-            bundleId: "com.bilal.confluence",
+            bundleId: AppVersionMetadata.bundleIdentifier,
             feedHealth: feedHealth.map {
                 .init(
                     name: $0.name,

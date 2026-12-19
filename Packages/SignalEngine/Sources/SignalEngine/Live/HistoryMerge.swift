@@ -12,12 +12,14 @@ public enum HistoryMerge {
         serverNowEpochSeconds: TimeInterval,
         cap: Int = defaultCap
     ) -> [Candle] {
-        guard cap > 0 else { return [] }
+        guard cap > 0, serverNowEpochSeconds.isFinite, serverNowEpochSeconds > 0 else { return [] }
         var byOpenTime: [TimeInterval: Candle] = [:]
         byOpenTime.reserveCapacity(existing.count + older.count)
 
-        func accept(_ bar: Candle) -> Bool {
+        func sanitize(_ bar: Candle) -> Candle? {
             guard bar.isClosed,
+                  bar.openTimeEpochSeconds.isFinite, bar.openTimeEpochSeconds > 0,
+                  bar.closeTimeEpochSeconds.isFinite, bar.closeTimeEpochSeconds > 0,
                   bar.closeTimeEpochSeconds <= serverNowEpochSeconds,
                   bar.closeTimeEpochSeconds > bar.openTimeEpochSeconds,
                   bar.open.isFinite, bar.high.isFinite, bar.low.isFinite, bar.close.isFinite,
@@ -25,17 +27,33 @@ public enum HistoryMerge {
                   bar.high >= max(bar.open, bar.close),
                   bar.low <= min(bar.open, bar.close)
             else {
-                return false
+                return nil
             }
-            return true
+            if let v = bar.volume, (!v.isFinite || v < 0) {
+                return Candle(
+                    openTimeEpochSeconds: bar.openTimeEpochSeconds,
+                    closeTimeEpochSeconds: bar.closeTimeEpochSeconds,
+                    open: bar.open,
+                    high: bar.high,
+                    low: bar.low,
+                    close: bar.close,
+                    volume: nil,
+                    isClosed: true
+                )
+            }
+            return bar
         }
 
         // Insert older first so existing (more recent fetch) wins on duplicate timestamps
-        for bar in older where accept(bar) {
-            byOpenTime[bar.openTimeEpochSeconds] = bar
+        for bar in older {
+            if let clean = sanitize(bar) {
+                byOpenTime[clean.openTimeEpochSeconds] = clean
+            }
         }
-        for bar in existing where accept(bar) {
-            byOpenTime[bar.openTimeEpochSeconds] = bar
+        for bar in existing {
+            if let clean = sanitize(bar) {
+                byOpenTime[clean.openTimeEpochSeconds] = clean
+            }
         }
 
         let sorted = byOpenTime.values.sorted { $0.openTimeEpochSeconds < $1.openTimeEpochSeconds }

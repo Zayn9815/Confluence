@@ -23,8 +23,17 @@
     "generatedAtEpochSeconds",
     "barCloseEpochSeconds",
     "alignedStrategies",
+    "rejectionReasons",
     "psychologyReport",
-    "dataProvider"
+    "overlays",
+    "recentCandles",
+    "aiConfirmed",
+    "dataProvider",
+    "isMarketClosedSnapshot",
+    "origin",
+    "matchedStrategyIDs",
+    "activeStrategyProfileKey",
+    "orderFlowStatus"
   ],
   "properties": {
     "id": {
@@ -202,7 +211,8 @@
         "isTP2Enabled": {
           "type": "boolean"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "alignedStrategies": {
       "type": "array",
@@ -215,7 +225,8 @@
           "direction",
           "weight",
           "historicalWinRate",
-          "detail"
+          "detail",
+          "strength"
         ],
         "properties": {
           "id": {
@@ -248,8 +259,14 @@
           },
           "detail": {
             "type": "string"
+          },
+          "strength": {
+            "type": "number",
+            "minimum": 0.5,
+            "maximum": 1.0
           }
-        }
+        },
+        "additionalProperties": false
       }
     },
     "rejectionReasons": {
@@ -342,7 +359,8 @@
                   "neutral"
                 ]
               }
-            }
+            },
+            "additionalProperties": false
           }
         },
         "macroPositioningDirection": {
@@ -369,7 +387,8 @@
             "null"
           ]
         }
-      }
+      },
+      "additionalProperties": false
     },
     "preNewsBadge": {
       "type": [
@@ -384,18 +403,258 @@
       ]
     },
     "overlays": {
-      "type": "object"
+      "type": "object",
+      "required": [
+        "zones",
+        "traps",
+        "structureEvents"
+      ],
+      "properties": {
+        "zones": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "label",
+              "kind",
+              "direction",
+              "top",
+              "bottom",
+              "startBarIndex"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "fvg",
+                  "orderBlock",
+                  "liquidityLevel"
+                ]
+              },
+              "direction": {
+                "enum": [
+                  "long",
+                  "short",
+                  "neutral"
+                ]
+              },
+              "top": {
+                "type": "number"
+              },
+              "bottom": {
+                "type": "number"
+              },
+              "startBarIndex": {
+                "type": "integer"
+              },
+              "startEpochSeconds": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "traps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "symbol",
+              "direction",
+              "triggerKind",
+              "level",
+              "extremePrice",
+              "triggerBarIndex",
+              "triggerEpochSeconds",
+              "state",
+              "expiresAtEpochSeconds",
+              "pierceATRMultiple",
+              "detail"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "symbol": {
+                "type": "string"
+              },
+              "direction": {
+                "enum": [
+                  "BULL TRAP",
+                  "BEAR TRAP"
+                ]
+              },
+              "triggerKind": {
+                "enum": [
+                  "Osler Round-Number Sweep",
+                  "Liquidity Swing Sweep",
+                  "Attention FOMO Spike",
+                  "News Whipsaw Trap"
+                ]
+              },
+              "level": {
+                "type": "number"
+              },
+              "extremePrice": {
+                "type": "number"
+              },
+              "triggerBarIndex": {
+                "type": "integer"
+              },
+              "triggerEpochSeconds": {
+                "type": "number"
+              },
+              "state": {
+                "enum": [
+                  "trigger",
+                  "active",
+                  "returned",
+                  "invalid"
+                ]
+              },
+              "returnedAtBarIndex": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "invalidatedAtBarIndex": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "expiresAtEpochSeconds": {
+                "type": "number"
+              },
+              "pierceATRMultiple": {
+                "type": "number"
+              },
+              "rvolMultiple": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "detail": {
+                "type": "string"
+              },
+              "computedScore": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "alignedPillarCount": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "returnedAtEpochSeconds": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "structureEvents": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "kind",
+              "direction",
+              "price",
+              "timestampEpochSeconds",
+              "label"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "BOS",
+                  "CHoCH",
+                  "SWEEP"
+                ]
+              },
+              "direction": {
+                "enum": [
+                  "long",
+                  "short",
+                  "neutral"
+                ]
+              },
+              "price": {
+                "type": "number"
+              },
+              "timestampEpochSeconds": {
+                "type": "number"
+              },
+              "label": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "equilibriumPrice": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "ema20": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "ema50": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "ema200": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "recentCandles": {
       "type": "array",
       "items": {
-        "type": "object"
+        "$ref": "candle.schema.json"
       }
     },
     "aiJudgment": {
-      "type": [
-        "object",
-        "null"
+      "anyOf": [
+        {
+          "$ref": "reflex_judgment.schema.json"
+        },
+        {
+          "type": "null"
+        }
       ]
     },
     "aiConfirmed": {
@@ -417,19 +676,169 @@
       "type": [
         "object",
         "null"
-      ]
+      ],
+      "required": [
+        "technicalScore",
+        "psychologyScore",
+        "newsMacroScore",
+        "regimeRiskAdjustment",
+        "finalConfidencePercent",
+        "strengthLabel",
+        "notes",
+        "moduleContributions",
+        "activeModuleCount",
+        "totalApplicableModuleCount"
+      ],
+      "properties": {
+        "technicalScore": {
+          "type": "number"
+        },
+        "psychologyScore": {
+          "type": "number"
+        },
+        "newsMacroScore": {
+          "type": "number"
+        },
+        "regimeRiskAdjustment": {
+          "type": "number"
+        },
+        "finalConfidencePercent": {
+          "type": "number"
+        },
+        "strengthLabel": {
+          "type": "string"
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "moduleContributions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "displayName",
+              "baseWeight",
+              "effectiveWeight",
+              "rawScore",
+              "isActive"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "displayName": {
+                "type": "string"
+              },
+              "baseWeight": {
+                "type": "number"
+              },
+              "effectiveWeight": {
+                "type": "number"
+              },
+              "rawScore": {
+                "type": "number"
+              },
+              "isActive": {
+                "type": "boolean"
+              },
+              "skippedReason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "activeModuleCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "totalApplicableModuleCount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "orderFlowScore": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "orderFlowStatus": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "aligned",
+            "neutral",
+            "conflicting",
+            "off",
+            "non_crypto",
+            "unavailable",
+            null
+          ]
+        },
+        "gateMargins": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "label",
+              "actualDisplay",
+              "requiredDisplay",
+              "passed",
+              "marginRatio"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "actualDisplay": {
+                "type": "string"
+              },
+              "requiredDisplay": {
+                "type": "string"
+              },
+              "passed": {
+                "type": "boolean"
+              },
+              "marginRatio": {
+                "type": "number"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
     },
     "calibratedProbability": {
       "type": [
         "number",
         "null"
-      ]
+      ],
+      "minimum": 0.0,
+      "maximum": 1.0
     },
     "calibrationSampleCount": {
       "type": [
         "integer",
         "null"
-      ]
+      ],
+      "minimum": 0
     },
     "origin": {
       "enum": [
@@ -440,7 +849,32 @@
     "matchedStrategyIDs": {
       "type": "array",
       "items": {
-        "type": "string"
+        "enum": [
+          "ict_bos",
+          "ict_mss",
+          "ict_order_block",
+          "ict_fvg",
+          "ict_liquidity_sweep",
+          "ict_premium_eq",
+          "ict_discount_eq",
+          "trap_osler_round-number_sweep",
+          "trap_news_whipsaw_trap",
+          "trap_liquidity_swing_sweep",
+          "trap_attention_fomo_spike",
+          "candle_shooting_star",
+          "candle_bearish_engulfing",
+          "candle_bullish_engulfing",
+          "candle_inside_breakout",
+          "candle_displacement",
+          "candle_hammer_pinbar",
+          "momentum_atr_squeeze",
+          "momentum_ema_pullback",
+          "momentum_rvol",
+          "momentum_rsi_divergence",
+          "positioning_okx",
+          "positioning_cot",
+          "macro_surprise_catalyst"
+        ]
       }
     },
     "activeStrategyProfileKey": {
@@ -460,7 +894,229 @@
       "type": [
         "object",
         "null"
-      ]
+      ],
+      "required": [
+        "obiWeighted",
+        "cvdRatio",
+        "alignment",
+        "venue",
+        "isLiveStream",
+        "bidWallConfirmed",
+        "askWallConfirmed"
+      ],
+      "properties": {
+        "obiWeighted": {
+          "type": "number",
+          "minimum": -1.0,
+          "maximum": 1.0
+        },
+        "cvdRatio": {
+          "type": "number",
+          "minimum": -1.0,
+          "maximum": 1.0
+        },
+        "divergenceTag": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "absorptionTag": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "alignment": {
+          "enum": [
+            "aligned",
+            "neutral",
+            "conflicting",
+            "unavailable"
+          ]
+        },
+        "venue": {
+          "type": "string"
+        },
+        "isLiveStream": {
+          "type": "boolean"
+        },
+        "bidWallPrice": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        },
+        "bidWallConfirmed": {
+          "type": "boolean"
+        },
+        "askWallPrice": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        },
+        "askWallConfirmed": {
+          "type": "boolean"
+        },
+        "spreadBps": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "bidWallDistanceBps": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "askWallDistanceBps": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "bidWallSizeMultiple": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        },
+        "askWallSizeMultiple": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        },
+        "longLiquidationRatio": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "shortLiquidationRatio": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "liquidationExhaustionDirectionRaw": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "long",
+            "short",
+            "neutral",
+            null
+          ]
+        },
+        "compositeScore": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": -1.0,
+          "maximum": 1.0
+        },
+        "confirmedWallBlocksTP1": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "tradeSampleCount": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "capturedAtEpochSeconds": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        },
+        "divergenceRaw": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "bullish_div",
+            "bearish_div",
+            "none",
+            "not_evaluated",
+            null
+          ]
+        },
+        "absorptionRaw": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "bullish_absorption",
+            "bearish_absorption",
+            "none",
+            "not_evaluated",
+            null
+          ]
+        },
+        "isLowLiquidity": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "blockingWallPrice": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "narrative": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "title",
+        "summary"
+      ],
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "actionHint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
     }
-  }
+  },
+  "additionalProperties": false
 }

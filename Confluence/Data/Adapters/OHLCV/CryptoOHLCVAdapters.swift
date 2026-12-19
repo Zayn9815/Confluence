@@ -38,6 +38,7 @@ public struct OHLCVFetchResult: Sendable {
     public let proxySymbolUsed: String?
     public let serverDateEpochSeconds: TimeInterval?
     public let didFallback: Bool
+    public let verifiedClockSkewSeconds: TimeInterval?
 
     public init(
         candles: [Candle],
@@ -45,7 +46,8 @@ public struct OHLCVFetchResult: Sendable {
         latencyMs: Double,
         proxySymbolUsed: String? = nil,
         serverDateEpochSeconds: TimeInterval? = nil,
-        didFallback: Bool = false
+        didFallback: Bool = false,
+        verifiedClockSkewSeconds: TimeInterval? = nil
     ) {
         self.candles = candles
         self.providerName = providerName
@@ -53,6 +55,7 @@ public struct OHLCVFetchResult: Sendable {
         self.proxySymbolUsed = proxySymbolUsed
         self.serverDateEpochSeconds = serverDateEpochSeconds
         self.didFallback = didFallback
+        self.verifiedClockSkewSeconds = verifiedClockSkewSeconds
     }
 }
 
@@ -101,25 +104,32 @@ public struct CryptoOHLCVRouter: Sendable {
             order = [.kraken, .binanceVision, .okx, .bybit]
         }
 
+        let validEndSec: TimeInterval? = endTimeEpochSeconds.flatMap {
+            ($0.isFinite && $0 > 0 && ($0 * 1000.0) < Double(Int64.max / 2)) ? $0 : nil
+        }
+
         var errors: [String] = []
-        for (idx, venue) in order.enumerated() {
+        var attemptedFailureCount = 0
+        var allOffline = true
+        for venue in order {
             try Task.checkCancellation()
             do {
                 let result: OHLCVFetchResult
                 switch venue {
                 case .binanceVision:
-                    result = try await fetchBinanceVision(asset: asset, timeframe: timeframe, limit: limit, endTimeEpochSeconds: endTimeEpochSeconds)
+                    result = try await fetchBinanceVision(asset: asset, timeframe: timeframe, limit: limit, endTimeEpochSeconds: validEndSec)
                 case .okx:
-                    result = try await fetchOKX(asset: asset, timeframe: timeframe, limit: limit, endTimeEpochSeconds: endTimeEpochSeconds)
+                    result = try await fetchOKX(asset: asset, timeframe: timeframe, limit: limit, endTimeEpochSeconds: validEndSec)
                 case .kraken:
-                    if endTimeEpochSeconds != nil {
+                    if validEndSec != nil {
+                        // Kraken OHLC endpoint does not support end-time paging; skip cleanly without counting as a failure
                         continue
                     }
                     result = try await fetchKraken(asset: asset, timeframe: timeframe)
                 case .bybit:
-                    result = try await fetchBybit(asset: asset, timeframe: timeframe, limit: limit, endTimeEpochSeconds: endTimeEpochSeconds)
+                    result = try await fetchBybit(asset: asset, timeframe: timeframe, limit: limit, endTimeEpochSeconds: validEndSec)
                 }
-                let fellBack = (idx > 0)
+                let fellBack = (attemptedFailureCount > 0)
                 if fellBack {
                     onLog?("WARN", "Fallback", "\(asset.symbol) \(timeframe.displayLabel): fell back to \(result.providerName)")
                 }
@@ -129,7 +139,8 @@ public struct CryptoOHLCVRouter: Sendable {
                     latencyMs: result.latencyMs,
                     proxySymbolUsed: result.proxySymbolUsed,
                     serverDateEpochSeconds: result.serverDateEpochSeconds,
-                    didFallback: fellBack
+                    didFallback: fellBack,
+                    verifiedClockSkewSeconds: result.verifiedClockSkewSeconds
                 )
             } catch is CancellationError {
                 throw CancellationError()
@@ -139,12 +150,14 @@ public struct CryptoOHLCVRouter: Sendable {
                 if NetworkReachabilityMonitor.isOfflineError(error) {
                     throw error
                 }
+                allOffline = false
+                attemptedFailureCount += 1
                 let reason = "\(venue.shortLabel): \(error.localizedDescription)"
                 errors.append(reason)
                 onLog?("WARN", "Feed", "\(asset.symbol) \(timeframe.displayLabel) \(reason)")
             }
         }
-        throw NetworkAdapterError.allProvidersFailed(errors)
+        throw NetworkAdapterError.allProvidersFailed(errors, isOffline: !errors.isEmpty && allOffline)
     }
 
     private func fetchBinanceVision(
@@ -158,7 +171,8 @@ public struct CryptoOHLCVRouter: Sendable {
         }
         let interval = timeframe.rawValue
         var urlStr = "https://data-api.binance.vision/api/v3/klines?symbol=\(sym)&interval=\(interval)&limit=\(min(max(limit, 1), 500))"
-        if let endSec = endTimeEpochSeconds {
+        if let endSec = endTimeEpochSeconds,
+           endSec.isFinite, endSec > 0, (endSec * 1000.0) < Double(Int64.max / 2) {
             let endMs = Int64(endSec * 1000.0)
             urlStr += "&endTime=\(endMs)"
         }
@@ -172,7 +186,9 @@ public struct CryptoOHLCVRouter: Sendable {
             throw NetworkAdapterError.decodingFailed("Binance klines root is not array")
         }
 
-        let nowSec = (res.serverDate ?? Date()).timeIntervalSince1970
+        let rawFallbackSkew = await http.estimatedClockSkewSeconds()
+        let fallbackSkew = rawFallbackSkew.isFinite ? rawFallbackSkew : 0.0
+        let nowSec = res.effectiveServerNowEpochSeconds(fallbackSkewSeconds: fallbackSkew)
         var out: [Candle] = []
         out.reserveCapacity(rawRows.count)
 
@@ -186,7 +202,7 @@ public struct CryptoOHLCVRouter: Sendable {
                   let closeMs = asDouble(row[6])
             else { continue }
 
-            guard o > 0, h > 0, l > 0, c > 0, h >= l, v >= 0 else { continue }
+            guard o > 0, h > 0, l > 0, c > 0, h >= max(o, c), l <= min(o, c), v >= 0 else { continue }
             let openSec = openMs / 1000.0
             let closeSec = (closeMs + 1.0) / 1000.0
             let isClosed = closeSec <= nowSec
@@ -201,7 +217,13 @@ public struct CryptoOHLCVRouter: Sendable {
         guard !out.isEmpty else {
             throw NetworkAdapterError.decodingFailed("Binance Vision returned 0 valid candles")
         }
-        return OHLCVFetchResult(candles: out, providerName: "Binance Vision", latencyMs: res.latencyMs, serverDateEpochSeconds: nowSec)
+        return OHLCVFetchResult(
+            candles: out,
+            providerName: "Binance Vision",
+            latencyMs: res.latencyMs,
+            serverDateEpochSeconds: res.serverDate?.timeIntervalSince1970,
+            verifiedClockSkewSeconds: res.verifiedClockSkewSeconds
+        )
     }
 
     private func fetchOKX(
@@ -219,8 +241,16 @@ public struct CryptoOHLCVRouter: Sendable {
         case .h4: bar = "4H"
         case .d1: bar = "1Dutc"
         }
-        var urlStr = "https://www.okx.com/api/v5/market/candles?instId=\(instId)&bar=\(bar)&limit=\(min(max(limit, 1), 300))"
-        if let endSec = endTimeEpochSeconds {
+        // OKX `/api/v5/market/candles` caps at the latest ~1,440 bars; deep historical paging
+        // (`endTimeEpochSeconds != nil`) MUST use `/api/v5/market/history-candles` (max limit=100).
+        let validEndSec: TimeInterval? = endTimeEpochSeconds.flatMap {
+            ($0.isFinite && $0 > 0 && ($0 * 1000.0) < Double(Int64.max / 2)) ? $0 : nil
+        }
+        let isDeepPaging = (validEndSec != nil)
+        let endpointPath = isDeepPaging ? "/api/v5/market/history-candles" : "/api/v5/market/candles"
+        let clampedLimit = isDeepPaging ? min(max(limit, 1), 100) : min(max(limit, 1), 300)
+        var urlStr = "https://www.okx.com\(endpointPath)?instId=\(instId)&bar=\(bar)&limit=\(clampedLimit)"
+        if let endSec = validEndSec {
             let afterMs = Int64(endSec * 1000.0)
             urlStr += "&after=\(afterMs)"
         }
@@ -247,7 +277,7 @@ public struct CryptoOHLCVRouter: Sendable {
                   let v = Double(row[5])
             else { continue }
             guard tsMs.isFinite, o.isFinite, h.isFinite, l.isFinite, c.isFinite, v.isFinite,
-                  o > 0, h > 0, l > 0, c > 0, h >= l, v >= 0 else { continue }
+                  o > 0, h > 0, l > 0, c > 0, h >= max(o, c), l <= min(o, c), v >= 0 else { continue }
             let confirmed = (row[8] == "1")
             let openSec = tsMs / 1000.0
             out.append(Candle(
@@ -261,7 +291,13 @@ public struct CryptoOHLCVRouter: Sendable {
         guard !out.isEmpty else {
             throw NetworkAdapterError.decodingFailed("OKX returned 0 valid candles")
         }
-        return OHLCVFetchResult(candles: out, providerName: "OKX", latencyMs: res.latencyMs, serverDateEpochSeconds: (res.serverDate ?? Date()).timeIntervalSince1970)
+        return OHLCVFetchResult(
+            candles: out,
+            providerName: "OKX",
+            latencyMs: res.latencyMs,
+            serverDateEpochSeconds: res.serverDate?.timeIntervalSince1970,
+            verifiedClockSkewSeconds: res.verifiedClockSkewSeconds
+        )
     }
 
     private func fetchKraken(asset: AssetDescriptor, timeframe: Timeframe) async throws -> OHLCVFetchResult {
@@ -290,7 +326,9 @@ public struct CryptoOHLCVRouter: Sendable {
             throw NetworkAdapterError.decodingFailed("Kraken missing result")
         }
 
-        let nowSec = (res.serverDate ?? Date()).timeIntervalSince1970
+        let rawFallbackSkew = await http.estimatedClockSkewSeconds()
+        let fallbackSkew = rawFallbackSkew.isFinite ? rawFallbackSkew : 0.0
+        let nowSec = res.effectiveServerNowEpochSeconds(fallbackSkewSeconds: fallbackSkew)
         var out: [Candle] = []
         for (key, val) in resultObj where key != "last" {
             guard let rows = val as? [[Any]] else { continue }
@@ -302,7 +340,7 @@ public struct CryptoOHLCVRouter: Sendable {
                       let c = asDouble(row[4]),
                       let v = asDouble(row[6])
                 else { continue }
-                guard o > 0, h > 0, l > 0, c > 0, h >= l, v >= 0 else { continue }
+                guard o > 0, h > 0, l > 0, c > 0, h >= max(o, c), l <= min(o, c), v >= 0 else { continue }
                 let closeSec = openSec + timeframe.seconds
                 out.append(Candle(
                     openTimeEpochSeconds: openSec,
@@ -317,7 +355,13 @@ public struct CryptoOHLCVRouter: Sendable {
         guard !out.isEmpty else {
             throw NetworkAdapterError.decodingFailed("Kraken returned 0 valid candles")
         }
-        return OHLCVFetchResult(candles: out, providerName: "Kraken", latencyMs: res.latencyMs, serverDateEpochSeconds: nowSec)
+        return OHLCVFetchResult(
+            candles: out,
+            providerName: "Kraken",
+            latencyMs: res.latencyMs,
+            serverDateEpochSeconds: res.serverDate?.timeIntervalSince1970,
+            verifiedClockSkewSeconds: res.verifiedClockSkewSeconds
+        )
     }
 
     private func fetchBybit(
@@ -336,7 +380,8 @@ public struct CryptoOHLCVRouter: Sendable {
         case .d1: bybitInterval = "D"
         }
         var urlStr = "https://api.bybit.com/v5/market/kline?category=spot&symbol=\(sym)&interval=\(bybitInterval)&limit=\(min(max(limit, 1), 500))"
-        if let endSec = endTimeEpochSeconds {
+        if let endSec = endTimeEpochSeconds,
+           endSec.isFinite, endSec > 0, (endSec * 1000.0) < Double(Int64.max / 2) {
             let endMs = Int64(endSec * 1000.0)
             urlStr += "&end=\(endMs)"
         }
@@ -358,7 +403,9 @@ public struct CryptoOHLCVRouter: Sendable {
             throw NetworkAdapterError.decodingFailed("Bybit retCode=\(decoded.retCode)")
         }
 
-        let nowSec = (res.serverDate ?? Date()).timeIntervalSince1970
+        let rawFallbackSkew = await http.estimatedClockSkewSeconds()
+        let fallbackSkew = rawFallbackSkew.isFinite ? rawFallbackSkew : 0.0
+        let nowSec = res.effectiveServerNowEpochSeconds(fallbackSkewSeconds: fallbackSkew)
         var out: [Candle] = []
         out.reserveCapacity(rows.count)
         // Bybit returns newest-first; normalize to ascending UTC
@@ -371,7 +418,7 @@ public struct CryptoOHLCVRouter: Sendable {
                   let v = Double(row[5])
             else { continue }
             guard tsMs.isFinite, o.isFinite, h.isFinite, l.isFinite, c.isFinite, v.isFinite,
-                  o > 0, h > 0, l > 0, c > 0, h >= l, v >= 0 else { continue }
+                  o > 0, h > 0, l > 0, c > 0, h >= max(o, c), l <= min(o, c), v >= 0 else { continue }
             let openSec = tsMs / 1000.0
             let closeSec = openSec + timeframe.seconds
             out.append(Candle(
@@ -385,7 +432,13 @@ public struct CryptoOHLCVRouter: Sendable {
         guard !out.isEmpty else {
             throw NetworkAdapterError.decodingFailed("Bybit returned 0 valid candles")
         }
-        return OHLCVFetchResult(candles: out, providerName: "Bybit", latencyMs: res.latencyMs, serverDateEpochSeconds: nowSec)
+        return OHLCVFetchResult(
+            candles: out,
+            providerName: "Bybit",
+            latencyMs: res.latencyMs,
+            serverDateEpochSeconds: res.serverDate?.timeIntervalSince1970,
+            verifiedClockSkewSeconds: res.verifiedClockSkewSeconds
+        )
     }
 
     private func asDouble(_ any: Any) -> Double? {

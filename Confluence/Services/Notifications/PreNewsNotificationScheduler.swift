@@ -2,14 +2,49 @@ import Foundation
 import UserNotifications
 import SignalEngine
 
+public struct PreNewsTargetRequest: Sendable, Equatable {
+    public let identifier: String
+    public let title: String
+    public let subtitle: String
+    public let body: String
+    public let categoryIdentifier: String
+    public let userInfo: [String: String]
+    public let soundFileName: String?
+    public let fireEpochSeconds: TimeInterval
+    public let signature: String
+
+    public init(
+        identifier: String,
+        title: String,
+        subtitle: String,
+        body: String,
+        categoryIdentifier: String,
+        userInfo: [String: String],
+        soundFileName: String?,
+        fireEpochSeconds: TimeInterval
+    ) {
+        self.identifier = identifier
+        self.title = title
+        self.subtitle = subtitle
+        self.body = body
+        self.categoryIdentifier = categoryIdentifier
+        self.userInfo = userInfo
+        self.soundFileName = soundFileName
+        self.fireEpochSeconds = fireEpochSeconds
+        let bucketEpoch = Int(floor(fireEpochSeconds))
+        self.signature = "\(title)|\(subtitle)|\(body)|\(soundFileName ?? "none")|\(bucketEpoch)"
+    }
+}
+
 /// Manages `UNUserNotificationCenter` permissions, instant signal/trap/news release alerts,
 /// and exact Stage-1 Pre-News Countdown scheduling strictly bounded to <= 40 pending slots
 /// (safely respecting iOS's 64-notification hard cap).
 @MainActor
 public final class PreNewsNotificationScheduler {
     public static let shared = PreNewsNotificationScheduler()
-    public static let preNewsPrefix = "confluence.prenews."
-    public static let maxPreNewsSlots = 40
+    public nonisolated static let preNewsPrefix = "confluence.prenews."
+    public nonisolated static let maxPreNewsSlots = 40
+    private nonisolated static let maxConcurrentNotificationAdds = 8
 
     private var rescheduleGeneration: UInt64 = 0
     private var rescheduleTail: Task<Int, Never>?
@@ -45,16 +80,29 @@ public final class PreNewsNotificationScheduler {
         }
     }
 
-    private nonisolated static func fetchPendingPreNewsIdentifiers(prefix: String) async -> [String] {
+    private nonisolated static func fetchExistingPreNewsSignatures(prefix: String) async -> [String: String] {
         await withCheckedContinuation { continuation in
             UNUserNotificationCenter.current().getPendingNotificationRequests { requests in
-                let staleIds = requests.map(\.identifier).filter { $0.hasPrefix(prefix) }
-                continuation.resume(returning: staleIds)
+                var existing: [String: String] = [:]
+                for req in requests where req.identifier.hasPrefix(prefix) {
+                    let c = req.content
+                    let fireBucket: Int = {
+                        if let calTrig = req.trigger as? UNCalendarNotificationTrigger,
+                           let nextDate = calTrig.nextTriggerDate() {
+                            return Int(floor(nextDate.timeIntervalSince1970))
+                        }
+                        return 0
+                    }()
+                    let soundKey = c.userInfo["confluence_sound_file"] as? String ?? "none"
+                    existing[req.identifier] = "\(c.title)|\(c.subtitle)|\(c.body)|\(soundKey)|\(fireBucket)"
+                }
+                continuation.resume(returning: existing)
             }
         }
     }
 
     private nonisolated static func removePendingIdentifiers(_ ids: [String]) {
+        guard !ids.isEmpty else { return }
         UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ids)
     }
 
@@ -78,7 +126,9 @@ public final class PreNewsNotificationScheduler {
         if let categoryIdentifier {
             content.categoryIdentifier = categoryIdentifier
         }
-        content.userInfo = userInfo
+        var enrichedUserInfo = userInfo
+        enrichedUserInfo["confluence_sound_file"] = soundFileName ?? "none"
+        content.userInfo = enrichedUserInfo
         if let soundFileName {
             content.sound = UNNotificationSound(named: UNNotificationSoundName(soundFileName))
         }
@@ -102,47 +152,19 @@ public final class PreNewsNotificationScheduler {
         }
     }
 
-    /// Serialized, race-free reschedule that cancels stale `confluence.prenews.*` reminders and schedules
-    /// exact-clock pre-news countdowns for upcoming events (strictly bounded to <= 40 slots total).
-    public func reschedulePreNewsCountdowns(
+    /// Pure, testable pre-news target builder computing exact copy, importance label, and quiet-hours filtering.
+    public nonisolated static func buildPreNewsTargets(
         events: [EconomicEvent],
         settings: PersistedSettingsPayload,
-        nowEpochSeconds: TimeInterval = Date().timeIntervalSince1970
-    ) async -> Int {
-        rescheduleGeneration &+= 1
-        let myGen = rescheduleGeneration
-        let previous = rescheduleTail
-        let task = Task { @MainActor [weak self] () -> Int in
-            _ = await previous?.value
-            guard let self, myGen == self.rescheduleGeneration else { return 0 }
-            return await self.performReschedulePreNewsCountdowns(
-                events: events,
-                settings: settings,
-                nowEpochSeconds: nowEpochSeconds,
-                generation: myGen
-            )
+        nowEpochSeconds: TimeInterval
+    ) -> [PreNewsTargetRequest] {
+        guard settings.economicCalendarEnabled, settings.alertRules.allowPreNewsCountdowns else {
+            return []
         }
-        rescheduleTail = task
-        return await task.value
-    }
-
-    private func performReschedulePreNewsCountdowns(
-        events: [EconomicEvent],
-        settings: PersistedSettingsPayload,
-        nowEpochSeconds: TimeInterval,
-        generation: UInt64
-    ) async -> Int {
-        let staleIds = await Self.fetchPendingPreNewsIdentifiers(prefix: Self.preNewsPrefix)
-        guard generation == rescheduleGeneration else { return 0 }
-        if !staleIds.isEmpty {
-            Self.removePendingIdentifiers(staleIds)
-        }
-
-        guard settings.economicCalendarEnabled, settings.alertRules.allowPreNewsCountdowns else { return 0 }
         var leads: [Int] = []
         if settings.preNewsLead15m { leads.append(15) }
         if settings.preNewsLead5m { leads.append(5) }
-        guard !leads.isEmpty else { return 0 }
+        guard !leads.isEmpty else { return [] }
 
         // Request an expanded candidate pool so slots skipped for quiet hours can be backfilled up to 40
         let candidateSlots = MacroSurpriseEngine.planPreNewsNotificationSlots(
@@ -153,43 +175,166 @@ public final class PreNewsNotificationScheduler {
             maxSlots: Self.maxPreNewsSlots * 4
         )
 
-        var scheduled = 0
+        var targets: [PreNewsTargetRequest] = []
+        targets.reserveCapacity(min(Self.maxPreNewsSlots, candidateSlots.count))
+
+        let soundFile = (settings.pushNotificationSoundEnabled && settings.preNewsCountdownSoundEnabled)
+            ? "news_release_ping.caf"
+            : nil
+
         for slot in candidateSlots {
-            guard generation == rescheduleGeneration else { return scheduled }
-            if scheduled >= Self.maxPreNewsSlots { break }
+            if targets.count >= Self.maxPreNewsSlots { break }
             let fireDate = Date(timeIntervalSince1970: slot.fireEpochSeconds)
             guard AlertRuleEvaluator.shouldAllowPreNews(rules: settings.alertRules, at: fireDate) else {
                 continue
             }
-            let soundFile = (settings.pushNotificationSoundEnabled && settings.preNewsCountdownSoundEnabled)
-                ? "news_release_ping.caf"
-                : nil
-            let added = await Self.scheduleLocalNotification(
-                identifier: slot.identifier,
-                title: "Pre-News Volatility Shield · \(slot.event.countryCode)",
-                subtitle: "\(slot.event.name) in \(slot.leadMinutes)m",
-                body: "High-impact \(slot.event.currency) release ahead. Expect spreads & stop-hunt whipsaws.",
-                categoryIdentifier: "PRE_NEWS_SHIELD",
-                userInfo: [
-                    NotificationUserInfoKey.type: NotificationItemType.preNewsCountdown.rawValue,
-                    NotificationUserInfoKey.notificationID: slot.identifier,
-                    NotificationUserInfoKey.eventID: slot.event.id,
-                    NotificationUserInfoKey.symbol: slot.event.currency
-                ],
-                soundFileName: soundFile,
-                calendarFireEpochSeconds: slot.fireEpochSeconds
+
+            let impactLabel: String
+            switch slot.event.importance {
+            case .high:
+                impactLabel = "High-impact"
+            case .medium:
+                impactLabel = "Medium-impact"
+            case .low:
+                impactLabel = "Scheduled"
+            }
+
+            targets.append(
+                PreNewsTargetRequest(
+                    identifier: slot.identifier,
+                    title: "Pre-News Volatility Shield · \(slot.event.countryCode)",
+                    subtitle: "\(slot.event.name) in \(slot.leadMinutes)m",
+                    body: "\(impactLabel) \(slot.event.currency) release ahead. Expect spreads & stop-hunt whipsaws.",
+                    categoryIdentifier: "PRE_NEWS_SHIELD",
+                    userInfo: [
+                        NotificationUserInfoKey.type: NotificationItemType.preNewsCountdown.rawValue,
+                        NotificationUserInfoKey.notificationID: slot.identifier,
+                        NotificationUserInfoKey.eventID: slot.event.id,
+                        NotificationUserInfoKey.symbol: slot.event.currency
+                    ],
+                    soundFileName: soundFile,
+                    fireEpochSeconds: slot.fireEpochSeconds
+                )
             )
-            if added {
-                scheduled += 1
+        }
+        return targets
+    }
+
+    /// Computes exact diff sets between existing pending IDs/signatures and desired targets.
+    /// Removes ONLY obsolete IDs (never deleting IDs about to be updated, avoiding Apple's remove/add race).
+    public nonisolated static func computePreNewsDiff(
+        existingSignaturesByID: [String: String],
+        targets: [PreNewsTargetRequest]
+    ) -> (obsoleteIDs: [String], toUpsert: [PreNewsTargetRequest], unchangedCount: Int) {
+        let targetIDs = Set(targets.map(\.identifier))
+        let existingIDs = Set(existingSignaturesByID.keys)
+        let obsoleteIDs = Array(existingIDs.subtracting(targetIDs)).sorted()
+        var toUpsert: [PreNewsTargetRequest] = []
+        var unchangedCount = 0
+        for target in targets {
+            if existingSignaturesByID[target.identifier] == target.signature {
+                unchangedCount += 1
+            } else {
+                toUpsert.append(target)
             }
         }
-        return scheduled
+        return (obsoleteIDs, toUpsert, unchangedCount)
+    }
+
+    /// Executes the diff-sync completely off `@MainActor` with bounded concurrent `.add` IPC (max 8 concurrent).
+    private nonisolated static func diffSyncPreNewsRequests(
+        prefix: String,
+        targets: [PreNewsTargetRequest]
+    ) async -> Int {
+        let existing = await fetchExistingPreNewsSignatures(prefix: prefix)
+        let diff = computePreNewsDiff(existingSignaturesByID: existing, targets: targets)
+        if !diff.obsoleteIDs.isEmpty {
+            removePendingIdentifiers(diff.obsoleteIDs)
+        }
+        guard !diff.toUpsert.isEmpty else {
+            return diff.unchangedCount
+        }
+
+        let toUpsert = diff.toUpsert
+        var addedCount = 0
+        var nextIndex = 0
+        await withTaskGroup(of: Bool.self) { group in
+            let initial = min(Self.maxConcurrentNotificationAdds, toUpsert.count)
+            for _ in 0..<initial {
+                let req = toUpsert[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    await scheduleLocalNotification(
+                        identifier: req.identifier,
+                        title: req.title,
+                        subtitle: req.subtitle,
+                        body: req.body,
+                        categoryIdentifier: req.categoryIdentifier,
+                        userInfo: req.userInfo,
+                        soundFileName: req.soundFileName,
+                        calendarFireEpochSeconds: req.fireEpochSeconds
+                    )
+                }
+            }
+            while let added = await group.next() {
+                if added { addedCount += 1 }
+                if nextIndex < toUpsert.count {
+                    let req = toUpsert[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        await scheduleLocalNotification(
+                            identifier: req.identifier,
+                            title: req.title,
+                            subtitle: req.subtitle,
+                            body: req.body,
+                            categoryIdentifier: req.categoryIdentifier,
+                            userInfo: req.userInfo,
+                            soundFileName: req.soundFileName,
+                            calendarFireEpochSeconds: req.fireEpochSeconds
+                        )
+                    }
+                }
+            }
+        }
+        return diff.unchangedCount + addedCount
+    }
+
+    /// Serialized, race-free reschedule that diff-syncs `confluence.prenews.*` reminders off `@MainActor`
+    /// and schedules exact-clock pre-news countdowns for upcoming events (strictly bounded to <= 40 slots total).
+    public func reschedulePreNewsCountdowns(
+        events: [EconomicEvent],
+        settings: PersistedSettingsPayload,
+        nowEpochSeconds: TimeInterval = Date().timeIntervalSince1970
+    ) async -> Int {
+        rescheduleGeneration &+= 1
+        let myGen = rescheduleGeneration
+        let previous = rescheduleTail
+        let task = Task { @MainActor [weak self] () -> Int in
+            _ = await previous?.value
+            defer {
+                if let self, self.rescheduleGeneration == myGen {
+                    self.rescheduleTail = nil
+                }
+            }
+            guard let self, myGen == self.rescheduleGeneration else { return 0 }
+            let targets = Self.buildPreNewsTargets(
+                events: events,
+                settings: settings,
+                nowEpochSeconds: nowEpochSeconds
+            )
+            return await Self.diffSyncPreNewsRequests(
+                prefix: Self.preNewsPrefix,
+                targets: targets
+            )
+        }
+        rescheduleTail = task
+        return await task.value
     }
 
     public func postSignalNotification(_ signal: TradeSignal, settings: PersistedSettingsPayload) async {
         let decision = AlertRuleEvaluator.evaluateSignalAlert(
             signal: signal,
-            globalMinScore: settings.minimumConfidencePercent,
+            globalMinScore: max(70.0, settings.minimumConfidencePercent),
             rules: settings.alertRules
         )
         guard decision.allowPush else { return }

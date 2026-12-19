@@ -42,6 +42,15 @@ public struct ClusterExposure: Codable, Sendable, Equatable, Identifiable {
     public var totalCount: Int { longCount + shortCount }
 
     public var summaryBadge: String {
+        if clusterName == "USD" {
+            if longCount > 0 && shortCount > 0 {
+                return "USD: +\(longCount) / -\(shortCount)"
+            } else if longCount > 0 {
+                return "+USD: \(longCount)"
+            } else {
+                return "-USD: \(shortCount)"
+            }
+        }
         if longCount > 0 && shortCount > 0 {
             return "\(clusterName): \(longCount)L / \(shortCount)S"
         } else if longCount > 0 {
@@ -66,54 +75,190 @@ public struct NetExposureSummary: Codable, Sendable, Equatable {
     public var hasConcentratedRisk: Bool { !concentratedClusters.isEmpty }
 }
 
+/// Signed macro-factor exposure descriptor for directional risk clustering.
+/// `sign == +1`: going LONG this asset adds positive exposure to `factorName` (e.g., `USD/JPY` -> `+1` on `"USD"`).
+/// `sign == -1`: going LONG this asset adds negative exposure to `factorName` (e.g., `EUR/USD`, `XAU/USD` -> `-1` on `"USD"`).
+public struct MacroFactorExposure: Codable, Sendable, Equatable, Hashable {
+    public let factorName: String
+    public let sign: Int
+
+    public init(factorName: String, sign: Int) {
+        self.factorName = factorName
+        self.sign = sign >= 0 ? 1 : -1
+    }
+}
+
 /// Pure-Swift rolling Pearson log-return correlation engine across aligned closed candle timestamps
-/// plus static macro-cluster fallbacks (`Crypto-Beta`, `Equity-Risk`, `USD-Risk`, `JPY-Rates`).
+/// (supporting exact alignment plus `<= 0.5 * step` tolerance for `:30` US stock vs `:00` crypto/FX 1H bars)
+/// plus signed macro-factor cluster fallbacks (`Crypto-Beta`, `Equity-Beta`, `+USD`/`-USD`).
 public enum CorrelationAnalyzer {
     public static let defaultCorrelationThreshold: Double = 0.70
     public static let minimumAlignedReturnBars: Int = 20
 
-    /// Static institutional macro-risk cluster mapping used as fallback when overlapping closed bars are unavailable.
-    public static func staticCluster(for symbol: String) -> String? {
-        switch symbol.uppercased() {
+    /// Resolves the canonical signed macro-factor exposure for a symbol (`+USD`/`-USD`, `Equity-Beta`, `Crypto-Beta`).
+    public static func macroFactor(for symbol: String, marketClass: MarketClass? = nil) -> MacroFactorExposure? {
+        let upper = symbol.uppercased()
+        switch upper {
         case "BTC/USDT", "ETH/USDT", "SOL/USDT":
-            return "Crypto-Beta"
+            return MacroFactorExposure(factorName: "Crypto-Beta", sign: 1)
         case "US500", "NAS100", "SPY", "QQQ", "AAPL", "NVDA", "MSFT":
-            return "Equity-Risk"
-        case "EUR/USD", "GBP/USD", "XAU/USD":
-            return "USD-Inverse"
-        case "USD/JPY":
-            return "JPY-Rates"
+            return MacroFactorExposure(factorName: "Equity-Beta", sign: 1)
+        case "EUR/USD", "GBP/USD", "AUD/USD", "NZD/USD", "XAU/USD", "XAG/USD":
+            return MacroFactorExposure(factorName: "USD", sign: -1)
+        case "USD/JPY", "USD/CHF", "USD/CAD", "USD/MXN":
+            return MacroFactorExposure(factorName: "USD", sign: 1)
         default:
-            return nil
+            break
         }
+        if let mc = marketClass {
+            switch mc {
+            case .crypto:
+                return MacroFactorExposure(factorName: "Crypto-Beta", sign: 1)
+            case .indices, .stocks:
+                return MacroFactorExposure(factorName: "Equity-Beta", sign: 1)
+            case .metals:
+                return upper.hasSuffix("/USD") || upper.hasSuffix("USD")
+                    ? MacroFactorExposure(factorName: "USD", sign: -1)
+                    : nil
+            case .forex:
+                if upper.hasPrefix("USD/") || (upper.hasPrefix("USD") && !upper.hasSuffix("USD")) {
+                    return MacroFactorExposure(factorName: "USD", sign: 1)
+                }
+                if upper.hasSuffix("/USD") || (upper.hasSuffix("USD") && !upper.hasPrefix("USD")) {
+                    return MacroFactorExposure(factorName: "USD", sign: -1)
+                }
+                return nil
+            }
+        }
+        if upper.hasPrefix("USD/") {
+            return MacroFactorExposure(factorName: "USD", sign: 1)
+        }
+        if upper.hasSuffix("/USD") {
+            return MacroFactorExposure(factorName: "USD", sign: -1)
+        }
+        return nil
     }
 
-    /// Computes rolling Pearson correlation (`-1.0...1.0`) of log returns strictly on exact aligned closed-bar open timestamps.
+    /// Static institutional macro-risk cluster mapping used as fallback when overlapping closed bars are unavailable.
+    public static func staticCluster(for symbol: String) -> String? {
+        guard let factor = macroFactor(for: symbol) else { return nil }
+        if factor.factorName == "USD" {
+            return factor.sign > 0 ? "+USD" : "-USD"
+        }
+        return factor.factorName
+    }
+
+    /// Computes rolling Pearson correlation (`-1.0...1.0`) of log returns on aligned closed candles.
+    /// Prefers exact `openTimeEpochSeconds` alignment; when exact overlap is below `minimumAlignedReturnBars + 1`
+    /// (e.g., `1D` US stocks closing 20:00/21:00 UTC vs Crypto/FX closing 24:00 UTC, or `:30`-offset 1H equities vs `:00`-offset Crypto/FX),
+    /// aligns pairs on `closeTimeEpochSeconds` within `<= 0.5 * step`.
     public static func rollingPearsonCorrelation(
         seriesA: [Candle],
         seriesB: [Candle],
         maxLookbackBars: Int = 72
     ) -> Double? {
-        let closedA = seriesA.filter(\.isClosed)
-        let closedB = seriesB.filter(\.isClosed)
+        let closedA = seriesA.filter { $0.isClosed && $0.openTimeEpochSeconds.isFinite && $0.close.isFinite && $0.close > 0 }
+        let closedB = seriesB.filter { $0.isClosed && $0.openTimeEpochSeconds.isFinite && $0.close.isFinite && $0.close > 0 }
         guard closedA.count >= minimumAlignedReturnBars + 1,
               closedB.count >= minimumAlignedReturnBars + 1 else {
             return nil
         }
 
-        let validA = closedA.filter { $0.openTimeEpochSeconds.isFinite && $0.close.isFinite && $0.close > 0 }
-        let validB = closedB.filter { $0.openTimeEpochSeconds.isFinite && $0.close.isFinite && $0.close > 0 }
-        let mapA = Dictionary(validA.map { (Int($0.openTimeEpochSeconds.rounded()), $0.close) }, uniquingKeysWith: { _, latest in latest })
-        let mapB = Dictionary(validB.map { (Int($0.openTimeEpochSeconds.rounded()), $0.close) }, uniquingKeysWith: { _, latest in latest })
+        let mapA = Dictionary(closedA.map { (Int($0.openTimeEpochSeconds.rounded()), $0.close) }, uniquingKeysWith: { _, latest in latest })
+        let mapB = Dictionary(closedB.map { (Int($0.openTimeEpochSeconds.rounded()), $0.close) }, uniquingKeysWith: { _, latest in latest })
 
-        let commonTimestamps = mapA.keys.filter { mapB[$0] != nil }.sorted()
-        let recent = Array(commonTimestamps.suffix(maxLookbackBars + 1))
-        guard recent.count >= minimumAlignedReturnBars + 1 else { return nil }
+        func inferStep(from sortedTimestamps: [Int], fallbackBars: [Candle]) -> Int {
+            var diffs: [Int] = []
+            diffs.reserveCapacity(max(0, sortedTimestamps.count - 1))
+            for i in 1..<sortedTimestamps.count {
+                let dt = sortedTimestamps[i] - sortedTimestamps[i - 1]
+                if dt > 0 { diffs.append(dt) }
+            }
+            if !diffs.isEmpty {
+                diffs.sort()
+                return diffs[diffs.count / 2]
+            }
+            if let bar = fallbackBars.last {
+                let d = bar.closeTimeEpochSeconds - bar.openTimeEpochSeconds
+                if d.isFinite && d >= 60.0 {
+                    return Int(d.rounded())
+                }
+            }
+            return 3_600
+        }
+
+        var alignedPairs: [(tA: Int, cA: Double, tB: Int, cB: Double)] = []
+        let exactCommon = mapA.keys.filter { mapB[$0] != nil }.sorted()
+        if exactCommon.count >= minimumAlignedReturnBars + 1 {
+            let recent = Array(exactCommon.suffix(maxLookbackBars + 1))
+            alignedPairs.reserveCapacity(recent.count)
+            for ts in recent {
+                if let cA = mapA[ts], let cB = mapB[ts] {
+                    alignedPairs.append((ts, cA, ts, cB))
+                }
+            }
+        } else {
+            // Tolerance alignment (`<= 0.5 * step`) on `closeTimeEpochSeconds` for phase-shifted bars:
+            // - 1D US stocks (20:00/21:00 UTC close) vs 1D Crypto/FX (24:00 UTC close): diff = 3-4h <= 12h (same trading day!)
+            // - 1H :30 US equities (14:30 UTC close) vs 1H :00 Crypto/FX (14:00/15:00 UTC close): diff = 30m <= 30m!
+            let closeMapA = Dictionary(
+                closedA.compactMap { bar -> (Int, Double)? in
+                    guard bar.closeTimeEpochSeconds.isFinite && bar.closeTimeEpochSeconds > 0 else { return nil }
+                    return (Int(bar.closeTimeEpochSeconds.rounded()), bar.close)
+                },
+                uniquingKeysWith: { _, latest in latest }
+            )
+            let closeMapB = Dictionary(
+                closedB.compactMap { bar -> (Int, Double)? in
+                    guard bar.closeTimeEpochSeconds.isFinite && bar.closeTimeEpochSeconds > 0 else { return nil }
+                    return (Int(bar.closeTimeEpochSeconds.rounded()), bar.close)
+                },
+                uniquingKeysWith: { _, latest in latest }
+            )
+            let sortedA = closeMapA.keys.sorted()
+            let sortedB = closeMapB.keys.sorted()
+            let stepA = inferStep(from: sortedA, fallbackBars: closedA)
+            let stepB = inferStep(from: sortedB, fallbackBars: closedB)
+            let baseStep = max(60, min(stepA, stepB))
+            let tolerance = baseStep / 2
+
+            var matched: [(tA: Int, cA: Double, tB: Int, cB: Double)] = []
+            var i = 0
+            var j = 0
+            while i < sortedA.count && j < sortedB.count {
+                let tA = sortedA[i]
+                let tB = sortedB[j]
+                let diff = abs(tA - tB)
+                if diff <= tolerance {
+                    // Advance if the next neighbor on either series is strictly closer
+                    if i + 1 < sortedA.count && abs(sortedA[i + 1] - tB) < diff {
+                        i += 1
+                        continue
+                    }
+                    if j + 1 < sortedB.count && abs(tA - sortedB[j + 1]) < diff {
+                        j += 1
+                        continue
+                    }
+                    if let cA = closeMapA[tA], let cB = closeMapB[tB] {
+                        matched.append((tA, cA, tB, cB))
+                    }
+                    i += 1
+                    j += 1
+                } else if tA < tB {
+                    i += 1
+                } else {
+                    j += 1
+                }
+            }
+            alignedPairs = Array(matched.suffix(maxLookbackBars + 1))
+        }
+
+        guard alignedPairs.count >= minimumAlignedReturnBars + 1 else { return nil }
 
         var steps: [Int] = []
-        steps.reserveCapacity(recent.count - 1)
-        for i in 1..<recent.count {
-            let dt = recent[i] - recent[i - 1]
+        steps.reserveCapacity(alignedPairs.count - 1)
+        for idx in 1..<alignedPairs.count {
+            let dt = alignedPairs[idx].tA - alignedPairs[idx - 1].tA
             if dt > 0 { steps.append(dt) }
         }
         steps.sort()
@@ -122,20 +267,18 @@ public enum CorrelationAnalyzer {
 
         var retA: [Double] = []
         var retB: [Double] = []
-        retA.reserveCapacity(recent.count - 1)
-        retB.reserveCapacity(recent.count - 1)
+        retA.reserveCapacity(alignedPairs.count - 1)
+        retB.reserveCapacity(alignedPairs.count - 1)
 
-        for i in 1..<recent.count {
-            let tPrev = recent[i - 1]
-            let tCurr = recent[i]
-            let dt = tCurr - tPrev
-            guard dt > 0, dt <= maxAllowedGap else { continue }
-            guard let a0 = mapA[tPrev], let a1 = mapA[tCurr], a0 > 0, a1 > 0,
-                  let b0 = mapB[tPrev], let b1 = mapB[tCurr], b0 > 0, b1 > 0 else {
-                continue
-            }
-            let la = log(a1 / a0)
-            let lb = log(b1 / b0)
+        for idx in 1..<alignedPairs.count {
+            let prev = alignedPairs[idx - 1]
+            let curr = alignedPairs[idx]
+            let dtA = curr.tA - prev.tA
+            let dtB = curr.tB - prev.tB
+            guard dtA > 0, dtB > 0, dtA <= maxAllowedGap, dtB <= maxAllowedGap else { continue }
+            guard prev.cA > 0, curr.cA > 0, prev.cB > 0, curr.cB > 0 else { continue }
+            let la = log(curr.cA / prev.cA)
+            let lb = log(curr.cB / prev.cB)
             guard la.isFinite, lb.isFinite else { continue }
             retA.append(la)
             retB.append(lb)
@@ -150,9 +293,9 @@ public enum CorrelationAnalyzer {
         var cov = 0.0
         var varA = 0.0
         var varB = 0.0
-        for i in 0..<n {
-            let da = retA[i] - meanA
-            let db = retB[i] - meanB
+        for idx in 0..<n {
+            let da = retA[idx] - meanA
+            let db = retB[idx] - meanB
             cov += da * db
             varA += da * da
             varB += db * db
@@ -163,6 +306,25 @@ public enum CorrelationAnalyzer {
         let rho = cov / denom
         guard rho.isFinite else { return nil }
         return max(-1.0, min(1.0, rho))
+    }
+
+    private static func directionalFactorCluster(
+        for a: TradeSignal,
+        and b: TradeSignal
+    ) -> String? {
+        guard let fA = macroFactor(for: a.symbol, marketClass: a.marketClass),
+              let fB = macroFactor(for: b.symbol, marketClass: b.marketClass),
+              fA.factorName == fB.factorName
+        else { return nil }
+        let dirA = (a.direction == .long) ? 1 : -1
+        let dirB = (b.direction == .long) ? 1 : -1
+        let signedA = fA.sign * dirA
+        let signedB = fB.sign * dirB
+        guard signedA == signedB else { return nil }
+        if fA.factorName == "USD" {
+            return signedA > 0 ? "+USD" : "-USD"
+        }
+        return fA.factorName
     }
 
     /// Computes correlation badges for every active Strong signal against other currently active Strong signals.
@@ -188,22 +350,20 @@ public enum CorrelationAnalyzer {
                     let sameDirectionHighPos = (a.direction == b.direction && rho >= threshold)
                     let oppDirectionHighNeg = (a.direction == b.direction.opposite && rho <= -threshold)
                     if sameDirectionHighPos || oppDirectionHighNeg {
+                        let clusterTag = directionalFactorCluster(for: a, and: b) ?? staticCluster(for: a.symbol)
                         warnings.append(CorrelationPairWarning(
                             otherSymbol: b.symbol,
                             correlation: rho,
                             isLiveComputed: true,
-                            clusterName: staticCluster(for: a.symbol)
+                            clusterName: clusterTag
                         ))
                     }
-                } else if let cA = staticCluster(for: a.symbol),
-                          let cB = staticCluster(for: b.symbol),
-                          cA == cB,
-                          a.direction == b.direction {
+                } else if let sharedFactorLabel = directionalFactorCluster(for: a, and: b) {
                     warnings.append(CorrelationPairWarning(
                         otherSymbol: b.symbol,
                         correlation: nil,
                         isLiveComputed: false,
-                        clusterName: cA
+                        clusterName: sharedFactorLabel
                     ))
                 }
             }
@@ -225,24 +385,39 @@ public enum CorrelationAnalyzer {
         return result
     }
 
-    /// Aggregates active Strong signals by risk cluster so the user immediately sees overlapping macro exposure.
+    /// Aggregates active Strong signals by signed macro-factor cluster so stacked exposures
+    /// (including inverse pairs such as LONG EUR/USD + SHORT USD/JPY -> stacked `-USD`) are surfaced immediately.
     public static func netExposureSummary(signals: [TradeSignal]) -> NetExposureSummary {
         let strong = signals.filter { $0.category == .strongSignal && ($0.direction == .long || $0.direction == .short) }
-        var buckets: [String: (longs: Int, shorts: Int, syms: [String])] = [:]
+        var buckets: [String: (longs: Int, shorts: Int, syms: Set<String>, seenDirectional: Set<String>)] = [:]
 
         for sig in strong {
-            let cluster = staticCluster(for: sig.symbol) ?? sig.marketClass.displayName
-            var entry = buckets[cluster] ?? (0, 0, [])
-            if !entry.syms.contains(sig.symbol) {
-                if sig.direction == .long { entry.longs += 1 } else { entry.shorts += 1 }
-                entry.syms.append(sig.symbol)
+            let factor = macroFactor(for: sig.symbol, marketClass: sig.marketClass)
+            let cluster = factor?.factorName ?? sig.marketClass.displayName
+            let dirSign = (sig.direction == .long) ? 1 : -1
+            let effectiveIsLong = ((factor?.sign ?? 1) * dirSign) > 0
+            let directionalKey = "\(sig.symbol)|\(effectiveIsLong ? "L" : "S")"
+
+            var entry = buckets[cluster] ?? (0, 0, [], [])
+            if entry.seenDirectional.insert(directionalKey).inserted {
+                if effectiveIsLong {
+                    entry.longs += 1
+                } else {
+                    entry.shorts += 1
+                }
+                entry.syms.insert(sig.symbol)
                 buckets[cluster] = entry
             }
         }
 
         let exposures = buckets.map { name, data in
             ClusterExposure(clusterName: name, longCount: data.longs, shortCount: data.shorts, symbols: data.syms.sorted())
-        }.sorted { $0.totalCount > $1.totalCount }
+        }.sorted {
+            if $0.totalCount != $1.totalCount {
+                return $0.totalCount > $1.totalCount
+            }
+            return $0.clusterName < $1.clusterName
+        }
 
         let concentrated = exposures.filter { $0.longCount >= 2 || $0.shortCount >= 2 }
         return NetExposureSummary(exposures: exposures, concentratedClusters: concentrated, totalStrongSignals: strong.count)
@@ -267,10 +442,7 @@ public enum CorrelationAnalyzer {
                     if candidate.direction == existing.direction.opposite && rho <= -threshold { return true }
                     return false
                 }
-                if let cA = staticCluster(for: candidate.symbol),
-                   let cB = staticCluster(for: existing.symbol),
-                   cA == cB,
-                   candidate.direction == existing.direction {
+                if directionalFactorCluster(for: candidate, and: existing) != nil {
                     return true
                 }
                 return false

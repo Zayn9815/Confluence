@@ -72,41 +72,87 @@ final class BehavioralAndMacroTests: XCTestCase {
         XCTAssertTrue(traps.contains { $0.triggerKind == .attentionFOMOSpike && $0.direction == .bullTrap })
     }
 
-    func testOKXShortSqueezeDetectionWith1DutcAlignment() {
-        let base: TimeInterval = 1_760_000_000
-        // Rising price candles
-        let bars = (0..<12).map { i in
-            let p = 60_000.0 + Double(i) * 400.0
-            return makeBar(index: i, open: p, high: p + 300, low: p - 100, close: p + 250, baseEpoch: base)
+    func testOKXShortSqueezeDetectionWith1DutcAlignment() throws {
+        // UTC-midnight anchored 86,400s-spaced 1Dutc Open Interest snapshots (2026-07-06T00:00:00Z)
+        let midnightBase: TimeInterval = 1_783_296_000
+        let dayStep: TimeInterval = 86_400
+
+        // Multi-day 1D rising candles aligned to UTC midnight
+        let dailyBars = (0..<10).map { d in
+            let p = 60_000.0 + Double(d) * 550.0
+            let openTs = midnightBase + Double(d) * dayStep
+            return Candle(
+                openTimeEpochSeconds: openTs,
+                closeTimeEpochSeconds: openTs + dayStep,
+                open: p,
+                high: p + 420,
+                low: p - 120,
+                close: p + 380,
+                volume: 5_000,
+                isClosed: true
+            )
         }
-        // Falling Open Interest -> Price Up + OI Down = Short Squeeze
-        let oiPoints = (0..<10).map { i in
+
+        // Falling daily 1Dutc Open Interest snapshots -> Price Up + OI Down = Short Squeeze
+        let oiPoints = (0..<10).map { d in
             OKXOpenInterestPoint(
-                timestampEpochSeconds: base + Double(i) * 3_600,
-                openInterestContracts: 50_000 - Double(i) * 800,
-                openInterestCoin: 500 - Double(i) * 8,
-                openInterestUSD: 3_000_000_000 - Double(i) * 55_000_000,
+                timestampEpochSeconds: midnightBase + Double(d) * dayStep,
+                openInterestContracts: 50_000 - Double(d) * 1_200,
+                openInterestCoin: 500 - Double(d) * 12,
+                openInterestUSD: 3_000_000_000 - Double(d) * 75_000_000,
                 period: "1Dutc"
             )
         }
         let fundingHistory = (0..<15).map { i in
-            OKXFundingPoint(fundingTimeEpochSeconds: base - Double(15 - i) * 28_800, fundingRate: 0.0001, realizedRate: 0.0001)
+            OKXFundingPoint(
+                fundingTimeEpochSeconds: midnightBase + 9 * dayStep - Double(15 - i) * 28_800,
+                fundingRate: 0.0001,
+                realizedRate: 0.0001
+            )
         }
+        let intradayCutoff: TimeInterval = midnightBase + 9 * dayStep + 14 * 3_600 // Day 9 14:00 UTC
         let snap = OKXDerivativesSnapshot(
             instId: "BTC-USDT-SWAP",
             currentFundingRate: -0.0004,
-            nextFundingTimeEpochSeconds: base + 28_800,
-            liveOpenInterestUSD: 2_500_000_000,
+            nextFundingTimeEpochSeconds: intradayCutoff + 2 * 3_600,
+            liveOpenInterestUSD: 2_325_000_000,
             fundingHistory: fundingHistory,
             openInterestHistory: oiPoints,
-            fetchedAtEpochSeconds: base + 12 * 3_600
+            fetchedAtEpochSeconds: intradayCutoff
         )
 
-        let pos = PositioningAnalyzer.analyzeOKX(snapshot: snap, candles: bars)
-        XCTAssertEqual(pos.priceOIDivergence, .shortSqueeze)
-        XCTAssertEqual(pos.proDirection, .long)
-        XCTAssertEqual(pos.retailCrowdDirection, .short)
-        XCTAssertTrue(pos.badges.contains("Short Squeeze"))
+        // 1. Multi-day 1D evaluation against 86,400s UTC-midnight 1Dutc OI snapshots
+        let dailyPos = PositioningAnalyzer.analyzeOKX(snapshot: snap, candles: dailyBars, timeframe: .d1)
+        let dailyOIChange = try XCTUnwrap(dailyPos.oiChangePercent)
+        XCTAssertLessThan(dailyOIChange, -1.0)
+        XCTAssertEqual(dailyPos.priceOIDivergence, .shortSqueeze)
+        XCTAssertEqual(dailyPos.proDirection, .long)
+        XCTAssertEqual(dailyPos.retailCrowdDirection, .short)
+        XCTAssertTrue(dailyPos.badges.contains("Short Squeeze"))
+
+        // 2. Intraday 1H evaluation at 14:00 UTC (6h lookback falls after day-9 00:00 UTC OI point -> steps cleanly to day-8 vs day-9 1Dutc!)
+        let intradayStart = midnightBase + 7 * dayStep + 14 * 3_600 // 48 hourly bars ending Day 9 14:00 UTC
+        let intradayBars = (0..<48).map { h in
+            let p = 64_000.0 + Double(h) * 45.0
+            let openTs = intradayStart + Double(h) * 3_600
+            return Candle(
+                openTimeEpochSeconds: openTs,
+                closeTimeEpochSeconds: openTs + 3_600,
+                open: p,
+                high: p + 60,
+                low: p - 30,
+                close: p + 35,
+                volume: 600,
+                isClosed: true
+            )
+        }
+        let intradayPos = PositioningAnalyzer.analyzeOKX(snapshot: snap, candles: intradayBars, timeframe: .h1)
+        let intradayOIChange = try XCTUnwrap(intradayPos.oiChangePercent, "Intraday 1H evaluation at 14:00 UTC must resolve 1Dutc OI delta")
+        XCTAssertLessThan(intradayOIChange, -1.0)
+        XCTAssertEqual(intradayPos.priceOIDivergence, .shortSqueeze)
+        XCTAssertEqual(intradayPos.proDirection, .long)
+        XCTAssertEqual(intradayPos.retailCrowdDirection, .short)
+        XCTAssertTrue(intradayPos.badges.contains("Short Squeeze"))
     }
 
     func testCFTCCOTFridayPublicationLookaheadGuard() {

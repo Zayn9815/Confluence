@@ -287,21 +287,33 @@ final class Phase1ExecutionIntegrityTests: XCTestCase {
             return XCTFail("Expected pending entry")
         }
 
-        // Case A: TP2 win -> Journal & PassiveOutcomeEvaluator MUST produce identical net R (2.675R)
+        // Case A: TP2 win -> Journal & PassiveOutcomeEvaluator MUST produce identical causal net R (2.575R @ orderedHigh=100.2 fill)
         let journalTP2 = SignalJournalEngine.reconcile(entry: pending, againstClosedCandles: [fillBar, tp1Bar, tp2Bar], livePrice: nil, now: base + 14_400)
         let passiveTP2 = PassiveOutcomeEvaluator.evaluate(signal: sig, subsequentClosedCandles: [fillBar, tp1Bar, tp2Bar])
         XCTAssertEqual(journalTP2.status, .winTP2)
         XCTAssertEqual(passiveTP2.status, .hitTP2)
+        XCTAssertEqual(journalTP2.fillPrice ?? 0, 100.2, accuracy: 1e-6)
         XCTAssertEqual(journalTP2.realizedR ?? 0, passiveTP2.rMultiple, accuracy: 1e-6)
-        XCTAssertEqual(journalTP2.realizedR ?? 0, 2.675, accuracy: 1e-6)
+        XCTAssertEqual(journalTP2.realizedR ?? 0, 2.575, accuracy: 1e-6)
 
-        // Case B: TP1 hit then BE pullback -> Journal & PassiveOutcomeEvaluator MUST produce identical net R (0.925R)
+        // Case B: TP1 hit then BE pullback -> Journal & PassiveOutcomeEvaluator MUST produce identical causal net R (0.875R @ orderedHigh=100.2 fill)
         let journalTP1 = SignalJournalEngine.reconcile(entry: pending, againstClosedCandles: [fillBar, tp1Bar, beBar], livePrice: nil, now: base + 14_400)
         let passiveTP1 = PassiveOutcomeEvaluator.evaluate(signal: sig, subsequentClosedCandles: [fillBar, tp1Bar, beBar])
         XCTAssertEqual(journalTP1.status, .winTP1)
         XCTAssertEqual(passiveTP1.status, .hitTP1)
         XCTAssertEqual(journalTP1.realizedR ?? 0, passiveTP1.rMultiple, accuracy: 1e-6)
-        XCTAssertEqual(journalTP1.realizedR ?? 0, 0.925, accuracy: 1e-6)
+        XCTAssertEqual(journalTP1.realizedR ?? 0, 0.875, accuracy: 1e-6)
+
+        // Case D: Band-edge pullback (`entryMid (100.0) < bar.low (100.12) <= orderedHigh (100.2)`)
+        // MUST fill causally at `orderedHigh` (100.2), NOT retroactively at `bar.low` (100.12), across BOTH engines!
+        let bandEdgePullbackBar = makeBar(openTime: base + 3600, step: 3600, open: 100.5, high: 100.8, low: 100.12, close: 100.4)
+        let journalBandEdge = SignalJournalEngine.reconcile(entry: pending, againstClosedCandles: [bandEdgePullbackBar, tp1Bar, tp2Bar], livePrice: nil, now: base + 14_400)
+        let passiveBandEdge = PassiveOutcomeEvaluator.evaluate(signal: sig, subsequentClosedCandles: [bandEdgePullbackBar, tp1Bar, tp2Bar])
+        XCTAssertEqual(journalBandEdge.status, .winTP2)
+        XCTAssertEqual(passiveBandEdge.status, .hitTP2)
+        XCTAssertEqual(journalBandEdge.fillPrice ?? 0, 100.2, accuracy: 1e-6, "Band-edge pullback must fill causally at orderedHigh (100.2), not 100.12")
+        XCTAssertEqual(journalBandEdge.realizedR ?? 0, passiveBandEdge.rMultiple, accuracy: 1e-6)
+        XCTAssertEqual(journalBandEdge.realizedR ?? 0, 2.575, accuracy: 1e-6)
 
         // Case C: Canonical reconciliation credits .winTrackingTP2 (active TP1 hit) into calibration summary
         let journalTracking = SignalJournalEngine.reconcile(entry: pending, againstClosedCandles: [fillBar, tp1Bar], livePrice: nil, now: base + 10_800)
@@ -550,36 +562,94 @@ final class Phase1ExecutionIntegrityTests: XCTestCase {
     }
 
     func testWalkForwardReplayRunsCleanlyAcrossCryptoForexAndStocksWithoutStarvingStocks() {
-        let base: TimeInterval = 1_760_000_000
-        func makeTrendingSeries(startPrice: Double, stepPrice: Double, withVolume: Bool) -> [Candle] {
-            var bars: [Candle] = []
-            var price = startPrice
-            for i in 0..<90 {
-                let mod = i % 10
-                let delta = (mod == 4 || mod == 5) ? -stepPrice * 0.65 : stepPrice
-                let o = price
-                let c = max(1.0, price + delta)
-                let h = max(o, c) + stepPrice * 0.45
-                let l = min(o, c) - stepPrice * 0.45
-                let vol: Double? = withVolume ? (mod == 6 ? 900.0 : 400.0) : nil
-                bars.append(makeBar(openTime: base + Double(i) * 3600, step: 3600, open: o, high: h, low: l, close: c, volume: vol))
-                price = c
+        // Mon 2026-07-06 (EDT = UTC-4, zero US holidays across Jul 6..27, 2026):
+        // - Crypto & FX: continuous Mon 00:00 UTC through Thu 23:00 UTC (96 open 1H bars)
+        // - NYSE Equities (AAPL): 16 consecutive Mon-Fri RTH days × 6 hourly bars/day (13:30..18:30 UTC opens -> 10:30..15:30 ET closes, 100% open!)
+        let mondayMidnightUTC: TimeInterval = 1_783_296_000
+        let nyseMondayOpenUTC: TimeInterval = 1_783_344_600 // 2026-07-06T13:30:00Z = Mon 09:30 EDT
+
+        let cyclePattern: [(o: Double, c: Double, h: Double, l: Double, volMult: Double)] = [
+            (0.0,  0.8,  1.1, -0.1, 1.0),
+            (0.8,  1.7,  2.0,  0.7, 1.0),
+            (1.7,  2.2,  2.55, 1.6, 1.0),
+            (2.2,  1.5,  2.3,  1.4, 1.0),
+            (1.5,  0.7,  1.6,  0.6, 1.0),
+            (0.7,  0.0,  0.8, -0.6, 1.0),
+            (0.0,  0.7,  0.9, -0.2, 1.0),
+            (0.7,  0.0,  0.85,-0.1, 1.0),
+            (0.0,  2.70, 2.85,-0.25, 3.0),
+            (2.70, 3.3,  3.5,  2.6, 1.0),
+            (3.3,  3.7,  3.9,  3.2, 1.0),
+            (3.7,  3.5,  3.8,  3.4, 1.0)
+        ]
+
+        func makeNYSEHourlyOpenTimes(count: Int) -> [TimeInterval] {
+            var times: [TimeInterval] = []
+            times.reserveCapacity(count)
+            var dayOffset = 0
+            while times.count < count {
+                if (dayOffset % 7) < 5 {
+                    let dayOpen = nyseMondayOpenUTC + Double(dayOffset) * 86_400.0
+                    for slot in 0..<6 where times.count < count {
+                        times.append(dayOpen + Double(slot) * 3_600.0)
+                    }
+                }
+                dayOffset += 1
             }
-            return bars
+            return times
         }
+
+        func makeTrendingSeries(startPrice: Double, stepPrice: Double, withVolume: Bool, openTimes: [TimeInterval]) -> [Candle] {
+            openTimes.enumerated().map { i, openTs in
+                let cyc = i / 12
+                let m = i % 12
+                let bp = startPrice + Double(cyc) * 3.5 * stepPrice
+                let p = cyclePattern[m]
+                let vol: Double? = withVolume ? (400.0 * p.volMult) : nil
+                return makeBar(
+                    openTime: openTs,
+                    step: 3_600,
+                    open: bp + p.o * stepPrice,
+                    high: bp + p.h * stepPrice,
+                    low: bp + p.l * stepPrice,
+                    close: bp + p.c * stepPrice,
+                    volume: vol
+                )
+            }
+        }
+
+        let continuousTimes = (0..<96).map { mondayMidnightUTC + Double($0) * 3_600.0 }
+        let nyseTimes = makeNYSEHourlyOpenTimes(count: 96)
 
         let btc = WatchlistDefaults.descriptor(for: "BTC/USDT")!
         let eur = WatchlistDefaults.descriptor(for: "EUR/USD")!
         let aapl = WatchlistDefaults.descriptor(for: "AAPL")!
 
         let cfg = EngineConfig(minimumConfidencePercent: 55.0, minimumRiskReward: 1.3)
-        let btcReport = WalkForwardReplayEngine.run(asset: btc, entryCandles: makeTrendingSeries(startPrice: 60_000, stepPrice: 220, withVolume: true), timeframe: .h1, config: cfg)
-        let eurReport = WalkForwardReplayEngine.run(asset: eur, entryCandles: makeTrendingSeries(startPrice: 1.0800, stepPrice: 0.0018, withVolume: false), timeframe: .h1, config: cfg)
-        let aaplReport = WalkForwardReplayEngine.run(asset: aapl, entryCandles: makeTrendingSeries(startPrice: 210.0, stepPrice: 1.15, withVolume: true), timeframe: .h1, config: cfg)
+        let btcReport = WalkForwardReplayEngine.run(
+            asset: btc,
+            entryCandles: makeTrendingSeries(startPrice: 60_250.0, stepPrice: 110.0, withVolume: true, openTimes: continuousTimes),
+            timeframe: .h1,
+            config: cfg
+        )
+        let eurReport = WalkForwardReplayEngine.run(
+            asset: eur,
+            entryCandles: makeTrendingSeries(startPrice: 1.0815, stepPrice: 0.0018, withVolume: false, openTimes: continuousTimes),
+            timeframe: .h1,
+            config: cfg
+        )
+        let aaplReport = WalkForwardReplayEngine.run(
+            asset: aapl,
+            entryCandles: makeTrendingSeries(startPrice: 210.5, stepPrice: 0.35, withVolume: true, openTimes: nyseTimes),
+            timeframe: .h1,
+            config: cfg
+        )
 
         XCTAssertGreaterThan(btcReport.barsEvaluated, 0)
         XCTAssertGreaterThan(eurReport.barsEvaluated, 0)
         XCTAssertGreaterThan(aaplReport.barsEvaluated, 0)
-        XCTAssertGreaterThanOrEqual(aaplReport.strongSignalsEmitted + btcReport.strongSignalsEmitted + eurReport.strongSignalsEmitted, 1)
+        XCTAssertGreaterThanOrEqual(btcReport.strongSignalsEmitted, 1, "BTC/USDT must emit >= 1 strong signal individually")
+        XCTAssertGreaterThanOrEqual(eurReport.strongSignalsEmitted, 1, "EUR/USD (OTC nil volume) must emit >= 1 strong signal individually")
+        XCTAssertGreaterThanOrEqual(aaplReport.strongSignalsEmitted, 1, "AAPL (weekday NYSE RTH) must emit >= 1 strong signal individually without starvation")
     }
 }

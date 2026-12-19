@@ -351,7 +351,8 @@ final class V15M2ServicesTests: XCTestCase {
 
         // 2. Backup v2 round-trip includes TrackedJournalTrade entries & CSV export
         let store = ConfluenceDataStore(inMemory: true)
-        let settings = AppSettingsStore()
+        let (settings, sourceDefaults, sourceSuite) = makeIsolatedSettingsStore()
+        defer { sourceDefaults.removePersistentDomain(forName: sourceSuite) }
         let now: TimeInterval = 1_776_175_200
         let sampleTracked = TrackedJournalTrade(
             id: "tj-backup-1",
@@ -385,19 +386,20 @@ final class V15M2ServicesTests: XCTestCase {
         store.upsertTrackedJournalEntry(sampleTracked)
 
         let archive = BackupArchiveService.buildArchive(settings: settings.payload, store: store, appVersion: "1.5.0")
-        XCTAssertEqual(archive.schemaVersion, 2)
+        XCTAssertEqual(archive.schemaVersion, 3)
         XCTAssertEqual(archive.trackedJournalEntries.count, 1)
         let encoded = try BackupArchiveService.encodeRedactedArchiveData(archive)
 
         let targetStore = ConfluenceDataStore(inMemory: true)
-        let targetSettings = AppSettingsStore()
+        let (targetSettings, targetDefaults, targetSuite) = makeIsolatedSettingsStore()
+        defer { targetDefaults.removePersistentDomain(forName: targetSuite) }
         let summary = try BackupArchiveService.restoreArchive(
             from: encoded,
             mode: .replace,
             settingsStore: targetSettings,
             dataStore: targetStore
         )
-        XCTAssertEqual(summary.schemaVersion, 2)
+        XCTAssertEqual(summary.schemaVersion, 3)
         XCTAssertEqual(targetStore.loadTrackedJournalEntries().first?.id, "tj-backup-1")
 
         let csv = BackupArchiveService.buildTrackedJournalCSV(entries: [sampleTracked])
@@ -441,7 +443,8 @@ final class V15M2ServicesTests: XCTestCase {
 
         // 2. imminentPreNewsEvent returns the EARLIEST event across ALL active watchlist assets
         let store = ConfluenceDataStore(inMemory: true)
-        let settings = AppSettingsStore()
+        let (settings, defaults, suiteName) = makeIsolatedSettingsStore()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
         let coordinator = MarketScannerCoordinator(settings: settings, store: store)
         let now = Date().timeIntervalSince1970
         let usdLater = EconomicEvent(
@@ -685,14 +688,14 @@ final class V15M2ServicesTests: XCTestCase {
             preNews: "USD CPI in 40m",
             postNews: "USD NFP Surprise +2.1σ"
         )
-        // Invalid BTC/USDT 1H (higher score 92, but expired > 3h window)
+        // Invalid BTC/USDT 1H (higher score 92, but expired > 12h 1H fill-window validity)
         let btcExpired = makeSig(
             fp: "fp-btc-exp",
             symbol: "BTC/USDT",
             marketClass: .crypto,
             timeframe: .h1,
             score: 92.0,
-            barClose: now - 15_000,
+            barClose: now - 45_000,
             preNews: "USD CPI in 40m"
         )
         // Weak signal for deep-link check
@@ -819,31 +822,31 @@ final class V15M2ServicesTests: XCTestCase {
 
     @MainActor
     func testPhase6ThemeWCAGAMOLEDAndWebViewMemoryWarningSafety() {
-        let dark = ConfluencePalette.resolve(
+        let dark = DesignTheme.resolve(
             colorScheme: .dark,
-            usePureBlackAMOLED: true,
-            useColorBlindSafe: false,
+            pureBlackOLED: true,
+            colorBlindSafe: false,
             themePreset: .champagneObsidian
         )
-        XCTAssertTrue(dark.isPureBlackAMOLED)
+        XCTAssertTrue(dark.isPureBlackOLED)
         XCTAssertEqual(dark.chart.background.hexString, "#000000")
-        XCTAssertEqual(dark.onDestructiveInk, Color(hex: 0x06080D))
+        XCTAssertEqual(dark.onStatusFill, Color(hex: 0x06080D))
 
-        let darkCB = ConfluencePalette.resolve(
+        let darkCB = DesignTheme.resolve(
             colorScheme: .dark,
-            usePureBlackAMOLED: false,
-            useColorBlindSafe: true,
+            pureBlackOLED: false,
+            colorBlindSafe: true,
             themePreset: .champagneObsidian
         )
-        XCTAssertEqual(darkCB.onDestructiveInk, Color(hex: 0x06080D))
+        XCTAssertEqual(darkCB.onStatusFill, Color(hex: 0x06080D))
 
-        let light = ConfluencePalette.resolve(
+        let light = DesignTheme.resolve(
             colorScheme: .light,
-            usePureBlackAMOLED: false,
-            useColorBlindSafe: true,
+            pureBlackOLED: false,
+            colorBlindSafe: true,
             themePreset: .opalLiquidGlass
         )
-        XCTAssertEqual(light.onDestructiveInk, .white)
+        XCTAssertEqual(light.onStatusFill, Color(hex: 0xFFFFFF))
         XCTAssertEqual(light.chart.background.hexString, "#F4F7FC")
 
         // Verify memory-warning teardown on TradingViewWebSessionManager is safe when unallocated
@@ -950,7 +953,7 @@ final class V15M2ServicesTests: XCTestCase {
             timeframe: .h1,
             score: 74.0,
             generatedAt: now - 30,
-            barClose: now - 15_000
+            barClose: now - 45_000
         )
 
         let quotes: [String: LivePriceQuote] = [
@@ -1212,7 +1215,8 @@ final class V15M2ServicesTests: XCTestCase {
     @MainActor
     func testStrategyTradesDeduplicatesFingerprintAndCanonicalJournalEntries() {
         let store = ConfluenceDataStore(inMemory: true)
-        let settings = AppSettingsStore()
+        let (settings, defaults, suiteName) = makeIsolatedSettingsStore()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
         let barClose: TimeInterval = 1_781_100_000
         let barOpen: TimeInterval = barClose - 3_600
 
@@ -1383,7 +1387,8 @@ final class V15M2ServicesTests: XCTestCase {
     @MainActor
     func testBackupMergeDoesNotRegressResolvedOutcomeWhenSignalAndLedgerDeleted() throws {
         let store = ConfluenceDataStore(inMemory: true)
-        let settings = AppSettingsStore()
+        let (settings, defaults, suiteName) = makeIsolatedSettingsStore()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
         let base: TimeInterval = 1_781_100_000
         let fp = "BTC/USDT|1H|Strong Signal|Long|494750"
 

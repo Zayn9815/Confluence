@@ -195,6 +195,8 @@ public struct OrderFlowAssessment: Codable, Sendable, Equatable, Hashable {
     public let unavailableReason: String?
     public let opposingDivergence: Bool
     public let opposingAbsorption: Bool
+    /// The specific confirmed resting liquidity wall strictly between Entry and TP1 when `confirmedWallBlocksTP1 == true`.
+    public let blockingWall: OrderFlowWallInfo?
 
     public init(
         timestampEpochSeconds: TimeInterval,
@@ -220,7 +222,8 @@ public struct OrderFlowAssessment: Codable, Sendable, Equatable, Hashable {
         warningNote: String?,
         unavailableReason: String? = nil,
         opposingDivergence: Bool = false,
-        opposingAbsorption: Bool = false
+        opposingAbsorption: Bool = false,
+        blockingWall: OrderFlowWallInfo? = nil
     ) {
         self.timestampEpochSeconds = timestampEpochSeconds
         self.venue = venue
@@ -246,6 +249,7 @@ public struct OrderFlowAssessment: Codable, Sendable, Equatable, Hashable {
         self.unavailableReason = unavailableReason
         self.opposingDivergence = opposingDivergence
         self.opposingAbsorption = opposingAbsorption
+        self.blockingWall = blockingWall
     }
 
     public var directionalBias: TradeDirection {
@@ -292,7 +296,8 @@ public struct OrderFlowAssessment: Codable, Sendable, Equatable, Hashable {
             capturedAtEpochSeconds: timestampEpochSeconds,
             divergenceRaw: divergence.rawValue,
             absorptionRaw: absorptionState.rawValue,
-            isLowLiquidity: isLowLiquidity
+            isLowLiquidity: isLowLiquidity,
+            blockingWallPrice: blockingWall?.price
         )
     }
 
@@ -328,6 +333,7 @@ public struct OrderFlowAssessment: Codable, Sendable, Equatable, Hashable {
 
 public enum OrderFlowAnalyzer {
     public static let maxSnapshotAgeSeconds: TimeInterval = 20.0
+    public static let maxLiquidationAgeSeconds: TimeInterval = 300.0
     public static let maxHealthySpreadBps: Double = 60.0
     public static let minTradesForCVDAndAbsorption: Int = 20
     public static let wallMedianMultipleThreshold: Double = 3.0
@@ -357,7 +363,8 @@ public enum OrderFlowAnalyzer {
         candidateDirection: TradeDirection = .neutral,
         entryPrice: Double? = nil,
         takeProfit1: Double? = nil,
-        nowEpochSeconds: TimeInterval
+        nowEpochSeconds: TimeInterval,
+        symbol: String = ""
     ) -> OrderFlowAssessment {
         guard isOrderFlowEnabled else {
             return .unavailable(reason: "Order Flow disabled", nowEpochSeconds: nowEpochSeconds)
@@ -393,18 +400,19 @@ public enum OrderFlowAnalyzer {
             return lowLiquidityAssessment(snap: snap, spreadBps: snap.spreadBps, reason: "Order book empty")
         }
 
-        let bestBid = (snap.bestBid.isFinite && snap.bestBid > 0) ? min(snap.bestBid, topBid.price) : topBid.price
-        let bestAsk = (snap.bestAsk.isFinite && snap.bestAsk > 0) ? max(snap.bestAsk, topAsk.price) : topAsk.price
+        // Derive BBO strictly from sorted valid book levels so lagging metadata cannot distort spread or microprice.
+        let bestBid = topBid.price
+        let bestAsk = topAsk.price
         guard bestAsk > bestBid else {
             return lowLiquidityAssessment(snap: snap, spreadBps: 999.0, reason: "Crossed order book")
         }
 
-        let mid = (snap.midPrice.isFinite && snap.midPrice > 0) ? snap.midPrice : ((bestBid + bestAsk) * 0.5)
-        guard mid.isFinite, mid > 0 else {
+        let bboMid = (bestBid + bestAsk) * 0.5
+        guard bboMid.isFinite, bboMid > 0 else {
             return lowLiquidityAssessment(snap: snap, spreadBps: 999.0, reason: "Invalid mid price")
         }
 
-        let computedSpreadBps = ((bestAsk - bestBid) / mid) * 10_000.0
+        let computedSpreadBps = ((bestAsk - bestBid) / bboMid) * 10_000.0
         let spreadBps = computedSpreadBps.isFinite ? max(0.0, computedSpreadBps) : 999.0
 
         if spreadBps > maxHealthySpreadBps {
@@ -415,7 +423,7 @@ public enum OrderFlowAnalyzer {
             )
         }
 
-        // 1. Adaptive Distance-Weighted Order Book Imbalance (OBI) + Microprice Bias
+        // 1. Adaptive Distance-Weighted Order Book Imbalance (OBI) + BBO-Anchored Microprice Bias
         let bandBps = max(25.0, spreadBps * 2.5)
         var weightedBidQty = 0.0
         var weightedAskQty = 0.0
@@ -434,13 +442,13 @@ public enum OrderFlowAnalyzer {
             ? clamp((weightedBidQty - weightedAskQty) / (weightedBidQty + weightedAskQty), -1.0, 1.0)
             : 0.0
 
-        // Microprice bias normalized to [-1, +1]
+        // Microprice bias normalized strictly around bboMid in [-1, +1] (immune to snap.midPrice mark/index offsets)
         let topSum = topBid.quantity + topAsk.quantity
         let micropriceBias: Double
         if topSum > 0 {
             let microprice = (bestAsk * topBid.quantity + bestBid * topAsk.quantity) / topSum
-            let halfSpread = max((bestAsk - bestBid) * 0.5, mid * 1e-6)
-            micropriceBias = clamp((microprice - mid) / halfSpread, -1.0, 1.0)
+            let halfSpread = max((bestAsk - bestBid) * 0.5, bboMid * 1e-6)
+            micropriceBias = clamp((microprice - bboMid) / halfSpread, -1.0, 1.0)
         } else {
             micropriceBias = 0.0
         }
@@ -516,9 +524,11 @@ public enum OrderFlowAnalyzer {
             }
 
             // 4. Institutional Passive Absorption Detector
-            // Heavy one-sided aggressive flow (|cvdRatio| >= 0.35, >= 20 trades) fails to push price through
-            let firstPrice = validTrades.first?.price ?? mid
-            let lastPrice = validTrades.last?.price ?? mid
+            // Heavy one-sided aggressive flow (|cvdRatio| >= 0.35, >= 20 trades) fails to push price through.
+            // Use mean of first 3 vs last 3 prints to resist single-tick outlier distortion.
+            let edgeCount = min(3, validTrades.count)
+            let firstPrice = validTrades.prefix(edgeCount).reduce(0.0) { $0 + $1.price } / Double(max(1, edgeCount))
+            let lastPrice = validTrades.suffix(edgeCount).reduce(0.0) { $0 + $1.price } / Double(max(1, edgeCount))
             let netMoveBps = firstPrice > 0 ? ((lastPrice - firstPrice) / firstPrice) * 10_000.0 : 0.0
             let nearConfirmedBidWall = (nearestBidWall?.isConfirmed == true && (nearestBidWall?.distanceBps ?? 999) <= max(35.0, bandBps))
             let nearConfirmedAskWall = (nearestAskWall?.isConfirmed == true && (nearestAskWall?.distanceBps ?? 999) <= max(35.0, bandBps))
@@ -532,15 +542,25 @@ public enum OrderFlowAnalyzer {
             }
         }
 
-        // 5. Relative Liquidation Exhaustion Spikes (dimensionless ratio to rolling trade volume in same units)
+        // 5. Relative Liquidation Exhaustion Spikes (strictly flow-vs-flow against rolling trade volume, with 300s TTL)
         let validLiqs = snap.recentLiquidations.filter {
-            $0.price.isFinite && $0.price > 0 && $0.sizeInSameUnits.isFinite && $0.sizeInSameUnits > 0
+            $0.price.isFinite && $0.price > 0 &&
+            $0.sizeInSameUnits.isFinite && $0.sizeInSameUnits > 0 &&
+            $0.timestampEpochSeconds.isFinite &&
+            $0.timestampEpochSeconds <= snap.timestampEpochSeconds + 30.0 &&
+            (snap.timestampEpochSeconds - $0.timestampEpochSeconds) <= maxLiquidationAgeSeconds
         }
         let longLiqSize = validLiqs.filter(\.isLongLiquidation).reduce(0.0) { $0 + $1.sizeInSameUnits }
         let shortLiqSize = validLiqs.filter { !$0.isLongLiquidation }.reduce(0.0) { $0 + $1.sizeInSameUnits }
-        let liqDenominator = max(totalTradeVol, (weightedBidQty + weightedAskQty) * 0.25, Double.leastNormalMagnitude)
-        let longLiqRatio = min(5.0, longLiqSize / liqDenominator)
-        let shortLiqRatio = min(5.0, shortLiqSize / liqDenominator)
+        let longLiqRatio: Double
+        let shortLiqRatio: Double
+        if snap.isLiveWebSocket && totalTradeVol > 0 {
+            longLiqRatio = min(5.0, longLiqSize / totalTradeVol)
+            shortLiqRatio = min(5.0, shortLiqSize / totalTradeVol)
+        } else {
+            longLiqRatio = 0.0
+            shortLiqRatio = 0.0
+        }
 
         let liqExhaustionDir: TradeDirection
         var liqScore = 0.0
@@ -633,7 +653,7 @@ public enum OrderFlowAnalyzer {
             if opposingEvent || compositeScore <= -0.22 {
                 alignment = .conflicting
                 if wallBlocksTP1, let aw = blockingConfirmedWall {
-                    warningNote = "Confirmed Ask Wall blocks TP1 near \(ChartPricePrecision.resolve(symbol: "", referencePrice: aw.price).format(aw.price))"
+                    warningNote = "Confirmed Ask Wall blocks TP1 near \(ChartPricePrecision.resolve(symbol: symbol, marketClass: marketClass, referencePrice: aw.price).format(aw.price))"
                 } else if absorptionState == .bearishAbsorption {
                     warningNote = "Bearish institutional absorption detected against Long setup"
                 } else if divergence == .bearish {
@@ -653,7 +673,7 @@ public enum OrderFlowAnalyzer {
             if opposingEvent || compositeScore >= 0.22 {
                 alignment = .conflicting
                 if wallBlocksTP1, let bw = blockingConfirmedWall {
-                    warningNote = "Confirmed Bid Wall blocks TP1 near \(ChartPricePrecision.resolve(symbol: "", referencePrice: bw.price).format(bw.price))"
+                    warningNote = "Confirmed Bid Wall blocks TP1 near \(ChartPricePrecision.resolve(symbol: symbol, marketClass: marketClass, referencePrice: bw.price).format(bw.price))"
                 } else if absorptionState == .bullishAbsorption {
                     warningNote = "Bullish institutional absorption detected against Short setup"
                 } else if divergence == .bullish {
@@ -705,7 +725,8 @@ public enum OrderFlowAnalyzer {
             warningNote: warningNote,
             unavailableReason: nil,
             opposingDivergence: opposingDivergence,
-            opposingAbsorption: opposingAbsorption
+            opposingAbsorption: opposingAbsorption,
+            blockingWall: blockingConfirmedWall
         )
     }
 
@@ -774,7 +795,7 @@ public enum OrderFlowAnalyzer {
             } else {
                 distBps = max(0.0, ((level.price - referencePrice) / referencePrice) * 10_000.0)
             }
-            let tol = max(level.price * 0.0005, 1e-8)
+            let tol = max(level.price * 0.0005, Double.leastNormalMagnitude)
             let isConfirmed = isLiveWebSocket && confirmedPrices.contains { abs($0 - level.price) <= tol }
             if requireConfirmedOnly && !isConfirmed { continue }
             return OrderFlowWallInfo(

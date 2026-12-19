@@ -9,23 +9,52 @@ public enum NewsSubTab: String, CaseIterable, Identifiable {
 
 public struct NewsCalendarTabView: View {
     @Bindable var coordinator: MarketScannerCoordinator
-    let palette: ConfluencePalette
 
     @Environment(\.designTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var subTab: NewsSubTab = .calendar
     @State private var impactFilter: MacroImportance = .medium
     @State private var selectedCurrency: String = "ALL"
+    @State private var watchlistCurrenciesOnly: Bool = false
     @State private var searchQuery: String = ""
     @State private var selectedAnalysisTarget: NewsAnalysisTarget?
+    @State private var pendingChartSignal: TradeSignal?
+    @State private var chartSignal: TradeSignal?
     @State private var highlightScrollTask: Task<Void, Never>?
+    /// Single coarse 30s ticker keeping calendar countdowns, post-news whipsaw banners, and headline ages fresh.
+    @State private var clockTick: Date = Date()
 
-    private let currencies = ["ALL", "USD", "EUR", "GBP", "JPY"]
+    private static let defaultCurrencies = ["ALL", "USD", "EUR", "GBP", "JPY"]
 
-    public init(coordinator: MarketScannerCoordinator, palette: ConfluencePalette) {
+    public init(coordinator: MarketScannerCoordinator) {
         self.coordinator = coordinator
-        self.palette = palette
+    }
+
+    private var watchlistMacroCurrencies: Set<String> {
+        Set(
+            coordinator.settings.activeWatchlistAssets
+                .flatMap(\.exposedMacroCurrencies)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
+        )
+    }
+
+    private var availableCurrencies: [String] {
+        var result = Self.defaultCurrencies
+        var seen = Set(result)
+        let extras = coordinator.calendarEvents
+            .map { $0.currency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
+            .filter { !$0.isEmpty && !seen.contains($0) }
+        for ccy in Set(extras).sorted() {
+            seen.insert(ccy)
+            result.append(ccy)
+        }
+        if selectedCurrency != "ALL" && !seen.contains(selectedCurrency) {
+            result.append(selectedCurrency)
+        }
+        return result
     }
 
     private var trimmedQuery: String {
@@ -34,8 +63,12 @@ public struct NewsCalendarTabView: View {
 
     private var filteredCalendar: [EconomicEvent] {
         let q = trimmedQuery
+        let watchlistCCYs = watchlistCurrenciesOnly ? watchlistMacroCurrencies : []
         return coordinator.calendarEvents.filter { ev in
             guard ev.importance >= impactFilter else { return false }
+            if watchlistCurrenciesOnly {
+                guard watchlistCCYs.contains(ev.currency.uppercased()) else { return false }
+            }
             guard selectedCurrency == "ALL" || ev.currency == selectedCurrency else { return false }
             guard !q.isEmpty else { return true }
             return ev.name.lowercased().contains(q)
@@ -87,7 +120,11 @@ public struct NewsCalendarTabView: View {
                     await coordinator.scanAllMarkets()
                 }
                 .onAppear {
-                    scrollToHighlightedEvent(coordinator.highlightedNewsEventID, proxy: proxy)
+                    clockTick = Date()
+                }
+                .onDisappear {
+                    highlightScrollTask?.cancel()
+                    highlightScrollTask = nil
                 }
                 .onChange(of: coordinator.highlightedNewsEventID, initial: true) { _, eventID in
                     scrollToHighlightedEvent(eventID, proxy: proxy)
@@ -118,17 +155,47 @@ public struct NewsCalendarTabView: View {
 
                 ToolbarItem(placement: .topBarTrailing) {
                     NotificationBellButton(
-                        unreadCount: coordinator.unreadNotificationCount,
-                        palette: palette
+                        unreadCount: coordinator.unreadNotificationCount
                     ) {
                         coordinator.isNotificationInboxPresented = true
                     }
                 }
             }
-            .sheet(item: $selectedAnalysisTarget) { target in
-                NewsTradeAnalysisSheet(target: target, coordinator: coordinator, palette: palette)
-                    .environment(\.designTheme, theme)
-                    .environment(\.confluencePalette, palette)
+            .sheet(
+                item: $selectedAnalysisTarget,
+                onDismiss: {
+                    if let sig = pendingChartSignal {
+                        pendingChartSignal = nil
+                        chartSignal = sig
+                    }
+                }
+            ) { target in
+                NewsTradeAnalysisSheet(
+                    target: target,
+                    coordinator: coordinator,
+                    onOpenChart: { sig in
+                        pendingChartSignal = sig
+                        selectedAnalysisTarget = nil
+                    }
+                )
+                .environment(\.designTheme, theme)
+            }
+            .sheet(item: $chartSignal) { sig in
+                FullScreenChartSheet(
+                    signal: sig,
+                    coordinator: coordinator
+                )
+                .environment(\.designTheme, theme)
+            }
+            .task(id: scenePhase == .active) {
+                guard scenePhase == .active else { return }
+                clockTick = Date()
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(30))
+                    if !Task.isCancelled {
+                        clockTick = Date()
+                    }
+                }
             }
         }
     }
@@ -139,6 +206,7 @@ public struct NewsCalendarTabView: View {
         guard let eventID, !eventID.isEmpty else { return }
         subTab = .calendar
         selectedCurrency = "ALL"
+        watchlistCurrenciesOnly = false
         impactFilter = .low
         searchQuery = ""
         highlightScrollTask?.cancel()
@@ -159,8 +227,11 @@ public struct NewsCalendarTabView: View {
     // MARK: - 1. Economic Calendar Section
 
     private var calendarSection: some View {
-        VStack(spacing: DesignTokens.Spacing.sm) {
-            // Impact Menu + Currency Filter Chips (all ≥ 44pt height)
+        let nowEpoch = clockTick.timeIntervalSince1970
+        let currencies = availableCurrencies
+
+        return VStack(spacing: DesignTokens.Spacing.sm) {
+            // Impact Menu + Dynamic Currency Filter Chips (all >= 44pt height)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: DesignTokens.Spacing.xs) {
                     Menu {
@@ -179,14 +250,45 @@ public struct NewsCalendarTabView: View {
                     }
                     .accessibilityLabel("Filter by event impact")
 
+                    Button {
+                        let toggleAction = {
+                            watchlistCurrenciesOnly.toggle()
+                            if watchlistCurrenciesOnly && selectedCurrency != "ALL" && !watchlistMacroCurrencies.contains(selectedCurrency) {
+                                selectedCurrency = "ALL"
+                            }
+                        }
+                        if reduceMotion {
+                            toggleAction()
+                        } else {
+                            withAnimation(DesignTokens.Motion.quick) {
+                                toggleAction()
+                            }
+                        }
+                    } label: {
+                        Label("My Watchlist", systemImage: watchlistCurrenciesOnly ? "star.fill" : "star")
+                            .font(DesignTokens.Typography.caption.weight(.semibold))
+                            .foregroundStyle(watchlistCurrenciesOnly ? theme.onAccent : theme.textSecondary)
+                            .lineLimit(1)
+                            .compactPillChrome(fill: watchlistCurrenciesOnly ? theme.accent : theme.surface)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(watchlistCurrenciesOnly ? .isSelected : [])
+                    .accessibilityLabel("Filter by my watchlist currencies")
+
                     ForEach(currencies, id: \.self) { ccy in
                         let isActive = (selectedCurrency == ccy)
                         Button {
-                            if reduceMotion {
+                            let selectAction = {
                                 selectedCurrency = ccy
+                                if ccy != "ALL" && watchlistCurrenciesOnly && !watchlistMacroCurrencies.contains(ccy) {
+                                    watchlistCurrenciesOnly = false
+                                }
+                            }
+                            if reduceMotion {
+                                selectAction()
                             } else {
                                 withAnimation(DesignTokens.Motion.quick) {
-                                    selectedCurrency = ccy
+                                    selectAction()
                                 }
                             }
                         } label: {
@@ -202,17 +304,30 @@ public struct NewsCalendarTabView: View {
                 }
             }
 
-            // Source & Pre-News Queue Metadata Strip
-            HStack(spacing: DesignTokens.Spacing.xs) {
-                Text("Feed: \(coordinator.calendarSourceLabel)")
-                    .font(DesignTokens.Typography.caption)
-                    .foregroundStyle(theme.textTertiary)
-                    .lineLimit(1)
-                Spacer(minLength: DesignTokens.Spacing.xs)
-                Text("\(coordinator.scheduledPreNewsCount) pre-news alerts")
-                    .font(DesignTokens.Typography.compactValue)
-                    .foregroundStyle(theme.accent)
-                    .lineLimit(1)
+            // Source, Release Boost & Pre-News Queue Metadata Strip
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                HStack(spacing: DesignTokens.Spacing.xs) {
+                    Text("Feed: \(coordinator.calendarSourceLabel)")
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(theme.textTertiary)
+                        .lineLimit(1)
+                    Spacer(minLength: DesignTokens.Spacing.xs)
+                    Text("\(coordinator.scheduledPreNewsCount) pre-news alerts")
+                        .font(DesignTokens.Typography.compactValue)
+                        .foregroundStyle(theme.accent)
+                        .lineLimit(1)
+                }
+
+                if coordinator.isReleasePollingBoostActive {
+                    Label("30s Release Boost (biquote.io)", systemImage: "bolt.horizontal.circle.fill")
+                        .font(DesignTokens.Typography.caption.weight(.semibold))
+                        .foregroundStyle(theme.accent)
+                        .lineLimit(1)
+                        .padding(.horizontal, DesignTokens.Spacing.xs)
+                        .padding(.vertical, DesignTokens.Spacing.xxs)
+                        .background(theme.accentSubtle, in: Capsule())
+                        .accessibilityLabel("30-second high-impact release polling boost active via biquote.io")
+                }
             }
             .padding(.horizontal, DesignTokens.Spacing.xxs)
 
@@ -227,11 +342,12 @@ public struct NewsCalendarTabView: View {
                         emptyStateCard(
                             icon: "line.3.horizontal.decrease.circle",
                             title: "No Matching Macro Events",
-                            message: "Adjust your impact, currency, or search filter to view scheduled releases.",
+                            message: "Adjust your impact, currency, watchlist, or search filter to view scheduled releases.",
                             actionTitle: "Reset Filters"
                         ) {
                             impactFilter = .low
                             selectedCurrency = "ALL"
+                            watchlistCurrenciesOnly = false
                             searchQuery = ""
                         }
                     } else {
@@ -245,7 +361,6 @@ public struct NewsCalendarTabView: View {
                         }
                     }
                 } else {
-                    let nowEpoch = Date().timeIntervalSince1970
                     ForEach(filteredCalendar) { ev in
                         calendarEventCard(ev, nowEpoch: nowEpoch)
                             .id(ev.id)
@@ -255,11 +370,13 @@ public struct NewsCalendarTabView: View {
         }
     }
 
-    /// Decluttered Calendar Event Card (≤ 3 data points: Event + Impact, Time/Countdown, Actual/Forecast/Previous).
+    /// Decluttered Calendar Event Card (<= 3 data points: Event + Impact, Time/Countdown, Actual/Forecast/Previous).
     /// Full surprise analysis, pair direction, and trade setup open in `NewsTradeAnalysisSheet`.
     private func calendarEventCard(_ ev: EconomicEvent, nowEpoch: TimeInterval) -> some View {
         let surprise = MacroSurpriseEngine.evaluateSurprise(event: ev, nowEpochSeconds: nowEpoch)
         let isHighlighted = (coordinator.highlightedNewsEventID == ev.id)
+        let use24h = coordinator.settings.payload.use24HourTime
+        let useUTC = coordinator.settings.payload.useUTCTimeZone
         let impactVisual: (icon: String, color: Color) = {
             switch ev.importance {
             case .high: return ("exclamationmark.circle.fill", theme.negative)
@@ -305,8 +422,8 @@ public struct NewsCalendarTabView: View {
                             Text(
                                 TimeDisplayFormatter.formatDateTime(
                                     epochSeconds: ev.scheduledEpochSeconds,
-                                    use24Hour: coordinator.settings.payload.use24HourTime,
-                                    useUTC: coordinator.settings.payload.useUTCTimeZone
+                                    use24Hour: use24h,
+                                    useUTC: useUTC
                                 )
                             )
                             .font(DesignTokens.Typography.compactValue)
@@ -321,8 +438,8 @@ public struct NewsCalendarTabView: View {
                                     .lineLimit(1)
                             }
                         } else {
-                            // Strict invariant: non-exact timeMode shows date only & suppresses countdown
-                            Text(ev.scheduledDate.formatted(date: .abbreviated, time: .omitted))
+                            // Strict invariant: non-exact timeMode shows UTC-respecting date only & suppresses countdown
+                            Text(TimeDisplayFormatter.formatDate(ev.scheduledEpochSeconds, useUTCTimeZone: useUTC))
                                 .font(DesignTokens.Typography.compactValue)
                                 .foregroundStyle(theme.textTertiary)
                                 .lineLimit(1)
@@ -334,29 +451,53 @@ public struct NewsCalendarTabView: View {
                     }
                 }
 
-                // Data Point 3: Actual / Forecast / Previous Numeric Strip (nil stays "—", NEVER 0)
-                HStack(spacing: DesignTokens.Spacing.xs) {
-                    macroValueColumn(
-                        title: "Actual",
-                        value: formatMacroNumber(ev.actual, unit: ev.unit, multiplier: ev.multiplier),
-                        color: ev.isPublished ? theme.textPrimary : theme.textTertiary
-                    )
-                    Divider()
-                        .frame(height: 28)
-                        .overlay(theme.hairline)
-                    macroValueColumn(
-                        title: "Forecast",
-                        value: formatMacroNumber(ev.forecast, unit: ev.unit, multiplier: ev.multiplier),
-                        color: theme.textSecondary
-                    )
-                    Divider()
-                        .frame(height: 28)
-                        .overlay(theme.hairline)
-                    macroValueColumn(
-                        title: "Previous",
-                        value: formatMacroNumber(ev.revisedPrevious ?? ev.previous, unit: ev.unit, multiplier: ev.multiplier),
-                        color: theme.textTertiary
-                    )
+                // Data Point 3: Actual / Forecast / Previous Numeric Strip (nil stays "—", NEVER 0; adapts at AX3+)
+                Group {
+                    if dynamicTypeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                            macroValueColumn(
+                                title: "Actual",
+                                value: formatMacroNumber(ev.actual, unit: ev.unit, multiplier: ev.multiplier),
+                                color: ev.isPublished ? theme.textPrimary : theme.textTertiary
+                            )
+                            Divider().overlay(theme.hairline)
+                            macroValueColumn(
+                                title: "Forecast",
+                                value: formatMacroNumber(ev.forecast, unit: ev.unit, multiplier: ev.multiplier),
+                                color: theme.textSecondary
+                            )
+                            Divider().overlay(theme.hairline)
+                            macroValueColumn(
+                                title: "Previous",
+                                value: formatMacroNumber(ev.revisedPrevious ?? ev.previous, unit: ev.unit, multiplier: ev.multiplier),
+                                color: theme.textTertiary
+                            )
+                        }
+                    } else {
+                        HStack(spacing: DesignTokens.Spacing.xs) {
+                            macroValueColumn(
+                                title: "Actual",
+                                value: formatMacroNumber(ev.actual, unit: ev.unit, multiplier: ev.multiplier),
+                                color: ev.isPublished ? theme.textPrimary : theme.textTertiary
+                            )
+                            Divider()
+                                .frame(height: 28)
+                                .overlay(theme.hairline)
+                            macroValueColumn(
+                                title: "Forecast",
+                                value: formatMacroNumber(ev.forecast, unit: ev.unit, multiplier: ev.multiplier),
+                                color: theme.textSecondary
+                            )
+                            Divider()
+                                .frame(height: 28)
+                                .overlay(theme.hairline)
+                            macroValueColumn(
+                                title: "Previous",
+                                value: formatMacroNumber(ev.revisedPrevious ?? ev.previous, unit: ev.unit, multiplier: ev.multiplier),
+                                color: theme.textTertiary
+                            )
+                        }
+                    }
                 }
                 .padding(.horizontal, DesignTokens.Spacing.sm)
                 .padding(.vertical, DesignTokens.Spacing.sm)
@@ -365,8 +506,39 @@ public struct NewsCalendarTabView: View {
                     in: RoundedRectangle(cornerRadius: DesignTokens.Radius.control, style: .continuous)
                 )
 
-                // Active 5-minute post-news whipsaw safety warning (only when live)
-                if let surp = surprise, surp.isInPostNewsWhipsawWindow {
+                // Published Revision Z-Score & Macro Regime Tag Pills (strictly gated on ev.actual != nil)
+                if ev.actual != nil, let surp = surprise,
+                   (surp.revisionZScore?.isFinite == true) || surp.regimeTag != nil {
+                    ConfluenceFlowLayout(horizontalSpacing: DesignTokens.Spacing.xs, verticalSpacing: DesignTokens.Spacing.xxs) {
+                        if let revZ = surp.revisionZScore, revZ.isFinite {
+                            let isSignificant = abs(revZ) >= 1.5
+                            let revColor = isSignificant ? theme.warning : theme.accent
+                            Label(
+                                String(format: "Rev Z %+.1fσ", revZ),
+                                systemImage: "arrow.triangle.2.circlepath"
+                            )
+                            .font(DesignTokens.Typography.compactValue.weight(.semibold))
+                            .foregroundStyle(revColor)
+                            .lineLimit(1)
+                            .padding(.horizontal, DesignTokens.Spacing.xs)
+                            .padding(.vertical, DesignTokens.Spacing.xxs)
+                            .background(revColor.opacity(0.14), in: Capsule())
+                        }
+
+                        if let tag = surp.regimeTag {
+                            Label(tag.displayName, systemImage: "tag.fill")
+                                .font(DesignTokens.Typography.caption.weight(.semibold))
+                                .foregroundStyle(theme.accent)
+                                .lineLimit(1)
+                                .padding(.horizontal, DesignTokens.Spacing.xs)
+                                .padding(.vertical, DesignTokens.Spacing.xxs)
+                                .background(theme.accentSubtle, in: Capsule())
+                        }
+                    }
+                }
+
+                // Active 5-minute post-news whipsaw safety warning (only when live & exact clock)
+                if ev.isExactClock, let surp = surprise, surp.isInPostNewsWhipsawWindow {
                     Label("Whipsaw window active — wait for closed confirmation bar", systemImage: "exclamationmark.triangle.fill")
                         .font(DesignTokens.Typography.caption.weight(.semibold))
                         .foregroundStyle(theme.warning)
@@ -406,11 +578,13 @@ public struct NewsCalendarTabView: View {
     // MARK: - 2. Breaking Radar Section
 
     private var breakingRadarSection: some View {
-        LazyVStack(spacing: DesignTokens.Spacing.sm) {
+        let nowEpoch = clockTick.timeIntervalSince1970
+
+        return LazyVStack(spacing: DesignTokens.Spacing.sm) {
             // Crypto Fear & Greed Card (strictly Crypto-only)
             if coordinator.settings.payload.enabledMarkets.contains(.crypto),
                let fg = coordinator.fearGreed {
-                fearGreedCard(fg)
+                fearGreedCard(fg, nowEpoch: nowEpoch)
             }
 
             if coordinator.isScanning && coordinator.breakingNews.isEmpty {
@@ -439,14 +613,30 @@ public struct NewsCalendarTabView: View {
                 }
             } else {
                 ForEach(filteredNews) { item in
-                    newsCard(item)
+                    newsCard(item, nowEpoch: nowEpoch)
                 }
             }
         }
     }
 
-    private func fearGreedCard(_ fg: FearGreedSnapshot) -> some View {
+    private func fearGreedCard(_ fg: FearGreedSnapshot, nowEpoch: TimeInterval) -> some View {
         let gaugeColor: Color = fg.value >= 60 ? theme.positive : (fg.value <= 40 ? theme.negative : theme.accent)
+        let use24h = coordinator.settings.payload.use24HourTime
+        let useUTC = coordinator.settings.payload.useUTCTimeZone
+        let asOfLabel: String = {
+            guard fg.updatedEpochSeconds.isFinite, fg.updatedEpochSeconds > 0 else {
+                return fg.source
+            }
+            let stamp = TimeDisplayFormatter.formatDateTime(
+                epochSeconds: fg.updatedEpochSeconds,
+                use24Hour: use24h,
+                useUTC: useUTC
+            )
+            let age = max(0.0, nowEpoch - fg.updatedEpochSeconds)
+            let ageText = age < 60 ? "just now" : "\(TradeValidityEvaluator.formatCompactDuration(age)) ago"
+            return "\(fg.source) · As of \(stamp) (\(ageText))"
+        }()
+
         return HStack(spacing: DesignTokens.Spacing.sm) {
             ZStack {
                 Circle()
@@ -469,6 +659,10 @@ public struct NewsCalendarTabView: View {
                 Text(fg.classification)
                     .font(DesignTokens.Typography.primaryLabel)
                     .foregroundStyle(theme.textPrimary)
+                Text(asOfLabel)
+                    .font(DesignTokens.Typography.compactValue)
+                    .foregroundStyle(theme.textTertiary)
+                    .lineLimit(1)
             }
 
             Spacer(minLength: DesignTokens.Spacing.xs)
@@ -483,12 +677,33 @@ public struct NewsCalendarTabView: View {
         .padding(DesignTokens.Spacing.md)
         .contentCardSurface(elevated: false, cornerRadius: DesignTokens.Radius.card)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Crypto Fear and Greed Index, \(fg.value), \(fg.classification)")
+        .accessibilityLabel("Crypto Fear and Greed Index, \(fg.value), \(fg.classification), \(asOfLabel)")
     }
 
-    /// Decluttered Breaking News Card (≤ 3 data points: Sentiment + Source, Headline, Time + Primary Asset).
+    private func formatNewsTimestamp(_ epochSeconds: TimeInterval, nowEpoch: TimeInterval) -> String {
+        guard epochSeconds.isFinite, epochSeconds > 0 else { return "—" }
+        let use24h = coordinator.settings.payload.use24HourTime
+        let useUTC = coordinator.settings.payload.useUTCTimeZone
+        let age = max(0.0, nowEpoch - epochSeconds)
+        if age < 86_400.0 {
+            let shortTime = TimeDisplayFormatter.formatShortTime(
+                epochSeconds: epochSeconds,
+                use24Hour: use24h,
+                useUTC: useUTC
+            )
+            let rel = age < 60.0 ? "just now" : "\(TradeValidityEvaluator.formatCompactDuration(age)) ago"
+            return "\(shortTime) · \(rel)"
+        }
+        return TimeDisplayFormatter.formatDateTime(
+            epochSeconds: epochSeconds,
+            use24Hour: use24h,
+            useUTC: useUTC
+        )
+    }
+
+    /// Decluttered Breaking News Card (<= 3 data points: Sentiment + Source, Headline, Date/Age + Primary Asset).
     /// Full affected assets, AI impact note, and News+Math setup open in `NewsTradeAnalysisSheet`.
-    private func newsCard(_ item: BreakingNewsItem) -> some View {
+    private func newsCard(_ item: BreakingNewsItem, nowEpoch: TimeInterval) -> some View {
         let sentimentVisual: (icon: String, color: Color) = {
             switch item.sentiment {
             case .bullish: return ("arrow.up.right", theme.positive)
@@ -496,17 +711,13 @@ public struct NewsCalendarTabView: View {
             case .volatileNeutral: return ("bolt.fill", theme.warning)
             }
         }()
-        let timeText = TimeDisplayFormatter.formatShortTime(
-            epochSeconds: item.publishedEpochSeconds,
-            use24Hour: coordinator.settings.payload.use24HourTime,
-            useUTC: coordinator.settings.payload.useUTCTimeZone
-        )
+        let timeText = formatNewsTimestamp(item.publishedEpochSeconds, nowEpoch: nowEpoch)
 
         return Button {
             selectedAnalysisTarget = .article(item)
         } label: {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                // Data Point 1: Sentiment + Source | Time
+                // Data Point 1: Sentiment + Source | Date & Age
                 HStack(spacing: DesignTokens.Spacing.xs) {
                     Label(item.sentiment.rawValue.uppercased(), systemImage: sentimentVisual.icon)
                         .font(DesignTokens.Typography.caption.weight(.semibold))

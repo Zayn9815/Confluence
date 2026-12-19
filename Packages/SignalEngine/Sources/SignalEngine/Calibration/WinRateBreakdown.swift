@@ -76,6 +76,8 @@ public struct JournalSectionStat: Codable, Sendable, Equatable, Hashable, Identi
     public let title: String
     public let wins: Int
     public let losses: Int
+    /// Strictly `.live` unresolved trades (excludes `.winTrackingTP2`, which is already counted in `wins`
+    /// and tracked separately in `trackingTP2Count` so `wins + losses + liveCount + pendingCount + expiredCount` never double-counts).
     public let liveCount: Int
     public let pendingCount: Int
     public let expiredCount: Int
@@ -83,6 +85,8 @@ public struct JournalSectionStat: Codable, Sendable, Equatable, Hashable, Identi
     public let winRate: Double
     public let winRateCI: WilsonInterval?
     public let averageR: Double
+    /// Sub-count of `wins` currently in `.winTrackingTP2` running toward TP2.
+    public let trackingTP2Count: Int
 
     public init(
         section: JournalSection,
@@ -95,7 +99,8 @@ public struct JournalSectionStat: Codable, Sendable, Equatable, Hashable, Identi
         totalResolved: Int,
         winRate: Double,
         winRateCI: WilsonInterval?,
-        averageR: Double
+        averageR: Double,
+        trackingTP2Count: Int = 0
     ) {
         self.section = section
         self.title = title
@@ -108,6 +113,28 @@ public struct JournalSectionStat: Codable, Sendable, Equatable, Hashable, Identi
         self.winRate = winRate
         self.winRateCI = winRateCI
         self.averageR = averageR
+        self.trackingTP2Count = trackingTP2Count
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case section, title, wins, losses, liveCount, pendingCount, expiredCount
+        case totalResolved, winRate, winRateCI, averageR, trackingTP2Count
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        section = try c.decode(JournalSection.self, forKey: .section)
+        title = try c.decode(String.self, forKey: .title)
+        wins = try c.decode(Int.self, forKey: .wins)
+        losses = try c.decode(Int.self, forKey: .losses)
+        liveCount = try c.decode(Int.self, forKey: .liveCount)
+        pendingCount = try c.decode(Int.self, forKey: .pendingCount)
+        expiredCount = (try? c.decodeIfPresent(Int.self, forKey: .expiredCount)) ?? 0
+        totalResolved = try c.decode(Int.self, forKey: .totalResolved)
+        winRate = try c.decode(Double.self, forKey: .winRate)
+        winRateCI = try c.decodeIfPresent(WilsonInterval.self, forKey: .winRateCI)
+        averageR = try c.decode(Double.self, forKey: .averageR)
+        trackingTP2Count = (try? c.decodeIfPresent(Int.self, forKey: .trackingTP2Count)) ?? 0
     }
 }
 
@@ -185,6 +212,15 @@ public enum WinRateBreakdown {
             if filter.excludeLegacyImmediateFill && rec.effectiveIsLegacyImmediateFill {
                 return false
             }
+            let confPct = rec.predictedProbability * 100.0
+            if filter.minimumConfidencePercent > 0 && confPct + 1e-6 < filter.minimumConfidencePercent {
+                return false
+            }
+            if filter.minimumRiskReward > 0 {
+                guard let rr = rec.riskRewardRatio, rr + 1e-6 >= filter.minimumRiskReward else {
+                    return false
+                }
+            }
             return true
         }
 
@@ -227,15 +263,44 @@ public enum WinRateBreakdown {
         )
 
         // 3. Trap Alerts (trap outcome records + unique level-less TrapEvaluationHelper outcomes)
-        let trapResolved = eligibleByLegacy.filter {
-            $0.category == .trapAlert &&
-            filter.isCountedInWinRateDenominator($0.status)
+        let allTrapRecords = eligibleByLegacy.filter { $0.category == .trapAlert }
+        let trapResolved = allTrapRecords.filter { filter.isCountedInWinRateDenominator($0.status) }
+
+        var existingTrapKeys = Set<String>()
+        for rec in allTrapRecords {
+            existingTrapKeys.insert(rec.signalId)
+            if let ck = rec.canonicalKey, !ck.isEmpty {
+                existingTrapKeys.insert(ck)
+            }
+            if let computedCK = CanonicalSignalKey.make(for: rec), !computedCK.isEmpty {
+                existingTrapKeys.insert(computedCK)
+            }
+            if let tk = rec.trapKey, !tk.isEmpty {
+                existingTrapKeys.insert(tk)
+            } else if let tf = rec.timeframe,
+                      let barClose = rec.entryBarCloseEpochSeconds,
+                      barClose.isFinite,
+                      abs(barClose) < 1e15,
+                      rec.direction == .long || rec.direction == .short {
+                // Pre-Sprint-1 legacy `.trapAlert` records lacking `trapKey` synthesize the canonical
+                // trap key so they never double-count against `trapOutcomes`.
+                let trapDir: TrapDirection = (rec.direction == .short) ? .bullTrap : .bearTrap
+                existingTrapKeys.insert("\(rec.symbol)|\(tf.rawValue)|\(trapDir.rawValue)|\(Int(barClose))")
+            }
         }
-        let existingTrapIds = Set(trapResolved.map(\.signalId))
+
         let levelTrapWins = trapResolved.filter { filter.isCountedWin($0.status) }.count
         let levelTrapLosses = trapResolved.count - levelTrapWins
 
-        let additionalTraps = trapOutcomes.filter { !existingTrapIds.contains($0.id) && ($0.outcome == .respected || $0.outcome == .invalidated) }
+        // Deduplicate trapOutcomes by id (keeping latest resolved status) before excluding already-tracked traps
+        var latestTrapById: [String: TrapOutcomeSummaryItem] = [:]
+        for item in trapOutcomes where item.outcome == .respected || item.outcome == .invalidated {
+            if filter.minimumConfidencePercent > 0 && item.confidencePercent + 1e-6 < filter.minimumConfidencePercent {
+                continue
+            }
+            latestTrapById[item.id] = item
+        }
+        let additionalTraps = latestTrapById.values.filter { !existingTrapKeys.contains($0.id) }
         let trapWorked = additionalTraps.filter { $0.outcome == .respected }.count
         let trapFailed = additionalTraps.filter { $0.outcome == .invalidated }.count
 
@@ -269,7 +334,8 @@ public enum WinRateBreakdown {
             let winsList = sectionItems.filter { $0.status.isCountedWin }
             let lossList = sectionItems.filter { $0.status.isCountedLoss }
             let counted = winsList + lossList
-            let liveCount = sectionItems.filter { $0.status == .live || $0.status == .winTrackingTP2 }.count
+            let liveCount = sectionItems.filter { $0.status == .live }.count
+            let trackingTP2Count = sectionItems.filter { $0.status == .winTrackingTP2 }.count
             let pendingCount = sectionItems.filter { $0.status == .pending }.count
             let expiredCount = sectionItems.filter { $0.status == .expired }.count
 
@@ -290,7 +356,8 @@ public enum WinRateBreakdown {
                 totalResolved: totalResolved,
                 winRate: winRate,
                 winRateCI: WilsonInterval.compute(wins: winsList.count, total: totalResolved),
-                averageR: avgR
+                averageR: avgR,
+                trackingTP2Count: trackingTP2Count
             )
         }
     }
@@ -303,9 +370,15 @@ public enum WinRateBreakdown {
             filter.matchesRecord(rec) && filter.isCountedInWinRateDenominator(rec.status)
         }
 
-        return strengthBuckets.map { bucket in
+        let hasSub50 = resolved.contains { ($0.predictedProbability * 100.0) < 50.0 }
+        let activeBuckets: [BucketDef] = hasSub50
+            ? ([BucketDef(id: "under_50", label: "<50", lower: 0.0, upper: 50.0)] + strengthBuckets)
+            : strengthBuckets
+
+        return activeBuckets.map { bucket in
             let matching = resolved.filter { rec in
-                let score = rec.predictedProbability * 100.0
+                let rawScore = rec.predictedProbability * 100.0
+                let score = rawScore.isFinite ? max(0.0, rawScore) : 0.0
                 if let upper = bucket.upper {
                     return score >= bucket.lower && score < upper
                 } else {
@@ -347,8 +420,37 @@ public enum WinRateBreakdown {
         )
     }
 
+    /// Exact Newcombe-Wilson (1998, Method 10) 95% confidence interval for the difference
+    /// of two independent binomial proportions `p1 - p2`.
+    public static func newcombeWilsonDifferenceCI(
+        wins1: Int,
+        total1: Int,
+        wins2: Int,
+        total2: Int,
+        z: Double = 1.959963984540054
+    ) -> (lower: Double, upper: Double)? {
+        guard total1 > 0, total2 > 0,
+              let ci1 = WilsonInterval.compute(wins: wins1, total: total1, z: z),
+              let ci2 = WilsonInterval.compute(wins: wins2, total: total2, z: z)
+        else { return nil }
+
+        let p1 = Double(max(0, min(wins1, total1))) / Double(total1)
+        let p2 = Double(max(0, min(wins2, total2))) / Double(total2)
+        let diff = p1 - p2
+        let d1Low = p1 - ci1.lower
+        let d2High = ci2.upper - p2
+        let d1High = ci1.upper - p1
+        let d2Low = p2 - ci2.lower
+        let deltaLow = sqrt(d1Low * d1Low + d2High * d2High)
+        let deltaHigh = sqrt(d1High * d1High + d2Low * d2Low)
+        return (
+            lower: max(-1.0, diff - deltaLow),
+            upper: min(1.0, diff + deltaHigh)
+        )
+    }
+
     /// Crypto-Only Order Flow Edge Delta comparing win rate and average R:R when Order Flow was
-    /// Aligned vs. Conflicting vs. Off (over `SignalOutcomeRecord`).
+    /// Aligned vs. Neutral vs. Conflicting vs. Off (over `SignalOutcomeRecord`).
     public static func cryptoOrderFlowEdgeDelta(
         records: [SignalOutcomeRecord],
         filter: CalibrationFilterConfig = .headlineFixed
@@ -359,12 +461,14 @@ public enum WinRateBreakdown {
             filter.isCountedInWinRateDenominator($0.status)
         }
         let aligned = cryptoResolved.filter { $0.orderFlowStatus == OrderFlowAlignment.aligned.rawValue }
+        let neutral = cryptoResolved.filter { $0.orderFlowStatus == OrderFlowAlignment.neutral.rawValue }
         let conflicting = cryptoResolved.filter { $0.orderFlowStatus == OrderFlowAlignment.conflicting.rawValue }
         let off = cryptoResolved.filter {
             $0.orderFlowStatus == "off" || $0.orderFlowStatus == OrderFlowAlignment.unavailable.rawValue || $0.orderFlowStatus.isEmpty
         }
 
         let alignedStat = computeSliceStat(label: "Order Flow Aligned", records: aligned, filter: filter)
+        let neutralStat = computeSliceStat(label: "Order Flow Neutral", records: neutral, filter: filter)
         let conflictingStat = computeSliceStat(label: "Order Flow Conflicting", records: conflicting, filter: filter)
         let offStat = computeSliceStat(label: "Order Flow Off", records: off, filter: filter)
 
@@ -374,32 +478,48 @@ public enum WinRateBreakdown {
         let rDelta: Double? = (alignedStat.totalResolved > 0 && conflictingStat.totalResolved > 0)
             ? (alignedStat.averageR - conflictingStat.averageR)
             : nil
+        let diffCI = newcombeWilsonDifferenceCI(
+            wins1: alignedStat.wins,
+            total1: alignedStat.totalResolved,
+            wins2: conflictingStat.wins,
+            total2: conflictingStat.totalResolved
+        )
 
         return CryptoOrderFlowEdgeDelta(
             aligned: alignedStat,
             conflicting: conflictingStat,
             off: offStat,
             winRateDeltaAlignedVsConflicting: wrDelta,
-            avgRDeltaAlignedVsConflicting: rDelta
+            avgRDeltaAlignedVsConflicting: rDelta,
+            neutral: neutralStat,
+            differenceCI95Low: diffCI?.lower,
+            differenceCI95High: diffCI?.upper
         )
     }
 
     /// Crypto-Only Order Flow Edge Delta directly over automatic `TrackedJournalTrade` entries.
+    /// Defaults to `.strongSignals` and closed-candle resolutions (`includeLiveTicks == false`) so
+    /// unclosed live ticks and weak/trap noise never contaminate Crypto Order Flow edge metrics.
     public static func cryptoOrderFlowEdgeDelta(
-        entries: [TrackedJournalTrade]
+        entries: [TrackedJournalTrade],
+        includeLiveTicks: Bool = false
     ) -> CryptoOrderFlowEdgeDelta {
-        let cryptoCounted = entries.filter {
-            !$0.isLookaheadQuarantined &&
-            $0.assetClass == .crypto &&
-            ($0.status.isCountedWin || $0.status.isCountedLoss)
+        let cryptoCounted = entries.filter { entry in
+            !entry.isLookaheadQuarantined &&
+            entry.assetClass == .crypto &&
+            entry.section == .strongSignals &&
+            (includeLiveTicks || !entry.isLiveTickDrivenResolution) &&
+            (entry.status.isCountedWin || entry.status.isCountedLoss)
         }
         let aligned = cryptoCounted.filter { $0.orderFlowStatus == OrderFlowAlignment.aligned.rawValue }
+        let neutral = cryptoCounted.filter { $0.orderFlowStatus == OrderFlowAlignment.neutral.rawValue }
         let conflicting = cryptoCounted.filter { $0.orderFlowStatus == OrderFlowAlignment.conflicting.rawValue }
         let off = cryptoCounted.filter {
             $0.orderFlowStatus == "off" || $0.orderFlowStatus == OrderFlowAlignment.unavailable.rawValue || $0.orderFlowStatus.isEmpty
         }
 
         let alignedStat = computeJournalSliceStat(label: "Order Flow Aligned", entries: aligned)
+        let neutralStat = computeJournalSliceStat(label: "Order Flow Neutral", entries: neutral)
         let conflictingStat = computeJournalSliceStat(label: "Order Flow Conflicting", entries: conflicting)
         let offStat = computeJournalSliceStat(label: "Order Flow Off", entries: off)
 
@@ -409,14 +529,155 @@ public enum WinRateBreakdown {
         let rDelta: Double? = (alignedStat.totalResolved > 0 && conflictingStat.totalResolved > 0)
             ? (alignedStat.averageR - conflictingStat.averageR)
             : nil
+        let diffCI = newcombeWilsonDifferenceCI(
+            wins1: alignedStat.wins,
+            total1: alignedStat.totalResolved,
+            wins2: conflictingStat.wins,
+            total2: conflictingStat.totalResolved
+        )
 
         return CryptoOrderFlowEdgeDelta(
             aligned: alignedStat,
             conflicting: conflictingStat,
             off: offStat,
             winRateDeltaAlignedVsConflicting: wrDelta,
-            avgRDeltaAlignedVsConflicting: rDelta
+            avgRDeltaAlignedVsConflicting: rDelta,
+            neutral: neutralStat,
+            differenceCI95Low: diffCI?.lower,
+            differenceCI95High: diffCI?.upper
         )
+    }
+
+    /// 2D `Regime × Killzone` expectancy & win-rate heatmap over historical `SignalOutcomeRecord` rows.
+    public static func byRegimeAndKillzone(
+        records: [SignalOutcomeRecord],
+        filter: CalibrationFilterConfig = .headlineFixed
+    ) -> [RegimeKillzoneCellStat] {
+        struct Key: Hashable {
+            let regime: MarketRegime
+            let killzone: KillzoneSession
+        }
+
+        let eligible = records.filter { rec in
+            filter.matchesRecord(rec) && filter.isCountedInWinRateDenominator(rec.status)
+        }
+        var grouped: [Key: [SignalOutcomeRecord]] = [:]
+        for rec in eligible {
+            guard let regime = rec.regime, let kz = rec.killzone else { continue }
+            grouped[Key(regime: regime, killzone: kz), default: []].append(rec)
+        }
+
+        return grouped.map { key, items in
+            let wins = items.filter { filter.isCountedWin($0.status) }.count
+            let total = items.count
+            let losses = total - wins
+            let avgR = total == 0 ? 0.0 : (items.reduce(0.0) { $0 + ($1.rMultiple.isFinite ? $1.rMultiple : 0.0) } / Double(total))
+            return RegimeKillzoneCellStat(
+                regime: key.regime,
+                killzone: key.killzone,
+                wins: wins,
+                losses: losses,
+                totalResolved: total,
+                winRate: total == 0 ? 0.0 : Double(wins) / Double(total),
+                averageR: avgR,
+                winRateCI: WilsonInterval.compute(wins: wins, total: total)
+            )
+        }.sorted { lhs, rhs in
+            if lhs.regime.rawValue != rhs.regime.rawValue {
+                return lhs.regime.rawValue < rhs.regime.rawValue
+            }
+            return lhs.killzone.rawValue < rhs.killzone.rawValue
+        }
+    }
+
+    /// 2D `Regime × Killzone` expectancy & win-rate heatmap directly over automatic `TrackedJournalTrade` rows.
+    /// Strictly excludes lookahead-quarantined trades and live-tick resolutions unless `includeLiveTicks == true`.
+    public static func byRegimeAndKillzone(
+        entries: [TrackedJournalTrade],
+        section: JournalSection? = .strongSignals,
+        includeLiveTicks: Bool = false
+    ) -> [RegimeKillzoneCellStat] {
+        struct Key: Hashable {
+            let regime: MarketRegime
+            let killzone: KillzoneSession
+        }
+
+        let eligible = entries.filter { entry in
+            guard !entry.isLookaheadQuarantined else { return false }
+            guard includeLiveTicks || !entry.isLiveTickDrivenResolution else { return false }
+            if let reqSection = section, entry.section != reqSection { return false }
+            return entry.status.isCountedWin || entry.status.isCountedLoss
+        }
+
+        var grouped: [Key: [TrackedJournalTrade]] = [:]
+        for entry in eligible {
+            guard let regime = entry.forensics?.regime, let kz = entry.forensics?.killzone else { continue }
+            grouped[Key(regime: regime, killzone: kz), default: []].append(entry)
+        }
+
+        return grouped.map { key, items in
+            let wins = items.filter { $0.status.isCountedWin }.count
+            let total = items.count
+            let losses = total - wins
+            let avgR = total == 0 ? 0.0 : (items.reduce(0.0) { $0 + $1.effectiveRMultiple } / Double(total))
+            return RegimeKillzoneCellStat(
+                regime: key.regime,
+                killzone: key.killzone,
+                wins: wins,
+                losses: losses,
+                totalResolved: total,
+                winRate: total == 0 ? 0.0 : Double(wins) / Double(total),
+                averageR: avgR,
+                winRateCI: WilsonInterval.compute(wins: wins, total: total)
+            )
+        }.sorted { lhs, rhs in
+            if lhs.regime.rawValue != rhs.regime.rawValue {
+                return lhs.regime.rawValue < rhs.regime.rawValue
+            }
+            return lhs.killzone.rawValue < rhs.killzone.rawValue
+        }
+    }
+
+    /// 2D `MarketClass × Timeframe` expectancy & win-rate breakdown over historical `SignalOutcomeRecord` rows.
+    public static func byMarketAndTimeframe(
+        records: [SignalOutcomeRecord],
+        filter: CalibrationFilterConfig = .headlineFixed
+    ) -> [MarketTimeframeCellStat] {
+        struct Key: Hashable {
+            let marketClass: MarketClass
+            let timeframe: Timeframe
+        }
+
+        let eligible = records.filter { rec in
+            filter.matchesRecord(rec) && filter.isCountedInWinRateDenominator(rec.status)
+        }
+        var grouped: [Key: [SignalOutcomeRecord]] = [:]
+        for rec in eligible {
+            guard let tf = rec.timeframe else { continue }
+            grouped[Key(marketClass: rec.marketClass, timeframe: tf), default: []].append(rec)
+        }
+
+        return grouped.map { key, items in
+            let wins = items.filter { filter.isCountedWin($0.status) }.count
+            let total = items.count
+            let losses = total - wins
+            let avgR = total == 0 ? 0.0 : (items.reduce(0.0) { $0 + ($1.rMultiple.isFinite ? $1.rMultiple : 0.0) } / Double(total))
+            return MarketTimeframeCellStat(
+                marketClass: key.marketClass,
+                timeframe: key.timeframe,
+                wins: wins,
+                losses: losses,
+                totalResolved: total,
+                winRate: total == 0 ? 0.0 : Double(wins) / Double(total),
+                averageR: avgR,
+                winRateCI: WilsonInterval.compute(wins: wins, total: total)
+            )
+        }.sorted { lhs, rhs in
+            if lhs.marketClass.rawValue != rhs.marketClass.rawValue {
+                return lhs.marketClass.rawValue < rhs.marketClass.rawValue
+            }
+            return lhs.timeframe.minutes < rhs.timeframe.minutes
+        }
     }
 
     private static func computeSliceStat(
@@ -472,6 +733,16 @@ public struct WinRateSliceStat: Codable, Sendable, Equatable, Hashable {
         totalResolved < 30
     }
 
+    public static let empty = WinRateSliceStat(
+        label: "Order Flow Neutral",
+        wins: 0,
+        losses: 0,
+        totalResolved: 0,
+        winRate: 0.0,
+        averageR: 0.0,
+        winRateCI: nil
+    )
+
     public init(
         label: String,
         wins: Int,
@@ -505,17 +776,24 @@ public struct ProfileWinRateComparison: Codable, Sendable, Equatable, Hashable {
 
 public struct CryptoOrderFlowEdgeDelta: Codable, Sendable, Equatable, Hashable {
     public let aligned: WinRateSliceStat
+    public let neutral: WinRateSliceStat
     public let conflicting: WinRateSliceStat
     public let off: WinRateSliceStat
     public let winRateDeltaAlignedVsConflicting: Double?
     public let avgRDeltaAlignedVsConflicting: Double?
+    /// Newcombe-Wilson 95% confidence interval lower bound for `aligned.winRate - conflicting.winRate`.
+    public let differenceCI95Low: Double?
+    /// Newcombe-Wilson 95% confidence interval upper bound for `aligned.winRate - conflicting.winRate`.
+    public let differenceCI95High: Double?
 
     public var totalSamples: Int {
-        aligned.totalResolved + conflicting.totalResolved + off.totalResolved
+        aligned.totalResolved + neutral.totalResolved + conflicting.totalResolved + off.totalResolved
     }
 
+    /// Both legs of the Aligned vs. Conflicting edge comparison must reach `n >= 30`
+    /// before clearing the low-confidence warning.
     public var isLowConfidence: Bool {
-        totalSamples < 30
+        aligned.totalResolved < 30 || conflicting.totalResolved < 30
     }
 
     public init(
@@ -523,12 +801,110 @@ public struct CryptoOrderFlowEdgeDelta: Codable, Sendable, Equatable, Hashable {
         conflicting: WinRateSliceStat,
         off: WinRateSliceStat,
         winRateDeltaAlignedVsConflicting: Double?,
-        avgRDeltaAlignedVsConflicting: Double?
+        avgRDeltaAlignedVsConflicting: Double?,
+        neutral: WinRateSliceStat = .empty,
+        differenceCI95Low: Double? = nil,
+        differenceCI95High: Double? = nil
     ) {
         self.aligned = aligned
+        self.neutral = neutral
         self.conflicting = conflicting
         self.off = off
         self.winRateDeltaAlignedVsConflicting = winRateDeltaAlignedVsConflicting
         self.avgRDeltaAlignedVsConflicting = avgRDeltaAlignedVsConflicting
+        self.differenceCI95Low = differenceCI95Low
+        self.differenceCI95High = differenceCI95High
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case aligned, neutral, conflicting, off
+        case winRateDeltaAlignedVsConflicting, avgRDeltaAlignedVsConflicting
+        case differenceCI95Low, differenceCI95High
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        aligned = try c.decode(WinRateSliceStat.self, forKey: .aligned)
+        neutral = (try? c.decodeIfPresent(WinRateSliceStat.self, forKey: .neutral)) ?? .empty
+        conflicting = try c.decode(WinRateSliceStat.self, forKey: .conflicting)
+        off = try c.decode(WinRateSliceStat.self, forKey: .off)
+        winRateDeltaAlignedVsConflicting = try c.decodeIfPresent(Double.self, forKey: .winRateDeltaAlignedVsConflicting)
+        avgRDeltaAlignedVsConflicting = try c.decodeIfPresent(Double.self, forKey: .avgRDeltaAlignedVsConflicting)
+        differenceCI95Low = try c.decodeIfPresent(Double.self, forKey: .differenceCI95Low)
+        differenceCI95High = try c.decodeIfPresent(Double.self, forKey: .differenceCI95High)
+    }
+}
+
+/// Single 2D heatmap cell for `MarketRegime × KillzoneSession` win rate & expectancy.
+public struct RegimeKillzoneCellStat: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public var id: String { "\(regime.rawValue)|\(killzone.rawValue)" }
+    public let regime: MarketRegime
+    public let killzone: KillzoneSession
+    public let wins: Int
+    public let losses: Int
+    public let totalResolved: Int
+    public let winRate: Double
+    public let averageR: Double
+    public let winRateCI: WilsonInterval?
+
+    public var isLowConfidence: Bool {
+        totalResolved < 15
+    }
+
+    public init(
+        regime: MarketRegime,
+        killzone: KillzoneSession,
+        wins: Int,
+        losses: Int,
+        totalResolved: Int,
+        winRate: Double,
+        averageR: Double,
+        winRateCI: WilsonInterval?
+    ) {
+        self.regime = regime
+        self.killzone = killzone
+        self.wins = max(0, wins)
+        self.losses = max(0, losses)
+        self.totalResolved = max(0, totalResolved)
+        self.winRate = winRate.isFinite ? min(1.0, max(0.0, winRate)) : 0.0
+        self.averageR = averageR.isFinite ? averageR : 0.0
+        self.winRateCI = winRateCI
+    }
+}
+
+/// Single 2D matrix cell for `MarketClass × Timeframe` win rate & expectancy.
+public struct MarketTimeframeCellStat: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public var id: String { "\(marketClass.rawValue)|\(timeframe.rawValue)" }
+    public let marketClass: MarketClass
+    public let timeframe: Timeframe
+    public let wins: Int
+    public let losses: Int
+    public let totalResolved: Int
+    public let winRate: Double
+    public let averageR: Double
+    public let winRateCI: WilsonInterval?
+
+    public var isLowConfidence: Bool {
+        totalResolved < 15
+    }
+
+    public init(
+        marketClass: MarketClass,
+        timeframe: Timeframe,
+        wins: Int,
+        losses: Int,
+        totalResolved: Int,
+        winRate: Double,
+        averageR: Double,
+        winRateCI: WilsonInterval?
+    ) {
+        self.marketClass = marketClass
+        self.timeframe = timeframe
+        self.wins = max(0, wins)
+        self.losses = max(0, losses)
+        self.totalResolved = max(0, totalResolved)
+        self.winRate = winRate.isFinite ? min(1.0, max(0.0, winRate)) : 0.0
+        self.averageR = averageR.isFinite ? averageR : 0.0
+        self.winRateCI = winRateCI
     }
 }
